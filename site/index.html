@@ -4,17 +4,67 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#030b1b">
-  <title>Botmop — Clean up after Codex and Claude Code</title>
-  <meta name="description" content="Free up disk space on your Mac. Preview and remove build output, caches and reinstallable dependencies from idle Git worktrees with Botmop.">
+  <title>Botmop – Git worktree cleanup for Codex and Claude Code</title>
+  <meta name="description" content="Free disk space on macOS with Botmop. Preview build output, caches and npm installs in idle Codex and Claude Code worktrees, then choose what to remove.">
+  <meta name="robots" content="max-image-preview:large">
   <link rel="canonical" href="https://botmop.dev/">
-  <meta property="og:title" content="Botmop — Clean up after your agents">
-  <meta property="og:description" content="A macOS CLI for clearing build files and caches from idle Codex and Claude Code worktrees.">
+  <meta property="og:site_name" content="Botmop">
   <meta property="og:type" content="website">
   <meta property="og:url" content="https://botmop.dev/">
-  <meta property="og:image" content="https://botmop.dev/assets/rooftop.webp">
-  <meta property="og:image:alt" content="Botmop mopping a rooftop above a pixel city at night">
+  <meta property="og:title" content="Botmop – Git worktree cleanup for Codex and Claude Code">
+  <meta property="og:description" content="Free disk space on macOS with Botmop. Preview build output, caches and npm installs in idle Codex and Claude Code worktrees, then choose what to remove.">
+  <meta property="og:image" content="https://botmop.dev/assets/botmop-social.jpg">
+  <meta property="og:image:type" content="image/jpeg">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="Botmop, a pixel robot cleaning up after Codex and Claude Code">
+  <meta name="twitter:title" content="Botmop – Git worktree cleanup for Codex and Claude Code">
+  <meta name="twitter:description" content="Free disk space on macOS with Botmop. Preview build output, caches and npm installs in idle Codex and Claude Code worktrees, then choose what to remove.">
   <meta name="twitter:card" content="summary_large_image">
-  <link rel="icon" type="image/svg+xml" href="assets/bot.svg">
+  <meta name="twitter:image" content="https://botmop.dev/assets/botmop-social.jpg">
+  <meta name="twitter:image:alt" content="Botmop, a pixel robot cleaning up after Codex and Claude Code">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@graph": [
+      {
+        "@type": "WebSite",
+        "@id": "https://botmop.dev/#website",
+        "name": "Botmop",
+        "url": "https://botmop.dev/",
+        "inLanguage": "en"
+      },
+      {
+        "@type": "WebPage",
+        "@id": "https://botmop.dev/#page",
+        "url": "https://botmop.dev/",
+        "name": "Botmop – Git worktree cleanup for Codex and Claude Code",
+        "description": "Free disk space on macOS with Botmop. Preview build output, caches and npm installs in idle Codex and Claude Code worktrees, then choose what to remove.",
+        "isPartOf": {
+          "@id": "https://botmop.dev/#website"
+        },
+        "mainEntity": {
+          "@id": "https://botmop.dev/#botmop"
+        },
+        "image": "https://botmop.dev/assets/botmop-social.jpg"
+      },
+      {
+        "@type": "SoftwareSourceCode",
+        "@id": "https://botmop.dev/#botmop",
+        "name": "Botmop",
+        "url": "https://botmop.dev/",
+        "description": "Open-source macOS command-line tool for clearing generated files from idle Codex and Claude Code Git worktrees.",
+        "programmingLanguage": "Rust",
+        "runtimePlatform": "macOS",
+        "codeRepository": "https://github.com/czekaj/botmop",
+        "license": "https://github.com/czekaj/botmop/blob/main/LICENSE",
+        "isAccessibleForFree": true
+      }
+    ]
+  }
+  </script>
+  <link rel="icon" type="image/png" sizes="96x96" href="assets/bot-96.png">
+  <link rel="apple-touch-icon" sizes="180x180" href="assets/bot-180.png">
   <link rel="preload" as="font" href="assets/fonts/jersey-10-latin-400-normal.woff2" type="font/woff2" crossorigin>
   <link rel="preload" as="font" href="assets/fonts/geist-latin-wght-normal.woff2" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="style.css">
@@ -50,8 +100,8 @@
         <img fetchpriority="high" src="assets/rooftop.webp" width="1942" height="809" alt="A little robot mops up glowing pixels above the city at night.">
       </div>
       <div class="wrap">
-        <h1 id="headline">Clean up after<br><span>your agents.</span></h1>
-        <p>Free up disk space on your Mac. Botmop clears build files and caches from idle Codex and Claude Code worktrees.</p>
+        <h1 id="headline">Clean up after <br><span>your agents.</span></h1>
+        <p>Botmop is a free, open-source macOS CLI that clears build files and caches from idle Codex and Claude Code worktrees.</p>
         <div class="actions">
           <a class="button primary" href="#install">
             <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4"/></svg>
@@ -70,7 +120,7 @@
         <h2 id="demo-heading">See what you<br> can clean.</h2>
         <p>Pick folders from this sample scan. Botmop shows what you could reclaim and why it skipped the rest.</p>
         <p>On APFS, two copies of a file can share space. Botmop uses the size unique to each copy when macOS reports it.</p>
-        <a class="text-link" href="https://github.com/czekaj/botmop/blob/main/docs/first-run.md">Your first cleanup <svg aria-hidden="true"><use href="#next"/></svg></a>
+        <a class="text-link" href="guides/worktree-cleanup/">Your first worktree cleanup <svg aria-hidden="true"><use href="#next"/></svg></a>
       </div>
       <noscript><a href="https://github.com/czekaj/botmop#demo">Watch the terminal demo on GitHub</a></noscript>
       <form class="terminal" id="sample" hidden aria-label="Sample cleanup">
@@ -79,7 +129,7 @@
           <span>botmop</span>
           <button type="button" data-reset aria-label="Reset demo" title="Reset demo"><svg aria-hidden="true"><use href="#reset"/></svg></button>
         </div>
-        <div class="screen">
+        <div class="screen" data-nosnippet>
           <div id="pick">
             <h3 tabindex="-1"><span aria-hidden="true">❯ </span>botmop clean</h3>
             <output id="estimate" aria-live="polite"></output>
@@ -117,39 +167,10 @@
       </form>
     </section>
 
-    <section id="safety" class="wrap split safety" aria-labelledby="safety-heading">
-      <div class="explain">
-        <h2 id="safety-heading">Before you clean</h2>
-        <a class="text-link" href="https://github.com/czekaj/botmop/blob/main/docs/safety.md">Safety and recovery <svg aria-hidden="true"><use href="#next"/></svg></a>
-      </div>
-      <div class="answers">
-        <details>
-          <summary>Which files can Botmop remove?</summary>
-          <p>Botmop checks Vite builds, Vite caches and Vitest caches against the project and folder contents. Add <code>--downloads</code> to include supported npm installs and Playwright browsers. Only approve folders you can rebuild. A hand edit can look like generated code.</p>
-        </details>
-        <details>
-          <summary>How does it know when I’m done?</summary>
-          <p>By default, a one-time cleanup looks for three days without changes and checks for local edits, open files and running agents. For automatic cleanup in Codex or Claude Code worktrees, Botmop also needs <a href="https://github.com/czekaj/botmop/blob/main/docs/automation.md#agent-sessions">matching session events</a>. It can’t see remote jobs.</p>
-        </details>
-        <details>
-          <summary>Can I undo a cleanup?</summary>
-          <p>Choose macOS Trash to keep folders recoverable until you empty it. Find the receipt with <code>botmop history</code>, then use <code>botmop restore &lt;ID&gt;</code>. Permanent deletion has no undo.</p>
-        </details>
-        <details>
-          <summary>Will it delete a worktree or a branch?</summary>
-          <p>Cleaning generated files leaves both in place. A separate <a href="https://github.com/czekaj/botmop/blob/main/docs/automation.md#merged-pull-requests">merged PR rule</a> can retire an ordinary Git worktree outside agent storage. It keeps the branch and gives you at least an hour to undo the move.</p>
-        </details>
-        <details>
-          <summary>How do I automate cleanup?</summary>
-          <p>Run <code>botmop init</code> in the repository. Choose the folders and how long they must stay idle, then <a href="https://github.com/czekaj/botmop/blob/main/docs/automation.md#schedule-on-macos">schedule hourly checks</a>. Setup alone leaves your files in place.</p>
-        </details>
-      </div>
-    </section>
-
     <section class="wrap split install" id="install" aria-labelledby="install-heading">
       <div class="explain">
         <h2 id="install-heading">Install Botmop</h2>
-        <p>Paste these commands into Terminal on your Mac. The last one opens a preview.</p>
+        <p>Install with Homebrew or Cargo, then run <code>botmop</code> to preview your Git worktrees.</p>
       </div>
       <div class="installer">
         <div class="methods">
@@ -173,6 +194,39 @@ botmop</code></pre>
 botmop</code></pre>
           </div>
         </div>
+      </div>
+    </section>
+
+    <section id="safety" class="wrap split safety" aria-labelledby="safety-heading">
+      <div class="explain">
+        <h2 id="safety-heading">Before you clean</h2>
+        <a class="text-link" href="guides/automation/">Automatic cleanup guide <svg aria-hidden="true"><use href="#next"/></svg></a>
+      </div>
+      <div class="answers">
+        <details>
+          <summary>Can I preview cleanup without deleting anything?</summary>
+          <p>Yes. Run <code>botmop clean --preview --repo .</code> in your main checkout for a read-only report. You can <a href="guides/worktree-cleanup/">review existing worktrees</a> even if Botmop never saw the sessions that created them.</p>
+        </details>
+        <details id="supported-files">
+          <summary>Which files can Botmop remove?</summary>
+          <p>Botmop checks Vite builds, Vite caches and Vitest caches against the project and folder contents. Use <code>botmop clean --preview --downloads</code> to check <a href="guides/worktree-cleanup/#node-modules">npm installations</a> and Playwright browsers. Only approve folders you can rebuild. A hand edit can look like generated code.</p>
+        </details>
+        <details>
+          <summary>How does Botmop decide a worktree is idle?</summary>
+          <p>By default, a one-time cleanup looks for three days without changes and checks for local edits, open files and running agents. For automatic cleanup in Codex or Claude Code worktrees, Botmop also needs <a href="guides/automation/#sessions">matching session events</a>. It can’t see remote jobs.</p>
+        </details>
+        <details>
+          <summary>Can I undo a cleanup?</summary>
+          <p>Choose macOS Trash to keep folders recoverable until you empty it. Find the receipt with <code>botmop history</code>, then <a href="https://github.com/czekaj/botmop/blob/main/docs/safety.md#recovery">restore the folder</a> with <code>botmop restore &lt;ID&gt;</code>. Permanent deletion has no undo.</p>
+        </details>
+        <details>
+          <summary>Can Botmop delete a worktree or branch?</summary>
+          <p>Cleaning generated files leaves both in place. A separate <a href="guides/automation/#merged-prs">merged PR rule</a> can retire an ordinary Git worktree outside agent storage. It keeps the branch and gives you at least an hour to undo the move.</p>
+        </details>
+        <details>
+          <summary>How do I automate cleanup?</summary>
+          <p>Run <code>botmop init</code> in the repository. Choose folders and an idle period, then <a href="guides/automation/">schedule hourly checks</a> with <code>botmop run</code>. Setup leaves your files in place.</p>
+        </details>
       </div>
     </section>
   </main>

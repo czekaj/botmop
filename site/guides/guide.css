@@ -1,0 +1,51 @@
+main.wrap {
+  --page: 44rem;
+  padding-block: clamp(2.5rem, 6vw, 5rem);
+}
+article {
+  color: var(--muted);
+  font-size: clamp(1rem, 1.5vw, 1.125rem);
+  line-height: 1.7;
+  overflow-wrap: anywhere;
+  text-wrap: pretty;
+}
+h1, h2, strong, code { color: var(--ink); }
+h1 {
+  font-size: clamp(2.4rem, 5vw, 3.85rem);
+  line-height: 1.05;
+  letter-spacing: -.055em;
+  text-wrap: balance;
+}
+h1 + p { font-size: 1.14em; margin-top: 1.5rem; }
+h2 {
+  margin-top: 2.4rem;
+  scroll-margin-top: 1.5rem;
+  font-size: clamp(1.5rem, 3vw, 2rem);
+  letter-spacing: -.035em;
+  line-height: 1.2;
+}
+p, pre { margin-top: 1rem; }
+article a {
+  color: var(--mint);
+  text-decoration: underline;
+  text-underline-offset: .18em;
+}
+article a:hover { color: var(--ink); }
+p code, kbd { font: .91em var(--mono); }
+kbd {
+  display: inline-block;
+  border-radius: .3em;
+  padding: .1em .4em;
+  border: 1px solid var(--edge);
+  border-bottom-width: 2px;
+  color: var(--ink);
+}
+pre {
+  background: var(--panel);
+  padding: .95rem 1.25rem;
+  border: 1px solid var(--edge);
+  border-inline-start: 3px solid var(--mint);
+  border-radius: .5rem;
+}
+pre code { color: var(--mint); }
+.text-link { margin-top: 2rem; }

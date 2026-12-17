@@ -5,7 +5,7 @@
 
 # Disk cleanup for Codex and Claude Code
 
-**Botmop** frees space on your Mac by removing build files and caches from idle Git worktrees. Your branches and checkouts stay in place.
+**[Botmop](https://botmop.dev/)** frees space on your Mac by removing build files and caches from idle Git worktrees. Your branches and checkouts stay in place.
 
 ## Quick start
 

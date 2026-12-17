@@ -1,0 +1,16 @@
+# Botmop
+
+> Botmop is a free, open-source macOS CLI for cleaning generated files in idle Git worktrees used by Codex and Claude Code.
+
+## Guides
+
+- [Install Botmop](https://botmop.dev/#install) with Homebrew or Cargo.
+- [One-time cleanup](https://botmop.dev/guides/worktree-cleanup/) covers read-only previews, existing worktrees, npm packages, APFS estimates and recovery.
+- [Automatic cleanup](https://botmop.dev/guides/automation/) covers session hooks, scheduling and a separate rule for ordinary Git worktrees after a verified merge.
+
+## Reference
+
+- [Command reference](https://raw.githubusercontent.com/czekaj/botmop/main/docs/cli.md)
+- [Supported folders and recovery](https://raw.githubusercontent.com/czekaj/botmop/main/docs/safety.md)
+- [Rule setup and launchd commands](https://raw.githubusercontent.com/czekaj/botmop/main/docs/automation.md)
+- [Source code and MIT license](https://github.com/czekaj/botmop)

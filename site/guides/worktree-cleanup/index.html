@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#030b1b">
+  <title>Clean up Codex and Claude Code worktrees on macOS | Botmop</title>
+  <meta name="description" content="Find large Git worktrees, preview removable Vite builds and caches, and check which node_modules folders you can remove while keeping your branches.">
+  <meta name="robots" content="max-image-preview:large">
+  <link rel="canonical" href="https://botmop.dev/guides/worktree-cleanup/">
+  <meta property="og:site_name" content="Botmop">
+  <meta property="og:type" content="article">
+  <meta property="og:url" content="https://botmop.dev/guides/worktree-cleanup/">
+  <meta property="og:title" content="Clean up Codex and Claude Code worktrees on macOS | Botmop">
+  <meta property="og:description" content="Find large Git worktrees, preview removable Vite builds and caches, and check which node_modules folders you can remove while keeping your branches.">
+  <meta property="og:image" content="https://botmop.dev/assets/botmop-social.jpg">
+  <meta property="og:image:type" content="image/jpeg">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="Botmop, a pixel robot cleaning up after Codex and Claude Code">
+  <meta name="twitter:title" content="Clean up Codex and Claude Code worktrees on macOS | Botmop">
+  <meta name="twitter:description" content="Find large Git worktrees, preview removable Vite builds and caches, and check which node_modules folders you can remove while keeping your branches.">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:image" content="https://botmop.dev/assets/botmop-social.jpg">
+  <meta name="twitter:image:alt" content="Botmop, a pixel robot cleaning up after Codex and Claude Code">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@graph": [
+      {
+        "@type": "TechArticle",
+        "@id": "https://botmop.dev/guides/worktree-cleanup/#guide",
+        "url": "https://botmop.dev/guides/worktree-cleanup/",
+        "headline": "Clean up Codex and Claude Code worktrees on macOS",
+        "description": "Find large Git worktrees, preview removable Vite builds and caches, and check which node_modules folders you can remove while keeping your branches.",
+        "inLanguage": "en",
+        "isPartOf": {
+          "@id": "https://botmop.dev/#website"
+        },
+        "about": {
+          "@id": "https://botmop.dev/#botmop"
+        },
+        "image": "https://botmop.dev/assets/botmop-social.jpg"
+      }
+    ]
+  }
+  </script>
+  <link rel="icon" type="image/png" sizes="96x96" href="../../assets/bot-96.png">
+  <link rel="apple-touch-icon" sizes="180x180" href="../../assets/bot-180.png">
+  <link rel="stylesheet" href="../../style.css">
+  <link rel="stylesheet" href="../guide.css">
+</head>
+<body>
+  <a href="#main" class="skip">Skip to content</a>
+  <header class="wrap">
+    <a class="logo" href="../../"><img src="../../assets/bot.svg" alt="" width="36" height="32">botmop</a>
+    <nav aria-label="Main">
+      <a href="../../#install">Install</a>
+      <a href="https://github.com/czekaj/botmop">GitHub</a>
+    </nav>
+  </header>
+  <main class="wrap" id="main">
+    <article>
+      <h1>Clean up Codex and Claude Code worktrees on macOS</h1>
+      <p>Each Git worktree can have its own npm packages, builds and caches. Botmop can clear those folders while keeping the checkout and branch, even if the agent finished before you installed Botmop.</p>
+
+      <h2 id="preview">Check one repository</h2>
+      <p><a href="../../#install">Install Botmop</a>, open the main checkout and run this read-only preview.</p>
+      <pre><code>botmop clean --preview --repo .</code></pre>
+      <p>Botmop scans linked worktrees and leaves the main checkout alone. By default, it checks for three days without changes before offering to clean Vite or VitePress builds, Vite caches and Vitest caches.</p>
+      <p>On APFS, copies can share disk space. Botmop uses the size unique to a file when macOS reports it. Otherwise, the estimate can be higher than the space you’ll get back.</p>
+
+      <h2 id="node-modules">Can I remove node_modules?</h2>
+      <p>Include <code>--downloads</code> to check npm installations and local Playwright browsers. Only remove packages you can install again. You may need network access, registry credentials or install scripts.</p>
+      <pre><code>botmop clean --preview --repo . --downloads</code></pre>
+      <p>Botmop compares the tracked lockfile with npm’s installation record and checks package versions and integrity metadata. Symlinks, nested caches or later edits can block removal. Keep private packages and local patches you can’t replace. <a href="https://github.com/czekaj/botmop/blob/main/docs/safety.md#supported-outputs">See all supported folders</a>.</p>
+
+      <h2 id="review">Review what will change</h2>
+      <p>Run <code>botmop --repo .</code> to browse worktrees. Press <kbd>Enter</kbd> to inspect one. Local changes, Git locks, open sessions and running apps can protect a checkout. Check for remote jobs yourself.</p>
+      <p>Press <kbd>c</kbd> to review folders. To include downloads, start with <code>botmop clean --repo . --downloads</code> instead. Eligible folders start selected. Press <kbd>Space</kbd> to exclude anything you need, then <kbd>Enter</kbd> to continue.</p>
+
+      <h2 id="recovery">Choose Trash or permanent deletion</h2>
+      <p>Check the full paths before you confirm. A hand edit inside a build folder can look like generated code.</p>
+      <p><strong>Type TRASH</strong> to move the selected folders to macOS Trash. You get the space back when you empty it. Before rebuilding, use <code>botmop history</code> to find the receipt and <a href="https://github.com/czekaj/botmop/blob/main/docs/safety.md#recovery">restore the folder</a> while it’s still in Trash.</p>
+      <p><strong>Type CLEAN</strong> for permanent deletion. Botmop keeps no backup. The receipt shows the change in free space measured after cleanup.</p>
+    </article>
+    <a class="text-link" href="../automation/">Set up automatic cleanup <span aria-hidden="true">→</span></a>
+  </main>
+  <footer class="wrap">
+    <a class="logo" href="../../"><img src="../../assets/bot.svg" alt="" width="32" height="28">botmop</a>
+    <a href="https://github.com/czekaj/botmop/blob/main/docs/cli.md">CLI reference</a>
+    <a href="https://github.com/czekaj/botmop/blob/main/docs/safety.md">Safety and recovery</a>
+  </footer>
+</body>
+</html>
