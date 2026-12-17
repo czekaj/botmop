@@ -1,9 +1,10 @@
 use super::*;
 use botmop::{
     artifact::Kind,
-    disk::Usage,
+    disk::{Space, Usage},
     git::{Owner, Tree},
-    inventory::{Output, Report, Row},
+    inventory::{Options, Output, Report, Row},
+    journal::Target,
     policy::DAY,
 };
 use ratatui::{Terminal, backend::TestBackend};
@@ -142,4 +143,60 @@ fn preview_explains_eligibility_and_names_the_blocker() {
         }
         assert!(!view.contains("Removed") && !view.contains("Waiting"));
     }
+}
+
+#[test]
+fn shared_space_counts_only_when_every_copy_is_selected() {
+    // Two real files stand in for copies, so this also runs on Linux.
+    let copy = |file: &str, reason: &str| {
+        let mut row = sample(reason, Owner::Git);
+        let output = &mut row.outputs[0];
+        let space = Space {
+            private: 0,
+            copies: Some((7, 2)),
+        };
+        output.usage = Usage::default();
+        let file = std::fs::metadata(file).unwrap();
+        output.usage.add(&file, Some(space), DAY);
+        output.target = Some(Target {
+            tree: row.tree.clone(),
+            rel: "dist".into(),
+            kind: Kind::Build,
+            digest: String::new(),
+            parent_id: Default::default(),
+            root_id: Default::default(),
+            bytes: output.usage.estimate(),
+            copies: Default::default(),
+        });
+        row
+    };
+    let report = |second: &str| {
+        let rows = vec![copy("Cargo.toml", "ready"), copy("Cargo.lock", second)];
+        Report::new(rows, vec![], &Options::default())
+    };
+
+    let both = report("ready");
+    let targets = both.targets("ready");
+    let shared = targets[0].copies.waiting();
+    assert!(shared > 0 && targets.iter().all(|t| t.bytes == 0));
+    assert_eq!((both.ready_bytes, both.waiting_bytes), (shared, 0));
+    let mut folders = cleanup::Folders::new(&targets, &[], true);
+    let view = |folders: &cleanup::Folders| {
+        render(82, 21, |f| {
+            folders.draw(f, f.area(), Theme::palette(true, true, false), None)
+        })
+    };
+    let size = bytes(shared);
+    let all = view(&folders);
+    assert!(all.contains(&format!("{size} selected")), "{all}");
+    assert!(all.contains(&format!("Shares {size} with copies")), "{all}");
+    folders.selected[1] = false;
+    let one = view(&folders);
+    assert!(one.contains(&format!("{} selected", bytes(0))), "{one}");
+
+    // The space returns with the copy that has to wait, or not at all.
+    let later = report("app_open");
+    assert_eq!((later.ready_bytes, later.waiting_bytes), (0, shared));
+    let never = report("recent");
+    assert_eq!((never.ready_bytes, never.waiting_bytes), (0, 0));
 }

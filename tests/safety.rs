@@ -1778,25 +1778,62 @@ fn a_new_size_estimate_does_not_block_an_approved_folder() {
 }
 /// On APFS, deleting one copy changes the size estimate of the other.
 #[cfg(target_os = "macos")]
+fn share(from: &Path, to: &Path) {
+    let mut copy = Command::new("cp");
+    assert!(copy.arg("-cR").args([from, to]).status().unwrap().success());
+}
+/// A second worktree whose build shares disk space with the first one's.
+#[cfg(target_os = "macos")]
+fn shared_build(f: &Fixture) -> (Tree, String) {
+    f.site();
+    let script = "console.log(1)\n".repeat(100_000);
+    f.put("dist/assets/app-1234abcd.js", &script);
+    let path = f.tree.path.with_file_name("other");
+    git(
+        &f.tree.repo,
+        &["worktree", "add", "-b", "other", path.to_str().unwrap()],
+    );
+    share(&f.tree.path.join("dist"), &path);
+    (git::lookup(&f.tree.repo, &path).unwrap(), script)
+}
+#[cfg(target_os = "macos")]
+#[test]
+fn shared_copies_count_when_all_of_them_are_selected() {
+    let f = Fixture::new();
+    let (other, script) = shared_build(&f);
+    let size = script.len() as u64;
+    let options = Options {
+        at: f.now,
+        ..Default::default()
+    };
+    let report = || {
+        let inspect = |t| inventory::inspect(t, &options, &f.j.data, &Activity::default()).unwrap();
+        inventory::Report::new([&f.tree, &other].map(inspect).to_vec(), vec![], &options)
+    };
+    let found = report();
+    let targets = found.targets("ready");
+    assert_eq!(targets.len(), 2);
+    for t in &targets {
+        assert!(t.bytes < size && t.copies.waiting() >= size, "{t:?}");
+    }
+    let total = Target::together(&targets);
+    assert!((size..size * 3 / 2).contains(&total), "{total}");
+    assert_eq!(found.ready_bytes, total);
+    assert!(Target::together(&targets[..1]) < size);
+
+    // Botmop can't clean this copy, so the space stays in use.
+    let kept = f.tree.repo.join("kept.js");
+    share(&other.path.join("dist/assets/app-1234abcd.js"), &kept);
+    let found = report();
+    assert_eq!(found.targets("ready").len(), 2);
+    assert!(found.ready_bytes < size, "{}", found.ready_bytes);
+}
+#[cfg(target_os = "macos")]
 #[test]
 fn copies_that_share_space_are_cleaned_together() {
     for scheduled in [false, true] {
         let mut f = Fixture::new();
-        f.site();
-        let script = "console.log(1)\n".repeat(100_000);
-        f.put("dist/assets/app-1234abcd.js", &script);
-        let path = f.tree.path.with_file_name("other");
-        git(
-            &f.tree.repo,
-            &["worktree", "add", "-b", "other", path.to_str().unwrap()],
-        );
-        let copied = Command::new("cp")
-            .arg("-cR")
-            .args([&f.tree.path.join("dist"), &path])
-            .status()
-            .unwrap();
-        assert!(copied.success());
-        let other = git::lookup(&f.tree.repo, &path).unwrap();
+        let (other, script) = shared_build(&f);
         let options = Options {
             at: f.now,
             ..Default::default()

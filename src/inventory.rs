@@ -1,7 +1,7 @@
 use crate::{
     activity::Activity,
     artifact::{self, Kind},
-    disk::{self, Usage},
+    disk::{self, Copies, Usage},
     git::{self, Tree},
     journal::{State, Target},
     policy::{self, DAY},
@@ -52,12 +52,17 @@ pub struct Row {
 }
 impl Row {
     pub fn bytes(&self, code: &str) -> u64 {
-        self.outputs
-            .iter()
-            .filter(|o| o.reason == code)
-            .map(|o| o.usage.estimate())
-            .sum()
+        freed([self], &[code])
     }
+}
+/// The space that cleaning every folder with one of these reasons frees.
+pub fn freed<'a>(rows: impl IntoIterator<Item = &'a Row>, codes: &[&str]) -> u64 {
+    Usage::together(
+        rows.into_iter()
+            .flat_map(|r| &r.outputs)
+            .filter(|o| codes.contains(&o.reason.as_str()))
+            .map(|o| &o.usage),
+    )
 }
 #[derive(Debug, Serialize)]
 pub struct Report {
@@ -73,6 +78,36 @@ pub struct Report {
     pub unknown_bytes: u64,
 }
 impl Report {
+    pub fn new(mut rows: Vec<Row>, warnings: Vec<String>, options: &Options) -> Self {
+        let mut whole: Vec<_> = rows.iter_mut().map(|r| &mut r.usage.copies).collect();
+        Copies::compact(&mut whole);
+        let mut folders: Vec<_> = rows
+            .iter_mut()
+            .flat_map(|r| &mut r.outputs)
+            .map(|o| &mut o.usage.copies)
+            .collect();
+        Copies::compact(&mut folders);
+        for o in rows.iter_mut().flat_map(|r| &mut r.outputs) {
+            if let Some(target) = &mut o.target {
+                target.copies = o.usage.copies.clone();
+            }
+        }
+        rows.sort_by_key(|r| std::cmp::Reverse(r.usage.estimate()));
+        let ready = freed(&rows, &["ready"]);
+        Self {
+            schema: 1,
+            scanned_at: options.at,
+            days: options.days,
+            ready_bytes: ready,
+            // Includes what those folders share with the ones ready now.
+            waiting_bytes: freed(&rows, &["ready", "app_open"]).saturating_sub(ready),
+            allocated_bytes: rows.iter().map(|r| r.usage.allocated).sum(),
+            estimated_bytes: Usage::together(rows.iter().map(|r| &r.usage)),
+            unknown_bytes: rows.iter().map(|r| r.usage.unknown).sum(),
+            rows,
+            warnings,
+        }
+    }
     pub fn targets(&self, reason: &str) -> Vec<Target> {
         let mut list: Vec<_> = self
             .rows
@@ -139,19 +174,7 @@ pub fn scan(
             Err(e) => warnings.push(format!("{} · {e}", t.path.display())),
         }
     }
-    rows.sort_by_key(|r| std::cmp::Reverse(r.usage.estimate()));
-    Ok(Report {
-        schema: 1,
-        scanned_at: options.at,
-        days: options.days,
-        ready_bytes: rows.iter().map(|r| r.bytes("ready")).sum(),
-        waiting_bytes: rows.iter().map(|r| r.bytes("app_open")).sum(),
-        allocated_bytes: rows.iter().map(|r| r.usage.allocated).sum(),
-        estimated_bytes: rows.iter().map(|r| r.usage.estimate()).sum(),
-        unknown_bytes: rows.iter().map(|r| r.usage.unknown).sum(),
-        rows,
-        warnings,
-    })
+    Ok(Report::new(rows, warnings, options))
 }
 
 pub fn inspect(t: &Tree, options: &Options, state: &State, activity: &Activity) -> Result<Row> {
@@ -193,8 +216,8 @@ pub fn inspect(t: &Tree, options: &Options, state: &State, activity: &Activity) 
             groups.insert(rel.into(), (k, Usage::default()));
             stack.push(rel.into());
         }
-        let bytes = if m.is_file() && m.nlink() == 1 {
-            disk::private_bytes(p)
+        let space = if m.is_file() && m.nlink() == 1 {
+            disk::space(p)
         } else {
             None
         };
@@ -203,9 +226,9 @@ pub fn inspect(t: &Tree, options: &Options, state: &State, activity: &Activity) 
         } else {
             disk::latest(&m)
         };
-        usage.add(&m, bytes, changed);
+        usage.add(&m, space, changed);
         if let Some(parent) = stack.last() {
-            groups.get_mut(parent).unwrap().1.add(&m, bytes, changed);
+            groups.get_mut(parent).unwrap().1.add(&m, space, changed);
         }
     }
     for name in ["HEAD", "index", "logs/HEAD", "gitdir"] {
@@ -257,7 +280,10 @@ pub fn inspect(t: &Tree, options: &Options, state: &State, activity: &Activity) 
             }
             match verify(t, &path, kind, total.estimate()) {
                 Ok(plan) => {
-                    target = Some(plan);
+                    target = Some(Target {
+                        copies: total.copies.clone(),
+                        ..plan
+                    });
                     u = total;
                     whole.push(path.clone());
                 }
@@ -292,5 +318,6 @@ pub fn verify(t: &Tree, rel: &Path, kind: Kind, bytes: u64) -> Result<Target> {
         parent_id: disk::identity(root.parent().unwrap())?,
         root_id: disk::identity(&root)?,
         bytes,
+        copies: Copies::default(),
     })
 }

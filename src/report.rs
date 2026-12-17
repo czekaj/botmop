@@ -4,7 +4,7 @@
 use crate::{
     bytes,
     disk::{self, valid_path},
-    journal::{self, Phase, Receipt, State},
+    journal::{self, Phase, Receipt, State, Target},
     safe,
 };
 use anyhow::{Context, Result, ensure};
@@ -179,7 +179,7 @@ fn count(n: usize, one: &str, many: &str) -> String {
 pub fn changes(before: &Before, state: &State) -> String {
     let (mut cleaned, mut trashed, mut retired) = (vec![], vec![], vec![]);
     let (mut staged, mut held) = (vec![], vec![]);
-    let (mut freed, mut waiting) = (0, 0);
+    let (mut freed, mut waiting) = (vec![], vec![]);
     for r in &state.receipts {
         if before.get(&r.id) == Some(&r.phase) {
             continue;
@@ -188,11 +188,11 @@ pub fn changes(before: &Before, state: &State) -> String {
         let line = format!("- {}", name(r));
         match r.phase {
             Phase::Removed if r.output.is_some() => {
-                freed += size;
+                freed.extend(&r.output);
                 cleaned.push(format!("{line} · {}", bytes(size)));
             }
             Phase::Trashed => {
-                waiting += size;
+                waiting.extend(&r.output);
                 trashed.push(format!("{line} · {}", bytes(size)));
             }
             Phase::Removed => retired.push(line),
@@ -206,7 +206,7 @@ pub fn changes(before: &Before, state: &State) -> String {
             format!(
                 "**Botmop cleaned {}** · about {}",
                 count(cleaned.len(), "folder", "folders"),
-                bytes(freed)
+                bytes(Target::together(freed))
             ),
             cleaned,
         ),
@@ -214,7 +214,7 @@ pub fn changes(before: &Before, state: &State) -> String {
             format!(
                 "**Botmop moved {} to Trash** · empty it to free about {}",
                 count(trashed.len(), "folder", "folders"),
-                bytes(waiting)
+                bytes(Target::together(waiting))
             ),
             trashed,
         ),

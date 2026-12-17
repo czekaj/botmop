@@ -11,24 +11,32 @@ pub struct Approved {
     pub method: Method,
     pub remember: bool,
 }
-struct Folders<'a> {
+pub(super) struct Folders<'a> {
     items: Vec<&'a Target>,
     now: usize,
     method_locked: bool,
-    selected: Vec<bool>,
+    pub(super) selected: Vec<bool>,
     index: usize,
 }
-impl Folders<'_> {
-    fn total(&self) -> (usize, u64) {
-        self.items
-            .iter()
-            .zip(&self.selected)
-            .filter(|(_, yes)| **yes)
-            .fold((0, 0), |(n, sum), (item, _)| (n + 1, sum + item.bytes))
+impl<'a> Folders<'a> {
+    pub(super) fn new(ready: &'a [Target], waiting: &'a [Target], method_locked: bool) -> Self {
+        let items = ready.iter().chain(waiting).collect::<Vec<_>>();
+        Self {
+            selected: vec![true; items.len()],
+            items,
+            now: ready.len(),
+            method_locked,
+            index: 0,
+        }
     }
-    fn draw(&self, f: &mut Frame, r: Rect, t: Theme, method: Option<Method>) {
+    fn total(&self) -> (usize, u64) {
+        let selected = self.items.iter().zip(&self.selected);
+        let selected = selected.filter(|(_, yes)| **yes).map(|(item, _)| *item);
+        (selected.clone().count(), Target::together(selected))
+    }
+    pub(super) fn draw(&self, f: &mut Frame, r: Rect, t: Theme, method: Option<Method>) {
         let (count, total) = self.total();
-        let all = self.items.iter().map(|i| i.bytes).sum::<u64>();
+        let all = Target::together(self.items.iter().copied());
         let large = r.height >= 18;
         let wide = r.width >= 66;
         header(f, r, t, "Clean once", tabs(t, 0));
@@ -143,7 +151,14 @@ impl Folders<'_> {
             } else {
                 "✓ Generated files only. The worktree and branch stay."
             };
-            lines.push(Line::from(span(hint, t.muted)))
+            lines.push(Line::from(span(hint, t.muted)));
+            let shared = item.copies.waiting();
+            if shared > 0 {
+                lines.push(Line::from(span(
+                    format!("Shares {} with copies in other folders.", bytes(shared)),
+                    t.muted,
+                )))
+            }
         }
         f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inside);
         keys(
@@ -205,15 +220,8 @@ pub(super) fn pick(
     explicit: Option<Method>,
     saved: Option<Method>,
 ) -> Result<form::Decision<Approved>> {
-    let items = ready.iter().chain(waiting).collect::<Vec<_>>();
-    let selected = vec![true; items.len()];
-    let mut folders = Folders {
-        items,
-        selected,
-        index: 0,
-        now: ready.len(),
-        method_locked: explicit.is_some() || !cfg!(target_os = "macos"),
-    };
+    let locked = explicit.is_some() || !cfg!(target_os = "macos");
+    let mut folders = Folders::new(ready, waiting, locked);
     let mut stage = Stage::Folders;
     let mut chosen = explicit.or(saved);
     if let Some(method) = chosen {
@@ -317,6 +325,11 @@ pub(super) fn pick(
                             human_path(&v.path())
                         ));
                     }
+                    lines.push(String::new());
+                }
+                let shared = Target::shared(ready.iter().chain(&waiting));
+                if shared > 0 {
+                    lines.push(format!("  {:>9}  {}", bytes(shared), SHARED));
                     lines.push(String::new());
                 }
                 let (phrase, impact) = match method {

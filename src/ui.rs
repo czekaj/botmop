@@ -8,7 +8,7 @@ mod cleanup;
 mod form;
 pub mod progress;
 
-use super::console::{bytes, fit, human_path};
+use super::console::{SHARED, bytes, fit, human_path};
 use anyhow::Result;
 use botmop::{removal::Method, safe};
 pub use browser::browse;
