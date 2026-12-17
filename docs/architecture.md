@@ -28,7 +28,8 @@ GitHub PR evidence ─── merged rule only ───────────�
 | [maintenance](../src/maintenance.rs) | Revalidate, stage, restore and remove approved items |
 | [removal](../src/removal.rs) | Model the chosen method and ask macOS to move a staged folder to Trash |
 | [setup](../src/setup.rs) | Collect and confirm cleanup preferences and repository rules |
-| [console](../src/console.rs) | Render reports and keyboard controls without creating permissions |
+| [console](../src/console.rs) | Format plain reports, sizes and status explanations |
+| [ui](../src/ui.rs) | Render keyboard controls, progress, method selection and review with Ratatui |
 
 ## Execution boundaries
 

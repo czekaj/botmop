@@ -15,36 +15,59 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub fn configure(next: Option<Method>, structured: bool) -> Result<()> {
+pub fn configure(cli: &Cli, next: Option<Method>) -> Result<()> {
     let dir = journal::location()?;
+    let saved = journal::load(&dir)?.default_method;
+    let mut session = (super::ui::enabled(cli) && (next.is_some() || cfg!(target_os = "macos")))
+        .then(|| super::ui::Wizard::open(String::new()))
+        .transpose()?;
+    let next = if next.is_none()
+        && let Some(form) = session.as_mut()
+    {
+        let Some((method, _)) = form.choose_method(
+            "Preferences",
+            "Default for future cleanups and new rules",
+            saved,
+            false,
+        )?
+        else {
+            return Ok(());
+        };
+        Some(method)
+    } else {
+        next
+    };
     if let Some(method) = next {
         method.supported()?;
         ensure!(
-            tty() && !structured,
+            tty() && !cli.json,
             "setting a default requires an interactive terminal"
         );
-        println!(
-            "Use {} for future output cleanups and new rules.",
-            method.label()
-        );
-        println!(
-            "{}",
+        let summary = format!("Default for generated files  ·  {}", method.label());
+        let notes = vec![
+            "Use this method for future cleanups and new rules.".into(),
             match method {
                 Method::Trash => "Space stays in use until Trash is emptied.",
                 Method::Permanent => "Files are deleted immediately. There is no undo.",
             }
-        );
-        println!("Existing rules and queued jobs keep the method you approved.");
-        if super::confirm("SAVE")? {
+            .to_string(),
+            "Existing rules and queued jobs keep the method you approved.".into(),
+        ];
+        let approved = if let Some(mut form) = session {
+            form.confirm("Preferences", "SAVE", &summary, &notes)?
+        } else {
+            println!("{summary}\n{}", notes.join("\n"));
+            super::confirm("SAVE")?
+        };
+        if approved {
             let mut j = journal::Journal::open(dir)?;
             j.data.default_method = Some(method);
             j.save()?;
-            println!("Default saved.");
+            println!("Default saved  ·  {}", method.label());
         }
         return Ok(());
     }
-    let saved = journal::load(&dir)?.default_method;
-    if structured {
+    if cli.json {
         return json(&serde_json::json!({"schema":1,"default_method":saved}));
     }
     println!(
@@ -213,6 +236,151 @@ fn paths(input: &str, choices: &[PathBuf]) -> Result<Vec<PathBuf>> {
     Ok(selected.into_iter().collect())
 }
 
+fn interactive_rule(
+    trees: &[Tree],
+    roots: &[PathBuf],
+    form: &mut super::ui::Wizard,
+) -> Result<Option<Auto>> {
+    let mut labels = roots
+        .iter()
+        .map(|root| {
+            let count = trees.iter().filter(|t| t.path.starts_with(root)).count();
+            format!("{}  ·  {count} worktrees", human_path(root))
+        })
+        .collect::<Vec<_>>();
+    labels.push("Enter another directory…".into());
+    let Some(selected) = form.select(
+        "Where are your linked worktrees?",
+        &labels,
+        false,
+        "This rule covers current and future worktrees under the selected root.",
+    )?
+    else {
+        return Ok(None);
+    };
+    let root = if let Some(p) = roots.get(selected[0]) {
+        p.clone()
+    } else {
+        let Some(input) = form.input("Directory for linked worktrees", "")? else {
+            return Ok(None);
+        };
+        ensure!(!input.is_empty(), "enter a dedicated directory");
+        choose_root(&input, roots)?
+    };
+    let matching = trees
+        .iter()
+        .filter(|t| t.path.starts_with(&root) && t.path != root)
+        .collect::<Vec<_>>();
+    let managed = root
+        .components()
+        .any(|c| c.as_os_str() == ".codex" || c.as_os_str() == ".claude")
+        || matching.iter().any(|t| t.owner != Owner::Git);
+    let mut kinds = vec!["Clean generated files and keep worktrees".into()];
+    if !managed {
+        kinds.push("Retire clean worktrees after a verified GitHub merge".into())
+    }
+    let grant = Grant {
+        root,
+        enable: true,
+        preview: false,
+    };
+    let Some(kind) = form.select(
+        "What should Botmop clean?",
+        &kinds,
+        false,
+        if managed {
+            "Agent worktrees require session hooks. The app manages the checkout."
+        } else {
+            "Generated files and merged worktrees need separate approvals."
+        },
+    )?
+    else {
+        return Ok(None);
+    };
+    if kind[0] == 1 {
+        let Some(prefix) = form.input("Source branch prefix", "agent/")? else {
+            return Ok(None);
+        };
+        let Some(base) = form.input("Destination branch", "main")? else {
+            return Ok(None);
+        };
+        let Some(past) = form.select(
+            "Which merges count?",
+            &["Future merges only".into(), "Include past merges".into()],
+            false,
+            "Every checkout still needs 24 quiet hours and a fresh merge check.",
+        )?
+        else {
+            return Ok(None);
+        };
+        return Ok(Some(Auto::Merged {
+            grant,
+            prefix,
+            base,
+            include_existing: past[0] == 1,
+        }));
+    }
+    let suggestions = suggestions(&matching);
+    let mut labels = suggestions
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect::<Vec<_>>();
+    labels.push("Enter paths…".into());
+    let Some(selected) = form.select(
+        "Which folders should Botmop verify?",
+        &labels,
+        true,
+        "Select one or more checkout-relative paths. Botmop verifies the contents before removal.",
+    )?
+    else {
+        return Ok(None);
+    };
+    let mut chosen = BTreeSet::new();
+    for i in selected {
+        if let Some(path) = suggestions.get(i) {
+            chosen.insert(path.clone());
+        } else {
+            let Some(list) = form.input("Relative paths separated by commas", "")? else {
+                return Ok(None);
+            };
+            chosen.extend(paths(&list, &[])?);
+        }
+    }
+    let periods = [3, 7, 14, 30];
+    let mut options = periods
+        .iter()
+        .map(|n| format!("{n} quiet days"))
+        .collect::<Vec<_>>();
+    options.push("Enter a different period…".into());
+    let Some(age) = form.select(
+        "How long should files stay unchanged?",
+        &options,
+        false,
+        "A change or an activity check that fails restarts the quiet period.",
+    )?
+    else {
+        return Ok(None);
+    };
+    let days = if let Some(n) = periods.get(age[0]) {
+        *n
+    } else {
+        let Some(input) = form.input("Quiet days before cleanup", "3")? else {
+            return Ok(None);
+        };
+        input
+            .parse::<u64>()
+            .context("enter a whole number of days")?
+    };
+    ensure!((3..=3650).contains(&days), "choose 3 to 3650 quiet days");
+    Ok(Some(Auto::Outputs {
+        grant,
+        path: chosen.into_iter().collect(),
+        days,
+        downloads: false,
+        removal: super::Removal::default(),
+    }))
+}
+
 pub fn init(cli: &Cli, preview: bool) -> Result<()> {
     ensure!(cli.repo.len() <= 1, "select a single repository");
     let repo = git::primary(cli.repo.first().map_or(Path::new("."), PathBuf::as_path))
@@ -225,6 +393,20 @@ pub fn init(cli: &Cli, preview: bool) -> Result<()> {
         return json(
             &serde_json::json!({"schema":1,"repo":repo,"roots":options,"rules":existing,"default_method":state.default_method}),
         );
+    }
+    if !preview && super::ui::enabled(cli) {
+        let scope = if state.paused {
+            format!("{}  ·  Paused", human_path(&repo))
+        } else {
+            human_path(&repo)
+        };
+        let mut form = super::ui::Wizard::open(scope)?;
+        let Some(request) = interactive_rule(&trees, &options, &mut form)? else {
+            drop(form);
+            println!("Cancelled. No changes.");
+            return Ok(());
+        };
+        return auto(cli, &request, Some(form));
     }
     println!("Automatic cleanup for {}", human_path(&repo));
     if let Some(method) = state.default_method {
@@ -336,7 +518,7 @@ pub fn init(cli: &Cli, preview: bool) -> Result<()> {
         }
     };
     println!("\nReview your rule");
-    auto(cli, &request)
+    auto(cli, &request, None)
 }
 #[cfg(test)]
 mod tests {

@@ -1,16 +1,13 @@
-# Botmop
-
-**Automatic disk cleanup for Codex and Claude Code worktrees on macOS.**
-
-Run six agents on one project and you can end up with six copies of the same build. Botmop shows how much space you can reclaim and clears generated files without touching your source code.
-
 <picture>
-  <source media="(prefers-reduced-motion: reduce)" srcset="docs/media/worktrees.png">
-  <img src="docs/media/botmop.gif" width="100%" alt="Botmop protects local edits and a locked worktree, then clears a site build and Vite cache after one confirmation.">
+  <source media="(prefers-reduced-motion: reduce)" srcset="docs/media/hero.png">
+  <img src="docs/media/hero.gif" width="100%" alt="Botmop — a little robot made of ASCII characters sweeps the floor.">
 </picture>
 
-*Simulated macOS session · 1.26 GB reclaimed · All six worktrees kept*<br>
-[Watch the 17-second demo](https://github.com/czekaj/botmop/raw/refs/heads/main/docs/media/botmop.mp4) · [View the scan](docs/media/worktrees.png) · [See the result](docs/media/cleanup.png)
+# Disk cleanup for Codex and Claude Code
+
+Six agents working on one project can leave six copies of the same build. **Botmop** finds the space you can reclaim on macOS and clears generated files from idle Git worktrees. Run it once or set a rule for each repo.
+
+[See it in action](#demo) · [How cleanup works](docs/safety.md) · [Set up automation](docs/automation.md)
 
 ## Quick start
 
@@ -22,17 +19,27 @@ brew tap czekaj/botmop \
 brew install --HEAD botmop
 ```
 
-**Choose the command for what you want to do.** Each works on its own.
+Start with `botmop` to explore, or go straight to the action you need.
 
 | I want to… | Run | What happens |
 | --- | --- | --- |
-| See where the space went | `botmop` | Browse worktrees and inspect sizes. Read-only. |
+| See where the space went | `botmop` | Inspect worktrees. Press `c` to review cleanup for your selection. |
 | Clean up once | `botmop clean` | Scan, choose folders and confirm one cleanup. |
 | Keep a repo clean | `botmop init` | Set a rule for what to clean and when. Setup leaves files in place. |
 
-**Choose your default** the first time you clean generated files or set up a rule for them. **macOS Trash** lets you recover folders until you empty it. **Permanent deletion** frees space immediately and removes any edits inside. [Change your default or override it once](docs/first-run.md#choose-how-to-clean).
+For a read-only report, use `botmop clean --preview`. For recurring cleanup, confirm your rule in `botmop init`, then [schedule hourly checks](docs/automation.md#schedule-on-macos).
 
-**Preview first** with `botmop clean --preview`. For automatic cleanup, run `botmop init` in your repository, confirm the rule with `ENABLE`, then [schedule hourly checks](docs/automation.md#schedule-on-macos).
+## Demo
+
+<picture>
+  <source media="(prefers-reduced-motion: reduce)" srcset="docs/media/worktrees.png">
+  <img src="docs/media/botmop.gif" width="100%" alt="Botmop explains why Claude Code, local edits and a Git lock block cleanup. The developer selects two generated folders and confirms permanent deletion.">
+</picture>
+
+*Simulated macOS session · 1.26 GB reclaimed · All six worktrees kept*<br>
+[Watch the 18-second demo](https://github.com/czekaj/botmop/raw/refs/heads/main/docs/media/botmop.mp4) · [View the scan](docs/media/worktrees.png) · [Choose a method](docs/media/method.png) · [See the result](docs/media/cleanup.png)
+
+**Choose your default** on the first cleanup or when setting up a rule for generated files. **macOS Trash** keeps folders recoverable until you empty it. **Permanent deletion** frees space immediately and removes any edits inside. [Change the default or override it once](docs/first-run.md#choose-how-to-clean).
 
 ## Why Botmop?
 

@@ -1,22 +1,10 @@
-use anyhow::Result;
 use botmop::{
     inventory::{Report, Row},
     journal::Target,
     policy::{self, DAY},
     safe,
 };
-use crossterm::{
-    cursor,
-    event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
-    execute, queue,
-    style::{Attribute, Color, Print, ResetColor, SetAttribute, SetForegroundColor},
-    terminal::{self, Clear, ClearType},
-};
-use std::{
-    collections::BTreeSet,
-    io::{self, Write},
-    path::Path,
-};
+use std::path::Path;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 pub fn bytes(n: u64) -> String {
@@ -87,7 +75,7 @@ pub fn rule(rule: &botmop::journal::Rule) {
         ),
     }
 }
-fn fit(s: &str, n: usize) -> String {
+pub(super) fn fit(s: &str, n: usize) -> String {
     if s.width() <= n {
         return format!("{s}{}", " ".repeat(n - s.width()));
     }
@@ -106,7 +94,7 @@ fn fit(s: &str, n: usize) -> String {
     }
     out
 }
-fn label(r: &Row) -> String {
+pub(super) fn label(r: &Row) -> String {
     let name = r
         .tree
         .repo
@@ -116,9 +104,24 @@ fn label(r: &Row) -> String {
     let branch = r.tree.branch.as_deref().unwrap_or(&r.tree.head[..8]);
     safe(&format!("{name} / {branch}"))
 }
-fn verdict(row: &Row) -> String {
+pub(super) fn app_name(owner: botmop::git::Owner) -> &'static str {
+    use botmop::git::Owner;
+    match owner {
+        Owner::Codex => "Codex",
+        Owner::Claude => "Claude Code",
+        _ => "Agent",
+    }
+}
+fn idle_label(latest: u64, now: u64, days: u64) -> String {
+    if latest == 0 || latest > now {
+        return "Unknown activity".into();
+    }
+    let idle = now.saturating_sub(latest) / DAY;
+    format!("{idle} of {days} days idle")
+}
+pub(super) fn verdict(row: &Row, report: &Report) -> String {
     if row.outputs.iter().any(|o| o.reason == "ready") {
-        return format!("{} ready", bytes(row.bytes("ready")));
+        return format!("Can clean now · {}", bytes(row.bytes("ready")));
     }
     let code = row
         .reasons
@@ -127,10 +130,11 @@ fn verdict(row: &Row) -> String {
         .or_else(|| row.outputs.first().map(|o| o.reason.as_str()))
         .unwrap_or("no_outputs");
     match code {
-        "recent" => "Recently changed",
+        "recent" => return idle_label(row.usage.latest, report.scanned_at, report.days),
         "local_changes" => "Local changes",
-        "app_open" => "Waiting for app",
-        "activity_unavailable" => "Cannot check activity",
+        "app_open" => return format!("{} open", app_name(row.tree.owner)),
+        "activity_unavailable" => "Activity unknown",
+        "in_use" => "In use",
         "session_open" => "Open session",
         "downloads_off" => "Downloads excluded",
         "unverified" => "Unverified files",
@@ -139,7 +143,7 @@ fn verdict(row: &Row) -> String {
     }
     .into()
 }
-fn lines(r: &Row, now: u64) -> Vec<String> {
+pub(super) fn lines(r: &Row, now: u64) -> Vec<String> {
     let mut out = vec![
         label(r),
         human_path(&r.tree.path),
@@ -184,7 +188,7 @@ pub fn detail(row: &Row, now: u64) {
 }
 fn summary(r: &Report) -> String {
     format!(
-        "{} ready for review    {} waiting    {} worktrees",
+        "Can clean now  {}    After apps quit  {}    {} worktrees",
         bytes(r.ready_bytes),
         bytes(r.waiting_bytes),
         r.rows.len()
@@ -220,7 +224,7 @@ pub fn report(r: &Report, plan: bool, width: usize, color: bool) {
                     &row.id[..9],
                     bytes(row.usage.estimate()),
                     label(row),
-                    verdict(row)
+                    verdict(row, r)
                 );
             } else {
                 println!(
@@ -228,7 +232,7 @@ pub fn report(r: &Report, plan: bool, width: usize, color: bool) {
                     &row.id[..9],
                     bytes(row.usage.estimate()),
                     fit(&label(row), width.saturating_sub(50).min(44)),
-                    verdict(row)
+                    verdict(row, r)
                 );
             }
         }
@@ -236,10 +240,7 @@ pub fn report(r: &Report, plan: bool, width: usize, color: bool) {
             "\nInspect with botmop explain <ID>  ·  Review a one-time cleanup with botmop clean"
         );
     } else {
-        for (code, label) in [
-            ("ready", "Ready for review"),
-            ("app_open", "Waiting for apps to quit"),
-        ] {
+        for (code, label) in [("ready", "Can clean now"), ("app_open", "After apps quit")] {
             let items = r.targets(code);
             if !items.is_empty() {
                 println!("\n{label}");
@@ -274,291 +275,4 @@ pub fn print_targets(items: &[Target]) {
             human_path(&item.path())
         );
     }
-}
-struct Terminal;
-impl Drop for Terminal {
-    fn drop(&mut self) {
-        let _ = execute!(
-            io::stdout(),
-            ResetColor,
-            SetAttribute(Attribute::Reset),
-            cursor::Show,
-            terminal::LeaveAlternateScreen
-        );
-        let _ = terminal::disable_raw_mode();
-    }
-}
-
-fn draw(lines: &[(String, bool)], width: usize, height: usize, color: bool) -> Result<()> {
-    let mut out = io::stdout().lock();
-    queue!(out, cursor::MoveTo(0, 0), Clear(ClearType::All))?;
-    for (index, (s, accent)) in lines.iter().take(height).enumerate() {
-        queue!(out, cursor::MoveTo(0, index as u16))?;
-        if *accent {
-            queue!(out, SetAttribute(Attribute::Bold))?;
-            if color {
-                queue!(out, SetForegroundColor(Color::Cyan))?;
-            }
-        }
-        queue!(
-            out,
-            Print(fit(s, width.saturating_sub(1)).trim_end()),
-            SetAttribute(Attribute::Reset),
-            ResetColor
-        )?;
-    }
-    out.flush()?;
-    Ok(())
-}
-
-/// Selection only narrows a previously verified set. Approval happens back
-/// in scrollback where all paths and consequences remain visible.
-pub fn select(items: &[Target], color: bool) -> Result<BTreeSet<std::path::PathBuf>> {
-    use std::collections::BTreeMap;
-    let mut groups = BTreeMap::new();
-    for t in items {
-        groups
-            .entry((&t.tree.repo, t.kind.label()))
-            .or_insert_with(Vec::new)
-            .push(t);
-    }
-    let groups: Vec<_> = groups.into_iter().collect();
-    terminal::enable_raw_mode()?;
-    let _guard = Terminal;
-    execute!(io::stdout(), terminal::EnterAlternateScreen, cursor::Hide)?;
-    let mut selected = vec![true; groups.len()];
-    let mut cursor = 0usize;
-    loop {
-        let (w, h) = terminal::size()?;
-        let width = w as usize;
-        let page = (h as usize).saturating_sub(5).max(1);
-        let paths: Vec<_> = groups
-            .iter()
-            .zip(&selected)
-            .filter(|(_, yes)| **yes)
-            .flat_map(|((_, ts), _)| ts)
-            .collect();
-        let total = paths.iter().map(|t| t.bytes).sum();
-        let mut view = vec![
-            (
-                format!(
-                    "One-time cleanup    {} selected    {} paths",
-                    bytes(total),
-                    paths.len()
-                ),
-                true,
-            ),
-            (String::new(), false),
-        ];
-        for (i, ((repo, kind), targets)) in groups
-            .iter()
-            .enumerate()
-            .skip(cursor.saturating_sub(page - 1))
-            .take(page)
-        {
-            let amount = bytes(targets.iter().map(|t| t.bytes).sum());
-            view.push((
-                format!(
-                    "{} [{}] {}  {:<13} {:>10}",
-                    if i == cursor { "›" } else { " " },
-                    if selected[i] { "x" } else { " " },
-                    fit(&human_path(repo), width.saturating_sub(33)),
-                    kind,
-                    amount
-                ),
-                i == cursor,
-            ));
-        }
-        view.push((String::new(), false));
-        view.push((
-            "↑↓ move   space toggle   enter review paths   q cancel".into(),
-            false,
-        ));
-        draw(&view, width, h as usize, color)?;
-        let Event::Key(k) = event::read()? else {
-            continue;
-        };
-        if k.kind == KeyEventKind::Release {
-            continue;
-        }
-        match k.code {
-            KeyCode::Char('c' | 'q') | KeyCode::Esc => return Ok(BTreeSet::new()),
-            KeyCode::Up | KeyCode::Char('k') => cursor = cursor.saturating_sub(1),
-            KeyCode::Down | KeyCode::Char('j') => cursor = (cursor + 1).min(groups.len() - 1),
-            KeyCode::Char(' ') => selected[cursor] = !selected[cursor],
-            KeyCode::Enter => return Ok(paths.iter().map(|t| t.path()).collect()),
-            _ => {}
-        }
-    }
-}
-pub fn browse(report: &Report, color: bool) -> Result<()> {
-    terminal::enable_raw_mode()?;
-    let _guard = Terminal;
-    execute!(io::stdout(), terminal::EnterAlternateScreen, cursor::Hide)?;
-    let mut search = String::new();
-    let (mut editing, mut details, mut recent) = (false, false, false);
-    let mut index = 0usize;
-    let mut offset = 0usize;
-    let mut excluded = BTreeSet::new();
-    loop {
-        let (w, h) = terminal::size()?;
-        let (width, height) = (usize::from(w), usize::from(h));
-        let mut rows: Vec<_> = report
-            .rows
-            .iter()
-            .filter(|r| {
-                format!(
-                    "{} {} {} {}",
-                    label(r),
-                    r.id,
-                    r.tree.owner.label(),
-                    r.tree.path.display()
-                )
-                .to_lowercase()
-                .contains(&search.to_lowercase())
-            })
-            .collect();
-        if recent {
-            rows.sort_by_key(|r| r.usage.latest);
-        }
-        index = index.min(rows.len().saturating_sub(1));
-        let page = height.saturating_sub(6).max(1);
-        let mut view = vec![];
-        if details && !rows.is_empty() {
-            let all = lines(rows[index], report.scanned_at);
-            offset = offset.min(all.len().saturating_sub(page));
-            for (i, l) in all.iter().skip(offset).take(page).enumerate() {
-                view.push((l.trim_matches('\n').into(), i == 0));
-            }
-            view.push((String::new(), false));
-            view.push(("↑↓ scroll   esc back   q quit".into(), false));
-        } else {
-            let ready = rows
-                .iter()
-                .filter(|r| !excluded.contains(&r.id))
-                .map(|r| r.bytes("ready"))
-                .sum();
-            let wait = rows
-                .iter()
-                .filter(|r| !excluded.contains(&r.id))
-                .map(|r| r.bytes("app_open"))
-                .sum();
-            view.push((
-                format!(
-                    "{} ready    {} waiting    {} worktrees",
-                    bytes(ready),
-                    bytes(wait),
-                    rows.len()
-                ),
-                true,
-            ));
-            view.push((
-                if !search.is_empty() || editing {
-                    format!("Find  /{search}")
-                } else if let Some(warning) = report.warnings.first() {
-                    safe(warning)
-                } else {
-                    format!(
-                        "Read-only   ·   {} days idle   ·   {}",
-                        report.days,
-                        if recent {
-                            "oldest first"
-                        } else {
-                            "largest first"
-                        }
-                    )
-                },
-                false,
-            ));
-            view.push((String::new(), false));
-            let start = index.saturating_sub(page - 1);
-            if rows.is_empty() {
-                view.push(("No matches. Press esc to clear search.".into(), false));
-            }
-            for (i, r) in rows.iter().enumerate().skip(start).take(page) {
-                let marker = if i == index { "›" } else { " " };
-                let selected = if excluded.contains(&r.id) { "−" } else { " " };
-                let line = if width >= 70 {
-                    format!(
-                        "{marker}{selected}{:>10}  {}  {}",
-                        bytes(r.usage.estimate()),
-                        fit(&label(r), width - 43),
-                        verdict(r)
-                    )
-                } else {
-                    format!(
-                        "{marker}{selected}{:>10}  {}",
-                        bytes(r.usage.estimate()),
-                        label(r)
-                    )
-                };
-                view.push((line, i == index));
-            }
-            view.push((String::new(), false));
-            view.push((
-                if editing {
-                    "enter apply   esc clear"
-                } else if width < 70 {
-                    "↑↓ move  enter details  / find  q quit"
-                } else {
-                    "↑↓ move  space omit from total  enter details  / find  s sort  q quit"
-                }
-                .into(),
-                false,
-            ));
-        }
-        draw(&view, width, height, color)?;
-        let Event::Key(k) = event::read()? else {
-            continue;
-        };
-        if k.kind == KeyEventKind::Release {
-            continue;
-        }
-        if k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL) {
-            break;
-        }
-        if editing {
-            match k.code {
-                KeyCode::Char(c) if !c.is_control() => search.push(c),
-                KeyCode::Backspace => {
-                    search.pop();
-                }
-                KeyCode::Esc => {
-                    search.clear();
-                    editing = false;
-                }
-                KeyCode::Enter => editing = false,
-                _ => {}
-            }
-            index = 0;
-            continue;
-        }
-        let cursor = if details { &mut offset } else { &mut index };
-        match k.code {
-            KeyCode::Char('q') => break,
-            KeyCode::Esc if details => details = false,
-            KeyCode::Esc => search.clear(),
-            KeyCode::Up | KeyCode::Char('k') => *cursor = cursor.saturating_sub(1),
-            KeyCode::Down | KeyCode::Char('j') => *cursor += 1,
-            KeyCode::PageDown => *cursor += page,
-            KeyCode::PageUp => *cursor = cursor.saturating_sub(page),
-            KeyCode::Enter if !rows.is_empty() => {
-                details = !details;
-                offset = 0;
-            }
-            KeyCode::Char('/') if !details => editing = true,
-            KeyCode::Char('s') if !details => {
-                recent = !recent;
-                index = 0;
-            }
-            KeyCode::Char(' ') if !details && !rows.is_empty() => {
-                let id = &rows[index].id;
-                if !excluded.remove(id) {
-                    excluded.insert(id.clone());
-                }
-            }
-            _ => {}
-        }
-    }
-    Ok(())
 }

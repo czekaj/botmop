@@ -10,7 +10,7 @@ From your primary checkout, run
 botmop init
 ```
 
-1. Select a worktree root by number or enter an existing directory. Use a dedicated folder containing only checkouts you control.
+1. Use the arrow keys to choose a worktree root or enter an existing directory. Use a dedicated folder containing only checkouts you control.
 2. Choose generated files or, for a Git-owned root, retirement after a verified merge.
 3. For generated files, choose exact paths, at least three quiet days and a [cleanup method](first-run.md#choose-how-to-clean). For retirement, choose a branch prefix, destination branch and whether past merges count.
 4. Review the scope and type `ENABLE` to save it. Return at the confirmation prompt cancels. Setup never removes files or installs a scheduler. If you already scheduled `botmop run`, the new rule applies on its next check.

@@ -32,7 +32,7 @@ impl Watch {
 
 pub fn describe(code: &str) -> &'static str {
     match code {
-        "ready" => "Ready for review",
+        "ready" => "Can clean now",
         "paused" => "Cleanup is paused",
         "kept" => "Pinned in Botmop",
         "locked" => "Locked in Git",
@@ -43,7 +43,7 @@ pub fn describe(code: &str) -> &'static str {
         "git_operation" => "Git operation in progress",
         "activity_unavailable" => "Cannot verify open files or processes",
         "in_use" => "Open file or working directory",
-        "app_open" => "Waiting for the agent app and its helpers to quit",
+        "app_open" => "Agent app or helper still running. Quit it and check again",
         "session_open" => "A recorded session is still open",
         "owner_unknown" => "Conflicting owner evidence",
         "downloads_off" => "Requires --downloads and a new review",

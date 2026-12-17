@@ -26,9 +26,10 @@ Botmop asks Git for the primary checkout and its linked worktrees. The primary c
 
 | Result | What to do |
 | --- | --- |
-| Ready for review | Confirm there are no pending jobs, external consumers or app pins. Check the exact paths before approval. |
-| Waiting for apps to quit | The target has passed the file checks. An associated agent process is still running. |
-| Protected | Use `botmop scan` and `botmop explain <ID>` for the reason. A hold takes precedence over any permission. |
+| Can clean now | Eligible generated folders. No files have moved. Check for pending jobs, external consumers and app pins before approval. |
+| After apps quit | The file checks passed, but an agent process is running. Look for **Codex open** or **Claude Code open**. Quit the app and its helpers, then scan again or use the queue. |
+| Protected | The rest of the estimated storage stays in place. Check each row for local changes, Git locks, recent activity or other reasons. |
+| 1 of 3 days idle | Only one full day has passed since the last change. A new change restarts the clock. |
 
 The default is three days since the latest observed local change. That includes changes to files and directories, Git metadata and recorded session releases. The age is a filter. It cannot establish that a previous agent session ended.
 
@@ -38,7 +39,7 @@ The default is three days since the latest observed local change. That includes 
 botmop clean --repo ~/dev/beacon --days 7 --kind vite,vitest
 ```
 
-Use Space to toggle a group. Enter takes you to the cleanup method and path review. For a specific folder, use an exact path relative to the checkout.
+Use Space to include or exclude individual folders. Enter advances to the method or path review. Press Esc to go back and `q` to quit. For a specific folder, use an exact path relative to the checkout.
 
 ```sh
 botmop clean --repo ~/dev/beacon --path apps/web/dist
@@ -48,7 +49,9 @@ The selection applies across matching linked checkouts. To exclude a checkout, r
 
 ## Choose how to clean
 
-On macOS, the first time you review a cleanup or set up a generated-file rule, Botmop asks how to handle these folders. The choice is saved for your account when you confirm. Cancelling leaves the setting unchanged.
+On macOS, use ↑ and ↓ to choose a method. On first use, **Save as my default** is checked. Press Space to use your choice just this once. Botmop saves a preference only after you confirm. Future cleanups skip this step. Press `m` in the folder list to change the method.
+
+![A keyboard selector compares macOS Trash with permanent deletion and shows the selected size](media/method.png)
 
 | Method | Confirm a batch | Result |
 | --- | --- | --- |
@@ -57,7 +60,7 @@ On macOS, the first time you review a cleanup or set up a generated-file rule, B
 
 Check the exact paths before typing the confirmation. Press Return at that prompt to cancel. Botmop never empties Trash. Use [history and restore](safety.md#recovery) to recover a folder.
 
-Run `botmop config deletion` to see your default. To change it, run one of these commands and type `SAVE`.
+Run `botmop config deletion` to choose a default, or `botmop config deletion --plain` to print it. You can also use either command below and type `SAVE`.
 
 ```sh
 botmop config deletion trash
@@ -68,7 +71,7 @@ Use `botmop clean --trash` or `botmop clean --delete` for a single batch. These 
 
 ### What confirmation looks like
 
-![macOS terminal showing the selected Atlas site build and Vite cache, the CLEAN prompt and two receipts](media/cleanup.png)
+![Two cleanup receipts and the observed change in free space](media/cleanup.png)
 
 In this simulated run, the developer left Grove out of the selection. Only the two Atlas paths were removed. The receipt IDs identify each operation. The free-space change is measured across the completed removals.
 
@@ -78,7 +81,7 @@ In this simulated run, the developer left Grove out of the selection. Only the t
 botmop clean --repo ~/dev/beacon --when-quiet
 ```
 
-This includes eligible paths waiting for the related app to quit in the same confirmation. Ready directories are processed immediately. Waiting entries are bound to their original contents, directory identities and checkout. The queue lasts 24 hours. It does not start a background process.
+This includes eligible paths waiting for the related app to quit in the same confirmation. Folders marked **Can clean now** are processed immediately. Queued entries are bound to their original contents, directory identities and checkout. The queue lasts 24 hours. It does not start a background process.
 
 ```sh
 botmop status
@@ -86,7 +89,7 @@ botmop run
 botmop history
 ```
 
-`run` also processes **all** previously enabled rules. New files, a changed checkout, expired permission or incomplete checks can cancel a waiting entry. `botmop pause` cancels the entire queue.
+`run` also processes **all** previously enabled rules. New files, a changed checkout, expired permission or incomplete checks can cancel a queued entry. `botmop pause` cancels the entire queue.
 
 ## When you need the space back now
 
@@ -94,7 +97,7 @@ botmop history
 botmop plan --free 2GB --repo ~/dev/beacon
 ```
 
-The planner chooses the largest ready outputs on one volume until the estimate meets the goal. A shortfall stays visible. It cannot add protected files or whole checkouts. This is a forecast. `clean` makes a fresh selection.
+The planner chooses the largest eligible outputs on one volume until the estimate meets the goal. A shortfall stays visible. It cannot add protected files or whole checkouts. This is a forecast. `clean` makes a fresh selection.
 
 ### Downloads
 

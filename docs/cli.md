@@ -4,11 +4,11 @@
 botmop [--repo DIR] [--plain] [--json] [COMMAND]
 ```
 
-Run `botmop help <command>` for command-specific flags. Bare `botmop` opens a read-only browser in a capable terminal. Redirected output behaves like `scan`. Set `NO_COLOR` to suppress color or `--plain` to avoid cursor movement.
+Run `botmop help <command>` for flags. A terminal of at least 48 columns and 14 rows supports the interactive controls. Use `--no-motion` for progress without the animation, set `NO_COLOR` for monochrome, or use `--plain` for scrollback. Redirected output from bare `botmop` behaves like `scan`.
 
 ## Choose a flow
 
-- **Browse** with `botmop`. Enter shows details. Space adjusts the estimate for this view only. The browser cannot remove files.
+- **Browse** with `botmop`. Enter shows details. Use `/` to filter, `s` to sort and Space to omit a worktree. Press `c` to review the eligible folders in the filtered list, excluding omitted worktrees. The initial scan changes nothing.
 - **Clean once** with `botmop clean`. Choose folders, review the method and paths, then type `TRASH` to move them to macOS Trash or `CLEAN` for permanent deletion.
 - **Automate** with `botmop init` in the repository. See [rule setup](automation.md). Enable a rule and schedule `botmop run` separately. Browsing and one-time cleanup never enroll a repository.
 
@@ -17,14 +17,14 @@ Run `botmop help <command>` for command-specific flags. Bare `botmop` opens a re
 | Command | Result |
 | --- | --- |
 | `scan` | Linked worktrees ordered by estimated size |
-| `plan` | Exact paths ready for review, waiting paths and protected counts |
+| `plan` | Folders eligible now, folders blocked by apps and protected counts |
 | `plan --free 500MB` | A single-volume forecast and any shortfall |
 | `explain <ID>` | Checkout path, branch, activity, sizes and reason codes |
 | `clean --preview` | Read-only review with the selected cleanup method |
 | `clean` | Review groups, inspect paths and confirm a single cleanup |
 | `clean --trash` | Use macOS Trash for this batch, including any queued paths |
 | `clean --delete` | Permanently delete the approved outputs in this batch |
-| `clean --when-quiet` | Also offer a 24-hour queue for waiting targets |
+| `clean --when-quiet` | Also offer a 24-hour queue for folders blocked by open apps |
 
 Repeat `--repo DIR` to select repositories. `scan`, `plan` and `clean` accept the following options.
 
@@ -44,7 +44,7 @@ Worktree IDs start with `W`. An unambiguous prefix works. Receipt IDs start with
 | `keep <ID>`, `unkeep <ID>` | Protect a checkout or remove its Botmop pin |
 | `init` | Set up one rule interactively for the current repository or `--repo DIR` |
 | `init --preview` | List detected roots and existing rules without saving changes |
-| `config deletion` | Show your default for generated files |
+| `config deletion` | Pick a default for generated files. Add `--plain` to print it. |
 | `config deletion trash` | Choose macOS Trash as the default |
 | `config deletion permanent` | Choose permanent deletion as the default |
 | `auto outputs --root DIR --path PATH` | Preview a generated-file rule. Accepts `--trash` or `--delete`. |
@@ -59,7 +59,7 @@ Worktree IDs start with `W`. An unambiguous prefix works. Receipt IDs start with
 | `hook` | Consume one session lifecycle event on stdin |
 | `completions zsh` | Generate completions for Zsh, Bash, Fish, PowerShell or Elvish |
 
-On macOS, the first confirmed output cleanup or rule saves your [default method](first-run.md#choose-how-to-clean) unless you pass `--trash` or `--delete`. Changing it with `config deletion` requires typing `SAVE`. Existing rules and queued items keep their method.
+Use ↑ and ↓ to move, Space to toggle a folder and `a` to select or clear all. Press `m` to choose a method, Enter to continue or Esc to go back. Scroll through the exact paths before confirming. Press `q` to quit. A saved [default method](first-run.md#choose-how-to-clean) takes you straight to review. Explicit `--trash` and `--delete` flags apply to that request only. Existing rules and queued items keep their approved method.
 
 The two `auto` rule previews require `--enable` and terminal approval to become active. `--repo` selects one repository for rule setup. The scheduler, pause switch and receipt history are global.
 
