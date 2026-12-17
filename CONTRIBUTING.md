@@ -19,7 +19,15 @@ To inspect the CLI from a checkout, use `cargo run --locked -- --help`. Specify 
 
 ## Website
 
-Open [site/index.html](site/index.html) in a browser. To test clipboard access on localhost, run `python3 -m http.server 8000 --bind 127.0.0.1 --directory site` from the repository root.
+Open [site/index.html](site/index.html) in a browser. For a local Cloudflare preview, use Node.js 22.19 or later and run these commands from the repository root.
+
+```sh
+npm ci
+npm run check
+npm run dev
+```
+
+The check runs a Wrangler dry run. The local server serves only `site/`.
 
 Check both install methods and both demo outcomes with a keyboard and on a narrow screen. Keep the demo on sample data. The site bundles its fonts and artwork and needs no build step.
 

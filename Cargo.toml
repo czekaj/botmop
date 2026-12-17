@@ -9,7 +9,7 @@ repository = "https://github.com/czekaj/botmop"
 readme = "README.md"
 keywords = ["git", "worktree", "codex", "claude", "cleanup"]
 categories = ["command-line-utilities", "development-tools"]
-exclude = [".github/", "docs/media/", "Formula/", "site/"]
+exclude = [".github/", "docs/media/", "Formula/", "site/", "package*.json", "wrangler.jsonc"]
 
 [dependencies]
 anyhow = "1"
