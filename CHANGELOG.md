@@ -12,6 +12,8 @@
 - Record sessions that start together or while a cleanup runs. A session that starts during cleanup stops it.
 - List open sessions in `botmop status` and clear crashed ones with `botmop clear-sessions`.
 - Remove merged worktrees that still contain verified build and package folders. Rules approved in 0.1.0 still refuse every ignored file until you approve them again.
+- Keep the other folders in a worktree ready after cleaning one of them.
+- Clean approved copies that share disk space on APFS in one batch. Deleting one no longer blocks the others.
 - Notice programs using a worktree whose path contains accented or other non-English letters, including during scheduled cleanup.
 - Accept Vite builds with a dash in a generated file name and files copied from a tracked `public` folder.
 - Recognize VitePress builds in `.vitepress/dist`.

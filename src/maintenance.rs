@@ -5,7 +5,7 @@ use crate::{
     disk,
     git::{self, Owner, Tree},
     inventory::{self, Options},
-    journal::{Action, Journal, Pending, Phase, Receipt, Retirement, Rule, Target},
+    journal::{Action, Journal, Left, Pending, Phase, Receipt, Retirement, Rule, Target},
     policy::{self, DAY, MERGE_WAIT, OUTPUT_WAIT, UNDO, Watch},
     provider::{Merge, Provider},
 };
@@ -106,14 +106,19 @@ fn clean_one(
         changed: now,
         observed_delta: None,
         trash_path: None,
+        left: None,
     })?;
-    disk::move_unique(
+    let [before, after] = disk::move_unique(
         &original,
         &staged,
         &target.root_id,
         &target.parent_id,
         &stage_parent,
     )?;
+    j.data.receipts[i].left = Some(Left {
+        changed: j.data.changed(&before),
+        stamp: (&after).into(),
+    });
     // Until every post-move check succeeds the only permitted next action
     // on an interrupted output is a manual restore.
     j.mark(i, Phase::Held, now)?;
@@ -145,9 +150,9 @@ fn clean_one(
     Ok(id)
 }
 
-/// A second inventory is taken per checkout before the first move. A move
-/// updates the parent mtime, so subsequent actions recheck their own exact
-/// manifest, Git state and consumers instead of trusting a new age.
+/// A second inventory is taken per checkout before the first move. Later
+/// actions in that checkout recheck their own exact manifest, Git state and
+/// consumers.
 pub fn clean(
     j: &mut Journal,
     targets: &[Target],
@@ -389,6 +394,7 @@ fn stage_checkout(
         changed: now,
         observed_delta: None,
         trash_path: None,
+        left: None,
     })?;
     git::run(&t.repo, &["update-ref", &name, &t.head, ""])?;
     reference(t, &name)?;
@@ -542,7 +548,8 @@ fn run_rule(
                         "{key}-{}",
                         crate::id(item.path.as_os_str().as_encoded_bytes())
                     );
-                    let fingerprint = crate::id(&serde_json::to_vec(&(&target, row.usage.latest))?);
+                    let fingerprint =
+                        crate::id(&serde_json::to_vec(&(target.approved(), row.usage.latest))?);
                     keys.insert(path_key.clone());
                     if observe(&mut j.data.watches, path_key, &fingerprint, now, wait)
                         && row.usage.latest <= now.saturating_sub(wait)
@@ -768,6 +775,7 @@ pub fn restore(j: &mut Journal, id: &str, now: u64) -> Result<()> {
                 &parent_id,
                 &output.parent_id,
             )
+            .map(drop)
         };
         if source == staged {
             move_back().context("Cannot restore the staged folder")?;

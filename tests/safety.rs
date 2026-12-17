@@ -158,6 +158,36 @@ impl Fixture {
         );
         self.put("dist/assets/app-1234abcd.js", "console.log(1)");
     }
+    fn caches(&self) {
+        self.put(
+            "node_modules/.vite/deps/_metadata.json",
+            r#"{"hash":"abc","optimized":{}}"#,
+        );
+        self.put(
+            "node_modules/.vitest-cache/CACHEDIR.TAG",
+            "Signature: 8a477f597d28d172789f06886806bc55",
+        );
+        self.put(
+            "node_modules/.vitest-cache/_metadata.json",
+            r#"{"lockfileHash":"abc"}"#,
+        );
+    }
+    /// Work from the moment the files turn three days old, so any change after
+    /// this call makes the worktree recent.
+    fn just_idle(&mut self) {
+        self.now = self.inspect().usage.latest + 3 * DAY;
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+    }
+    fn clean(&mut self, path: &str) {
+        let outputs = self.inspect().outputs;
+        let found = outputs.iter().find(|o| o.path == Path::new(path));
+        let target = found.and_then(|o| o.target.clone());
+        let target = target.unwrap_or_else(|| panic!("{path}: {outputs:?}"));
+        let method = Method::Permanent;
+        let log = maintenance::clean(&mut self.j, &[target], method, 3, &Idle, self.now).unwrap();
+        assert!(log[0].contains("Removed"), "{log:?}");
+        assert!(!self.tree.path.join(path).exists());
+    }
     fn inspect(&self) -> inventory::Row {
         inventory::inspect(
             &self.tree,
@@ -1469,6 +1499,125 @@ fn changes_sessions_and_pins_still_stop_a_scheduled_cleanup() {
     three_day_rule(&mut f);
     f.j.data.pins.insert(f.tree.id());
     assert_eq!(cleaned_after(&mut f, |_| Some(Activity::default())), None);
+}
+#[test]
+fn cleaning_one_folder_leaves_the_others_ready() {
+    let mut f = Fixture::new();
+    f.site();
+    f.caches();
+    f.just_idle();
+    let before = f.inspect().usage.latest;
+    f.clean("dist");
+    f.clean("node_modules/.vite");
+    // The next command reads the saved journal.
+    f.j.data = journal::load(&f.j.dir).unwrap();
+    f.clean("node_modules/.vitest-cache");
+    assert_eq!(f.inspect().usage.latest, before);
+}
+#[test]
+fn someone_elses_change_after_a_cleanup_still_counts() {
+    for folder in ["", "node_modules"] {
+        let mut f = Fixture::new();
+        f.site();
+        f.caches();
+        f.just_idle();
+        f.clean("dist");
+        f.clean("node_modules/.vite");
+        assert_eq!(f.reason("node_modules/.vitest-cache"), "ready");
+        // Only the folder's own timestamps show that a file came and went.
+        let notes = f.tree.path.join(folder).join("notes.txt");
+        fs::write(&notes, "").unwrap();
+        fs::remove_file(notes).unwrap();
+        assert_eq!(f.reason("node_modules/.vitest-cache"), "recent");
+    }
+}
+#[test]
+fn one_rule_does_not_make_another_wait_longer() {
+    let mut f = Fixture::new();
+    f.site();
+    f.caches();
+    three_day_rule(&mut f);
+    f.enroll(Action::Outputs {
+        paths: vec!["node_modules/.vite".into()],
+        days: 5,
+        method: Method::Permanent,
+        downloads: false,
+    });
+    f.j.data.rules[1].id = "A2".into();
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let provider = Local {
+        merged: 0,
+        failed: Cell::new(true),
+    };
+    let cache = f.tree.path.join("node_modules/.vite");
+    for hour in (0..=120).step_by(2) {
+        assert!(cache.exists(), "{hour}");
+        maintenance::run(&mut f.j, &Idle, &provider, f.now + hour * HOUR).unwrap();
+    }
+    assert!(!cache.exists() && !f.tree.path.join("dist").exists());
+}
+#[test]
+fn a_new_size_estimate_does_not_block_an_approved_folder() {
+    let mut f = Fixture::new();
+    f.site();
+    let mut target = f.target();
+    target.bytes += 4096;
+    maintenance::clean(&mut f.j, &[target], Method::Permanent, 3, &Idle, f.now).unwrap();
+    assert!(!f.tree.path.join("dist").exists());
+
+    let mut f = Fixture::new();
+    f.site();
+    let mut target = f.target();
+    target.bytes += 4096;
+    maintenance::queue(&mut f.j, vec![target], Method::Permanent, 3, f.now).unwrap();
+    let provider = Local {
+        merged: 0,
+        failed: Cell::new(true),
+    };
+    maintenance::run(&mut f.j, &Idle, &provider, f.now + 1).unwrap();
+    assert!(!f.tree.path.join("dist").exists());
+}
+/// On APFS, deleting one copy changes the size estimate of the other.
+#[cfg(target_os = "macos")]
+#[test]
+fn copies_that_share_space_are_cleaned_together() {
+    for scheduled in [false, true] {
+        let mut f = Fixture::new();
+        f.site();
+        let script = "console.log(1)\n".repeat(100_000);
+        f.put("dist/assets/app-1234abcd.js", &script);
+        let path = f.tree.path.with_file_name("other");
+        git(
+            &f.tree.repo,
+            &["worktree", "add", "-b", "other", path.to_str().unwrap()],
+        );
+        let copied = Command::new("cp")
+            .arg("-cR")
+            .args([&f.tree.path.join("dist"), &path])
+            .status()
+            .unwrap();
+        assert!(copied.success());
+        let other = git::lookup(&f.tree.repo, &path).unwrap();
+        let options = Options {
+            at: f.now,
+            ..Default::default()
+        };
+        let targets = [&f.tree, &other].map(|t| {
+            let row = inventory::inspect(t, &options, &f.j.data, &Activity::default()).unwrap();
+            row.outputs[0].target.clone().unwrap()
+        });
+        for t in &targets {
+            assert!(t.bytes < script.len() as u64, "not shared: {}", t.bytes);
+        }
+        if scheduled {
+            three_day_rule(&mut f);
+            let idle = |_| Some(Activity::default());
+            assert_eq!(cleaned_after(&mut f, idle), Some(72));
+        } else {
+            maintenance::clean(&mut f.j, &targets, Method::Permanent, 3, &Idle, f.now).unwrap();
+        }
+        assert!(targets.iter().all(|t| !t.path().exists()), "{scheduled}");
+    }
 }
 #[test]
 fn reports_name_what_changed_without_full_paths() {

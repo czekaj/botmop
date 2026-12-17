@@ -32,7 +32,7 @@ This rule moves verified builds and Vite caches to macOS Trash after three quiet
 
 Botmop looks for these signs at each hourly check.
 
-- **Starts the idle period again:** a file or Git change, a new session, a program using the worktree or a clock that moves backward.
+- **Starts the idle period again:** a file or Git change, a new session, a program using the worktree or a clock that moves backward. Botmop’s own cleanup doesn’t count.
 - **Only delays cleanup:** a check that can’t read open files, or an agent that hides which files it’s using.
 
 **Codex and Claude Code can stay open.** Once every recorded session in a worktree has ended, only activity in that worktree protects it.
