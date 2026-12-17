@@ -99,7 +99,7 @@ plutil -lint ~/Library/LaunchAgents/dev.botmop.hourly.plist
 launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/dev.botmop.hourly.plist
 ```
 
-The job runs hourly while you’re logged in. Check the last run with `botmop status`.
+The job runs hourly while you’re logged in. `botmop status` shows when it last ran, what it skipped and why it failed.
 
 ## Schedule on Linux
 
@@ -118,7 +118,7 @@ systemctl --user daemon-reload
 systemctl --user enable --now botmop.timer
 ```
 
-The timer runs hourly while you’re logged in. Check the last run with `botmop status`, or read its output with `journalctl --user --unit botmop`.
+The timer runs hourly while you’re logged in. `botmop status` shows when it last ran, what it skipped and why it failed. Read earlier output with `journalctl --user --unit botmop`.
 
 ## Get reports in Discord or Fluxer
 

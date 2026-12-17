@@ -4,7 +4,7 @@
 use crate::{
     bytes,
     disk::{self, valid_path},
-    journal::{Phase, Receipt, State},
+    journal::{self, Phase, Receipt, State},
     safe,
 };
 use anyhow::{Context, Result, ensure};
@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     io::Write,
-    path::{Path, PathBuf},
+    path::Path,
     process::{Command, Stdio},
 };
 
@@ -55,11 +55,9 @@ impl Channel {
     pub fn host(&self) -> &str {
         self.url.split('/').nth(2).unwrap_or_default()
     }
-    fn file(dir: &Path) -> PathBuf {
-        dir.join("webhook.json")
-    }
+    const FILE: &str = "webhook.json";
     pub fn load(dir: &Path) -> Result<Option<Self>> {
-        let path = Self::file(dir);
+        let path = dir.join(Self::FILE);
         if disk::vacant(&path) {
             return Ok(None);
         }
@@ -70,13 +68,13 @@ impl Channel {
             .context("saved webhook is unreadable. Run botmop config reports")
     }
     pub fn save(&self, dir: &Path) -> Result<()> {
-        store(dir, Some(self))
+        journal::store(dir, Self::FILE, &Some(self))
     }
     /// Overwrite the address and say whether there was one.
     pub fn remove(dir: &Path) -> Result<bool> {
         let saved = !matches!(Self::load(dir), Ok(None));
         if saved {
-            store(dir, None)?;
+            journal::store(dir, Self::FILE, &None::<Self>)?;
         }
         Ok(saved)
     }
@@ -134,15 +132,6 @@ impl Channel {
         self.save(dir)?;
         sent
     }
-}
-
-fn store(dir: &Path, channel: Option<&Channel>) -> Result<()> {
-    // Only the owner can read a temporary file, and renaming keeps that.
-    let mut file = tempfile::NamedTempFile::new_in(dir)?;
-    serde_json::to_writer(&mut file, &channel)?;
-    file.as_file().sync_all()?;
-    file.persist(Channel::file(dir))?;
-    Ok(())
 }
 
 fn fit(text: &str) -> String {
@@ -259,14 +248,13 @@ pub fn changes(before: &Before, state: &State) -> String {
         .join("\n\n")
 }
 
+/// A person is using Botmop right now. The next check runs in an hour.
+pub fn busy(error: &anyhow::Error) -> bool {
+    format!("{error:#}").contains("another Botmop command")
+}
 /// Explain a failed check without any folder names above the last one.
-pub fn failure(error: &anyhow::Error) -> Option<String> {
-    let reason = format!("{error:#}");
-    // A person is using Botmop right now. The next check runs in an hour.
-    if reason.contains("another Botmop command") {
-        return None;
-    }
-    let reason = safe(&reason)
+pub fn failure(error: &anyhow::Error) -> String {
+    let reason = safe(&format!("{error:#}"))
         .split(' ')
         .map(|word| {
             let start = word.find('/').unwrap_or(word.len());
@@ -280,7 +268,5 @@ pub fn failure(error: &anyhow::Error) -> Option<String> {
         })
         .collect::<Vec<_>>()
         .join(" ");
-    Some(format!(
-        "**Botmop’s scheduled check failed**\n{reason}\nRun `botmop run` to try again."
-    ))
+    format!("**Botmop’s scheduled check failed**\n{reason}\nRun `botmop run` to try again.")
 }

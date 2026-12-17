@@ -8,7 +8,7 @@ use botmop::{
     artifact::Kind,
     disk, git,
     inventory::{self, Options},
-    journal::{self, Action, Event, Journal, Rule},
+    journal::{self, Action, Check, Event, Journal, Rule},
     maintenance::{self, System},
     policy::{DAY, UNDO},
     provider::{self, Github, Provider},
@@ -123,6 +123,8 @@ enum Cmd {
     Resume,
     /// Recover a folder from Trash, undo a staged move or recover a checkout.
     Restore { receipt: String },
+    /// Delete a folder that an unfinished cleanup left behind. No undo.
+    Discard { receipt: String },
     /// Record a session lifecycle event from JSON on stdin.
     Hook,
     /// Print a macOS launch agent for hourly checks.
@@ -941,17 +943,32 @@ fn reports(remove: bool) -> Result<()> {
     Ok(())
 }
 fn run(structured: bool) -> Result<()> {
+    if cfg!(debug_assertions) {
+        botmop::disposable::check()?;
+    }
     let dir = journal::location()?;
+    let now = botmop::now();
     let mut changes = String::new();
     // Close the journal before sending, so a slow connection can't hold up
     // another Botmop command.
     let result = Journal::open(dir.clone()).and_then(|mut j| {
         let before = report::before(&j.data);
-        let log = maintenance::run(&mut j, &System, &Github, botmop::now());
+        let log = maintenance::run(&mut j, &System, &Github, now);
         changes = report::changes(&before, &j.data);
         log
     });
-    let failure = result.as_ref().err().and_then(report::failure);
+    let error = result.as_ref().err().filter(|e| !report::busy(e));
+    if result.is_ok() || error.is_some() {
+        let check = Check {
+            at: now,
+            failure: error.map(|e| format!("{e:#}")),
+            events: result.as_ref().cloned().unwrap_or_default(),
+        };
+        if let Err(e) = check.save(&dir) {
+            eprintln!("botmop · result not saved: {}", safe(&format!("{e:#}")));
+        }
+    }
+    let failure = error.map(report::failure);
     let sent = Channel::load(&dir)
         .and_then(|channel| channel.map_or(Ok(()), |mut c| c.deliver(&dir, &changes, failure)));
     if let Err(e) = sent {
@@ -1028,6 +1045,51 @@ fn launchd() -> Result<()> {
     );
     Ok(())
 }
+fn discard(cli: &Cli, id: &str) -> Result<()> {
+    let dir = journal::location()?;
+    let state = journal::load(&dir)?;
+    let receipt = state.receipts.iter().find(|r| r.id == id);
+    let receipt = receipt.context("receipt not found")?;
+    let left = maintenance::leftover(&dir, receipt)?;
+    ensure!(!cli.json, "discarding a folder requires a terminal");
+    println!("{id}  {}", console::human_path(&receipt.source()));
+    if left {
+        println!(
+            "Permanently delete the copy in {}, including any edits. No undo.",
+            console::human_path(&dir.join(id))
+        );
+    } else if receipt.output.is_some() {
+        println!("Botmop has no copy left to restore. Look for {id} in Trash if you need it.");
+    } else {
+        println!(
+            "Nothing is left to delete. This closes {id}, so restore can look for its commit."
+        );
+    }
+    if !confirm(&format!("DISCARD {id}"))? {
+        return Ok(());
+    }
+    let mut j = Journal::open(dir)?;
+    maintenance::discard(&mut j, id, &System, botmop::now())?;
+    write_log(&[format!("Discarded {id}")], false)
+}
+/// Say when Botmop last ran and what it skipped or couldn't do.
+fn last_run(state: &journal::State, check: Option<&Check>) {
+    const SHOWN: usize = 10;
+    let date = |at: Option<u64>| at.map_or_else(|| "never".into(), console::date);
+    if let Some((at, failure)) = check.and_then(|c| Some((c.at, c.failure.as_ref()?))) {
+        println!("Last run failed  {}  ·  {}", date(Some(at)), safe(failure));
+        println!("Last complete run  {}", date(state.last_run));
+        return;
+    }
+    println!("Last run  {}", date(state.last_run));
+    let events = check.map_or(&[][..], |c| &c.events);
+    for event in events.iter().take(SHOWN) {
+        println!("  {}", safe(event));
+    }
+    if events.len() > SHOWN {
+        println!("  {} more in botmop status --json", events.len() - SHOWN);
+    }
+}
 fn execute(cli: Cli) -> Result<()> {
     ensure!(
         cli.repo.is_empty()
@@ -1061,17 +1123,25 @@ fn execute(cli: Cli) -> Result<()> {
             setting: Setting::Reports { remove },
         }) => reports(*remove),
         Some(Cmd::Run) => run(cli.json),
+        Some(Cmd::Discard { receipt }) => discard(&cli, receipt),
         Some(Cmd::Launchd) => launchd(),
         Some(Cmd::Systemd { unit }) => systemd(*unit),
         Some(Cmd::Hook) => hook(),
         Some(Cmd::Init { preview }) => setup::init(&cli, *preview),
         Some(Cmd::Auto { rule }) => auto(&cli, rule, None),
         Some(Cmd::History | Cmd::Status) => {
-            let state = journal::load(&journal::location()?)?;
+            let dir = journal::location()?;
+            let state = journal::load(&dir)?;
+            let status = matches!(cli.cmd, Some(Cmd::Status));
+            let check = Check::load(&dir).filter(|_| status);
             if cli.json {
-                return json(&state);
+                let mut value = serde_json::to_value(&state)?;
+                if status {
+                    value["last_check"] = serde_json::to_value(&check)?;
+                }
+                return json(&value);
             }
-            if matches!(cli.cmd, Some(Cmd::Status)) {
+            if status {
                 println!(
                     "{}  ·  {} rules  ·  {} queued  ·  {} pinned",
                     if state.paused {
@@ -1083,20 +1153,14 @@ fn execute(cli: Cli) -> Result<()> {
                     state.queue.len(),
                     state.pins.len()
                 );
-                println!(
-                    "Last run  {}",
-                    state
-                        .last_run
-                        .map(console::date)
-                        .unwrap_or_else(|| "never".into())
-                );
+                last_run(&state, check.as_ref());
                 println!(
                     "Default for outputs  {}",
                     state
                         .default_method
                         .map_or("Choose at first cleanup", Method::label)
                 );
-                if let Some(channel) = Channel::load(&journal::location()?)? {
+                if let Some(channel) = Channel::load(&dir)? {
                     println!("Reports  {}", safe(channel.host()));
                 }
                 for r in &state.rules {
@@ -1149,11 +1213,16 @@ fn execute(cli: Cli) -> Result<()> {
                     }
                 }
                 if r.pending() {
-                    println!(
-                        "         Review {}  ·  botmop restore {}",
-                        console::human_path(&journal::location()?.join(&r.id)),
-                        r.id
-                    );
+                    let left = dir.join(&r.id);
+                    if !disk::vacant(&left) {
+                        println!("         Review {}", console::human_path(&left));
+                    }
+                    if !disk::vacant(&left) || r.phase == journal::Phase::Intent {
+                        println!("         Put it back with botmop restore {}", r.id);
+                    }
+                    if maintenance::leftover(&dir, r).is_ok() {
+                        println!("         Finish the cleanup with botmop discard {}", r.id);
+                    }
                 }
                 if let Some(n) = r.observed_delta {
                     println!(

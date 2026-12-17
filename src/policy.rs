@@ -35,7 +35,15 @@ impl Watch {
 }
 
 pub fn describe(code: &str) -> &'static str {
-    match code {
+    explain(code).unwrap_or("A required check did not pass")
+}
+/// Say in words why something stopped. Some errors are only a code.
+pub fn reason(err: &anyhow::Error) -> String {
+    let text = err.to_string();
+    explain(&text).map_or(text, String::from)
+}
+fn explain(code: &str) -> Option<&'static str> {
+    Some(match code {
         "ready" => "Can clean now",
         "paused" => "Cleanup is paused",
         "kept" => "Pinned in Botmop",
@@ -72,8 +80,31 @@ pub fn describe(code: &str) -> &'static str {
         "lock_mismatch" => "Installed packages differ from the lockfile",
         "unknown_package" => "Unexpected package data",
         "no_outputs" => "No supported outputs",
-        _ => "A required check did not pass",
-    }
+        "expired" => "Approval expired after 24 hours",
+        "empty" => "No files inside",
+        "submodule" => "Contains a Git submodule",
+        "unexpected_path" => "Unsupported folder",
+        "different_volume" => "On a different disk than the worktree",
+        "external_package" => "Its package.json is outside this worktree",
+        "no_build_script" => "No build script in package.json",
+        "invalid_build_record" => "Cannot read the file list from the build",
+        "cache_signature" => "Cache marker missing or unrecognized",
+        "cache_metadata" => "Cannot read the cache details",
+        "invalid_cache_index" => "Cannot read the Vite cache index",
+        "missing_cache_index" => "No Vite cache index",
+        "old_install_record" => "npm installation record is empty or too old",
+        "installed_version" => "An installed package differs from npm's record",
+        "missing_browser_index" => "No Playwright browser list",
+        "unknown_browser" => "Not a browser this Playwright version uses",
+        "incomplete_browser" => "Browser download did not finish",
+        "head_changed" => "The checked-out commit changed",
+        "owner_or_branch" => "Agent worktree, or no branch checked out",
+        "non_regular_tracked_file" => "Git tracks a symbolic link or submodule here",
+        "tracked_content_changed" => "Tracked files changed",
+        "generated_files_changed" => "Build or package files changed",
+        "missing_files" => "Tracked files are missing",
+        _ => return None,
+    })
 }
 pub fn code(err: &anyhow::Error) -> String {
     let s = err.to_string();
@@ -88,6 +119,59 @@ pub fn code(err: &anyhow::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// People see these codes, so each one needs words. Screens and commands
+    /// don't create any, and their text would only look like codes.
+    #[test]
+    fn every_reason_code_has_an_explanation() {
+        let screens = [
+            "console.rs",
+            "main.rs",
+            "report.rs",
+            "setup.rs",
+            "ui",
+            "ui.rs",
+        ];
+        let others = [
+            "node_modules",
+            "snake_case",
+            "id_rsa",
+            "default_days",
+            // Fields in GitHub's answers.
+            "full_name",
+            "merged_at",
+            "merge_commit_sha",
+        ];
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut found = 0;
+        for file in walkdir::WalkDir::new(&root) {
+            let file = file.unwrap().into_path();
+            let name = file.strip_prefix(&root).unwrap();
+            if !file.is_file() || screens.iter().any(|s| name.starts_with(s)) {
+                continue;
+            }
+            let text = std::fs::read_to_string(&file).unwrap();
+            let parts: Vec<_> = text.split('"').collect();
+            for part in parts.windows(3) {
+                let (before, code, after) = (part[0], part[1], part[2]);
+                let letters = |c: char| c.is_ascii_lowercase() || c == '_';
+                if code.is_empty() || !code.chars().all(letters) || others.contains(&code) {
+                    continue;
+                }
+                let before = before.trim_end();
+                let last = before.rsplit(';').next().unwrap();
+                let error = before.ends_with("bail!(")
+                    || before.ends_with("context(")
+                    || (last.contains("ensure!(") && before.ends_with(','));
+                let error = error && after.trim_start().starts_with(')');
+                let word = code.trim_matches('_').contains('_');
+                if word || error {
+                    found += 1;
+                    assert!(explain(code).is_some(), "{code} in {}", name.display());
+                }
+            }
+        }
+        assert!(found > 50, "{found}");
+    }
     #[test]
     fn a_change_restarts_the_wait_but_sleep_does_not() {
         let mut w = Watch::new("one".into(), 0);
