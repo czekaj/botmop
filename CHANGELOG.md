@@ -1,7 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.2.0
 
+- Install the latest version with Homebrew on macOS and Linux without building it or installing Rust.
 - Support Linux with permanent deletion. Botmop reads open files from `/proc`, including those of your own programs in a container that shares the worktree.
 - Print a systemd service and hourly timer with `botmop systemd`.
 - Send scheduled cleanup reports to a Discord or Fluxer channel with `botmop config reports`.
