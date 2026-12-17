@@ -4,7 +4,7 @@ name: Homebrew
 # formula changes.
 on:
   pull_request:
-    paths: [Formula/**, .github/workflows/homebrew.yml]
+    paths: [scripts/formula.sh, .github/workflows/homebrew.yml]
 
 permissions:
   contents: read
@@ -20,7 +20,10 @@ jobs:
       - name: Install and test the formula on Linux
         run: |
           eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"
-          brew tap-new --no-git local/botmop
-          cp Formula/botmop.rb "$(brew --repository local/botmop)/Formula/"
-          brew install --HEAD local/botmop/botmop
-          brew test --HEAD local/botmop/botmop
+          for target in {aarch64,x86_64}-{apple-darwin,unknown-linux-musl}; do
+            printf '%064d  botmop-0.0.0-%s.tar.gz\n' 0 "$target"
+          done > SHA256SUMS
+          brew tap-new --no-git czekaj/tap
+          scripts/formula.sh 0.0.0 SHA256SUMS > "$(brew --repository czekaj/tap)/Formula/botmop.rb"
+          brew install --HEAD czekaj/tap/botmop
+          brew test --HEAD czekaj/tap/botmop

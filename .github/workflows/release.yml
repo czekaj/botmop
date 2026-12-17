@@ -12,6 +12,8 @@ on:
       - .github/workflows/release.yml
       - scripts/formula.sh
       - scripts/release-notes.sh
+  # Run this by hand to point Homebrew to the published version again.
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -35,7 +37,10 @@ jobs:
         run: |
           read_version() { sed -n 's/^version = "\(.*\)"$/\1/p' | head -n 1; }
           new=$(read_version < Cargo.toml)
-          old=$(git show "$BEFORE:Cargo.toml" | read_version)
+          old=$new
+          if [ "$GITHUB_EVENT_NAME" != workflow_dispatch ]; then
+            old=$(git show "$BEFORE:Cargo.toml" | read_version)
+          fi
           publish=false
           if [ "$new" != "$old" ]; then
             scripts/release-notes.sh "$new"
@@ -139,19 +144,21 @@ jobs:
           git -C app worktree add --quiet -b fix "$PWD/fix"
           "$botmop" scan --repo app --json | jq --exit-status '.rows | length == 1'
       # GitHub's ARM Linux machines don't come with Homebrew.
-      - name: Install and test the new formula
+      - name: Install the new version with the documented command
         if: matrix.target != 'aarch64-unknown-linux-musl'
         run: |
           if [ "$RUNNER_OS" = Linux ]; then
             eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"
           fi
           (cd downloads && shasum -a 256 botmop-*.tar.gz > SHA256SUMS)
-          brew tap-new --no-git local/botmop
+          install=$(grep -x 'brew install .*' README.md)
+          grep --quiet --fixed-strings "<pre><code>$install" site/index.html
+          brew tap-new --no-git czekaj/tap
           scripts/formula.sh "$VERSION" downloads/SHA256SUMS "file://$PWD/downloads" \
-            > "$(brew --repository local/botmop)/Formula/botmop.rb"
-          test -z "$(brew deps --include-build local/botmop/botmop)"
-          brew install local/botmop/botmop
-          brew test local/botmop/botmop
+            > "$(brew --repository czekaj/tap)/Formula/botmop.rb"
+          $install
+          test -z "$(brew deps --include-build czekaj/tap/botmop)"
+          brew test czekaj/tap/botmop
           test "$("$(brew --prefix)/bin/botmop" --version)" = "botmop $VERSION"
 
   publish:
@@ -187,36 +194,42 @@ jobs:
           gh release create "v$VERSION" downloads/* --repo "$GITHUB_REPOSITORY" \
             --target "$GITHUB_SHA" --title "Botmop $VERSION" --notes-file notes.md
 
-  # main accepts only pull requests, so this opens one and merges it.
+  # Homebrew finds czekaj/tap in the czekaj/homebrew-tap repository. Only main
+  # can use the key in this environment, and the key writes only to that one.
   formula:
     needs: [version, publish]
+    if: >-
+      !cancelled() && (needs.publish.result == 'success' ||
+      (github.event_name == 'workflow_dispatch' && needs.version.result == 'success'))
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    permissions:
-      contents: write
-      pull-requests: write
+    environment: homebrew
     env:
-      GH_TOKEN: ${{ github.token }}
       VERSION: ${{ needs.version.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: main
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: czekaj/homebrew-tap
+          ssh-key: ${{ secrets.HOMEBREW_TAP_KEY }}
+          path: tap
       - name: Point Homebrew to the new version
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          branch="homebrew-$VERSION"
           gh release download "v$VERSION" --pattern SHA256SUMS --dir "$RUNNER_TEMP"
           scripts/formula.sh "$VERSION" "$RUNNER_TEMP/SHA256SUMS" > formula.rb
-          mv formula.rb Formula/botmop.rb
+          mv formula.rb tap/Formula/botmop.rb
+          cd tap
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git switch --create "$branch"
-          git commit --message "Install Botmop $VERSION with Homebrew" Formula/botmop.rb
-          git push origin "$branch"
-          if ! gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$branch" \
-            --title "Install Botmop $VERSION with Homebrew" \
-            --body "The release workflow installed and tested these files with Homebrew before it published them." ||
-            ! gh pr merge "$branch" --repo "$GITHUB_REPOSITORY" --merge --delete-branch; then
-            echo "::error::Homebrew still installs the previous version. Merge $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/compare/main...$branch"
-            exit 1
-          fi
+          git add Formula/botmop.rb
+          git diff --cached --quiet || git commit --message "Install Botmop $VERSION"
+          git push origin main
+      - name: Install it the way people do
+        run: |
+          eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"
+          $(grep -x 'brew install .*' README.md)
+          test "$("$(brew --prefix)/bin/botmop" --version)" = "botmop $VERSION"

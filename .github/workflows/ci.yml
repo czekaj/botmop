@@ -56,8 +56,6 @@ jobs:
           systemctl --user is-active botmop.timer
           systemctl --user start botmop.service
           target/release/botmop status | grep 'Last run  20'
-      - name: Check the macOS schedule and tap
+      - name: Check the macOS schedule
         if: runner.os == 'macOS'
-        run: |
-          target/release/botmop launchd | plutil -lint -
-          ruby -c Formula/botmop.rb
+        run: target/release/botmop launchd | plutil -lint -

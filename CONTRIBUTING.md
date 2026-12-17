@@ -48,7 +48,7 @@ Merging a new version into `main` publishes it, so leave that merge to the maint
 2. Set the same version in `Cargo.toml`, then run `cargo check` to update `Cargo.lock`.
 3. Open a pull request. It builds each download and tries it on macOS and Linux.
 
-After the merge, GitHub repeats the checks, tags the commit and publishes the downloads with their checksums. It then points the Homebrew formula to them. To change the formula, edit `scripts/formula.sh`, because each release replaces `Formula/botmop.rb`.
+After the merge, GitHub repeats the checks, tags the commit and publishes the downloads with their checksums. It then updates the formula in [czekaj/homebrew-tap](https://github.com/czekaj/homebrew-tap) and installs the new version from there. To change the formula, edit `scripts/formula.sh`, because each release replaces the published copy. If only that last step fails, run the **Release** workflow by hand on `main`.
 
 GitHub has few Apple silicon Macs and cancels a job that waits 15 minutes for one. Nothing is published then. Open the Release run and choose **Re-run failed jobs** to continue.
 
