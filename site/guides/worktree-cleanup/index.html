@@ -79,7 +79,7 @@
       <h2 id="node-modules">Can I remove node_modules?</h2>
       <p>Include <code>--downloads</code> to check npm installations and local Playwright browsers. Only remove packages you can install again. You may need network access, registry credentials or install scripts.</p>
       <pre><code>botmop clean --preview --repo . --downloads</code></pre>
-      <p>Botmop compares the tracked lockfile with npm’s installation record and checks package versions and integrity metadata. Symlinks, nested caches or later edits can block removal. Keep private packages and local patches you can’t replace. <a href="https://github.com/czekaj/botmop/blob/main/docs/safety.md#supported-outputs">See all supported folders</a>.</p>
+      <p>Botmop compares the tracked lockfile with npm’s installation record and checks package versions and integrity metadata. Cleaning <code>node_modules</code> also removes the Vite and Vitest caches inside it. Workspace links or later edits can block removal. Keep private packages and local patches you can’t replace. <a href="https://github.com/czekaj/botmop/blob/main/docs/safety.md#supported-outputs">See all supported folders</a>.</p>
 
       <h2 id="review">Review what will change</h2>
       <p>Run <code>botmop --repo .</code> to browse worktrees. Press <kbd>Enter</kbd> to inspect one. Local changes, Git locks, open sessions and running apps can protect a checkout. Check for remote jobs yourself.</p>

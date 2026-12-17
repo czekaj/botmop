@@ -14,4 +14,6 @@ npx vite optimize
 npx vitest run
 cd /real/docs
 npm install --ignore-scripts --no-audit --no-fund
+# A normal install also runs this script, which hard-links esbuild's program.
+npm rebuild esbuild
 npm run docs:build

@@ -6,7 +6,7 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use std::{collections::BTreeSet, path::Path};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
@@ -109,6 +109,16 @@ fn suspect(rel: &Path) -> bool {
         )
 }
 
+/// The package folder that an output belongs to.
+fn package(output: &Path, kind: Kind) -> Option<&Path> {
+    let up = match kind {
+        Kind::Build | Kind::Npm => 1,
+        Kind::Vite | Kind::Vitest => 2,
+        Kind::Browsers => 3,
+    };
+    output.ancestors().nth(up)
+}
+
 pub fn verify(t: &Tree, rel: &Path, kind: Kind) -> Result<Manifest> {
     ensure!(
         Kind::at(rel) == Some(kind) && !rel.is_absolute() && disk::valid_path(rel),
@@ -120,16 +130,7 @@ pub fn verify(t: &Tree, rel: &Path, kind: Kind) -> Result<Manifest> {
         disk::identity(&root)?.dev == t.root_id.dev,
         "different_volume"
     );
-    let mut pkg = root.parent().context("missing package")?;
-    if matches!(kind, Kind::Vite | Kind::Vitest) {
-        pkg = pkg.parent().context("missing package")?;
-    }
-    if kind == Kind::Browsers {
-        pkg = pkg
-            .parent()
-            .and_then(Path::parent)
-            .context("missing package")?;
-    }
+    let mut pkg = package(&root, kind).context("missing package")?;
     if root.ends_with(".vitepress/dist") {
         // The docs folder can sit at any depth below the package that builds it.
         pkg = pkg
@@ -140,9 +141,9 @@ pub fn verify(t: &Tree, rel: &Path, kind: Kind) -> Result<Manifest> {
             .context("unknown_build")?;
     }
     ensure!(pkg.starts_with(&t.path), "external_package");
-    let package = pkg.join("package.json");
-    t.tracked(&package)?;
-    let meta = json(&package)?;
+    let file = pkg.join("package.json");
+    t.tracked(&file)?;
+    let meta = json(&file)?;
     if kind == Kind::Npm {
         ensure!(
             root.join(".package-lock.json").is_file(),
@@ -155,21 +156,35 @@ pub fn verify(t: &Tree, rel: &Path, kind: Kind) -> Result<Manifest> {
         !m.entries.iter().any(|e| suspect(&e.relative)),
         "sensitive_file"
     );
+    contents(t, pkg, &root, kind, &meta, &m)?;
+    Ok(m)
+}
+fn contents(
+    t: &Tree,
+    pkg: &Path,
+    root: &Path,
+    kind: Kind,
+    meta: &Value,
+    m: &Manifest,
+) -> Result<()> {
+    ensure!(
+        kind.download() || !m.entries.iter().any(|e| e.link.is_some() || e.shared),
+        "unsafe_entry"
+    );
     match kind {
-        Kind::Build => build(t, pkg, &root, &meta, &m)?,
+        Kind::Build => build(t, pkg, root, meta, m),
         Kind::Vite => {
             // Vitest and VitePress bring their own Vite.
-            producer(&meta, &["vite", "vitest", "vitepress"])?;
-            vite(&root, &m)?;
+            producer(meta, &["vite", "vitest", "vitepress"])?;
+            vite(root, m)
         }
         Kind::Vitest => {
-            producer(&meta, &["vitest"])?;
-            vitest(&root, &m)?;
+            producer(meta, &["vitest"])?;
+            vitest(root, m)
         }
-        Kind::Npm => npm(t, pkg, &root, &m)?,
-        Kind::Browsers => browsers(&root, pkg, &m)?,
+        Kind::Npm => npm(t, pkg, root, meta, m),
+        Kind::Browsers => browsers(root, pkg, m),
     }
-    Ok(m)
 }
 fn producer(meta: &Value, names: &[&str]) -> Result<()> {
     ensure!(
@@ -544,7 +559,61 @@ fn vite(root: &Path, m: &Manifest) -> Result<()> {
     Ok(())
 }
 
-fn npm(t: &Tree, pkg: &Path, root: &Path, m: &Manifest) -> Result<()> {
+/// npm links each command in `.bin` to the package that provides it, and its
+/// install record lists the same commands.
+fn command(e: &Entry, target: &Path, pkgs: &Map<String, Value>) -> Option<()> {
+    let name = e.relative.file_name()?.to_str()?;
+    let target = Path::new("node_modules").join(disk::resolve(&e.relative, target)?);
+    let (key, record) = target
+        .ancestors()
+        .find_map(|p| pkgs.get_key_value(p.to_str()?))?;
+    let file = Path::new(record["bin"][name].as_str()?);
+    let recorded = disk::resolve(&Path::new(key).join("package.json"), file)?;
+    (e.relative.parent()?.ends_with(".bin") && recorded == target).then_some(())
+}
+/// Vite's TypeScript templates keep the compiler's progress in `.tmp`.
+fn typescript(root: &Path, e: &Entry) -> bool {
+    e.relative.parent() == Some(Path::new(".tmp"))
+        && e.relative.extension().is_some_and(|s| s == "tsbuildinfo")
+        && json(&root.join(&e.relative)).is_ok_and(|v| v["version"].is_string())
+}
+/// Tools keep caches inside node_modules. Check each one by its own rules and
+/// return their folders.
+fn caches<'a>(
+    t: &Tree,
+    pkg: &Path,
+    root: &Path,
+    meta: &Value,
+    m: &'a Manifest,
+) -> Result<Vec<&'a Path>> {
+    let mut found = vec![];
+    for dir in m.entries.iter().filter(|e| e.directory) {
+        let path = root.join(&dir.relative);
+        let Some(kind) = Kind::at(&Path::new("node_modules").join(&dir.relative))
+            .filter(|k| *k != Kind::Npm && package(&path, *k) == Some(pkg))
+        else {
+            continue;
+        };
+        let part = Manifest {
+            digest: String::new(),
+            entries: m
+                .entries
+                .iter()
+                .filter_map(|e| {
+                    Some(Entry {
+                        relative: e.relative.strip_prefix(&dir.relative).ok()?.into(),
+                        ..e.clone()
+                    })
+                })
+                .collect(),
+        };
+        contents(t, pkg, &path, kind, meta, &part)?;
+        found.push(dir.relative.as_path());
+    }
+    Ok(found)
+}
+
+fn npm(t: &Tree, pkg: &Path, root: &Path, meta: &Value, m: &Manifest) -> Result<()> {
     let lock = pkg.join("package-lock.json");
     t.tracked(&lock)?;
     let expected = json(&lock)?;
@@ -582,8 +651,16 @@ fn npm(t: &Tree, pkg: &Path, root: &Path, m: &Manifest) -> Result<()> {
         .find(|e| e.relative == Path::new(".package-lock.json"))
         .context("missing_install_record")?
         .mtime;
+    let caches = caches(t, pkg, root, meta, m)?;
     for e in m.entries.iter().skip(1) {
-        if e.directory {
+        if e.directory || caches.iter().any(|dir| e.relative.starts_with(dir)) {
+            continue;
+        }
+        if let Some(target) = &e.link {
+            command(e, target, pkgs).context("unsafe_entry")?;
+            continue;
+        }
+        if typescript(root, e) {
             continue;
         }
         ensure!(e.mtime <= end, "later_writes");
@@ -608,7 +685,25 @@ fn browsers(root: &Path, pkg: &Path, m: &Manifest) -> Result<()> {
     for e in m.entries.iter().skip(1) {
         let folder = e.relative.iter().next().unwrap().to_str().unwrap();
         if folder == ".links" {
-            bail!("browser_consumers")
+            // Playwright lists every checkout that uses these browsers.
+            let ours = pkg.join("node_modules/playwright-core");
+            ensure!(
+                e.relative == Path::new(".links")
+                    || (!e.directory
+                        && e.link.is_none()
+                        && disk::read(&root.join(&e.relative), 8192)?
+                            == ours.as_os_str().as_encoded_bytes()),
+                "browser_consumers"
+            );
+            continue;
+        }
+        if e.link.is_some() {
+            // Browsers for macOS link between versions inside the app.
+            let target = root.join(&e.relative).canonicalize();
+            ensure!(
+                target.is_ok_and(|p| p.starts_with(root.join(folder))),
+                "unsafe_entry"
+            );
         }
         ensure!(
             revisions

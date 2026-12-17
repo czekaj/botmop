@@ -12,18 +12,18 @@ Botmop checks ignored, untracked directories in registered Git worktrees. Each p
 | VitePress build | `.vitepress/dist`, `dist` | Build script, the page record in `hashmap.json`, and a page or loaded file behind every name. Writes after that record block cleanup, except the sitemap. |
 | Vite cache | `node_modules/.vite`, `.vite-cache/deps` | Declared dependency, cache index and matching optimized files. Vitest results can sit beside them. Unknown entries and the record a running Vite server keeps block cleanup. |
 | Vitest cache | `node_modules/.vitest-cache` | Declared dependency, cache signature, lockfile hash and known entries. Temporary files block cleanup. |
-| npm packages | `node_modules` | Tracked lockfile and matching version 3 installation record, package versions and integrity metadata. Nested caches and later writes block cleanup. |
-| Playwright browsers | `node_modules/.cache/*playwright` | Known browser revisions and installation markers. A `.links` folder blocks cleanup. |
+| npm packages | `node_modules` | Tracked `package-lock.json` and matching version 3 installation record, package versions, integrity metadata and command links. Vite, Vitest and Playwright folders inside must pass their own checks. Other later writes block cleanup. |
+| Playwright browsers | `node_modules/.cache/*playwright` | Known browser revisions and installation markers. Cleanup stops if Playwright’s `.links` folder names another checkout. |
 
 **Files copied from `public` are fine when Git tracks an identical original.** Botmop compares the contents, so an edited copy blocks the whole build folder. So does a file that a plugin generates under a name Botmop doesn’t know, such as `sw.js`.
 
-**npm and Playwright require `--downloads`.** Botmop can’t verify that a package is still available or compare every installed file with its original archive. Many npm installations contain executable symlinks, which prevent cleanup. Shared package stores and global browser caches stay in place.
+**npm and Playwright require `--downloads`.** Botmop can’t verify that a package is still available or compare every installed file with its original archive. The command links npm creates in `.bin` are fine. A link to anything else, such as a workspace package, blocks the whole folder. **Cleaning `node_modules` also removes the caches inside it.** Shared package stores and global browser caches stay in place.
 
 ## What blocks cleanup
 
 - **Git** reports local changes, untracked work, a lock, an operation in progress, hidden index flags, submodules or unsupported settings.
 - **Activity** includes an open session, a running agent or a process using the worktree. Botmop also skips pinned worktrees and those it can’t inspect.
-- **Files** include symlinks, hard links, special files, potentially sensitive data, another owner or a different volume.
+- **Files** include unexpected symlinks and hard links, special files, potentially sensitive data, another owner or a different volume.
 - **Something changed** after review, such as the checkout, folder, parent directory, permissions, contents or PR.
 - **Staging failed.** Botmop needs private storage on the same volume. It won’t copy files across devices and delete the originals.
 
