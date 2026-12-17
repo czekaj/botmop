@@ -128,6 +128,89 @@ pub fn digest(path: &Path) -> Result<String> {
     file_digest(file, &m)
 }
 
+/// One of several full copies that share disk space on APFS.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Shared {
+    /// The same for every copy.
+    group: (u64, u64),
+    member: u64,
+    /// How many copies exist, including any that Botmop hasn't seen.
+    total: u64,
+    bytes: u64,
+}
+/// Copies that share disk space. Deleting the last one frees it.
+#[derive(Clone, Debug, Default)]
+pub struct Copies(Vec<Shared>);
+impl Copies {
+    /// The shared space that deleting all of these frees.
+    fn freed(&self) -> u64 {
+        let mut all = self.0.clone();
+        all.sort_unstable();
+        all.chunk_by(|a, b| a.group == b.group)
+            .filter_map(complete)
+            .sum()
+    }
+    /// The shared space that stays in use until copies elsewhere are deleted.
+    pub fn waiting(&self) -> u64 {
+        let mut all = self.0.clone();
+        all.sort_unstable();
+        all.chunk_by(|a, b| a.group == b.group)
+            .filter(|group| complete(group).is_none())
+            .map(|group| group[0].bytes)
+            .sum()
+    }
+    /// Drop groups with a copy outside these lists, which can never be freed
+    /// here. Combine the rest by the lists they are in, so that folders with
+    /// many copied files stay quick to compare.
+    pub fn compact(lists: &mut [&mut Self]) {
+        let mut all = vec![];
+        for (i, list) in lists.iter_mut().enumerate() {
+            all.extend(std::mem::take(&mut list.0).into_iter().map(|v| (v, i)));
+        }
+        all.sort_unstable();
+        let mut sizes: BTreeMap<Vec<usize>, u64> = BTreeMap::new();
+        for group in all.chunk_by(|a, b| a.0.group == b.0.group) {
+            let copies: Vec<_> = group.iter().map(|v| v.0).collect();
+            if let Some(bytes) = complete(&copies) {
+                let mut places: Vec<_> = group.iter().map(|v| v.1).collect();
+                places.sort_unstable();
+                places.dedup();
+                *sizes.entry(places).or_default() += bytes;
+            }
+        }
+        for (n, (places, bytes)) in sizes.into_iter().enumerate() {
+            for &i in &places {
+                lists[i].0.push(Shared {
+                    // No real volume is numbered 0.
+                    group: (0, n as u64),
+                    member: i as u64,
+                    total: places.len() as u64,
+                    bytes,
+                });
+            }
+        }
+    }
+}
+/// The space one sorted group shares, if every copy is in it.
+fn complete(group: &[Shared]) -> Option<u64> {
+    let found = group.chunk_by(|a, b| a.member == b.member).count() as u64;
+    let total = group.iter().map(|v| v.total).max()?;
+    (found >= total)
+        .then(|| group.iter().map(|v| v.bytes).min())
+        .flatten()
+}
+/// The space that deleting several items together frees. Each comes with what
+/// deleting it alone frees.
+pub fn together<'a>(items: impl IntoIterator<Item = (u64, &'a Copies)>) -> u64 {
+    let mut all = Copies::default();
+    let mut sum = 0;
+    for (alone, copies) in items {
+        sum += alone.saturating_sub(copies.freed());
+        all.0.extend(&copies.0);
+    }
+    sum + all.freed()
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Usage {
     pub allocated: u64,
@@ -135,10 +218,14 @@ pub struct Usage {
     pub unknown: u64,
     pub files: u64,
     pub shared_links: u64,
+    /// Shared with full copies, wherever they are.
+    pub shared_copies: u64,
     pub latest: u64,
+    #[serde(skip)]
+    pub copies: Copies,
 }
 impl Usage {
-    pub fn add(&mut self, m: &Metadata, private: Option<u64>, changed: u64) {
+    pub fn add(&mut self, m: &Metadata, space: Option<Space>, changed: u64) {
         self.latest = self.latest.max(changed);
         if !m.is_file() {
             return;
@@ -148,8 +235,20 @@ impl Usage {
         self.allocated += blocks;
         if m.nlink() > 1 {
             self.shared_links += blocks;
-        } else if let Some(bytes) = private {
-            self.exclusive += bytes;
+        } else if let Some(space) = space {
+            self.exclusive += space.private;
+            if let Some((id, total)) = space.copies
+                && total > 1
+            {
+                let bytes = blocks.saturating_sub(space.private);
+                self.shared_copies += bytes;
+                self.copies.0.push(Shared {
+                    group: (m.dev(), id),
+                    member: m.ino(),
+                    total: total.into(),
+                    bytes,
+                });
+            }
         } else {
             self.unknown += blocks;
         }
@@ -160,48 +259,73 @@ impl Usage {
         self.unknown += other.unknown;
         self.files += other.files;
         self.shared_links += other.shared_links;
+        self.shared_copies += other.shared_copies;
         self.latest = self.latest.max(other.latest);
+        self.copies.0.extend(&other.copies.0);
     }
     pub fn estimate(&self) -> u64 {
-        self.exclusive + self.unknown
+        self.exclusive + self.unknown + self.copies.freed()
+    }
+    /// The space that deleting all of these together frees.
+    pub fn together<'a>(all: impl IntoIterator<Item = &'a Self>) -> u64 {
+        together(all.into_iter().map(|u| (u.estimate(), &u.copies)))
     }
 }
 
+/// How a file uses disk space on APFS.
+#[derive(Clone, Copy, Debug)]
+pub struct Space {
+    /// What deleting only this file frees.
+    pub private: u64,
+    /// An ID that full copies have in common, and how many there are.
+    pub copies: Option<(u64, u32)>,
+}
+
 #[cfg(not(target_os = "macos"))]
-pub fn private_bytes(_: &Path) -> Option<u64> {
+pub fn space(_: &Path) -> Option<Space> {
     None
 }
 
 #[cfg(target_os = "macos")]
-pub fn private_bytes(path: &Path) -> Option<u64> {
+pub fn space(path: &Path) -> Option<Space> {
     use std::{ffi::CString, os::unix::ffi::OsStrExt};
+    const CLONE_REFCNT: libc::attrgroup_t = 0x1000;
+    const COPIES: libc::attrgroup_t = libc::ATTR_CMNEXT_CLONEID | CLONE_REFCNT;
     let path = CString::new(path.as_os_str().as_bytes()).ok()?;
-    let mut attrs = libc::attrlist {
-        bitmapcount: libc::ATTR_BIT_MAP_COUNT,
-        reserved: 0,
-        commonattr: libc::ATTR_CMN_RETURNED_ATTRS,
-        volattr: 0,
-        dirattr: 0,
-        fileattr: 0,
-        forkattr: libc::ATTR_CMNEXT_PRIVATESIZE,
+    let read = |wanted| {
+        let mut attrs = libc::attrlist {
+            bitmapcount: libc::ATTR_BIT_MAP_COUNT,
+            reserved: 0,
+            commonattr: libc::ATTR_CMN_RETURNED_ATTRS,
+            volattr: 0,
+            dirattr: 0,
+            fileattr: 0,
+            forkattr: wanted,
+        };
+        // Darwin packs a length, five returned attribute bitmaps, the off_t,
+        // the u64 copy ID and the u32 number of copies.
+        let mut buf = [0u32; 11];
+        // SAFETY: the path is NUL terminated. Both structures are writable for
+        // their entire stated lengths and the call retains no pointers.
+        let rc = unsafe {
+            libc::getattrlist(
+                path.as_ptr(),
+                &mut attrs as *mut _ as *mut _,
+                buf.as_mut_ptr().cast(),
+                std::mem::size_of_val(&buf),
+                (libc::FSOPT_NOFOLLOW_ANY | libc::FSOPT_ATTR_CMN_EXTENDED) as _,
+            )
+        };
+        (rc == 0 && buf[5] & libc::ATTR_CMNEXT_PRIVATESIZE != 0).then_some(buf)
     };
-    // Darwin packs a length, five returned attribute bitmaps and the off_t.
-    let mut buf = [0u32; 8];
-    // SAFETY: the path is NUL terminated. Both structures are writable for
-    // their entire stated lengths and the call retains no pointers.
-    let rc = unsafe {
-        libc::getattrlist(
-            path.as_ptr(),
-            &mut attrs as *mut _ as *mut _,
-            buf.as_mut_ptr().cast(),
-            std::mem::size_of_val(&buf),
-            (libc::FSOPT_NOFOLLOW_ANY | libc::FSOPT_ATTR_CMN_EXTENDED) as _,
-        )
-    };
-    if rc != 0 || buf[0] != 32 || buf[5] & libc::ATTR_CMNEXT_PRIVATESIZE == 0 {
-        return None;
-    }
-    Some(buf[6] as u64 | ((buf[7] as u64) << 32))
+    // A system that can't count copies may refuse the whole request.
+    let buf = read(libc::ATTR_CMNEXT_PRIVATESIZE | COPIES)
+        .or_else(|| read(libc::ATTR_CMNEXT_PRIVATESIZE))?;
+    let long = |i: usize| buf[i] as u64 | ((buf[i + 1] as u64) << 32);
+    Some(Space {
+        private: long(6),
+        copies: (buf[0] == 44 && buf[5] & COPIES == COPIES).then(|| (long(8), buf[10])),
+    })
 }
 
 pub fn available(path: &Path) -> Result<u64> {
@@ -394,4 +518,42 @@ pub(crate) fn discard(root: &Path, manifest: &Manifest) -> Result<()> {
         )?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn copies(list: &[(u64, u64, u64)]) -> Copies {
+        let one = |&(id, member, total)| Shared {
+            group: (1, id),
+            member,
+            total,
+            bytes: 100 * id,
+        };
+        Copies(list.iter().map(one).collect())
+    }
+    fn sum(lists: &[&Copies]) -> u64 {
+        together(lists.iter().map(|c| (c.freed(), *c)))
+    }
+
+    #[test]
+    fn shared_space_is_freed_once_with_the_last_copy() {
+        // File 1 has copies in both folders. File 2 has both in the first.
+        // File 4 has one more copy somewhere else.
+        let mut a = copies(&[(1, 10, 2), (2, 11, 2), (2, 12, 2), (4, 13, 3)]);
+        let mut b = copies(&[(1, 20, 2), (4, 21, 3)]);
+        let check = |a: &Copies, b: &Copies| {
+            assert_eq!((sum(&[a]), sum(&[b]), sum(&[a, b])), (200, 0, 300));
+            // The same folder twice isn't another copy.
+            assert_eq!(sum(&[b, b]), 0);
+        };
+        check(&a, &b);
+        assert_eq!((a.waiting(), b.waiting()), (500, 500));
+        Copies::compact(&mut [&mut a, &mut b]);
+        check(&a, &b);
+        // Nothing here can free the file with a copy somewhere else.
+        assert_eq!((a.waiting(), b.waiting()), (100, 100));
+        assert_eq!((a.0.len(), b.0.len()), (2, 1));
+    }
 }

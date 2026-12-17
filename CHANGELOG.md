@@ -14,6 +14,7 @@
 - Remove merged worktrees that still contain verified build and package folders. Rules approved in 0.1.0 still refuse every ignored file until you approve them again.
 - Keep the other folders in a worktree ready after cleaning one of them.
 - Clean approved copies that share disk space on APFS in one batch. Deleting one no longer blocks the others.
+- Include disk space that copies share on APFS in the totals when every copy is selected. Folders full of shared copies no longer add up to 0 B.
 - Scan more than `~/dev`. Save your project folders with `botmop config folders`. The first run offers common ones such as `~/Code`.
 - Find ordinary Git worktrees in project folders, not only those with `.claude/worktrees`.
 - Keep scanning when a folder or repository can’t be read, and say which one was skipped.

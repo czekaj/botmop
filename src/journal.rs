@@ -2,7 +2,7 @@
 //! intent before touching a checkout. Read-only commands never create state.
 use crate::{
     artifact::Kind,
-    disk::{self, Identity, Stamp},
+    disk::{self, Copies, Identity, Stamp},
     git::Tree,
     policy::Watch,
     provider::{Merge, Remote},
@@ -26,8 +26,20 @@ pub struct Target {
     pub parent_id: Identity,
     pub root_id: Identity,
     pub bytes: u64,
+    /// Only for adding up estimates. It isn't saved.
+    #[serde(skip)]
+    pub copies: Copies,
 }
 impl Target {
+    /// The space that cleaning all of these together frees.
+    pub fn together<'a>(all: impl IntoIterator<Item = &'a Self>) -> u64 {
+        disk::together(all.into_iter().map(|t| (t.bytes, &t.copies)))
+    }
+    /// The part of it that their own estimates leave out.
+    pub fn shared<'a>(all: impl IntoIterator<Item = &'a Self> + Clone) -> u64 {
+        let alone = all.clone().into_iter().map(|t| t.bytes).sum();
+        Self::together(all).saturating_sub(alone)
+    }
     pub fn path(&self) -> PathBuf {
         self.tree.path.join(&self.rel)
     }
@@ -42,6 +54,7 @@ impl Target {
             parent_id,
             root_id,
             bytes: _,
+            copies: _,
         } = self;
         (tree, rel, kind, digest, parent_id, root_id)
     }

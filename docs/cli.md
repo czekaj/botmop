@@ -97,7 +97,7 @@ botmop plan --json | jq '[.rows[].outputs[] | select(.reason == "ready")]'
 **`clean --json` only previews. `run --json` executes approved actions.** A cleanup approval requires a terminal. Botmop doesn’t accept a saved report as authorization.
 
 - `scan` and `plan` use `schema: 1`. Reports include `scanned_at` in Unix seconds, `ready_bytes`, `waiting_bytes`, `estimated_bytes`, `allocated_bytes`, `unknown_bytes`, `warnings` and `rows`.
-- Each row separates `exclusive`, `unknown` and `shared_links` in `usage`. Each output has a path, type, size and reason. Check `warnings` for incomplete scans.
+- Each row separates `exclusive`, `unknown`, `shared_links` and `shared_copies` in `usage`. `shared_copies` is the space that files share with other full copies on APFS. The report’s totals count it when every copy can be cleaned. Each output has a path, type, size and reason. Check `warnings` for incomplete scans.
 - `clean` adds `method`. Values are `trash`, `permanent` or `null` if you haven’t specified a method. `config deletion --json` reports `default_method`. `config folders --json` reports `folders` and `suggested`.
 - `status --json` and `history --json` return the full local journal (`version: 1`). `status` adds `last_check` with the time (`at`), `failure` and `events` of the last `botmop run`, or `null` before the first one. Reports and journals can contain private paths.
 
