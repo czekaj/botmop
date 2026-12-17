@@ -1,13 +1,17 @@
 use super::*;
 use crate::console::{label, lines, verdict};
-use botmop::inventory::{Report, Row};
+use botmop::{
+    disk::Usage,
+    inventory::{self, Report, Row},
+};
 
 fn status(r: &Row, t: Theme, report: &Report) -> Span<'static> {
     if r.outputs.iter().any(|o| o.reason == "ready") {
         return span("● Can clean now", t.accent);
     }
     let name = verdict(r, report);
-    if r.bytes("app_open") > 0 || r.reasons.first().is_some_and(|s| s == "recent") {
+    let app_open = r.outputs.iter().any(|o| o.reason == "app_open");
+    if app_open || r.reasons.first().is_some_and(|s| s == "recent") {
         return span(format!("◷ {name}"), t.wait);
     }
     let icon = if name == "Locked in Git" {
@@ -19,9 +23,10 @@ fn status(r: &Row, t: Theme, report: &Report) -> Span<'static> {
 }
 
 fn totals(f: &mut Frame, r: Rect, t: Theme, rows: &[&Row]) {
-    let ready = rows.iter().map(|v| v.bytes("ready")).sum::<u64>();
-    let wait = rows.iter().map(|v| v.bytes("app_open")).sum::<u64>();
-    let total = rows.iter().map(|v| v.usage.estimate()).sum::<u64>();
+    let freed = |codes: &[&str]| inventory::freed(rows.iter().copied(), codes);
+    let ready = freed(&["ready"]);
+    let wait = freed(&["ready", "app_open"]).saturating_sub(ready);
+    let total = Usage::together(rows.iter().map(|v| &v.usage));
     let kept = total.saturating_sub(ready + wait);
     let labels = [
         "Can clean now",

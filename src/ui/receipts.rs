@@ -1,6 +1,6 @@
 //! A compact result stays in scrollback after the interactive screens close.
 use super::*;
-use botmop::journal::{Phase, Receipt};
+use botmop::journal::{Phase, Receipt, Target};
 use crossterm::style::{Attribute, Color as TermColor, Stylize};
 fn paint(text: &str, style: Style) -> String {
     let mut result = text.stylize();
@@ -33,12 +33,12 @@ pub fn receipts(
     let delta: i64 = tracked.iter().sum();
     let summary = match method {
         Method::Trash => {
-            let moved = items
-                .iter()
-                .filter(|r| r.phase == Phase::Trashed)
-                .filter_map(|r| r.output.as_ref())
-                .map(|v| v.bytes)
-                .sum();
+            let moved = Target::together(
+                items
+                    .iter()
+                    .filter(|r| r.phase == Phase::Trashed)
+                    .filter_map(|r| r.output.as_ref()),
+            );
             format!("{} in Trash  ·  0 B reclaimed", bytes(moved))
         }
         Method::Permanent if tracked.is_empty() => format!("{done} folders removed"),

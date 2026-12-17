@@ -8,7 +8,7 @@ use botmop::{
     artifact::Kind,
     disk, git,
     inventory::{self, Options},
-    journal::{self, Action, Check, Event, Journal, Rule},
+    journal::{self, Action, Check, Event, Journal, Rule, Target},
     maintenance::{self, System},
     policy::{DAY, UNDO},
     projects,
@@ -404,16 +404,14 @@ fn show(cli: &Cli) -> Result<()> {
             let volumes: BTreeSet<_> = targets.iter().map(|t| t.root_id.dev).collect();
             ensure!(volumes.len() <= 1, "choose one volume with --repo");
             let mut total = 0;
-            let selected: Vec<_> = targets
-                .into_iter()
-                .take_while(|t| {
-                    if total >= *goal {
-                        return false;
-                    }
-                    total += t.bytes;
-                    true
-                })
-                .collect();
+            let mut selected = vec![];
+            for target in targets {
+                if total >= *goal {
+                    break;
+                }
+                selected.push(target);
+                total = Target::together(&selected);
+            }
             let short = goal.saturating_sub(total);
             if cli.json {
                 return json(
@@ -599,12 +597,12 @@ fn execute_batch(approved: ui::Approved, scanned_at: u64, days: u64, cli: &Cli) 
     }
     write_log(&log, false)?;
     if method == Method::Trash {
-        let moved = j.data.receipts[start..]
-            .iter()
-            .filter(|r| r.phase == journal::Phase::Trashed)
-            .filter_map(|r| r.output.as_ref())
-            .map(|t| t.bytes)
-            .sum();
+        let moved = Target::together(
+            j.data.receipts[start..]
+                .iter()
+                .filter(|r| r.phase == journal::Phase::Trashed)
+                .filter_map(|r| r.output.as_ref()),
+        );
         println!(
             "\n{} moved to Trash  ·  0 B reclaimed",
             console::bytes(moved)
