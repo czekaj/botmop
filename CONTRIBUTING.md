@@ -40,6 +40,16 @@ The check runs a Wrangler dry run. The local server serves only `site/`.
 
 Check both install methods and both demo outcomes with a keyboard and on a narrow screen. Keep the demo on sample data. The site bundles its fonts and artwork and needs no build step.
 
+## Releasing a version
+
+Merging a new version into `main` publishes it, so leave that merge to the maintainer.
+
+1. In `CHANGELOG.md`, rename **Unreleased** to the new version.
+2. Set the same version in `Cargo.toml`, then run `cargo check` to update `Cargo.lock`.
+3. Open a pull request. It builds each download and tries it on macOS and Linux.
+
+After the merge, GitHub repeats the checks, tags the commit and publishes the downloads with their checksums.
+
 ## Adding an output format
 
 1. Describe the producer, default path, expected contents, how to regenerate the data and what could be unique.
