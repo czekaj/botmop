@@ -47,15 +47,21 @@ pub fn rule(rule: &botmop::journal::Rule) {
             prefix,
             base,
             existing,
+            generated,
             ..
         } => println!(
-            "  Retire merged worktrees  ·  {}* → {}  ·  {}",
+            "  Retire merged worktrees  ·  {}* → {}  ·  {}  ·  {}",
             safe(prefix),
             safe(base),
             if *existing {
                 "Includes past merges"
             } else {
                 "Future merges only"
+            },
+            if *generated {
+                "Includes build and package folders"
+            } else {
+                "Any ignored file blocks removal"
             }
         ),
     }

@@ -62,6 +62,15 @@ impl Activity {
             unavailable: false,
         })
     }
+    /// Forget which agent apps are open. Files in use still count, and so does
+    /// an agent whose files we can't see.
+    pub fn without_apps(self) -> Self {
+        Self {
+            codex: false,
+            claude: false,
+            ..self
+        }
+    }
     pub fn using(&self, path: &Path) -> bool {
         self.paths
             .range(path.to_owned()..)
@@ -100,6 +109,23 @@ mod tests {
         assert!(a.using(Path::new("/tmp/a/project")));
         assert_eq!(
             a.reason(Path::new("/tmp/w"), Owner::Codex),
+            Some("app_open")
+        );
+    }
+    #[test]
+    fn an_open_app_can_be_forgotten_but_a_hidden_agent_cannot() {
+        let mut a = Activity {
+            codex: true,
+            claude: true,
+            ..Default::default()
+        }
+        .without_apps();
+        for owner in [Owner::Codex, Owner::Claude] {
+            assert_eq!(a.reason(Path::new("/tmp/w"), owner), None);
+        }
+        a.hidden_agent = true;
+        assert_eq!(
+            a.without_apps().reason(Path::new("/tmp/w"), Owner::Claude),
             Some("app_open")
         );
     }

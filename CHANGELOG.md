@@ -7,7 +7,11 @@
 - Send scheduled cleanup reports to a Discord or Fluxer channel with `botmop config reports`.
 - Clean ordinary npm installations with `--downloads`, including their command links, esbuild’s hard-linked program and the Vite and Vitest caches inside `node_modules`.
 - Accept Playwright browsers that only the same checkout uses.
-- Count sleep as quiet time in scheduled cleanup. An open Codex or Claude Code app now delays cleanup instead of restarting the wait.
+- Count sleep as quiet time in scheduled cleanup.
+- Clean Codex and Claude Code worktrees on a schedule while the app is open, once every recorded session there has ended.
+- Record sessions that start together or while a cleanup runs. A session that starts during cleanup stops it.
+- List open sessions in `botmop status` and clear crashed ones with `botmop clear-sessions`.
+- Remove merged worktrees that still contain verified build and package folders. Rules approved in 0.1.0 still refuse every ignored file until you approve them again.
 - Notice programs using a worktree whose path contains accented or other non-English letters, including during scheduled cleanup.
 - Accept Vite builds with a dash in a generated file name and files copied from a tracked `public` folder.
 - Recognize VitePress builds in `.vitepress/dist`.

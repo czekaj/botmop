@@ -226,7 +226,15 @@ fn file_digest(mut file: File, expected: &Metadata) -> Result<String> {
     Ok(hash.finalize().to_hex().to_string())
 }
 
-pub fn manifest(root: &Path, checkout: bool) -> Result<Manifest> {
+pub fn manifest(root: &Path) -> Result<Manifest> {
+    record(root, None)
+}
+/// Record a worktree without its `.git` file and the folders to skip.
+pub fn checkout(root: &Path, skip: &dyn Fn(&Path) -> bool) -> Result<Manifest> {
+    record(root, Some(skip))
+}
+fn record(root: &Path, skip: Option<&dyn Fn(&Path) -> bool>) -> Result<Manifest> {
+    let checkout = skip.is_some();
     let volume = identity(root)?.dev;
     let mut hash = blake3::Hasher::new();
     let mut entries = Vec::new();
@@ -234,6 +242,11 @@ pub fn manifest(root: &Path, checkout: bool) -> Result<Manifest> {
     for e in walkdir::WalkDir::new(root)
         .follow_root_links(false)
         .sort_by_file_name()
+        .into_iter()
+        .filter_entry(|e| {
+            let rel = e.path().strip_prefix(root).unwrap_or(e.path());
+            !skip.is_some_and(|skip| skip(rel))
+        })
     {
         let e = e?;
         let rel = e.path().strip_prefix(root)?;

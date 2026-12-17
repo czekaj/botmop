@@ -33,7 +33,9 @@ This rule moves verified builds and Vite caches to macOS Trash after three quiet
 Botmop looks for these signs at each hourly check.
 
 - **Starts the idle period again:** a file or Git change, a new session, a program using the worktree or a clock that moves backward.
-- **Only delays cleanup:** an open Codex or Claude Code app, for that app’s worktrees, or a check that can’t read open files.
+- **Only delays cleanup:** a check that can’t read open files, or an agent that hides which files it’s using.
+
+**Codex and Claude Code can stay open.** Once every recorded session in a worktree has ended, only activity in that worktree protects it.
 
 Time asleep counts as idle. After more than two hours without a check, Botmop waits for the next one before cleaning, in case you’ve just come back.
 
@@ -53,7 +55,15 @@ Botmop reads the event from standard input.
 
 A start protects the worktree. Botmop needs a matching end in the same worktree after you enable the rule. All recorded sessions must end, and the [other checks](safety.md#what-blocks-cleanup) still apply. An idle chat or a completed turn doesn’t count.
 
-Missing events and reused session IDs can leave gaps in the record. Botmop can’t see remote jobs. Use automation only where you control how sessions start and end.
+**End older sessions first.** Botmop doesn’t know about sessions that started before you enabled the rule. Missing events and reused session IDs can also leave gaps in the record, and Botmop can’t see remote jobs. Use automation only where you control how sessions start and end.
+
+If an agent crashes, its session stays open and protects the worktree. `botmop status` lists open sessions. Make sure no agent is working there, then clear the record.
+
+```sh
+botmop clear-sessions <WORKTREE_ID>
+```
+
+The idle period starts again when you clear it.
 
 ### Merged pull requests
 
@@ -67,9 +77,11 @@ botmop auto merged --root ~/worktrees/beacon \
 The preview reads local Git settings. To enable the rule, you need a `github.com` origin and a signed-in GitHub CLI (`gh`) with read access. By default, only future merges count. Add `--include-existing` to consider older merges. Both start a new observation period.
 
 1. Botmop checks the origin and GitHub repository ID. Exactly one merged PR into `main` must match the local `agent/` branch and its final source commit. Squash merges can qualify.
-2. Botmop skips forks, open PRs on the same branch, reused branches, checkouts created after the merge, incomplete history and failed or ambiguous lookups. Even ignored files and extra empty directories block removal.
+2. Botmop skips forks, open PRs on the same branch, reused branches, checkouts created after the merge, incomplete history and failed or ambiguous lookups. [Build and package folders](safety.md#supported-outputs) that pass Botmop’s checks go with the worktree. Any other ignored file, such as `.env`, or an extra empty directory blocks removal.
 3. After 24 quiet hours, Botmop checks again, saves a recovery reference and moves the checkout into private storage. **The original path is now vacant.** You have at least an hour to [restore the checkout](safety.md#recovery).
-4. On the next check after that hour, Botmop verifies the PR, branch, paths and files again. If they match, Git removes the staged checkout. Otherwise Botmop holds it for review.
+4. On the next check after that hour, Botmop verifies the PR, branch, paths and files again. If they match, Botmop removes the build and package folders and Git removes the rest. Otherwise Botmop holds the checkout for review.
+
+**Rules you approved in 0.1.0 still refuse every ignored file.** To include build and package folders, run `botmop auto disable <RULE_ID>` and approve the rule again.
 
 ## Schedule on macOS
 

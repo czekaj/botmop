@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{DirBuilder, File},
-    io::Write,
+    io::{Read, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
@@ -57,6 +57,9 @@ pub enum Action {
         base: String,
         prefix: String,
         existing: bool,
+        /// Rules approved before this existed still refuse every extra file.
+        #[serde(default)]
+        generated: bool,
     },
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -93,6 +96,9 @@ pub struct Retirement {
     pub grant: String,
     pub evidence: Merge,
     pub digest: String,
+    /// Build and package folders that go with the worktree.
+    #[serde(default)]
+    pub generated: BTreeMap<PathBuf, String>,
     pub recovery_ref: String,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -166,6 +172,29 @@ impl State {
                 .insert(t.path.clone(), (t.root_id.clone(), now));
         }
     }
+    pub fn active(&self, path: &Path) -> bool {
+        self.sessions.get(path).is_some_and(|s| !s.is_empty())
+    }
+    /// A person says that every session in this worktree is over.
+    pub fn clear_sessions(&mut self, t: &Tree, now: u64) {
+        self.sessions.remove(&t.path);
+        self.released
+            .insert(t.path.clone(), (t.root_id.clone(), now));
+    }
+    fn replay(&mut self, log: &File) -> Result<bool> {
+        let mut events = vec![];
+        log.take(64 * 1024 * 1024).read_to_end(&mut events)?;
+        for line in events.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
+            if let Ok(e) = serde_json::from_slice::<Event>(line) {
+                self.session(&e.tree, e.session, e.start, e.at);
+            } else {
+                // A session may have started anywhere, so wait everywhere.
+                self.released.clear();
+                self.freeze(None);
+            }
+        }
+        Ok(!events.is_empty())
+    }
     pub fn held(&self, t: &Tree) -> Option<&'static str> {
         if self.paused {
             return Some("paused");
@@ -173,7 +202,7 @@ impl State {
         if self.pins.contains(&t.id()) {
             return Some("kept");
         }
-        if self.sessions.get(&t.path).is_some_and(|s| !s.is_empty()) {
+        if self.active(&t.path) {
             return Some("session_open");
         }
         if self
@@ -226,7 +255,60 @@ fn validate(dir: &Path) -> Result<()> {
     );
     Ok(())
 }
+/// Create the private folder. Development builds can't on a personal computer.
+fn prepare(dir: &Path) -> Result<()> {
+    if cfg!(debug_assertions) {
+        crate::disposable::check()?;
+    }
+    DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+    validate(dir)
+}
+fn private(path: &Path) -> Result<File> {
+    Ok(File::options()
+        .read(true)
+        .append(true)
+        .create(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .mode(0o600)
+        .open(path)?)
+}
+
+/// A session that started or ended. Agents give hooks about a second, so
+/// events go to their own file instead of waiting for a running cleanup.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Event {
+    pub tree: Tree,
+    pub session: String,
+    pub start: bool,
+    pub at: u64,
+}
+/// The lock is held only while reading or writing events.
+fn events(dir: &Path) -> Result<File> {
+    let log = private(&dir.join("sessions.jsonl"))?;
+    log.lock()?;
+    Ok(log)
+}
+pub fn record(dir: &Path, event: &Event) -> Result<()> {
+    prepare(dir)?;
+    let mut line = serde_json::to_vec(event)?;
+    line.push(b'\n');
+    events(dir)?.write_all(&line)?;
+    Ok(())
+}
+/// Read the state with the events that the journal doesn't have yet.
 pub fn load(dir: &Path) -> Result<State> {
+    let log = if disk::vacant(&dir.join("sessions.jsonl")) {
+        None
+    } else {
+        Some(events(dir)?)
+    };
+    let mut state = read(dir)?;
+    if let Some(log) = log {
+        state.replay(&log)?;
+    }
+    Ok(state)
+}
+fn read(dir: &Path) -> Result<State> {
     if !disk::vacant(dir) {
         validate(dir)?;
     }
@@ -249,30 +331,29 @@ pub fn load(dir: &Path) -> Result<State> {
     Ok(state)
 }
 impl Journal {
-    /// Every file change needs an open journal. Development builds can't get
-    /// one on a personal computer.
+    /// Every file change needs an open journal.
     pub fn open(dir: PathBuf) -> Result<Self> {
-        if cfg!(debug_assertions) {
-            crate::disposable::check()?;
-        }
-        DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
-        validate(&dir)?;
-        let lock = File::options()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .custom_flags(libc::O_NOFOLLOW)
-            .mode(0o600)
-            .open(dir.join("lock"))?;
+        prepare(&dir)?;
+        let lock = private(&dir.join("lock"))?;
         lock.try_lock()
             .context("another Botmop command is writing state")?;
-        let data = load(&dir)?;
-        Ok(Self {
+        let data = read(&dir)?;
+        let mut journal = Self {
             dir,
             data,
             _lock: lock,
-        })
+        };
+        journal.receive()?;
+        Ok(journal)
+    }
+    /// Take in sessions that started or ended since the last look.
+    pub fn receive(&mut self) -> Result<()> {
+        let log = events(&self.dir)?;
+        if self.data.replay(&log)? {
+            self.save()?;
+            log.set_len(0)?;
+        }
+        Ok(())
     }
     pub fn save(&self) -> Result<()> {
         validate(&self.dir)?;
