@@ -1,0 +1,233 @@
+name: Release
+
+# Merging a new version into main publishes it. A pull request that changes the
+# version or this file builds the same downloads without publishing them.
+on:
+  push:
+    branches: [main]
+    paths: [Cargo.toml]
+  pull_request:
+    paths:
+      - Cargo.toml
+      - .github/workflows/release.yml
+      - scripts/formula.sh
+      - scripts/release-notes.sh
+
+permissions:
+  contents: read
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.read.outputs.version }}
+      publish: ${{ steps.read.outputs.publish }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Compare the version with the one on main
+        id: read
+        env:
+          BEFORE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          read_version() { sed -n 's/^version = "\(.*\)"$/\1/p' | head -n 1; }
+          new=$(read_version < Cargo.toml)
+          old=$(git show "$BEFORE:Cargo.toml" | read_version)
+          publish=false
+          if [ "$new" != "$old" ]; then
+            scripts/release-notes.sh "$new"
+            if git rev-parse --quiet --verify "refs/tags/v$new"; then
+              echo "::error::Version $new is already published"
+              exit 1
+            fi
+            [ "$GITHUB_EVENT_NAME" != push ] || publish=true
+          fi
+          echo "$old → $new, publish: $publish"
+          echo "version=$new" >> "$GITHUB_OUTPUT"
+          echo "publish=$publish" >> "$GITHUB_OUTPUT"
+
+  test:
+    needs: version
+    if: needs.version.outputs.publish == 'true'
+    uses: ./.github/workflows/ci.yml
+
+  build:
+    needs: version
+    if: github.event_name == 'pull_request' || needs.version.outputs.publish == 'true'
+    strategy:
+      matrix:
+        include:
+          # Intel Macs start promptly and can build for Apple silicon too.
+          - { target: aarch64-apple-darwin, os: macos-15-intel }
+          - { target: x86_64-apple-darwin, os: macos-15-intel }
+          # These include their C library, so they run on any distribution.
+          - { target: aarch64-unknown-linux-musl, os: ubuntu-24.04-arm }
+          - { target: x86_64-unknown-linux-musl, os: ubuntu-latest }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    env:
+      TARGET: ${{ matrix.target }}
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the build tools
+        run: |
+          rustup update stable --no-self-update
+          rustup target add "$TARGET" --toolchain stable
+          if [ "$RUNNER_OS" = Linux ]; then
+            sudo apt-get update --quiet
+            sudo apt-get install --quiet --yes musl-tools
+          fi
+      - run: cargo +stable build --release --locked --target "$TARGET"
+      - name: Pack the download
+        run: |
+          name="botmop-$VERSION-$TARGET"
+          mkdir "$name"
+          cp "target/$TARGET/release/botmop" README.md CHANGELOG.md LICENSE "$name/"
+          # Rust signs programs only for Apple silicon.
+          if [ "$RUNNER_OS" = macOS ]; then codesign --force --sign - "$name/botmop"; fi
+          tar -czf "$name.tar.gz" "$name"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.target }}
+          path: botmop-*.tar.gz
+          if-no-files-found: error
+
+  # Open each download on the system it's for. Most Macs are Apple silicon, so
+  # nothing is published until one has run it.
+  try:
+    needs: [version, build]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: aarch64-apple-darwin, os: macos-15 }
+          - { target: x86_64-apple-darwin, os: macos-15-intel }
+          - { target: aarch64-unknown-linux-musl, os: ubuntu-24.04-arm }
+          - { target: x86_64-unknown-linux-musl, os: ubuntu-latest }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    env:
+      TARGET: ${{ matrix.target }}
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ matrix.target }}
+      - name: Scan a sample repository
+        run: |
+          tar -xzf "botmop-$VERSION-$TARGET.tar.gz"
+          botmop="$PWD/botmop-$VERSION-$TARGET/botmop"
+          if [ "$RUNNER_OS" = macOS ]; then codesign --verify --strict "$botmop"; fi
+          test "$("$botmop" --version)" = "botmop $VERSION"
+          git init --quiet --initial-branch main app
+          git -C app -c user.name=Sample -c user.email=sample@example.invalid \
+            commit --quiet --allow-empty --message Sample
+          git -C app worktree add --quiet -b fix "$PWD/fix"
+          "$botmop" scan --repo app --json | jq --exit-status '.rows | length == 1'
+
+  # Install the same files through Homebrew before anyone else can.
+  homebrew:
+    needs: [version, build]
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-15-intel, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      HOMEBREW_NO_AUTO_UPDATE: 1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: downloads
+          merge-multiple: true
+      - name: Install and test the new formula
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"
+          fi
+          (cd downloads && shasum -a 256 botmop-*.tar.gz > SHA256SUMS)
+          brew tap-new --no-git local/botmop
+          scripts/formula.sh "$VERSION" downloads/SHA256SUMS "file://$PWD/downloads" \
+            > "$(brew --repository local/botmop)/Formula/botmop.rb"
+          test -z "$(brew deps --include-build local/botmop/botmop)"
+          brew install local/botmop/botmop
+          brew test local/botmop/botmop
+          test "$("$(brew --prefix)/bin/botmop" --version)" = "botmop $VERSION"
+
+  publish:
+    needs: [version, test, build, try, homebrew]
+    if: needs.version.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: downloads
+          merge-multiple: true
+      - name: List the checksums
+        working-directory: downloads
+        run: sha256sum botmop-*.tar.gz | tee SHA256SUMS
+      - name: Record that GitHub built these files from this commit
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: downloads/botmop-*.tar.gz
+      - name: Publish the version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          scripts/release-notes.sh "$VERSION" > notes.md
+          gh release create "v$VERSION" downloads/* --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" --title "Botmop $VERSION" --notes-file notes.md
+
+  # main accepts only pull requests, so this opens one and merges it.
+  formula:
+    needs: [version, publish]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+      - name: Point Homebrew to the new version
+        run: |
+          branch="homebrew-$VERSION"
+          gh release download "v$VERSION" --pattern SHA256SUMS --dir "$RUNNER_TEMP"
+          scripts/formula.sh "$VERSION" "$RUNNER_TEMP/SHA256SUMS" > formula.rb
+          mv formula.rb Formula/botmop.rb
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch --create "$branch"
+          git commit --message "Install Botmop $VERSION with Homebrew" Formula/botmop.rb
+          git push origin "$branch"
+          if ! gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$branch" \
+            --title "Install Botmop $VERSION with Homebrew" \
+            --body "The release workflow installed and tested these files with Homebrew before it published them." ||
+            ! gh pr merge "$branch" --repo "$GITHUB_REPOSITORY" --merge --delete-branch; then
+            echo "::error::Homebrew still installs the previous version. Merge $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/compare/main...$branch"
+            exit 1
+          fi

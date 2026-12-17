@@ -4,12 +4,14 @@ on:
   push:
     branches: [main]
   pull_request:
+  # A release runs the same checks first.
+  workflow_call:
 
 permissions:
   contents: read
 
 concurrency:
-  group: checks-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
