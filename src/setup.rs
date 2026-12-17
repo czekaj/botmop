@@ -356,7 +356,7 @@ fn interactive_rule(
         "How long should files stay unchanged?",
         &options,
         false,
-        "A change or an activity check that fails restarts the quiet period.",
+        "A change, a new session or a program using the worktree restarts the quiet period.",
     )?
     else {
         return Ok(None);

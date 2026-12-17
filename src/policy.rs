@@ -13,13 +13,17 @@ pub struct Watch {
     pub last: u64,
 }
 impl Watch {
+    /// Time without checks still counts, because the key covers every file,
+    /// Git and session time. After a long gap someone may have just come back,
+    /// so the next check decides.
     pub fn observe(&mut self, key: &str, now: u64, wait: u64) -> bool {
-        if self.fingerprint != key || now < self.last || now.saturating_sub(self.last) > 2 * HOUR {
+        if self.fingerprint != key || now < self.last {
             self.fingerprint = key.into();
             self.first = now;
         }
+        let returned = now.saturating_sub(self.last) > 2 * HOUR;
         self.last = now;
-        now.saturating_sub(self.first) >= wait
+        !returned && now.saturating_sub(self.first) >= wait
     }
     pub fn new(key: String, now: u64) -> Self {
         Self {
@@ -85,14 +89,19 @@ pub fn code(err: &anyhow::Error) -> String {
 mod tests {
     use super::*;
     #[test]
-    fn observation_requires_continuity() {
+    fn a_change_restarts_the_wait_but_sleep_does_not() {
         let mut w = Watch::new("one".into(), 0);
         for i in 1..=72 {
             assert_eq!(w.observe("one", i * HOUR, OUTPUT_WAIT), i == 72)
         }
         assert!(!w.observe("two", 73 * HOUR, OUTPUT_WAIT));
-        assert!(!w.observe("two", 78 * HOUR, OUTPUT_WAIT));
-        assert_eq!(w.first, 78 * HOUR);
+        // Asleep for three days: the first check only notes the return.
+        assert!(!w.observe("two", 146 * HOUR, OUTPUT_WAIT));
+        assert_eq!(w.first, 73 * HOUR);
+        assert!(w.observe("two", 147 * HOUR, OUTPUT_WAIT));
+        assert!(!w.observe("three", 148 * HOUR, OUTPUT_WAIT));
+        assert_eq!(w.first, 148 * HOUR);
+        // A clock that moves backward proves nothing about the past.
         assert!(!w.observe("two", 0, OUTPUT_WAIT));
         assert_eq!(w.first, 0);
     }

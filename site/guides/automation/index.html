@@ -87,7 +87,7 @@ botmop status</code></pre>
       <p>Use the setup commands for <a href="https://github.com/czekaj/botmop/blob/main/docs/automation.md#schedule-on-macos">macOS</a> or <a href="https://github.com/czekaj/botmop/blob/main/docs/automation.md#schedule-on-linux">Linux</a> to run Botmop hourly while you’re logged in. Check the last run with <code>botmop status</code>. To stop cleanup and cancel queued approvals, run <code>botmop pause</code>.</p>
 
       <h2 id="idle">Why is a week-old build still there?</h2>
-      <p>Automatic cleanup requires at least 72 hours of observed inactivity. A change, a failed check or a gap of more than two hours between runs restarts the clock. If your computer sleeps overnight, the folder may never qualify. Use <a href="../worktree-cleanup/">manual cleanup</a> to review it directly.</p>
+      <p>Automatic cleanup waits for at least 72 quiet hours. A file change, a new session or a program using the worktree starts the wait again. Time asleep counts, but Botmop checks twice after your computer wakes before it cleans anything. While Codex or Claude Code is open, that app’s worktrees stay in place. Use <a href="../worktree-cleanup/">manual cleanup</a> to review a folder directly.</p>
 
       <h2 id="merged-prs">Can Botmop remove worktrees after a PR merges?</h2>
       <p>Yes, for ordinary Git worktrees <strong>outside Codex and Claude Code storage</strong>. A <a href="https://github.com/czekaj/botmop/blob/main/docs/automation.md#merged-pull-requests">separate rule</a> uses the GitHub CLI to verify that exactly one merged pull request matches the repository, target branch, source branch and commit. Even ignored files can block removal.</p>

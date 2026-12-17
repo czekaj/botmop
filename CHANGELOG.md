@@ -6,6 +6,7 @@
 - Print a systemd service and hourly timer with `botmop systemd`.
 - Clean ordinary npm installations with `--downloads`, including their command links, esbuild’s hard-linked program and the Vite and Vitest caches inside `node_modules`.
 - Accept Playwright browsers that only the same checkout uses.
+- Count sleep as quiet time in scheduled cleanup. An open Codex or Claude Code app now delays cleanup instead of restarting the wait.
 - Notice programs using a worktree whose path contains accented or other non-English letters, including during scheduled cleanup.
 - Accept Vite builds with a dash in a generated file name and files copied from a tracked `public` folder.
 - Recognize VitePress builds in `.vitepress/dist`.
