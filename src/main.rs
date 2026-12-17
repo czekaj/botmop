@@ -196,8 +196,14 @@ fn write_log(log: &[String], structured: bool) -> Result<()> {
     if structured {
         return json(&serde_json::json!({"schema":1,"events":log}));
     }
+    let home = std::env::home_dir().map(|p| format!("{}/", p.display()));
     for line in log {
-        println!("{}", safe(line));
+        let line = safe(line);
+        println!(
+            "{}",
+            home.as_ref()
+                .map_or_else(|| line.clone(), |h| line.replace(h, "~/"))
+        );
     }
     Ok(())
 }
@@ -360,7 +366,7 @@ fn show(cli: &Cli) -> Result<()> {
             console::print_targets(&waiting);
         }
         println!(
-            "\nPermanently discard {} selected directories, including any edits inside them.",
+            "\nPermanently delete {} folders and any edits inside them.",
             ready.len() + waiting.len()
         );
         if !waiting.is_empty() {
@@ -369,9 +375,7 @@ fn show(cli: &Cli) -> Result<()> {
                 waiting.len()
             )
         }
-        println!(
-            "Confirm the listed folders are disposable and have no pending jobs, pins or other users."
-        );
+        println!("Check for pending jobs, pins and other users before continuing.");
         if scope.downloads {
             println!("Reinstallation may require downloads and install scripts.")
         }
@@ -396,7 +400,7 @@ fn show(cli: &Cli) -> Result<()> {
             .filter_map(|r| r.observed_delta)
             .sum();
         println!(
-            "Observed free space {}{}",
+            "\nObserved free space  {}{}",
             if delta < 0 { "−" } else { "+" },
             console::bytes(delta.unsigned_abs())
         );

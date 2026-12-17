@@ -1,5 +1,19 @@
 # Your first cleanup
 
+Botmop 0.1 is an early release for macOS. It uses Git, `ps` and `lsof` for local checks. Only the merged-PR rule needs the GitHub CLI.
+
+## Install with Cargo
+
+With Rust 1.89 or newer, build the latest source directly from GitHub.
+
+```sh
+cargo install --locked --git https://github.com/czekaj/botmop
+```
+
+For Homebrew, see the [quick start](../README.md#quick-start).
+
+## Preview one repository
+
 Start in a terminal outside the linked worktrees. Pick one repository you know well.
 
 ```sh
@@ -31,6 +45,12 @@ botmop init --repo ~/dev/beacon --path apps/web/dist
 ```
 
 The selection applies across matching linked checkouts. To exclude a checkout, run `botmop keep <ID>` first. No approval is read from a pipe. Reports expire after 15 minutes.
+
+### What confirmation looks like
+
+![macOS terminal showing the selected Atlas site build and Vite cache, the CLEAN prompt and two receipts](media/cleanup.png)
+
+In this simulated run, the developer left Grove out of the selection. Only the two Atlas paths were removed. The receipt IDs identify each operation. The free-space change is measured across the completed removals.
 
 ## Finish once the apps quit
 
