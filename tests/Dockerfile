@@ -6,9 +6,10 @@ FROM node:22-slim AS real
 COPY tests/real /real
 RUN sh /real/build.sh
 
+# Git is the only program Botmop needs on Linux.
 FROM rust:1-slim-trixie
 RUN apt-get update \
- && apt-get install --yes --no-install-recommends git lsof procps \
+ && apt-get install --yes --no-install-recommends git \
  && rm -rf /var/lib/apt/lists/* \
  && rustup component add rustfmt clippy \
  && useradd --create-home dev \

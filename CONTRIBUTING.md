@@ -24,7 +24,7 @@ scripts/test.sh cargo run --locked --offline -- --help
 
 In a new test, get folders from `botmop::disposable::folder()`. The lint check rejects other ways to create or delete them. Keep real worktrees, network services and personal agent settings out of tests.
 
-GitHub’s hosted macOS runners check behavior that Linux can’t, such as APFS sizes.
+The container covers Linux. GitHub’s hosted macOS runners check behavior that Linux can’t, such as APFS sizes.
 
 ## Website
 

@@ -10,7 +10,7 @@ Use [Homebrew](../README.md#quick-start) or build from GitHub with Rust 1.89 or 
 cargo install --locked --git https://github.com/czekaj/botmop
 ```
 
-Botmop uses Git, `ps` and `lsof` on macOS. Only the [merged PR rule](automation.md#merged-pull-requests) needs the GitHub CLI.
+Botmop uses Git, plus the `ps` and `lsof` that come with macOS. On Linux, it needs only Git. Run it directly on the computer, because from inside a container it can’t see programs outside. Only the [merged PR rule](automation.md#merged-pull-requests) needs the GitHub CLI.
 
 ## Preview one repository
 
@@ -54,7 +54,7 @@ A path matches **every linked worktree** in the selected repository. Use `botmop
 ![The cleanup method selector with macOS Trash selected](media/method.png)
 
 - **macOS Trash** keeps folders recoverable while they remain in Trash. You get the space back when you empty it.
-- **Permanent deletion** removes everything in the selected folders, including hand edits. Botmop keeps no backup.
+- **Permanent deletion** removes everything in the selected folders, including hand edits. Botmop keeps no backup. Linux supports only this method.
 
 On first use, press Space to clear **Save as my default** if you want to choose again next time. Botmop saves your choice only after confirmation. To override a saved default, press `m` in the folder list. To change it for future cleanups, run `botmop config deletion`.
 
@@ -74,7 +74,7 @@ botmop clean --repo . --when-quiet
 
 After confirmation, Botmop cleans eligible folders immediately and queues those blocked by an open app for up to 24 hours. It cancels an entry if the checkout or files change, a check fails or approval expires.
 
-Check the queue with `botmop status`. After quitting the app, run `botmop run` or wait for your next [scheduled check](automation.md#schedule-on-macos). **This processes all queued folders and enabled rules.** The queue doesn’t start a timer. Use `botmop pause` to cancel the whole queue and pause automation.
+Check the queue with `botmop status`. After quitting the app, run `botmop run` or wait for your next scheduled check on [macOS](automation.md#schedule-on-macos) or [Linux](automation.md#schedule-on-linux). **This processes all queued folders and enabled rules.** The queue doesn’t start a timer. Use `botmop pause` to cancel the whole queue and pause automation.
 
 ## Plan for a space target
 

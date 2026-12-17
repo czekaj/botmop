@@ -30,7 +30,7 @@ The browser needs at least 48 columns and 14 rows. Use `--no-motion` for static 
 | `explain <ID>` | Path, branch, activity, sizes and reasons for skipping a worktree |
 | `clean --preview` | Read-only report with the selected cleanup method |
 | `clean` | [Select folders and confirm once](first-run.md#choose-folders) |
-| `clean --trash` | Move the selected folders to macOS Trash |
+| `clean --trash` | Move the selected folders to macOS Trash. Unavailable on Linux. |
 | `clean --delete` | Delete the selected folders permanently |
 | `clean --when-quiet` | Also [queue folders](first-run.md#finish-once-the-apps-quit) blocked by open apps for up to 24 hours |
 
@@ -75,6 +75,7 @@ Worktree IDs start with `W`. A unique prefix works. Use full IDs for receipts (`
 | `pause` | Cancel the queue, hold staged worktrees and pause cleanup |
 | `resume` | Restart observation for enabled rules |
 | `launchd` | Print an [hourly macOS job](automation.md#schedule-on-macos) |
+| `systemd service`, `systemd timer` | Print the units for an [hourly Linux job](automation.md#schedule-on-linux) |
 | `hook` | Read a [session event](automation.md#agent-sessions) from standard input |
 
 To activate an `auto outputs` or `auto merged` rule, use `--enable` and confirm in a terminal. Rule setup accepts a single repository. Scheduling, pause and history apply across repositories.

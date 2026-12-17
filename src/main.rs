@@ -122,8 +122,13 @@ enum Cmd {
     Restore { receipt: String },
     /// Record a session lifecycle event from JSON on stdin.
     Hook,
-    /// Generate a macOS launch agent for hourly checks.
+    /// Print a macOS launch agent for hourly checks.
     Launchd,
+    /// Print a Linux systemd user unit for hourly checks.
+    Systemd {
+        #[arg(value_enum)]
+        unit: Unit,
+    },
     /// Write completion definitions to stdout.
     Completions { shell: clap_complete::Shell },
 }
@@ -829,7 +834,53 @@ fn hook() -> Result<()> {
         .session(&t, key, event == "SessionStart", botmop::now());
     j.save()
 }
+#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+enum Unit {
+    /// Runs Botmop once. Save it as botmop.service.
+    Service,
+    /// Starts the service every hour. Save it as botmop.timer.
+    Timer,
+}
+fn systemd(unit: Unit) -> Result<()> {
+    ensure!(
+        !cfg!(target_os = "macos"),
+        "systemd is for Linux. Use botmop launchd on macOS"
+    );
+    let path = std::env::current_exe()?;
+    let path = path
+        .to_str()
+        .filter(|s| disk::valid_path(Path::new(s)) && !s.contains(['$', '"', '\\']))
+        .context("unsupported executable path")?
+        .replace('%', "%%");
+    match unit {
+        Unit::Service => println!(
+            r#"[Unit]
+Description=Clean up idle Git worktrees with Botmop
+
+[Service]
+Type=oneshot
+Environment=PATH=/usr/local/bin:/usr/bin:/bin:/home/linuxbrew/.linuxbrew/bin
+ExecStart="{path}" run"#
+        ),
+        Unit::Timer => println!(
+            "[Unit]
+Description=Check idle Git worktrees every hour
+
+[Timer]
+OnCalendar=hourly
+Persistent=true
+
+[Install]
+WantedBy=timers.target"
+        ),
+    }
+    Ok(())
+}
 fn launchd() -> Result<()> {
+    ensure!(
+        cfg!(target_os = "macos"),
+        "launchd is for macOS. Use botmop systemd on Linux"
+    );
     let path = std::env::current_exe()?;
     let path = path
         .to_str()
@@ -881,6 +932,7 @@ fn execute(cli: Cli) -> Result<()> {
             setting: Setting::Deletion { method },
         }) => setup::configure(&cli, *method),
         Some(Cmd::Launchd) => launchd(),
+        Some(Cmd::Systemd { unit }) => systemd(*unit),
         Some(Cmd::Hook) => hook(),
         Some(Cmd::Init { preview }) => setup::init(&cli, *preview),
         Some(Cmd::Auto { rule }) => auto(&cli, rule, None),

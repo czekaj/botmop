@@ -106,8 +106,12 @@ pub fn scan(
     let mut warnings = vec![];
     if activity.unavailable {
         warnings.push(
-            "Process inspection incomplete. Run from a local shell with ps and lsof available."
-                .into(),
+            if cfg!(target_os = "macos") {
+                "Process inspection incomplete. Run from a local shell with ps and lsof available."
+            } else {
+                "Process inspection incomplete. Run from a local shell that can read /proc."
+            }
+            .into(),
         );
     }
     let mut trees = vec![];

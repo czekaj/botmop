@@ -11,7 +11,7 @@ Run `botmop init` in your main checkout.
 3. For files, choose the exact folders, idle period and [cleanup method](first-run.md#choose-how-to-clean). For worktrees, choose the branch prefix, target branch and whether to include past merges.
 4. Review the paths and type `ENABLE` to save the rule locally.
 
-Setup leaves files in place. The rule takes effect the next time `botmop run` executes. If you haven’t [scheduled checks](#schedule-on-macos), set them up after reviewing the requirements below.
+Setup leaves files in place. The rule takes effect the next time `botmop run` executes. If you haven’t scheduled checks on [macOS](#schedule-on-macos) or [Linux](#schedule-on-linux), set them up after reviewing the requirements below.
 
 ## Configure a rule directly
 
@@ -24,7 +24,7 @@ botmop auto outputs --root ~/worktrees/beacon \
   --path dist --path node_modules/.vite --trash --preview
 ```
 
-This rule moves verified builds and Vite caches to macOS Trash after three quiet days. Files still use space until you empty Trash.
+This rule moves verified builds and Vite caches to macOS Trash after three quiet days. Files still use space until you empty Trash. On Linux, use `--delete` instead.
 
 - Use `--days 7` to wait a week. Three days is the minimum.
 - Replace `--trash` with `--delete` for permanent deletion. Omit both flags to use your saved default or choose a method at approval.
@@ -84,15 +84,45 @@ launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/dev.botmop.hourly.plis
 
 The job runs hourly while you’re logged in. Check the last run with `botmop status`.
 
+## Schedule on Linux
+
+Check `botmop status` before scheduling. **Each run processes all enabled rules and queued folders.** These commands create a systemd service and an hourly timer. They use the path to the Botmop executable that generates them, so run them from a stable installation.
+
+```sh
+mkdir -p ~/.config/systemd/user
+botmop systemd service > ~/.config/systemd/user/botmop.service
+botmop systemd timer > ~/.config/systemd/user/botmop.timer
+```
+
+If you use `XDG_STATE_HOME`, or keep Git or `gh` outside the standard paths, add the matching `Environment=` lines to the service before starting the timer.
+
+```sh
+systemctl --user daemon-reload
+systemctl --user enable --now botmop.timer
+```
+
+The timer runs hourly while you’re logged in. Check the last run with `botmop status`, or read its output with `journalctl --user --unit botmop`.
+
 ## Change or stop automation
 
 To change one rule, find its ID in `botmop status`, run `botmop auto disable <RULE_ID>` and approve a replacement. Changing your default cleanup method leaves existing rules and queued folders unchanged.
 
-To stop all cleanup and unload the job, run both commands.
+To stop all cleanup, pause Botmop. This cancels the queue and holds staged worktrees for review.
 
 ```sh
 botmop pause
+```
+
+Then unload the job on macOS. Move the plist out of `~/Library/LaunchAgents` to prevent loading at login.
+
+```sh
 launchctl bootout "gui/$(id -u)" ~/Library/LaunchAgents/dev.botmop.hourly.plist
 ```
 
-Pausing cancels the queue and holds staged worktrees for review. Move the plist out of `~/Library/LaunchAgents` to prevent loading at login. Use `botmop resume` to restart observation for enabled rules. If you unloaded the job, [load it again](#schedule-on-macos) to resume hourly checks.
+On Linux, turn off the timer.
+
+```sh
+systemctl --user disable --now botmop.timer
+```
+
+Use `botmop resume` to restart observation for enabled rules. If you stopped the job, start it again on [macOS](#schedule-on-macos) or [Linux](#schedule-on-linux) to resume hourly checks.

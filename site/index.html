@@ -11,21 +11,21 @@
   </script>
   <meta name="theme-color" content="#030b1b">
   <title>Botmop – Git worktree cleanup for Codex and Claude Code</title>
-  <meta name="description" content="Free disk space on macOS with Botmop. Preview build output, caches and npm installs in idle Codex and Claude Code worktrees, then choose what to remove.">
+  <meta name="description" content="Free disk space on macOS and Linux. Preview build output, caches and npm installs in idle Codex and Claude Code worktrees, then choose what to remove.">
   <meta name="robots" content="max-image-preview:large">
   <link rel="canonical" href="https://botmop.dev/">
   <meta property="og:site_name" content="Botmop">
   <meta property="og:type" content="website">
   <meta property="og:url" content="https://botmop.dev/">
   <meta property="og:title" content="Botmop – Git worktree cleanup for Codex and Claude Code">
-  <meta property="og:description" content="Free disk space on macOS with Botmop. Preview build output, caches and npm installs in idle Codex and Claude Code worktrees, then choose what to remove.">
+  <meta property="og:description" content="Free disk space on macOS and Linux. Preview build output, caches and npm installs in idle Codex and Claude Code worktrees, then choose what to remove.">
   <meta property="og:image" content="https://botmop.dev/assets/botmop-social.jpg">
   <meta property="og:image:type" content="image/jpeg">
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="630">
   <meta property="og:image:alt" content="Botmop, a pixel robot cleaning up after Codex and Claude Code">
   <meta name="twitter:title" content="Botmop – Git worktree cleanup for Codex and Claude Code">
-  <meta name="twitter:description" content="Free disk space on macOS with Botmop. Preview build output, caches and npm installs in idle Codex and Claude Code worktrees, then choose what to remove.">
+  <meta name="twitter:description" content="Free disk space on macOS and Linux. Preview build output, caches and npm installs in idle Codex and Claude Code worktrees, then choose what to remove.">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:image" content="https://botmop.dev/assets/botmop-social.jpg">
   <meta name="twitter:image:alt" content="Botmop, a pixel robot cleaning up after Codex and Claude Code">
@@ -45,7 +45,7 @@
         "@id": "https://botmop.dev/#page",
         "url": "https://botmop.dev/",
         "name": "Botmop – Git worktree cleanup for Codex and Claude Code",
-        "description": "Free disk space on macOS with Botmop. Preview build output, caches and npm installs in idle Codex and Claude Code worktrees, then choose what to remove.",
+        "description": "Free disk space on macOS and Linux. Preview build output, caches and npm installs in idle Codex and Claude Code worktrees, then choose what to remove.",
         "isPartOf": {
           "@id": "https://botmop.dev/#website"
         },
@@ -59,9 +59,9 @@
         "@id": "https://botmop.dev/#botmop",
         "name": "Botmop",
         "url": "https://botmop.dev/",
-        "description": "Open-source macOS command-line tool for clearing generated files from idle Codex and Claude Code Git worktrees.",
+        "description": "Open-source command-line tool for macOS and Linux that clears generated files from idle Codex and Claude Code Git worktrees.",
         "programmingLanguage": "Rust",
-        "runtimePlatform": "macOS",
+        "runtimePlatform": ["macOS", "Linux"],
         "codeRepository": "https://github.com/czekaj/botmop",
         "license": "https://github.com/czekaj/botmop/blob/main/LICENSE",
         "isAccessibleForFree": true
@@ -107,11 +107,11 @@
       </div>
       <div class="wrap">
         <h1 id="headline">Clean up after <br><span>your agents.</span></h1>
-        <p>Botmop is a free, open-source macOS CLI that clears build files and caches from idle Codex and Claude Code worktrees.</p>
+        <p>Botmop is a free, open-source CLI for macOS and Linux. It clears build files and caches from idle Codex and Claude Code worktrees.</p>
         <div class="actions">
           <a class="button primary" href="#install">
             <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4"/></svg>
-            Install for macOS
+            Install Botmop
           </a>
           <a class="button outline" href="#demo">
             <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M6 4.5a1 1 0 0 1 1.5-.85l12 7.5a1 1 0 0 1 0 1.7l-12 7.5a1 1 0 0 1-1.5-.85Z"/></svg>
@@ -232,7 +232,7 @@ botmop</code></pre>
         </details>
         <details>
           <summary>Can I undo a cleanup?</summary>
-          <p>Choose macOS Trash to keep folders recoverable until you empty it. Find the receipt with <code>botmop history</code>, then <a href="https://github.com/czekaj/botmop/blob/main/docs/safety.md#recovery">restore the folder</a> with <code>botmop restore &lt;ID&gt;</code>. Permanent deletion has no undo.</p>
+          <p>On macOS, choose Trash to keep folders recoverable until you empty it. Find the receipt with <code>botmop history</code>, then <a href="https://github.com/czekaj/botmop/blob/main/docs/safety.md#recovery">restore the folder</a> with <code>botmop restore &lt;ID&gt;</code>. Permanent deletion has no undo, and it’s the only method for generated files on Linux.</p>
         </details>
         <details>
           <summary>Can Botmop delete a worktree or branch?</summary>

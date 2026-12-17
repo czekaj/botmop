@@ -10,21 +10,21 @@
     gtag('js', new Date());
   </script>
   <meta name="theme-color" content="#030b1b">
-  <title>Clean up Codex and Claude Code worktrees on macOS | Botmop</title>
+  <title>Clean up Codex and Claude Code worktrees | Botmop</title>
   <meta name="description" content="Find large Git worktrees, preview removable Vite builds and caches, and check which node_modules folders you can remove while keeping your branches.">
   <meta name="robots" content="max-image-preview:large">
   <link rel="canonical" href="https://botmop.dev/guides/worktree-cleanup/">
   <meta property="og:site_name" content="Botmop">
   <meta property="og:type" content="article">
   <meta property="og:url" content="https://botmop.dev/guides/worktree-cleanup/">
-  <meta property="og:title" content="Clean up Codex and Claude Code worktrees on macOS | Botmop">
+  <meta property="og:title" content="Clean up Codex and Claude Code worktrees | Botmop">
   <meta property="og:description" content="Find large Git worktrees, preview removable Vite builds and caches, and check which node_modules folders you can remove while keeping your branches.">
   <meta property="og:image" content="https://botmop.dev/assets/botmop-social.jpg">
   <meta property="og:image:type" content="image/jpeg">
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="630">
   <meta property="og:image:alt" content="Botmop, a pixel robot cleaning up after Codex and Claude Code">
-  <meta name="twitter:title" content="Clean up Codex and Claude Code worktrees on macOS | Botmop">
+  <meta name="twitter:title" content="Clean up Codex and Claude Code worktrees | Botmop">
   <meta name="twitter:description" content="Find large Git worktrees, preview removable Vite builds and caches, and check which node_modules folders you can remove while keeping your branches.">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:image" content="https://botmop.dev/assets/botmop-social.jpg">
@@ -37,7 +37,7 @@
         "@type": "TechArticle",
         "@id": "https://botmop.dev/guides/worktree-cleanup/#guide",
         "url": "https://botmop.dev/guides/worktree-cleanup/",
-        "headline": "Clean up Codex and Claude Code worktrees on macOS",
+        "headline": "Clean up Codex and Claude Code worktrees",
         "description": "Find large Git worktrees, preview removable Vite builds and caches, and check which node_modules folders you can remove while keeping your branches.",
         "inLanguage": "en",
         "isPartOf": {
@@ -67,7 +67,7 @@
   </header>
   <main class="wrap" id="main">
     <article>
-      <h1>Clean up Codex and Claude Code worktrees on macOS</h1>
+      <h1>Clean up Codex and Claude Code worktrees</h1>
       <p>Each Git worktree can have its own npm packages, builds and caches. Botmop can clear those folders while keeping the checkout and branch, even if the agent finished before you installed Botmop.</p>
 
       <h2 id="preview">Check one repository</h2>
@@ -88,7 +88,7 @@
       <h2 id="recovery">Choose Trash or permanent deletion</h2>
       <p>Check the full paths before you confirm. A hand edit inside a build folder can look like generated code.</p>
       <p><strong>Type TRASH</strong> to move the selected folders to macOS Trash. You get the space back when you empty it. Before rebuilding, use <code>botmop history</code> to find the receipt and <a href="https://github.com/czekaj/botmop/blob/main/docs/safety.md#recovery">restore the folder</a> while it’s still in Trash.</p>
-      <p><strong>Type CLEAN</strong> for permanent deletion. Botmop keeps no backup. The receipt shows the change in free space measured after cleanup.</p>
+      <p><strong>Type CLEAN</strong> for permanent deletion, the only method on Linux. Botmop keeps no backup. The receipt shows the change in free space measured after cleanup.</p>
     </article>
     <a class="text-link" href="../automation/">Set up automatic cleanup <span aria-hidden="true">→</span></a>
   </main>

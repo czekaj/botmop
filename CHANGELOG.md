@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Support Linux with permanent deletion. Botmop reads open files from `/proc`, including those of your own programs in a container that shares the worktree.
+- Print a systemd service and hourly timer with `botmop systemd`.
 - Notice programs using a worktree whose path contains accented or other non-English letters, including during scheduled cleanup.
 - Accept Vite builds with a dash in a generated file name and files copied from a tracked `public` folder.
 - Recognize VitePress builds in `.vitepress/dist`.
