@@ -50,6 +50,8 @@ Merging a new version into `main` publishes it, so leave that merge to the maint
 
 After the merge, GitHub repeats the checks, tags the commit and publishes the downloads with their checksums. It then points the Homebrew formula to them. To change the formula, edit `scripts/formula.sh`, because each release replaces `Formula/botmop.rb`.
 
+GitHub has few Apple silicon Macs and cancels a job that waits 15 minutes for one. Nothing is published then. Open the Release run and choose **Re-run failed jobs** to continue.
+
 ## Adding an output format
 
 1. Describe the producer, default path, expected contents, how to regenerate the data and what could be unique.

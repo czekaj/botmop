@@ -98,8 +98,9 @@ jobs:
           path: botmop-*.tar.gz
           if-no-files-found: error
 
-  # Open each download on the system it's for. Most Macs are Apple silicon, so
-  # nothing is published until one has run it.
+  # Nothing is published until each download has run on the system it's for and
+  # Homebrew has installed it on macOS and Linux. Each system does both in one
+  # job, because GitHub cancels a job that waits 15 minutes for a Mac.
   try:
     needs: [version, build]
     strategy:
@@ -111,36 +112,9 @@ jobs:
           - { target: aarch64-unknown-linux-musl, os: ubuntu-24.04-arm }
           - { target: x86_64-unknown-linux-musl, os: ubuntu-latest }
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 10
-    env:
-      TARGET: ${{ matrix.target }}
-      VERSION: ${{ needs.version.outputs.version }}
-    steps:
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: ${{ matrix.target }}
-      - name: Scan a sample repository
-        run: |
-          tar -xzf "botmop-$VERSION-$TARGET.tar.gz"
-          botmop="$PWD/botmop-$VERSION-$TARGET/botmop"
-          if [ "$RUNNER_OS" = macOS ]; then codesign --verify --strict "$botmop"; fi
-          test "$("$botmop" --version)" = "botmop $VERSION"
-          git init --quiet --initial-branch main app
-          git -C app -c user.name=Sample -c user.email=sample@example.invalid \
-            commit --quiet --allow-empty --message Sample
-          git -C app worktree add --quiet -b fix "$PWD/fix"
-          "$botmop" scan --repo app --json | jq --exit-status '.rows | length == 1'
-
-  # Install the same files through Homebrew before anyone else can.
-  homebrew:
-    needs: [version, build]
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-15, macos-15-intel, ubuntu-latest]
-    runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     env:
+      TARGET: ${{ matrix.target }}
       VERSION: ${{ needs.version.outputs.version }}
       HOMEBREW_NO_AUTO_UPDATE: 1
     steps:
@@ -151,7 +125,22 @@ jobs:
         with:
           path: downloads
           merge-multiple: true
+      - name: Scan a sample repository
+        run: |
+          mkdir sample
+          tar -xzf "downloads/botmop-$VERSION-$TARGET.tar.gz" -C sample
+          cd sample
+          botmop="$PWD/botmop-$VERSION-$TARGET/botmop"
+          if [ "$RUNNER_OS" = macOS ]; then codesign --verify --strict "$botmop"; fi
+          test "$("$botmop" --version)" = "botmop $VERSION"
+          git init --quiet --initial-branch main app
+          git -C app -c user.name=Sample -c user.email=sample@example.invalid \
+            commit --quiet --allow-empty --message Sample
+          git -C app worktree add --quiet -b fix "$PWD/fix"
+          "$botmop" scan --repo app --json | jq --exit-status '.rows | length == 1'
+      # GitHub's ARM Linux machines don't come with Homebrew.
       - name: Install and test the new formula
+        if: matrix.target != 'aarch64-unknown-linux-musl'
         run: |
           if [ "$RUNNER_OS" = Linux ]; then
             eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"
@@ -166,7 +155,7 @@ jobs:
           test "$("$(brew --prefix)/bin/botmop" --version)" = "botmop $VERSION"
 
   publish:
-    needs: [version, test, build, try, homebrew]
+    needs: [version, test, build, try]
     if: needs.version.outputs.publish == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
