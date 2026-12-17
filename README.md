@@ -22,7 +22,7 @@ Install with Homebrew or [use Cargo](docs/first-run.md#install-with-cargo).
 ```sh
 brew tap czekaj/botmop \
   https://github.com/czekaj/botmop
-brew install --HEAD botmop
+brew install botmop
 ```
 
 - `botmop` shows where the space went. Press `c` to review what you can clean.
