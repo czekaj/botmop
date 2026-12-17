@@ -664,6 +664,7 @@ fn npm_accepts_its_own_links_and_caches_but_nothing_else() {
     assert_eq!(f.inspect().outputs.len(), 2);
     let cache = |file: &str| {
         let path = f.put(file, "mine");
+        age(&path);
         let reasons: Vec<_> = f
             .downloads()
             .outputs
@@ -1048,8 +1049,11 @@ fn real_linux_processes_hold_only_the_worktree_they_use() {
     assert_eq!(reason(&idle, Owner::Git), None);
     stop(child);
 
+    // Copy it in another process. A test that starts a program while this one
+    // holds the file open for writing would make Linux refuse to run it.
     let agent = home.join("claude");
-    fs::copy(cat, &agent).unwrap();
+    let copied = Command::new("cp").arg(cat).arg(&agent).status().unwrap();
+    assert!(copied.success());
     let child = start(&agent, &home, Stdio::null());
     assert_eq!(reason(&busy, Owner::Claude), Some("app_open"));
     assert_eq!(reason(&busy, Owner::Git), None);
