@@ -1,0 +1,701 @@
+//! Journal-backed execution. A preview is never accepted as CLI input.
+use crate::{
+    activity::Activity,
+    disk,
+    git::{self, Owner, Tree},
+    inventory::{self, Options},
+    journal::{Action, Journal, Pending, Phase, Receipt, Retirement, Rule, Target},
+    policy::{DAY, MERGE_WAIT, OUTPUT_WAIT, UNDO, Watch},
+    provider::{Merge, Provider},
+};
+use anyhow::{Context, Result, bail, ensure};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
+
+pub trait Processes {
+    fn snapshot(&self) -> Activity;
+}
+pub struct System;
+impl Processes for System {
+    fn snapshot(&self) -> Activity {
+        Activity::observe()
+    }
+}
+
+fn check_idle(p: &dyn Processes, t: &Tree, additional: &Path) -> Result<()> {
+    let a = p.snapshot();
+    if let Some(code) = a.reason(&t.path, t.owner) {
+        bail!("{code}")
+    }
+    ensure!(!a.using(additional) && !a.using(&t.admin), "in_use");
+    Ok(())
+}
+fn commit_delta(j: &mut Journal, i: usize, before: u64, now: u64) -> Result<()> {
+    j.data.receipts[i].observed_delta = disk::available(&j.dir)
+        .ok()
+        .map(|after| after as i64 - before as i64);
+    j.mark(i, Phase::Removed, now)
+}
+fn check_target(j: &Journal, target: &Target, p: &dyn Processes) -> Result<()> {
+    let t = &target.tree;
+    ensure!(j.data.held(t).is_none(), "paused or protected");
+    ensure!(t.refresh()? == *t, "worktree changed");
+    ensure!(
+        !j.dir.starts_with(&t.path) && !t.path.starts_with(&j.dir),
+        "overlapping state"
+    );
+    t.check()?;
+    ensure!(
+        inventory::verify(t, &target.rel, target.kind, target.bytes)? == *target,
+        "target changed"
+    );
+    check_idle(p, t, &target.path())
+}
+fn clean_one(j: &mut Journal, target: &Target, p: &dyn Processes, now: u64) -> Result<String> {
+    check_target(j, target, p)?;
+    let t = &target.tree;
+    let original = target.path();
+    let parent = original.parent().unwrap();
+    let id = j.new_id();
+    let staged = j.stage(&id);
+    let stage_parent = disk::identity(&j.dir)?;
+    ensure!(
+        stage_parent.dev == target.root_id.dev,
+        "staging requires the same volume"
+    );
+    let i = j.intent(Receipt {
+        id: id.clone(),
+        tree: t.clone(),
+        output: Some(target.clone()),
+        retirement: None,
+        phase: Phase::Intent,
+        created: now,
+        changed: now,
+        observed_delta: None,
+    })?;
+    disk::move_unique(
+        &original,
+        &staged,
+        &target.root_id,
+        &target.parent_id,
+        &stage_parent,
+    )?;
+    // Until every post-move check succeeds the only permitted next action
+    // on an interrupted output is a manual restore.
+    j.mark(i, Phase::Held, now)?;
+    let frozen = disk::manifest(&staged, false)?;
+    ensure!(
+        target.digest == frozen.digest && t.refresh()? == *t,
+        "contents or Git registration changed"
+    );
+    t.check()?;
+    check_idle(p, t, &staged)?;
+    ensure!(
+        disk::identity(parent)? == target.parent_id && disk::vacant(&original),
+        "output recreated"
+    );
+    let before = disk::available(&j.dir)?;
+    j.mark(i, Phase::Removing, now)?;
+    disk::discard(&staged, &frozen)?;
+    commit_delta(j, i, before, now)?;
+    Ok(id)
+}
+
+/// A second inventory is taken per checkout before the first move. A move
+/// updates the parent mtime, so subsequent actions recheck their own exact
+/// manifest, Git state and consumers instead of trusting a new age.
+pub fn clean(
+    j: &mut Journal,
+    targets: &[Target],
+    days: u64,
+    p: &dyn Processes,
+    now: u64,
+) -> Result<Vec<String>> {
+    ensure!(!j.data.paused, "cleanup paused");
+    let mut messages = Vec::new();
+    let mut groups = BTreeMap::new();
+    for target in targets {
+        groups
+            .entry(target.tree.path.clone())
+            .or_insert_with(Vec::new)
+            .push(target);
+    }
+    for (_, batch) in groups {
+        let first = batch[0];
+        let options = Options {
+            at: now,
+            days,
+            downloads: true,
+            paths: batch.iter().map(|t| t.rel.clone()).collect(),
+            ..Default::default()
+        };
+        let checked = inventory::inspect(&first.tree, &options, &j.data, &p.snapshot());
+        for t in batch {
+            if !checked.as_ref().is_ok_and(|row| {
+                row.outputs
+                    .iter()
+                    .any(|o| o.reason == "ready" && o.target.as_ref() == Some(t))
+            }) {
+                messages.push(format!(
+                    "Skipped {} · activity or inventory changed",
+                    t.path().display()
+                ));
+                continue;
+            }
+            match clean_one(j, t, p, now) {
+                Ok(id) => messages.push(format!("{id}  Removed {}", t.path().display())),
+                Err(e) => {
+                    messages.push(format!("Held {} · {e}", t.path().display()));
+                    if j.data
+                        .receipts
+                        .last()
+                        .is_some_and(|r| r.pending() && r.source() == t.path())
+                    {
+                        messages.push("Check botmop history before continuing.".into());
+                        return Ok(messages);
+                    }
+                }
+            }
+        }
+    }
+    Ok(messages)
+}
+
+pub fn queue(j: &mut Journal, targets: Vec<Target>, days: u64, now: u64) -> Result<()> {
+    ensure!(!j.data.paused, "cleanup paused");
+    for target in targets {
+        ensure!(j.data.held(&target.tree).is_none(), "protected");
+        j.data.queue.retain(|x| x.target.path() != target.path());
+        j.data.queue.push(Pending {
+            target,
+            days,
+            created: now,
+        });
+    }
+    j.save()
+}
+fn queued(j: &mut Journal, p: &dyn Processes, now: u64, log: &mut Vec<String>) -> Result<()> {
+    let mut ready: BTreeMap<u64, Vec<Target>> = BTreeMap::new();
+    let mut again = vec![];
+    for item in std::mem::take(&mut j.data.queue) {
+        let t = &item.target;
+        let path = t.path();
+        let check = || -> Result<String> {
+            ensure!(now >= item.created && now - item.created < DAY, "expired");
+            ensure!(t.tree.refresh()? == t.tree, "registration changed");
+            let opts = Options {
+                days: item.days,
+                at: now,
+                downloads: true,
+                paths: vec![t.rel.clone()],
+                ..Default::default()
+            };
+            let row = inventory::inspect(&t.tree, &opts, &j.data, &p.snapshot())?;
+            let output = row
+                .outputs
+                .iter()
+                .find(|o| o.target.as_ref() == Some(t))
+                .context("inventory changed")?;
+            Ok(output.reason.clone())
+        };
+        match check() {
+            Ok(reason) if reason == "app_open" => again.push(item),
+            Ok(reason) if reason == "ready" => {
+                ready.entry(item.days).or_default().push(item.target)
+            }
+            _ => log.push(format!("Cancelled {}", path.display())),
+        }
+    }
+    j.data.queue = again;
+    j.save()?;
+    for (days, targets) in ready {
+        log.extend(clean(j, &targets, days, p, now)?);
+    }
+    Ok(())
+}
+
+fn merge_proof(t: &Tree, rule: &Rule, provider: &dyn Provider, now: u64) -> Result<Merge> {
+    rule.valid()?;
+    let Action::Merged {
+        remote,
+        base,
+        prefix,
+        existing,
+    } = &rule.action
+    else {
+        bail!("wrong grant")
+    };
+    let branch = t.branch.as_ref().context("detached checkout")?;
+    ensure!(
+        t.owner == Owner::Git && branch.starts_with(prefix) && !prefix.is_empty() && branch != base,
+        "outside rule"
+    );
+    let evidence = provider.check(t, remote, base)?;
+    ensure!(
+        now >= evidence.merged && (*existing || evidence.merged > rule.created),
+        "merge outside rule"
+    );
+    if rule.covers(t) {
+        let created = t
+            .admin
+            .join("gitdir")
+            .metadata()?
+            .created()?
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs();
+        ensure!(created <= evidence.merged, "checkout created after merge");
+    }
+    let log = git::run(
+        &t.path,
+        &[
+            "reflog",
+            "show",
+            "-1",
+            "--format=%gD",
+            "--date=unix",
+            &format!("refs/heads/{branch}"),
+        ],
+    )?;
+    let changed: u64 = log
+        .trim()
+        .rsplit_once("@{")
+        .context("missing branch history")?
+        .1
+        .trim_end_matches('}')
+        .parse()?;
+    ensure!(changed <= evidence.merged, "branch reused since merge");
+    Ok(evidence)
+}
+fn reference(t: &Tree, name: &str) -> Result<()> {
+    ensure!(
+        git::run(&t.repo, &["rev-parse", "--verify", name])?.trim() == t.head,
+        "recovery reference changed"
+    );
+    Ok(())
+}
+fn moved_matches(a: &Tree, b: &Tree) -> bool {
+    let mut copy = a.clone();
+    copy.path.clone_from(&b.path);
+    &copy == b
+}
+struct Contexts<'a> {
+    initial: Activity,
+    processes: &'a dyn Processes,
+    provider: &'a dyn Provider,
+    now: u64,
+}
+
+fn stage_checkout(
+    j: &mut Journal,
+    t: &Tree,
+    rule: &Rule,
+    proof: Merge,
+    digest: String,
+    ctx: &Contexts<'_>,
+) -> Result<String> {
+    let now = ctx.now;
+    ensure!(
+        j.data.held(t).is_none() && rule.covers(t) && t.refresh()? == *t,
+        "worktree changed"
+    );
+    ensure!(
+        disk::identity(&j.dir)?.dev == t.root_id.dev && !j.dir.starts_with(&t.path),
+        "cannot stage on this volume"
+    );
+    ensure!(
+        merge_proof(t, rule, ctx.provider, now)? == proof && t.pristine()? == digest,
+        "merge or files changed"
+    );
+    check_idle(ctx.processes, t, &t.path)?;
+    let id = j.new_id();
+    let staged = j.stage(&id);
+    let name = format!("refs/botmop/recovery/{id}");
+    let i = j.intent(Receipt {
+        id: id.clone(),
+        tree: t.clone(),
+        output: None,
+        retirement: Some(Retirement {
+            grant: rule.id.clone(),
+            evidence: proof,
+            digest: digest.clone(),
+            recovery_ref: name.clone(),
+        }),
+        phase: Phase::Intent,
+        created: now,
+        changed: now,
+        observed_delta: None,
+    })?;
+    git::run(&t.repo, &["update-ref", &name, &t.head, ""])?;
+    reference(t, &name)?;
+    git::run(
+        &t.repo,
+        &[
+            "worktree",
+            "move",
+            "--",
+            t.path.to_str().unwrap(),
+            staged.to_str().unwrap(),
+        ],
+    )?;
+    let current = git::lookup(&t.repo, &staged)?;
+    ensure!(
+        moved_matches(t, &current) && current.pristine()? == digest && disk::vacant(&t.path),
+        "staged checkout changed"
+    );
+    check_idle(ctx.processes, &current, &t.path)?;
+    j.mark(i, Phase::Staged, now)?;
+    Ok(id)
+}
+fn purge(j: &mut Journal, i: usize, ctx: &Contexts<'_>) -> Result<()> {
+    let r = j.data.receipts[i].clone();
+    let t = &r.tree;
+    let retire = r.retirement.context("missing evidence")?;
+    let rule = j
+        .data
+        .rules
+        .iter()
+        .find(|x| x.id == retire.grant)
+        .context("rule revoked")?;
+    ensure!(
+        !j.data.paused
+            && !j.data.pins.contains(&t.id())
+            && rule.covers(t)
+            && ctx.now.saturating_sub(r.changed) >= UNDO
+            && r.phase == Phase::Staged,
+        "held"
+    );
+    let staged = j.stage(&r.id);
+    let current = git::lookup(&t.repo, &staged)?;
+    ensure!(
+        moved_matches(t, &current) && current.pristine()? == retire.digest,
+        "staged checkout changed"
+    );
+    ensure!(
+        merge_proof(&current, rule, ctx.provider, ctx.now)? == retire.evidence,
+        "PR changed"
+    );
+    reference(&current, &retire.recovery_ref)?;
+    ensure!(
+        current.refresh()? == current && current.pristine()? == retire.digest,
+        "checkout changed"
+    );
+    check_idle(ctx.processes, &current, &t.path)?;
+    ensure!(disk::vacant(&t.path), "original path reused");
+    let before = disk::available(&j.dir)?;
+    j.mark(i, Phase::Removing, ctx.now)?;
+    git::run(
+        &t.repo,
+        &["worktree", "remove", "--", staged.to_str().unwrap()],
+    )?;
+    ensure!(disk::vacant(&staged), "removal incomplete");
+    reference(t, &retire.recovery_ref)?;
+    commit_delta(j, i, before, ctx.now)
+}
+fn observe(
+    watches: &mut BTreeMap<String, Watch>,
+    key: String,
+    proof: &str,
+    now: u64,
+    wait: u64,
+) -> bool {
+    watches
+        .entry(key)
+        .or_insert_with(|| Watch::new(proof.into(), now))
+        .observe(proof, now, wait)
+}
+fn run_rule(
+    j: &mut Journal,
+    rule: &Rule,
+    t: &Tree,
+    ctx: &Contexts<'_>,
+    log: &mut Vec<String>,
+) -> Result<()> {
+    if !rule.covers(t) {
+        return Ok(());
+    }
+    let key = format!("{}-{}", rule.id, t.id());
+    let now = ctx.now;
+    let opts = Options {
+        at: now,
+        days: 0,
+        ..Default::default()
+    };
+    let activity = &ctx.initial;
+    let mut keys = BTreeSet::new();
+    ensure!(
+        j.data.held(t).is_none() && activity.reason(&t.path, t.owner).is_none(),
+        "protected or active"
+    );
+    match &rule.action {
+        Action::Outputs { paths, downloads } => {
+            if t.owner != Owner::Git {
+                ensure!(
+                    j.data.release_time(t).is_some_and(|s| s >= rule.created),
+                    "no recorded session end"
+                );
+            }
+            let opts = Options {
+                paths: paths.clone(),
+                downloads: *downloads,
+                ..opts
+            };
+            let row = inventory::inspect(t, &opts, &j.data, activity)?;
+            ensure!(row.reasons.is_empty(), "worktree is protected");
+            let mut ready = vec![];
+            for item in row.outputs {
+                if let Some(target) = item.target {
+                    let path_key = format!(
+                        "{key}-{}",
+                        crate::id(item.path.as_os_str().as_encoded_bytes())
+                    );
+                    let fingerprint = crate::id(&serde_json::to_vec(&(&target, row.usage.latest))?);
+                    keys.insert(path_key.clone());
+                    if observe(
+                        &mut j.data.watches,
+                        path_key,
+                        &fingerprint,
+                        now,
+                        OUTPUT_WAIT,
+                    ) && row.usage.latest <= now.saturating_sub(OUTPUT_WAIT)
+                    {
+                        ready.push(target);
+                    }
+                }
+            }
+            if !ready.is_empty() {
+                log.extend(clean(j, &ready, 3, ctx.processes, now)?);
+            }
+        }
+        Action::Merged { prefix, .. } => {
+            if !t.branch.as_ref().is_some_and(|b| b.starts_with(prefix)) {
+                return Ok(());
+            }
+            let digest = t.pristine()?;
+            let proof = merge_proof(t, rule, ctx.provider, now)?;
+            let fingerprint = crate::id(&serde_json::to_vec(&(t, &proof, &digest))?);
+            keys.insert(key.clone());
+            if observe(
+                &mut j.data.watches,
+                key.clone(),
+                &fingerprint,
+                now,
+                MERGE_WAIT,
+            ) {
+                let id = stage_checkout(j, t, rule, proof, digest, ctx)?;
+                log.push(format!(
+                    "{id}  Staged {} · undo with botmop restore {id}",
+                    t.path.display()
+                ));
+            }
+        }
+    }
+    j.data
+        .watches
+        .retain(|k, _| !k.starts_with(&key) || keys.contains(k));
+    Ok(())
+}
+fn expire_reference(r: &Receipt, now: u64) -> Result<()> {
+    if r.phase != Phase::Removed || now.saturating_sub(r.changed) < 30 * DAY {
+        return Ok(());
+    }
+    let Some(retire) = &r.retirement else {
+        return Ok(());
+    };
+    let t = &r.tree;
+    ensure!(
+        disk::identity(&t.repo.join(".git"))? == t.repo_id,
+        "repository replaced"
+    );
+    let name = &retire.recovery_ref;
+    ensure!(
+        name == &format!("refs/botmop/recovery/{}", r.id),
+        "unexpected recovery ref"
+    );
+    if git::run(&t.repo, &["for-each-ref", "--format=%(refname)", name])?.is_empty() {
+        return Ok(());
+    }
+    reference(t, name)?;
+    let heads = git::run(
+        &t.repo,
+        &[
+            "for-each-ref",
+            "--contains",
+            &t.head,
+            "--format=%(refname)",
+            "refs/heads/",
+        ],
+    )?;
+    ensure!(
+        !heads.is_empty(),
+        "recovery reference kept, no local branch contains the commit"
+    );
+    git::run(&t.repo, &["update-ref", "-d", name, &t.head])?;
+    Ok(())
+}
+pub fn run(
+    j: &mut Journal,
+    p: &dyn Processes,
+    provider: &dyn Provider,
+    now: u64,
+) -> Result<Vec<String>> {
+    if j.data.paused {
+        return Ok(vec!["Cleanup is paused.".into()]);
+    }
+    let mut log = vec![];
+    let ctx = Contexts {
+        initial: p.snapshot(),
+        processes: p,
+        provider,
+        now,
+    };
+    if j.data.last_run.is_some_and(|last| now < last) {
+        j.data.freeze(None);
+        j.save()?;
+        bail!("clock moved backwards, review held receipts")
+    }
+    for i in 0..j.data.receipts.len() {
+        let r = &j.data.receipts[i];
+        if let Err(e) = expire_reference(r, now) {
+            log.push(format!("{}  {e}", r.id));
+        }
+        if r.phase == Phase::Staged && now.saturating_sub(r.changed) >= UNDO {
+            let id = r.id.clone();
+            if let Err(e) = purge(j, i, &ctx) {
+                if j.data.receipts[i].phase == Phase::Staged {
+                    j.mark(i, Phase::Held, now)?
+                }
+                log.push(format!("{id}  Held · {e}"));
+            } else {
+                log.push(format!("{id}  Removed checkout · branch kept"))
+            }
+        }
+    }
+    queued(j, p, now, &mut log)?;
+    for rule in j.data.rules.clone() {
+        let trees = match rule.valid().and_then(|_| git::list(&rule.repo)) {
+            Ok(t) => t,
+            Err(e) => {
+                j.data.watches.retain(|k, _| !k.starts_with(&rule.id));
+                log.push(format!("{}  {e}", rule.id));
+                continue;
+            }
+        };
+        let mut live = vec![];
+        for item in trees {
+            let t = match item {
+                Ok(t) => t,
+                Err(e) => {
+                    log.push(e.to_string());
+                    continue;
+                }
+            };
+            if !rule.covers(&t) || t.path.starts_with(&j.dir) {
+                continue;
+            }
+            let key = format!("{}-{}", rule.id, t.id());
+            live.push(key.clone());
+            if let Err(e) = run_rule(j, &rule, &t, &ctx, &mut log) {
+                j.data.watches.retain(|k, _| !k.starts_with(&key));
+                log.push(format!("{}  Held · {e}", t.id()));
+            }
+        }
+        j.data
+            .watches
+            .retain(|k, _| !k.starts_with(&rule.id) || live.iter().any(|a| k.starts_with(a)));
+    }
+    j.data.last_run = Some(now);
+    j.save()?;
+    Ok(log)
+}
+
+pub fn restore(j: &mut Journal, id: &str, now: u64) -> Result<()> {
+    let i = j
+        .data
+        .receipts
+        .iter()
+        .position(|r| r.id == id)
+        .context("receipt not found")?;
+    let r = j.data.receipts[i].clone();
+    let original = r.source();
+    let staged = j.stage(id);
+    if r.phase == Phase::Intent && disk::vacant(&staged) && !disk::vacant(&original) {
+        ensure!(r.tree.refresh()? == r.tree, "original checkout changed");
+        if let Some(ref target) = r.output {
+            ensure!(
+                disk::identity(&original)? == target.root_id,
+                "original output replaced"
+            );
+        }
+        j.data.pins.insert(r.tree.id());
+        return j.mark(i, Phase::Restored, now);
+    }
+    ensure!(
+        r.phase != Phase::Restored && disk::vacant(&original),
+        "destination occupied or already restored"
+    );
+    ensure!(
+        disk::identity(&r.tree.repo.join(".git"))? == r.tree.repo_id,
+        "repository changed"
+    );
+    if let Some(output) = r.output {
+        ensure!(
+            r.phase != Phase::Removed,
+            "permanently discarded output must be rebuilt"
+        );
+        ensure!(r.tree.refresh()? == r.tree, "checkout changed");
+        disk::move_unique(
+            &staged,
+            &original,
+            &output.root_id,
+            &disk::identity(&j.dir)?,
+            &output.parent_id,
+        )?;
+    } else {
+        let retirement = r.retirement.context("missing recovery record")?;
+        let parent = original.parent().unwrap();
+        disk::identity(parent)?;
+        if r.phase == Phase::Removed {
+            reference(&r.tree, &retirement.recovery_ref)?;
+            let config = git::run(&r.tree.repo, &["config", "--name-only", "--list", "-z"])?;
+            ensure!(
+                !config
+                    .split('\0')
+                    .any(|s| s.starts_with("filter.") || s.starts_with("include")),
+                "custom Git configuration"
+            );
+            git::run(
+                &r.tree.repo,
+                &[
+                    "worktree",
+                    "add",
+                    "-b",
+                    &format!("botmop/recover-{id}"),
+                    "--",
+                    original.to_str().unwrap(),
+                    &retirement.recovery_ref,
+                ],
+            )?;
+        } else {
+            let current = git::lookup(&r.tree.repo, &staged)?;
+            ensure!(
+                current.root_id == r.tree.root_id && current.admin_id == r.tree.admin_id,
+                "staging changed"
+            );
+            git::run(
+                &r.tree.repo,
+                &[
+                    "worktree",
+                    "move",
+                    "--",
+                    staged.to_str().unwrap(),
+                    original.to_str().unwrap(),
+                ],
+            )?;
+        }
+    }
+    let t = git::lookup(&r.tree.repo, &r.tree.path)?;
+    j.data.pins.insert(t.id());
+    j.mark(i, Phase::Restored, now)
+}

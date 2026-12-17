@@ -1,0 +1,497 @@
+//! End-to-end tests only touch fresh repositories. No GitHub or user state.
+use anyhow::{Result, bail};
+use botmop::{
+    activity::Activity,
+    artifact::Kind,
+    disk,
+    git::{self, Tree},
+    inventory::{self, Options},
+    journal::{Action, Journal, Phase, Rule, Target},
+    maintenance::{self, Processes},
+    policy::{DAY, HOUR},
+    provider::{Merge, Provider, Remote},
+};
+use std::{
+    cell::Cell,
+    fs,
+    os::unix::fs::symlink,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+fn git(p: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .args([
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "-c",
+            "core.hooksPath=/dev/null",
+        ])
+        .args(args)
+        .current_dir(p)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+struct Fixture {
+    _tmp: tempfile::TempDir,
+    tree: Tree,
+    j: Journal,
+    now: u64,
+}
+impl Fixture {
+    fn new() -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().canonicalize().unwrap();
+        let main = dir.join("app");
+        fs::create_dir(&main).unwrap();
+        git(&main, &["init", "-b", "main"]);
+        fs::write(
+            main.join("package.json"),
+            r#"{"scripts":{"build":"vite build"},"devDependencies":{"vite":"^7","vitest":"^3"}}"#,
+        )
+        .unwrap();
+        fs::write(main.join(".gitignore"), "dist/\nnode_modules/\n.env\n").unwrap();
+        git(&main, &["add", "."]);
+        git(&main, &["commit", "-m", "Fixture"]);
+        let worktree = dir.join("workers/fix");
+        git(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "agent/fix",
+                worktree.to_str().unwrap(),
+            ],
+        );
+        let tree = git::lookup(&main, &worktree).unwrap();
+        let j = Journal::open(dir.join("state")).unwrap();
+        Self {
+            _tmp: tmp,
+            tree,
+            j,
+            now: botmop::now() + 4 * DAY,
+        }
+    }
+    fn put(&self, name: &str, content: &str) -> PathBuf {
+        let path = self.tree.path.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, content).unwrap();
+        path
+    }
+    fn site(&self) {
+        self.put(
+            "dist/index.html",
+            "<script type=module src=/assets/app-1234abcd.js></script>",
+        );
+        self.put("dist/assets/app-1234abcd.js", "console.log(1)");
+    }
+    fn inspect(&self) -> inventory::Row {
+        inventory::inspect(
+            &self.tree,
+            &Options {
+                at: self.now,
+                ..Default::default()
+            },
+            &self.j.data,
+            &Activity::default(),
+        )
+        .unwrap()
+    }
+    fn target(&self) -> Target {
+        let row = self.inspect();
+        row.outputs[0]
+            .target
+            .clone()
+            .unwrap_or_else(|| panic!("{row:?}"))
+    }
+    fn enroll(&mut self, action: Action) {
+        let root = self.tree.path.parent().unwrap().to_owned();
+        self.j.data.rules.push(Rule {
+            id: "A1".into(),
+            repo: self.tree.repo.clone(),
+            repo_id: self.tree.repo_id.clone(),
+            root_id: disk::identity(&root).unwrap(),
+            root,
+            action,
+            created: self.now,
+        });
+        self.j.save().unwrap();
+    }
+    fn retire(&mut self) -> Local {
+        self.enroll(Action::Merged {
+            remote: Remote {
+                name: "test/app".into(),
+                id: 1,
+            },
+            base: "main".into(),
+            prefix: "agent/".into(),
+            existing: true,
+        });
+        let provider = Local {
+            merged: self.now,
+            failed: Cell::new(false),
+        };
+        for i in 0..=24 {
+            let log = maintenance::run(&mut self.j, &Idle, &provider, self.now + i * HOUR).unwrap();
+            assert!(log.is_empty() || log[0].contains("Staged"), "{log:?}");
+        }
+        assert_eq!(self.j.data.receipts[0].phase, Phase::Staged);
+        assert!(!self.tree.path.exists());
+        provider
+    }
+}
+struct Idle;
+impl Processes for Idle {
+    fn snapshot(&self) -> Activity {
+        Activity::default()
+    }
+}
+struct Local {
+    merged: u64,
+    failed: Cell<bool>,
+}
+impl Provider for Local {
+    fn identify(&self, _: &Path) -> Result<Remote> {
+        panic!("unexpected network setup")
+    }
+    fn check(&self, _: &Tree, _: &Remote, _: &str) -> Result<Merge> {
+        if self.failed.get() {
+            bail!("offline")
+        }
+        Ok(Merge {
+            number: 42,
+            merged: self.merged,
+        })
+    }
+}
+#[test]
+fn first_run_keeps_checkout_and_branch() {
+    let mut f = Fixture::new();
+    f.site();
+    let target = f.target();
+    let log = maintenance::clean(&mut f.j, &[target], 3, &Idle, f.now).unwrap();
+    assert!(log[0].contains("Removed"), "{log:?}");
+    assert!(!f.tree.path.join("dist").exists());
+    assert_eq!(f.tree.refresh().unwrap(), f.tree);
+    assert_eq!(f.j.data.receipts[0].phase, Phase::Removed);
+    assert!(maintenance::restore(&mut f.j, "R000001", f.now).is_err());
+}
+#[test]
+fn changed_plan_cannot_delete() {
+    let mut f = Fixture::new();
+    f.site();
+    let t = f.target();
+    f.put("dist/assets/app-1234abcd.js", "edited");
+    maintenance::clean(&mut f.j, &[t], 3, &Idle, f.now).unwrap();
+    assert!(f.tree.path.join("dist").exists());
+    assert!(f.j.data.receipts.is_empty());
+}
+#[test]
+fn hidden_local_files_and_locks_veto() {
+    let f = Fixture::new();
+    f.site();
+    f.put("dist/.env.local", "fixture");
+    assert!(f.inspect().outputs[0].target.is_none());
+    f.put("scratch.txt", "local");
+    assert!(f.inspect().reasons.contains(&"local_changes".into()));
+    git(
+        &f.tree.repo,
+        &["worktree", "lock", f.tree.path.to_str().unwrap()],
+    );
+    assert!(f.tree.refresh().unwrap().locked);
+}
+#[test]
+fn refuses_links_and_hardlinks() {
+    let f = Fixture::new();
+    f.site();
+    let original = f.tree.path.join("package.json");
+    let link = f.tree.path.join("dist/app.js");
+    symlink(&original, &link).unwrap();
+    assert!(f.inspect().outputs[0].target.is_none());
+    fs::remove_file(&link).unwrap();
+    fs::hard_link(original, link).unwrap();
+    assert!(f.inspect().outputs[0].target.is_none());
+}
+#[test]
+fn cache_requires_metadata_and_every_entry() {
+    let f = Fixture::new();
+    f.put(
+        "node_modules/.vitest-cache/CACHEDIR.TAG",
+        "Signature: 8a477f597d28d172789f06886806bc55",
+    );
+    f.put(
+        "node_modules/.vitest-cache/_metadata.json",
+        r#"{"lockfileHash":"abc"}"#,
+    );
+    f.put(
+        "node_modules/.vitest-cache/0123456789012345678901234567890123456789",
+        "cache",
+    );
+    assert_eq!(f.target().kind, Kind::Vitest);
+    f.put("node_modules/.vitest-cache/.tmp-42-test", "unfinished");
+    assert!(f.inspect().outputs.iter().all(|o| o.target.is_none()));
+}
+#[test]
+fn vite_checks_the_index() {
+    let f = Fixture::new();
+    f.put(
+        "node_modules/.vite/deps/_metadata.json",
+        r#"{"hash":"abc","optimized":{"app":{"file":"app.js"}}}"#,
+    );
+    f.put("node_modules/.vite/deps/app.js", "cache");
+    assert_eq!(f.target().kind, Kind::Vite);
+    f.put("node_modules/.vite/deps/notes.js", "new");
+    assert!(f.inspect().outputs.iter().all(|o| o.target.is_none()));
+}
+#[test]
+fn interrupted_output_restores_without_overwrite() {
+    struct Race(Cell<u8>);
+    impl Processes for Race {
+        fn snapshot(&self) -> Activity {
+            self.0.set(self.0.get() + 1);
+            let mut a = Activity::default();
+            a.unavailable = self.0.get() >= 3;
+            a
+        }
+    }
+    let mut f = Fixture::new();
+    f.site();
+    let t = f.target();
+    maintenance::clean(&mut f.j, &[t], 3, &Race(Cell::new(0)), f.now).unwrap();
+    assert_eq!(f.j.data.receipts[0].phase, Phase::Held);
+    let path = f.tree.path.join("dist");
+    fs::create_dir(&path).unwrap();
+    assert!(maintenance::restore(&mut f.j, "R000001", f.now).is_err());
+    fs::remove_dir(&path).unwrap();
+    maintenance::restore(&mut f.j, "R000001", f.now).unwrap();
+    assert!(path.join("index.html").is_file());
+}
+#[test]
+fn queue_expires_without_deleting() {
+    let mut f = Fixture::new();
+    f.site();
+    let t = f.target();
+    maintenance::queue(&mut f.j, vec![t], 3, f.now).unwrap();
+    maintenance::run(
+        &mut f.j,
+        &Idle,
+        &Local {
+            merged: 0,
+            failed: Cell::new(true),
+        },
+        f.now + DAY,
+    )
+    .unwrap();
+    assert!(f.j.data.queue.is_empty() && f.tree.path.join("dist").exists());
+}
+#[test]
+fn pristine_refuses_even_ignored_extras() {
+    let f = Fixture::new();
+    f.tree.pristine().unwrap();
+    f.put(".env", "keep");
+    assert!(f.tree.pristine().is_err());
+}
+#[test]
+fn staged_checkout_can_be_undone() {
+    let mut f = Fixture::new();
+    f.retire();
+    maintenance::restore(&mut f.j, "R000001", f.now + DAY).unwrap();
+    assert_eq!(f.tree.refresh().unwrap(), f.tree);
+    assert!(f.j.data.pins.contains(&f.tree.id()));
+}
+#[test]
+fn offline_provider_freezes_purge() {
+    let mut f = Fixture::new();
+    let provider = f.retire();
+    provider.failed.set(true);
+    maintenance::run(&mut f.j, &Idle, &provider, f.now + DAY + HOUR).unwrap();
+    assert_eq!(f.j.data.receipts[0].phase, Phase::Held);
+    assert!(f.j.stage("R000001").exists());
+}
+#[test]
+fn removed_checkout_recovers_commit_on_separate_branch() {
+    let mut f = Fixture::new();
+    let provider = f.retire();
+    let end = f.now + DAY + HOUR;
+    let log = maintenance::run(&mut f.j, &Idle, &provider, end).unwrap();
+    assert_eq!(f.j.data.receipts[0].phase, Phase::Removed, "{log:?}");
+    git(
+        &f.tree.repo,
+        &["rev-parse", "--verify", "refs/heads/agent/fix"],
+    );
+    maintenance::restore(&mut f.j, "R000001", end).unwrap();
+    assert_eq!(f.tree.refresh().unwrap().head, f.tree.head);
+}
+#[test]
+fn rule_can_discard_only_its_selected_path_after_observation() {
+    let mut f = Fixture::new();
+    f.site();
+    f.put(
+        "node_modules/.vite/deps/_metadata.json",
+        r#"{"hash":"abc","optimized":{}}"#,
+    );
+    f.enroll(Action::Outputs {
+        paths: vec!["dist".into()],
+        downloads: false,
+    });
+    let provider = Local {
+        merged: 0,
+        failed: Cell::new(true),
+    };
+    for i in 0..=36 {
+        assert!(f.tree.path.join("dist").exists());
+        let log = maintenance::run(&mut f.j, &Idle, &provider, f.now + i * 2 * HOUR).unwrap();
+        assert!(log.is_empty() || log[0].contains("Removed"), "{log:?}");
+    }
+    assert!(!f.tree.path.join("dist").exists());
+    assert!(f.tree.path.join("node_modules/.vite").exists());
+}
+#[test]
+fn extra_file_before_purge_freezes_worktree() {
+    let mut f = Fixture::new();
+    let provider = f.retire();
+    let note = f.j.stage("R000001").join(".env");
+    fs::write(&note, "keep").unwrap();
+    maintenance::run(&mut f.j, &Idle, &provider, f.now + DAY + HOUR).unwrap();
+    assert!(note.exists());
+    assert_eq!(f.j.data.receipts[0].phase, Phase::Held);
+}
+#[test]
+fn paused_undo_window_never_silently_restarts() {
+    let mut f = Fixture::new();
+    let provider = f.retire();
+    f.j.data.freeze(None);
+    maintenance::run(&mut f.j, &Idle, &provider, f.now + DAY + HOUR).unwrap();
+    assert_eq!(f.j.data.receipts[0].phase, Phase::Held);
+}
+#[test]
+fn unknown_build_files_block_all_of_dist() {
+    let f = Fixture::new();
+    f.site();
+    f.put("dist/notes.html", "handwritten");
+    assert!(f.inspect().outputs[0].target.is_none());
+}
+#[test]
+fn output_permission_never_authorizes_checkout_removal() {
+    let mut f = Fixture::new();
+    f.site();
+    let t = f.target();
+    f.j.data.pins.insert(f.tree.id());
+    maintenance::clean(&mut f.j, &[t], 3, &Idle, f.now).unwrap();
+    assert!(f.tree.path.join("dist").is_dir());
+    assert!(f.j.data.receipts.is_empty());
+}
+#[test]
+fn cli_json_is_a_read_only_report() {
+    let f = Fixture::new();
+    f.site();
+    let state = f.j.dir.join("app-state");
+    let cmd = Command::new(env!("CARGO_BIN_EXE_botmop"))
+        .env("XDG_STATE_HOME", &state)
+        .args(["init", "--repo", f.tree.repo.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(cmd.status.success());
+    let value: serde_json::Value = serde_json::from_slice(&cmd.stdout).unwrap();
+    assert_eq!(value["schema"], 1);
+    assert_eq!(value["rows"][0]["id"], f.tree.id());
+    assert_eq!(value["ready_bytes"], 0);
+    assert!(!state.exists());
+}
+#[test]
+fn release_waits_for_every_recorded_consumer() {
+    let mut f = Fixture::new();
+    let t = &f.tree;
+    f.j.data.session(t, "a".into(), true, f.now);
+    f.j.data.session(t, "b".into(), true, f.now);
+    f.j.data.session(t, "a".into(), false, f.now);
+    assert_eq!(f.j.data.held(t), Some("session_open"));
+    assert_eq!(f.j.data.release_time(t), None);
+    f.j.data.session(t, "b".into(), false, f.now + 1);
+    assert_eq!(f.j.data.release_time(t), Some(f.now + 1));
+    let mut replacement = t.clone();
+    replacement.root_id.ino += 1;
+    assert_eq!(f.j.data.release_time(&replacement), None);
+    f.j.data.session(t, "new".into(), true, f.now + 2);
+    assert_eq!(f.j.data.release_time(t), None);
+}
+#[test]
+fn npm_requires_matching_tracked_lock_and_explicit_downloads() {
+    let mut f = Fixture::new();
+    let lock = r#"{"lockfileVersion":3,"packages":{"node_modules/demo":{"version":"1.0.0","integrity":"sha512-ZGVtbw==","resolved":"https://example.invalid/demo.tgz"}}}"#;
+    f.put("package-lock.json", lock);
+    git(&f.tree.path, &["add", "package-lock.json"]);
+    git(&f.tree.path, &["commit", "-m", "Tracked package lock"]);
+    f.tree = f.tree.refresh().unwrap();
+    f.put("node_modules/demo/package.json", r#"{"version":"1.0.0"}"#);
+    f.put("node_modules/.package-lock.json", lock);
+    assert_eq!(f.inspect().outputs[0].reason, "downloads_off");
+    let opts = Options {
+        at: f.now,
+        downloads: true,
+        ..Default::default()
+    };
+    let candidate = || {
+        inventory::inspect(&f.tree, &opts, &f.j.data, &Activity::default())
+            .unwrap()
+            .outputs[0]
+            .target
+            .clone()
+    };
+    assert_eq!(candidate().unwrap().kind, Kind::Npm);
+    f.put(
+        "node_modules/.package-lock.json",
+        &lock.replace("1.0.0", "1.0.1"),
+    );
+    assert!(candidate().is_none());
+}
+#[test]
+fn browser_consumers_block_removal() {
+    let f = Fixture::new();
+    f.put(
+        "node_modules/playwright-core/browsers.json",
+        r#"{"browsers":[{"name":"chromium","revision":"123"}]}"#,
+    );
+    f.put(
+        "node_modules/.cache/playwright/chromium-123/INSTALLATION_COMPLETE",
+        "",
+    );
+    let opts = Options {
+        at: f.now,
+        downloads: true,
+        kinds: vec![Kind::Browsers],
+        ..Default::default()
+    };
+    let candidate = || {
+        inventory::inspect(&f.tree, &opts, &f.j.data, &Activity::default())
+            .unwrap()
+            .outputs[0]
+            .target
+            .clone()
+    };
+    assert!(candidate().is_some());
+    f.put("node_modules/.cache/playwright/.links/consumer", "other");
+    assert!(candidate().is_none());
+}
+#[test]
+fn ignored_file_is_not_enough_to_authorize_deletion() {
+    let f = Fixture::new();
+    f.put("dist/index.html", "<p>handwritten</p>");
+    assert!(f.inspect().outputs[0].target.is_none());
+}
+#[test]
+fn journal_rejects_two_writers() {
+    let f = Fixture::new();
+    assert!(Journal::open(f.j.dir.clone()).is_err());
+}

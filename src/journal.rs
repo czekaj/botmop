@@ -1,0 +1,290 @@
+//! Versioned, per-user state. One exclusive writer, atomic snapshots, synced
+//! intent before touching a checkout. Read-only commands never create state.
+use crate::{
+    artifact::Kind,
+    disk::{self, Identity},
+    git::Tree,
+    policy::Watch,
+    provider::{Merge, Remote},
+};
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs::{DirBuilder, File},
+    io::Write,
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+    path::{Path, PathBuf},
+};
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Target {
+    pub tree: Tree,
+    pub rel: PathBuf,
+    pub kind: Kind,
+    pub digest: String,
+    pub parent_id: Identity,
+    pub root_id: Identity,
+    pub bytes: u64,
+}
+impl Target {
+    pub fn path(&self) -> PathBuf {
+        self.tree.path.join(&self.rel)
+    }
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Pending {
+    pub target: Target,
+    pub created: u64,
+    pub days: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum Action {
+    Outputs {
+        paths: Vec<PathBuf>,
+        downloads: bool,
+    },
+    Merged {
+        remote: Remote,
+        base: String,
+        prefix: String,
+        existing: bool,
+    },
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Rule {
+    pub id: String,
+    pub created: u64,
+    pub repo: PathBuf,
+    pub repo_id: Identity,
+    pub root: PathBuf,
+    pub root_id: Identity,
+    pub action: Action,
+}
+impl Rule {
+    pub fn valid(&self) -> Result<()> {
+        ensure!(
+            disk::identity(&self.repo.join(".git"))? == self.repo_id
+                && disk::identity(&self.root)? == self.root_id,
+            "rule locations changed"
+        );
+        Ok(())
+    }
+    pub fn covers(&self, t: &Tree) -> bool {
+        self.repo == t.repo
+            && self.repo_id == t.repo_id
+            && t.path.starts_with(&self.root)
+            && t.path != self.root
+    }
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Retirement {
+    pub grant: String,
+    pub evidence: Merge,
+    pub digest: String,
+    pub recovery_ref: String,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Phase {
+    Intent,
+    Staged,
+    Held,
+    Removing,
+    Removed,
+    Restored,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Receipt {
+    pub id: String,
+    pub tree: Tree,
+    pub output: Option<Target>,
+    pub retirement: Option<Retirement>,
+    pub phase: Phase,
+    pub created: u64,
+    pub changed: u64,
+    pub observed_delta: Option<i64>,
+}
+impl Receipt {
+    pub fn source(&self) -> PathBuf {
+        self.output
+            .as_ref()
+            .map_or_else(|| self.tree.path.clone(), Target::path)
+    }
+    pub fn pending(&self) -> bool {
+        !matches!(self.phase, Phase::Removed | Phase::Restored)
+    }
+}
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct State {
+    pub version: u32,
+    pub paused: bool,
+    pub pins: BTreeSet<String>,
+    pub rules: Vec<Rule>,
+    pub queue: Vec<Pending>,
+    pub watches: BTreeMap<String, Watch>,
+    pub receipts: Vec<Receipt>,
+    pub sessions: BTreeMap<PathBuf, BTreeSet<String>>,
+    pub released: BTreeMap<PathBuf, (Identity, u64)>,
+    pub last_run: Option<u64>,
+}
+impl State {
+    pub fn release_time(&self, t: &Tree) -> Option<u64> {
+        self.released
+            .get(&t.path)
+            .filter(|(id, _)| id == &t.root_id)
+            .map(|(_, time)| *time)
+    }
+    pub fn session(&mut self, t: &Tree, id: String, start: bool, now: u64) {
+        let active = self.sessions.entry(t.path.clone()).or_default();
+        if start {
+            active.insert(id);
+            self.released.remove(&t.path);
+            self.freeze(Some(&t.id()));
+        } else if active.remove(&id) && active.is_empty() {
+            self.released
+                .insert(t.path.clone(), (t.root_id.clone(), now));
+        }
+    }
+    pub fn held(&self, t: &Tree) -> Option<&'static str> {
+        if self.paused {
+            return Some("paused");
+        }
+        if self.pins.contains(&t.id()) {
+            return Some("kept");
+        }
+        if self.sessions.get(&t.path).is_some_and(|s| !s.is_empty()) {
+            return Some("session_open");
+        }
+        if self
+            .receipts
+            .iter()
+            .any(|r| r.pending() && r.tree.admin_id == t.admin_id)
+        {
+            return Some("staged");
+        }
+        None
+    }
+    pub fn freeze(&mut self, tree: Option<&str>) {
+        self.watches
+            .retain(|key, _| tree.is_some_and(|id| !key.contains(id)));
+        self.queue
+            .retain(|p| tree.is_some_and(|id| id != p.target.tree.id()));
+        for r in &mut self.receipts {
+            if r.phase == Phase::Staged && tree.is_none_or(|id| id == r.tree.id()) {
+                r.phase = Phase::Held;
+            }
+        }
+    }
+}
+
+pub struct Journal {
+    pub dir: PathBuf,
+    pub data: State,
+    _lock: File,
+}
+pub fn location() -> Result<PathBuf> {
+    let path = std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .unwrap_or(
+            std::env::home_dir()
+                .context("no home")?
+                .join(".local/state"),
+        )
+        .join("botmop");
+    ensure!(
+        path.is_absolute() && disk::valid_path(&path),
+        "expected an absolute state directory"
+    );
+    Ok(path)
+}
+fn validate(dir: &Path) -> Result<()> {
+    disk::identity(dir)?;
+    ensure!(
+        dir.metadata()?.mode() & 0o077 == 0,
+        "state directory must be private (0700)"
+    );
+    Ok(())
+}
+pub fn load(dir: &Path) -> Result<State> {
+    if !disk::vacant(dir) {
+        validate(dir)?;
+    }
+    let path = dir.join("journal.json");
+    if disk::vacant(&path) {
+        return Ok(State {
+            version: 1,
+            ..Default::default()
+        });
+    }
+    let state: State = serde_json::from_slice(&disk::read(&path, 64 * 1024 * 1024)?)
+        .context("unreadable journal, cleanup stopped")?;
+    ensure!(state.version == 1, "unsupported journal version");
+    for r in &state.receipts {
+        ensure!(
+            r.id.starts_with('R') && r.id.bytes().all(|c| c.is_ascii_alphanumeric()),
+            "invalid receipt"
+        );
+    }
+    Ok(state)
+}
+impl Journal {
+    pub fn open(dir: PathBuf) -> Result<Self> {
+        DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
+        validate(&dir)?;
+        let lock = File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .custom_flags(libc::O_NOFOLLOW)
+            .mode(0o600)
+            .open(dir.join("lock"))?;
+        lock.try_lock()
+            .context("another Botmop command is writing state")?;
+        let data = load(&dir)?;
+        Ok(Self {
+            dir,
+            data,
+            _lock: lock,
+        })
+    }
+    pub fn save(&self) -> Result<()> {
+        validate(&self.dir)?;
+        let mut file = tempfile::NamedTempFile::new_in(&self.dir)?;
+        serde_json::to_writer(&mut file, &self.data)?;
+        file.flush()?;
+        ensure!(
+            file.as_file().metadata()?.len() < 64 * 1024 * 1024,
+            "journal limit reached"
+        );
+        file.as_file().sync_all()?;
+        file.persist(self.dir.join("journal.json"))?;
+        File::open(&self.dir)?.sync_all()?;
+        Ok(())
+    }
+    pub fn stage(&self, id: &str) -> PathBuf {
+        self.dir.join(id)
+    }
+    pub fn new_id(&self) -> String {
+        format!("R{:06}", self.data.receipts.len() + 1)
+    }
+    pub fn intent(&mut self, r: Receipt) -> Result<usize> {
+        ensure!(
+            disk::vacant(&self.stage(&r.id)),
+            "staging destination occupied"
+        );
+        let i = self.data.receipts.len();
+        self.data.receipts.push(r);
+        self.save()?;
+        Ok(i)
+    }
+    pub fn mark(&mut self, i: usize, phase: Phase, now: u64) -> Result<()> {
+        self.data.receipts[i].phase = phase;
+        self.data.receipts[i].changed = now;
+        self.save()
+    }
+}

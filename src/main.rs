@@ -1,0 +1,783 @@
+mod console;
+
+use anyhow::{Context, Result, ensure};
+use botmop::{
+    artifact::Kind,
+    disk, git,
+    inventory::{self, Options},
+    journal::{self, Action, Journal, Rule},
+    maintenance::{self, System},
+    policy::{DAY, UNDO},
+    provider::{self, Github, Provider},
+    safe,
+};
+use clap::{Args, CommandFactory, Parser, Subcommand};
+use std::{
+    collections::BTreeSet,
+    io::{self, IsTerminal, Read, Write},
+    path::{Path, PathBuf},
+};
+
+#[derive(Parser, Debug)]
+#[command(
+    version,
+    about = "Reclaim space from idle Git worktrees",
+    after_help = "Start with botmop scan. Run botmop in a terminal to browse the results.\nUse botmop init --preview to see the exact files eligible for cleanup."
+)]
+struct Cli {
+    /// Limit discovery to this repository. Repeat for multiple repositories.
+    #[arg(long, global = true, value_name = "DIR")]
+    repo: Vec<PathBuf>,
+    /// Print structured output without prompting.
+    #[arg(long, global = true)]
+    json: bool,
+    /// Use a scrollback-friendly report without color or cursor movement.
+    #[arg(long, global = true)]
+    plain: bool,
+    #[command(subcommand)]
+    cmd: Option<Cmd>,
+}
+#[derive(Args, Debug, Default)]
+struct Scope {
+    /// Minimum age in days, measured from the latest local activity.
+    #[arg(long,default_value="3",value_parser=clap::value_parser!(u64).range(1..=3650))]
+    days: u64,
+    /// Include verified installations that may require a download to rebuild.
+    #[arg(long)]
+    downloads: bool,
+    /// Limit the preview to these types of output.
+    #[arg(long, value_enum, value_delimiter = ',')]
+    kind: Vec<Kind>,
+    /// Limit the preview to an exact checkout-relative output directory.
+    #[arg(long, value_name = "RELATIVE")]
+    path: Vec<PathBuf>,
+}
+#[derive(Subcommand, Debug)]
+enum Cmd {
+    /// Report storage by linked checkout. No changes.
+    Scan(Scope),
+    /// Show eligible paths, waiting apps and reasons for protection.
+    Plan {
+        #[command(flatten)]
+        scope: Scope,
+        /// Make the read-only intent explicit.
+        #[arg(long)]
+        preview: bool,
+        /// Select the largest eligible paths until the estimate meets this goal.
+        #[arg(long,value_name="SIZE",value_parser=parse_size)]
+        free: Option<u64>,
+    },
+    /// Review existing outputs and approve one batch from a terminal.
+    Init {
+        #[command(flatten)]
+        scope: Scope,
+        /// Show the report only.
+        #[arg(long)]
+        preview: bool,
+        /// Also queue the listed waiting paths for up to 24 hours.
+        #[arg(long)]
+        when_quiet: bool,
+    },
+    /// Show the files and checks behind a worktree ID.
+    Explain { id: String },
+    /// Preview, enable or revoke a repository rule.
+    Auto {
+        #[command(subcommand)]
+        rule: Auto,
+    },
+    /// Process approved rules and queued items once.
+    Run,
+    /// Show rules, pending cleanup and protected worktrees.
+    Status,
+    /// Print the receipt log, including interrupted operations.
+    History,
+    /// Protect one worktree and cancel its queued cleanup.
+    Keep { id: String },
+    /// Remove a Botmop pin.
+    Unkeep { id: String },
+    /// Stop cleanup and cancel queued items. Staged worktrees stay held.
+    Pause,
+    /// Restart observation for existing rules.
+    Resume,
+    /// Undo a staged move or recover a removed checkout from its commit.
+    Restore { receipt: String },
+    /// Record a session lifecycle event from JSON on stdin.
+    Hook,
+    /// Generate a macOS launch agent for hourly checks.
+    Launchd,
+    /// Write completion definitions to stdout.
+    Completions { shell: clap_complete::Shell },
+}
+#[derive(Args, Debug)]
+struct Grant {
+    /// Dedicated directory containing linked worktrees.
+    #[arg(long)]
+    root: PathBuf,
+    /// Show the scope without granting permission (default).
+    #[arg(long, conflicts_with = "enable")]
+    preview: bool,
+    /// Request approval at the terminal.
+    #[arg(long)]
+    enable: bool,
+}
+#[derive(Subcommand, Debug)]
+enum Auto {
+    /// Discard verified outputs after 72 quiet hours.
+    Outputs {
+        #[command(flatten)]
+        grant: Grant,
+        /// Exact relative path in each checkout. Repeat for more paths.
+        #[arg(long, required = true)]
+        path: Vec<PathBuf>,
+        /// Include supported reinstallable packages and browsers.
+        #[arg(long)]
+        downloads: bool,
+    },
+    /// Retire pristine Git-owned checkouts after a verified GitHub merge.
+    Merged {
+        #[command(flatten)]
+        grant: Grant,
+        /// Trusted destination branch.
+        #[arg(long, default_value = "main")]
+        base: String,
+        /// Required source branch prefix, such as agent/.
+        #[arg(long)]
+        prefix: String,
+        /// Include already merged branches in this observation period.
+        #[arg(long)]
+        include_existing: bool,
+    },
+    /// Revoke one rule and freeze its pending retirements.
+    Disable { id: String },
+}
+
+fn parse_size(s: &str) -> std::result::Result<u64, String> {
+    let s = s.to_ascii_uppercase();
+    let n = s.bytes().take_while(u8::is_ascii_digit).count();
+    let unit = match &s[n..] {
+        "B" | "" => 1,
+        "KB" => 1000,
+        "MB" => 1_000_000,
+        "GB" => 1_000_000_000,
+        "TB" => 1_000_000_000_000,
+        _ => return Err("use a whole number with KB, MB, GB or TB".into()),
+    };
+    s[..n]
+        .parse::<u64>()
+        .ok()
+        .and_then(|v| v.checked_mul(unit))
+        .filter(|v| *v > 0)
+        .context("expected a positive size such as 2GB")
+        .map_err(|e| e.to_string())
+}
+fn tty() -> bool {
+    io::stdin().is_terminal() && io::stdout().is_terminal()
+}
+fn confirm(phrase: &str) -> Result<bool> {
+    ensure!(tty(), "approval requires a terminal");
+    print!("\nType {phrase} to confirm, or press return to cancel  ");
+    io::stdout().flush()?;
+    let mut input = String::new();
+    io::stdin().read_line(&mut input)?;
+    if input.trim() == phrase {
+        Ok(true)
+    } else {
+        println!("Cancelled. No changes.");
+        Ok(false)
+    }
+}
+fn json(v: &impl serde::Serialize) -> Result<()> {
+    let mut out = io::stdout().lock();
+    serde_json::to_writer(&mut out, v)?;
+    writeln!(out)?;
+    Ok(())
+}
+fn write_log(log: &[String], structured: bool) -> Result<()> {
+    if structured {
+        return json(&serde_json::json!({"schema":1,"events":log}));
+    }
+    for line in log {
+        println!("{}", safe(line));
+    }
+    Ok(())
+}
+fn repos(cli: &Cli) -> Result<BTreeSet<PathBuf>> {
+    if cli.repo.is_empty() {
+        git::defaults()
+    } else {
+        cli.repo.iter().map(|p| git::primary(p)).collect()
+    }
+}
+fn show(cli: &Cli) -> Result<()> {
+    let fallback = Scope {
+        days: 3,
+        ..Default::default()
+    };
+    let scope = match &cli.cmd {
+        Some(Cmd::Scan(s) | Cmd::Init { scope: s, .. } | Cmd::Plan { scope: s, .. }) => s,
+        _ => &fallback,
+    };
+    let options = Options {
+        days: scope.days,
+        downloads: scope.downloads,
+        kinds: scope.kind.clone(),
+        paths: scope.path.clone(),
+        at: botmop::now(),
+    };
+    let state = journal::load(&journal::location()?)?;
+    let interactive =
+        tty() && !cli.json && !cli.plain && std::env::var("TERM").is_ok_and(|s| s != "dumb");
+    let color = interactive && std::env::var_os("NO_COLOR").is_none();
+    let progress = interactive && io::stderr().is_terminal();
+    let width = crossterm::terminal::size().map_or(80, |s| s.0 as usize);
+    let report = inventory::scan(&repos(cli)?, &options, &state, |i, count, path| {
+        if progress {
+            eprint!(
+                "\r\x1b[2KScanning {i}/{count}  {}",
+                safe(&path.file_name().unwrap_or_default().to_string_lossy())
+            );
+        }
+    })?;
+    if progress {
+        eprint!("\r\x1b[2K");
+    }
+    let plan = matches!(cli.cmd, Some(Cmd::Init { .. } | Cmd::Plan { .. }));
+    match &cli.cmd {
+        None if interactive && !report.rows.is_empty() => return console::browse(&report, color),
+        Some(Cmd::Explain { id }) => {
+            let row = report.find(id)?;
+            if cli.json {
+                return json(&serde_json::json!({"schema":1,"row":row}));
+            }
+            console::detail(row, report.scanned_at);
+            return Ok(());
+        }
+        Some(Cmd::Keep { id } | Cmd::Unkeep { id }) => {
+            let id = report.find(id)?.id.clone();
+            let mut j = Journal::open(journal::location()?)?;
+            let action = if matches!(cli.cmd, Some(Cmd::Keep { .. })) {
+                j.data.pins.insert(id.clone());
+                j.data.freeze(Some(&id));
+                "Protected"
+            } else {
+                ensure!(
+                    !cli.json && confirm(&format!("UNKEEP {id}"))?,
+                    "pin unchanged"
+                );
+                j.data.pins.remove(&id);
+                "Unpinned"
+            };
+            j.save()?;
+            return write_log(&[format!("{action} {id}")], cli.json);
+        }
+        Some(Cmd::Plan {
+            free: Some(goal), ..
+        }) => {
+            let targets = report.targets("ready");
+            let volumes: BTreeSet<_> = targets.iter().map(|t| t.root_id.dev).collect();
+            ensure!(volumes.len() <= 1, "choose one volume with --repo");
+            let mut total = 0;
+            let selected: Vec<_> = targets
+                .into_iter()
+                .take_while(|t| {
+                    if total >= *goal {
+                        return false;
+                    }
+                    total += t.bytes;
+                    true
+                })
+                .collect();
+            let short = goal.saturating_sub(total);
+            if cli.json {
+                return json(
+                    &serde_json::json!({"schema":1,"goal_bytes":goal,"estimate_bytes":total,"shortfall_bytes":short,"targets":selected,"warnings":report.warnings}),
+                );
+            }
+            println!(
+                "{} goal    {} estimated    {} short",
+                console::bytes(*goal),
+                console::bytes(total),
+                console::bytes(short)
+            );
+            console::print_targets(&selected);
+            for warning in report.warnings {
+                eprintln!("{}", safe(&warning))
+            }
+            return Ok(());
+        }
+        _ => {}
+    }
+    if cli.json {
+        return json(&report);
+    }
+    if !matches!(cli.cmd, Some(Cmd::Init { preview: false, .. }))
+        || report.ready_bytes + report.waiting_bytes == 0
+        || !tty()
+    {
+        console::report(&report, plan, width, color);
+    }
+    if let Some(Cmd::Init {
+        preview: false,
+        when_quiet,
+        ..
+    }) = cli.cmd
+    {
+        let mut ready = report.targets("ready");
+        let mut waiting = if when_quiet {
+            report.targets("app_open")
+        } else {
+            vec![]
+        };
+        if ready.is_empty() && waiting.is_empty() {
+            if report.waiting_bytes > 0 && tty() {
+                console::report(&report, true, width, color);
+            }
+            if report.waiting_bytes > 0 {
+                println!("\nUse --when-quiet to queue waiting paths for the next botmop run.")
+            }
+            return Ok(());
+        }
+        if !tty() {
+            println!("\nPreview only. Run in a terminal to approve.");
+            return Ok(());
+        }
+        if interactive {
+            let targets: Vec<_> = ready.iter().chain(&waiting).cloned().collect();
+            let selected = console::select(&targets, color)?;
+            if selected.is_empty() {
+                println!("Cancelled. No changes.");
+                return Ok(());
+            }
+            ready.retain(|t| selected.contains(&t.path()));
+            waiting.retain(|t| selected.contains(&t.path()));
+        }
+        if !ready.is_empty() {
+            println!("Ready for review");
+            console::print_targets(&ready);
+        }
+        if !waiting.is_empty() {
+            println!("Waiting for apps to quit");
+            console::print_targets(&waiting);
+        }
+        println!(
+            "\nPermanently discard {} selected directories, including any edits inside them.",
+            ready.len() + waiting.len()
+        );
+        if !waiting.is_empty() {
+            println!(
+                "Queue {} waiting directories for up to 24 hours. Run botmop run after quitting the apps.",
+                waiting.len()
+            )
+        }
+        println!(
+            "Confirm the listed folders are disposable and have no pending jobs, pins or other users."
+        );
+        if scope.downloads {
+            println!("Reinstallation may require downloads and install scripts.")
+        }
+        if !confirm("CLEAN")? {
+            return Ok(());
+        }
+
+        let now = botmop::now();
+        ensure!(
+            (report.scanned_at..=report.scanned_at + 900).contains(&now),
+            "preview expired, run init again"
+        );
+        let mut j = Journal::open(journal::location()?)?;
+        if !waiting.is_empty() {
+            maintenance::queue(&mut j, waiting, scope.days, now)?;
+        }
+        let start = j.data.receipts.len();
+        let log = maintenance::clean(&mut j, &ready, scope.days, &System, now)?;
+        write_log(&log, false)?;
+        let delta: i64 = j.data.receipts[start..]
+            .iter()
+            .filter_map(|r| r.observed_delta)
+            .sum();
+        println!(
+            "Observed free space {}{}",
+            if delta < 0 { "−" } else { "+" },
+            console::bytes(delta.unsigned_abs())
+        );
+    }
+
+    Ok(())
+}
+fn auto(cli: &Cli, auto: &Auto) -> Result<()> {
+    if let Auto::Disable { id } = auto {
+        let mut j = Journal::open(journal::location()?)?;
+        ensure!(j.data.rules.iter().any(|r| r.id == *id), "unknown rule");
+        j.data.rules.retain(|r| r.id != *id);
+        j.data.watches.retain(|k, _| !k.starts_with(id));
+        for r in &mut j.data.receipts {
+            if r.retirement.as_ref().is_some_and(|a| a.grant == *id)
+                && r.phase == journal::Phase::Staged
+            {
+                r.phase = journal::Phase::Held;
+            }
+        }
+        j.save()?;
+        return write_log(&[format!("Disabled {id}")], cli.json);
+    }
+    ensure!(cli.repo.len() <= 1, "select a single repository");
+    let repo = git::primary(cli.repo.first().map_or(Path::new("."), PathBuf::as_path))?;
+    let grant = match auto {
+        Auto::Outputs { grant, .. } | Auto::Merged { grant, .. } => grant,
+        _ => unreachable!(),
+    };
+    let root = grant.root.canonicalize()?;
+    let root_id = disk::identity(&root)?;
+    let repo_id = disk::identity(&repo.join(".git"))?;
+    ensure!(
+        disk::valid_path(&root)
+            && !repo.starts_with(&root)
+            && !root.starts_with(repo.join(".git"))
+            && !journal::location()?.starts_with(&root)
+            && !root.starts_with(journal::location()?),
+        "choose a dedicated checkout root"
+    );
+    let trees = git::list(&repo)?.into_iter().collect::<Result<Vec<_>>>()?;
+    let eligible: Vec<_> = trees
+        .iter()
+        .filter(|t| t.path.starts_with(&root) && t.path != root)
+        .collect();
+    let summary = match auto {
+        Auto::Outputs {
+            path, downloads, ..
+        } => {
+            for p in path {
+                ensure!(
+                    disk::valid_path(p)
+                        && !p.is_absolute()
+                        && Kind::at(p).is_some_and(|k| !k.download() || *downloads),
+                    "unsupported path or missing --downloads"
+                );
+            }
+            format!(
+                "Permanently remove verified outputs after 72 quiet hours.\nPaths  {}\nEdits inside these directories will be lost.{}",
+                path.iter()
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                if *downloads {
+                    " Reinstallation may require downloads."
+                } else {
+                    ""
+                }
+            )
+        }
+        Auto::Merged {
+            base,
+            prefix,
+            include_existing,
+            ..
+        } => {
+            ensure!(
+                !prefix.is_empty()
+                    && prefix.ends_with('/')
+                    && !base.is_empty()
+                    && safe(base) == *base
+                    && safe(prefix) == *prefix,
+                "use a branch prefix ending in /"
+            );
+            ensure!(
+                !root
+                    .components()
+                    .any(|c| c.as_os_str() == ".claude" || c.as_os_str() == ".codex"),
+                "choose a Git-owned root outside agent storage"
+            );
+            format!(
+                "Read PRs from github.com/{} via gh. Retire clean {prefix}* branches merged into {base}.\n{}  ·  24 quiet hours  ·  1 hour to undo  ·  branches kept",
+                provider::origin(&repo)?,
+                if *include_existing {
+                    "Includes past merges"
+                } else {
+                    "Future merges only"
+                }
+            )
+        }
+        _ => unreachable!(),
+    };
+    if cli.json {
+        ensure!(
+            !grant.enable,
+            "enabling a rule requires the interactive command"
+        );
+        return json(
+            &serde_json::json!({"schema":1,"repo":repo,"root":root,"scope":summary,"worktrees":eligible}),
+        );
+    }
+    println!(
+        "{}\nRoot  {}\n{summary}\n\n{} current checkouts under this root",
+        console::human_path(&repo),
+        console::human_path(&root),
+        eligible.len()
+    );
+    for t in eligible {
+        println!("{}  {}", t.owner.label(), console::human_path(&t.path));
+    }
+    if !grant.enable {
+        return Ok(());
+    }
+    println!("\nThis also covers future checkouts. Confirm you control this root and its jobs.");
+    if !confirm("ENABLE")? {
+        return Ok(());
+    }
+    let action = match auto {
+        Auto::Outputs {
+            path, downloads, ..
+        } => Action::Outputs {
+            paths: path.clone(),
+            downloads: *downloads,
+        },
+        Auto::Merged {
+            base,
+            prefix,
+            include_existing,
+            ..
+        } => Action::Merged {
+            remote: Github.identify(&repo)?,
+            base: base.clone(),
+            prefix: prefix.clone(),
+            existing: *include_existing,
+        },
+        _ => unreachable!(),
+    };
+    let created = botmop::now();
+    let id = format!(
+        "A{}",
+        botmop::id(&serde_json::to_vec(&(&repo, &root, &action, created))?)
+    );
+    let rule = Rule {
+        id: id.clone(),
+        created,
+        repo,
+        repo_id,
+        root,
+        root_id,
+        action,
+    };
+    rule.valid()?;
+    let mut j = Journal::open(journal::location()?)?;
+    ensure!(
+        !j.data.rules.iter().any(|r| r.repo == rule.repo
+            && (r.root.starts_with(&rule.root) || rule.root.starts_with(&r.root))
+            && std::mem::discriminant(&r.action) == std::mem::discriminant(&rule.action)),
+        "overlapping rule already enabled"
+    );
+    j.data.rules.push(rule);
+    j.save()?;
+    println!("Enabled {id}. Schedule botmop run hourly to start observation.");
+    Ok(())
+}
+
+fn hook() -> Result<()> {
+    let event: serde_json::Value = serde_json::from_reader(io::stdin().take(1024 * 1024))?;
+    let string = |s: &str| event[s].as_str().context("missing session field");
+    let cwd = Path::new(string("cwd")?).canonicalize()?;
+    let id = botmop::id(string("session_id")?.as_bytes());
+    let event = string("hook_event_name")?;
+    ensure!(
+        matches!(event, "SessionStart" | "SessionEnd"),
+        "unsupported session event"
+    );
+    let path = journal::location()?;
+    if disk::vacant(&path) {
+        return Ok(());
+    }
+    let mut j = Journal::open(path)?;
+    let tree = j
+        .data
+        .rules
+        .iter()
+        .filter(|r| cwd.starts_with(&r.root))
+        .flat_map(|r| git::list(&r.repo).unwrap_or_default())
+        .flatten()
+        .chain(j.data.queue.iter().map(|x| x.target.tree.clone()))
+        .find(|t| cwd.starts_with(&t.path));
+    let Some(t) = tree else { return Ok(()) };
+    ensure!(!string("session_id")?.is_empty(), "empty session id");
+    let key = botmop::id(&serde_json::to_vec(&(id, &t.admin_id, &t.root_id))?);
+    j.data
+        .session(&t, key, event == "SessionStart", botmop::now());
+    j.save()
+}
+fn launchd() -> Result<()> {
+    let path = std::env::current_exe()?;
+    let path = path
+        .to_str()
+        .context("unsupported executable path")?
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    println!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>dev.botmop.hourly</string>
+  <key>ProgramArguments</key><array><string>{path}</string><string>run</string></array>
+  <key>StartInterval</key><integer>3600</integer>
+  <key>EnvironmentVariables</key><dict>
+    <key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
+</dict>
+</plist>"#
+    );
+    Ok(())
+}
+fn execute(cli: Cli) -> Result<()> {
+    ensure!(
+        cli.repo.is_empty()
+            || matches!(
+                cli.cmd,
+                None | Some(
+                    Cmd::Scan(_)
+                        | Cmd::Plan { .. }
+                        | Cmd::Explain { .. }
+                        | Cmd::Keep { .. }
+                        | Cmd::Unkeep { .. }
+                        | Cmd::Init { .. }
+                        | Cmd::Auto {
+                            rule: Auto::Outputs { .. } | Auto::Merged { .. }
+                        }
+                )
+            ),
+        "this command is global and does not accept --repo"
+    );
+    match &cli.cmd {
+        Some(Cmd::Completions { shell }) => {
+            clap_complete::generate(*shell, &mut Cli::command(), "botmop", &mut io::stdout());
+            Ok(())
+        }
+        Some(Cmd::Launchd) => launchd(),
+        Some(Cmd::Hook) => hook(),
+        Some(Cmd::Auto { rule }) => auto(&cli, rule),
+        Some(Cmd::History | Cmd::Status) => {
+            let state = journal::load(&journal::location()?)?;
+            if cli.json {
+                return json(&state);
+            }
+            if matches!(cli.cmd, Some(Cmd::Status)) {
+                println!(
+                    "{}  ·  {} rules  ·  {} queued  ·  {} pinned",
+                    if state.paused {
+                        "Paused"
+                    } else {
+                        "Monitoring settings"
+                    },
+                    state.rules.len(),
+                    state.queue.len(),
+                    state.pins.len()
+                );
+                println!(
+                    "Last run  {}",
+                    state
+                        .last_run
+                        .map(console::date)
+                        .unwrap_or_else(|| "never".into())
+                );
+                for r in state.rules {
+                    println!(
+                        "{}  {}  {}",
+                        r.id,
+                        console::human_path(&r.root),
+                        safe(&serde_json::to_string(&r.action)?)
+                    );
+                }
+                for item in state.queue {
+                    println!(
+                        "Until {}  {}",
+                        console::date(item.created + DAY),
+                        console::human_path(&item.target.path())
+                    );
+                }
+                for pin in state.pins {
+                    println!("Pinned  {pin}");
+                }
+            }
+            let mut shown = 0;
+            for r in state
+                .receipts
+                .iter()
+                .rev()
+                .filter(|r| r.pending() || matches!(cli.cmd, Some(Cmd::History)))
+            {
+                shown += 1;
+                println!(
+                    "{}  {:?}  {}  {}",
+                    r.id,
+                    r.phase,
+                    console::date(r.changed),
+                    console::human_path(&r.source())
+                );
+                if r.phase == journal::Phase::Staged {
+                    println!("         Undo before {}", console::date(r.changed + UNDO));
+                }
+                if r.pending() {
+                    println!(
+                        "         Review {}  ·  botmop restore {}",
+                        console::human_path(&journal::location()?.join(&r.id)),
+                        r.id
+                    );
+                }
+                if let Some(n) = r.observed_delta {
+                    println!(
+                        "         Free space {}{}",
+                        if n < 0 { "−" } else { "+" },
+                        console::bytes(n.unsigned_abs())
+                    );
+                }
+            }
+            if shown == 0 && matches!(cli.cmd, Some(Cmd::History)) {
+                println!("No cleanup receipts yet.")
+            }
+            Ok(())
+        }
+        Some(Cmd::Run | Cmd::Pause | Cmd::Resume | Cmd::Restore { .. }) => {
+            let mut j = Journal::open(journal::location()?)?;
+            match &cli.cmd {
+                Some(Cmd::Run) => write_log(
+                    &maintenance::run(&mut j, &System, &Github, botmop::now())?,
+                    cli.json,
+                ),
+                Some(Cmd::Restore { receipt }) => {
+                    maintenance::restore(&mut j, receipt, botmop::now())?;
+                    write_log(
+                        &[format!("Restored {receipt}. The checkout is pinned.")],
+                        cli.json,
+                    )
+                }
+                Some(Cmd::Pause) => {
+                    j.data.paused = true;
+                    j.data.freeze(None);
+                    j.save()?;
+                    write_log(
+                        &["Paused. Queued items cancelled and staged worktrees held.".into()],
+                        cli.json,
+                    )
+                }
+                Some(Cmd::Resume) => {
+                    ensure!(!cli.json && confirm("RESUME")?, "cleanup remains paused");
+                    j.data.paused = false;
+                    j.save()?;
+                    println!("Observation restarted.");
+                    Ok(())
+                }
+                _ => unreachable!(),
+            }
+        }
+        _ => show(&cli),
+    }
+}
+fn main() {
+    if let Err(e) = execute(Cli::parse()) {
+        if e.downcast_ref::<io::Error>()
+            .is_some_and(|x| x.kind() == io::ErrorKind::BrokenPipe)
+        {
+            return;
+        }
+        eprintln!("botmop · {}", safe(&format!("{e:#}")));
+        std::process::exit(1)
+    }
+}

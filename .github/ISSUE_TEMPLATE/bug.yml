@@ -1,0 +1,25 @@
+name: Unexpected behavior
+description: Report a reproducible problem or an incorrect hold.
+title: "[Bug] "
+body:
+  - type: markdown
+    attributes:
+      value: "For possible data loss or a security issue, follow SECURITY.md. Replace private paths and names with examples."
+  - type: input
+    id: version
+    attributes:
+      label: Botmop version and operating system
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: How can we reproduce this with a disposable repository?
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: What did you expect and what happened?
+    validations:
+      required: true
