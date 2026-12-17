@@ -20,9 +20,7 @@ The agent running the skill can also keep the worktree busy. [Schedule Botmop](d
 Install with Homebrew or [use Cargo](docs/first-run.md#install-with-cargo).
 
 ```sh
-brew tap czekaj/botmop \
-  https://github.com/czekaj/botmop
-brew install botmop
+brew install czekaj/tap/botmop
 ```
 
 - `botmop` shows where the space went. Press `c` to review what you can clean.

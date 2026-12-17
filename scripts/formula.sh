@@ -1,6 +1,6 @@
 #!/bin/sh
 # Print the Homebrew formula for one version. It installs the downloads listed
-# in a SHA256SUMS file. Each release replaces Formula/botmop.rb with this.
+# in a SHA256SUMS file. Each release saves this in czekaj/homebrew-tap.
 # Usage: scripts/formula.sh VERSION SHA256SUMS [FOLDER_URL]
 set -eu
 version=$1
@@ -20,7 +20,8 @@ mac_intel=$(download x86_64-apple-darwin)
 linux_arm=$(download aarch64-unknown-linux-musl)
 linux_intel=$(download x86_64-unknown-linux-musl)
 cat <<RUBY
-# Each release replaces this file. Change scripts/formula.sh instead.
+# Each Botmop release replaces this file. To change it, edit scripts/formula.sh
+# in https://github.com/czekaj/botmop.
 class Botmop < Formula
   desc "Reclaim space from idle Git worktrees used by coding agents"
   homepage "https://github.com/czekaj/botmop"

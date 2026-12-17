@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Install with one command, `brew install czekaj/tap/botmop`.
 - Accept Vite builds with the service worker and other files that `vite-plugin-pwa` adds.
 
 ## 0.2.0
