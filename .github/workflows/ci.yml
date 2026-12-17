@@ -17,7 +17,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, ubuntu-latest]
+        # GitHub is short of Apple silicon Macs, so macos-latest jobs are often
+        # cancelled before they start. Return to it once they start promptly.
+        os: [macos-15-intel, ubuntu-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
