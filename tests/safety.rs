@@ -7,9 +7,10 @@ use botmop::{
     git::{self, Tree},
     inventory::{self, Options},
     journal::{Action, Journal, Phase, Rule, Target},
-    maintenance::{self, Processes},
+    maintenance::{self, Host},
     policy::{DAY, HOUR},
     provider::{Merge, Provider, Remote},
+    removal::Method,
 };
 use std::{
     cell::Cell,
@@ -152,7 +153,7 @@ impl Fixture {
     }
 }
 struct Idle;
-impl Processes for Idle {
+impl Host for Idle {
     fn snapshot(&self) -> Activity {
         Activity::default()
     }
@@ -180,7 +181,7 @@ fn first_run_keeps_checkout_and_branch() {
     let mut f = Fixture::new();
     f.site();
     let target = f.target();
-    let log = maintenance::clean(&mut f.j, &[target], 3, &Idle, f.now).unwrap();
+    let log = maintenance::clean(&mut f.j, &[target], Method::Permanent, 3, &Idle, f.now).unwrap();
     assert!(log[0].contains("Removed"), "{log:?}");
     assert!(!f.tree.path.join("dist").exists());
     assert_eq!(f.tree.refresh().unwrap(), f.tree);
@@ -193,7 +194,7 @@ fn changed_plan_cannot_delete() {
     f.site();
     let t = f.target();
     f.put("dist/assets/app-1234abcd.js", "edited");
-    maintenance::clean(&mut f.j, &[t], 3, &Idle, f.now).unwrap();
+    maintenance::clean(&mut f.j, &[t], Method::Permanent, 3, &Idle, f.now).unwrap();
     assert!(f.tree.path.join("dist").exists());
     assert!(f.j.data.receipts.is_empty());
 }
@@ -257,7 +258,7 @@ fn vite_checks_the_index() {
 #[test]
 fn interrupted_output_restores_without_overwrite() {
     struct Race(Cell<u8>);
-    impl Processes for Race {
+    impl Host for Race {
         fn snapshot(&self) -> Activity {
             self.0.set(self.0.get() + 1);
             let mut a = Activity::default();
@@ -268,7 +269,15 @@ fn interrupted_output_restores_without_overwrite() {
     let mut f = Fixture::new();
     f.site();
     let t = f.target();
-    maintenance::clean(&mut f.j, &[t], 3, &Race(Cell::new(0)), f.now).unwrap();
+    maintenance::clean(
+        &mut f.j,
+        &[t],
+        Method::Permanent,
+        3,
+        &Race(Cell::new(0)),
+        f.now,
+    )
+    .unwrap();
     assert_eq!(f.j.data.receipts[0].phase, Phase::Held);
     let path = f.tree.path.join("dist");
     fs::create_dir(&path).unwrap();
@@ -282,7 +291,7 @@ fn queue_expires_without_deleting() {
     let mut f = Fixture::new();
     f.site();
     let t = f.target();
-    maintenance::queue(&mut f.j, vec![t], 3, f.now).unwrap();
+    maintenance::queue(&mut f.j, vec![t], Method::Permanent, 3, f.now).unwrap();
     maintenance::run(
         &mut f.j,
         &Idle,
@@ -343,6 +352,8 @@ fn rule_can_discard_only_its_selected_path_after_observation() {
     );
     f.enroll(Action::Outputs {
         paths: vec!["dist".into()],
+        days: 3,
+        method: Method::Permanent,
         downloads: false,
     });
     let provider = Local {
@@ -388,7 +399,7 @@ fn output_permission_never_authorizes_checkout_removal() {
     f.site();
     let t = f.target();
     f.j.data.pins.insert(f.tree.id());
-    maintenance::clean(&mut f.j, &[t], 3, &Idle, f.now).unwrap();
+    maintenance::clean(&mut f.j, &[t], Method::Permanent, 3, &Idle, f.now).unwrap();
     assert!(f.tree.path.join("dist").is_dir());
     assert!(f.j.data.receipts.is_empty());
 }
@@ -399,7 +410,13 @@ fn cli_json_is_a_read_only_report() {
     let state = f.j.dir.join("app-state");
     let cmd = Command::new(env!("CARGO_BIN_EXE_botmop"))
         .env("XDG_STATE_HOME", &state)
-        .args(["init", "--repo", f.tree.repo.to_str().unwrap(), "--json"])
+        .args([
+            "clean",
+            "--delete",
+            "--repo",
+            f.tree.repo.to_str().unwrap(),
+            "--json",
+        ])
         .output()
         .unwrap();
     assert!(cmd.status.success());
@@ -407,6 +424,7 @@ fn cli_json_is_a_read_only_report() {
     assert_eq!(value["schema"], 1);
     assert_eq!(value["rows"][0]["id"], f.tree.id());
     assert_eq!(value["ready_bytes"], 0);
+    assert_eq!(value["method"], "permanent");
     assert!(!state.exists());
 }
 #[test]
@@ -494,4 +512,126 @@ fn ignored_file_is_not_enough_to_authorize_deletion() {
 fn journal_rejects_two_writers() {
     let f = Fixture::new();
     assert!(Journal::open(f.j.dir.clone()).is_err());
+}
+
+/// Never touch a developer's real Trash. Model Finder's rename into another
+/// directory on the same volume and return the final, potentially renamed URL.
+struct Bin(PathBuf);
+impl Host for Bin {
+    fn snapshot(&self) -> Activity {
+        Activity::default()
+    }
+    fn trash(&self, src: &Path) -> Result<PathBuf> {
+        let to = self.0.join("R000001 2");
+        fs::rename(src, &to)?;
+        Ok(to)
+    }
+}
+#[test]
+fn trash_and_restore_preserve_the_exact_contents() {
+    let mut f = Fixture::new();
+    f.site();
+    let t = f.target();
+    let bin = Bin(f.tree.repo.clone());
+    maintenance::clean(&mut f.j, &[t], Method::Trash, 3, &bin, f.now).unwrap();
+    let r = &f.j.data.receipts[0];
+    assert_eq!(r.phase, Phase::Trashed);
+    assert_eq!(r.observed_delta, None);
+    assert!(r.trash_path.as_ref().unwrap().join("index.html").is_file());
+    let replacement = f.put("dist/index.html", "replacement");
+    assert!(maintenance::restore(&mut f.j, "R000001", f.now).is_err());
+    assert_eq!(fs::read_to_string(&replacement).unwrap(), "replacement");
+    fs::remove_file(&replacement).unwrap();
+    fs::remove_dir(replacement.parent().unwrap()).unwrap();
+    maintenance::restore(&mut f.j, "R000001", f.now).unwrap();
+    assert!(
+        fs::read_to_string(&replacement)
+            .unwrap()
+            .contains("app-1234abcd.js")
+    );
+}
+#[test]
+fn finder_put_back_allows_retry_without_trash_access() {
+    let mut f = Fixture::new();
+    f.site();
+    let t = f.target();
+    let bin = Bin(f.tree.repo.clone());
+    maintenance::clean(&mut f.j, &[t], Method::Trash, 3, &bin, f.now).unwrap();
+    let path = f.j.data.receipts[0].trash_path.clone().unwrap();
+    let held = path.with_file_name("aside");
+    fs::rename(&path, &held).unwrap();
+    fs::create_dir(&path).unwrap();
+    let err = maintenance::restore(&mut f.j, "R000001", f.now).unwrap_err();
+    assert!(err.to_string().contains("Finder"));
+    assert!(path.is_dir());
+    assert!(!f.tree.path.join("dist").exists());
+    fs::rename(&held, f.j.stage("R000001")).unwrap();
+    maintenance::restore(&mut f.j, "R000001", f.now).unwrap();
+    assert!(f.tree.path.join("dist/index.html").is_file());
+    assert_eq!(f.j.data.receipts[0].phase, Phase::Restored);
+}
+#[test]
+fn unavailable_trash_never_falls_back_to_deletion() {
+    let mut f = Fixture::new();
+    f.site();
+    let t = f.target();
+    maintenance::clean(&mut f.j, &[t], Method::Trash, 3, &Idle, f.now).unwrap();
+    assert_eq!(f.j.data.receipts[0].phase, Phase::Held);
+    assert!(f.j.stage("R000001").join("index.html").exists());
+    maintenance::restore(&mut f.j, "R000001", f.now).unwrap();
+    assert!(f.tree.path.join("dist/index.html").exists());
+}
+#[test]
+fn a_new_default_cannot_change_an_approved_queue() {
+    let mut f = Fixture::new();
+    f.site();
+    let t = f.target();
+    maintenance::queue(&mut f.j, vec![t], Method::Trash, 3, f.now).unwrap();
+    f.j.data.default_method = Some(Method::Permanent);
+    f.j.save().unwrap();
+    let state = botmop::journal::load(&f.j.dir).unwrap();
+    assert_eq!(state.queue[0].method, Method::Trash);
+    let bin = Bin(f.tree.repo.clone());
+    maintenance::run(
+        &mut f.j,
+        &bin,
+        &Local {
+            merged: 0,
+            failed: Cell::new(true),
+        },
+        f.now + 1,
+    )
+    .unwrap();
+    assert_eq!(f.j.data.receipts[0].phase, Phase::Trashed);
+}
+#[test]
+fn output_rule_keeps_its_own_method_and_age() {
+    let mut f = Fixture::new();
+    f.site();
+    f.enroll(Action::Outputs {
+        paths: vec!["dist".into()],
+        method: Method::Trash,
+        days: 5,
+        downloads: false,
+    });
+    f.j.data.default_method = Some(Method::Permanent);
+    let bin = Bin(f.tree.repo.clone());
+    let provider = Local {
+        merged: 0,
+        failed: Cell::new(true),
+    };
+    for hour in (0..=120).step_by(2) {
+        assert!(f.tree.path.join("dist").exists());
+        maintenance::run(&mut f.j, &bin, &provider, f.now + hour * HOUR).unwrap();
+    }
+    assert_eq!(f.j.data.receipts[0].phase, Phase::Trashed);
+    assert_eq!(f.j.data.receipts[0].observed_delta, None);
+}
+#[test]
+fn opposed_methods_are_rejected_by_the_cli() {
+    let out = Command::new(env!("CARGO_BIN_EXE_botmop"))
+        .args(["clean", "--trash", "--delete"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
 }

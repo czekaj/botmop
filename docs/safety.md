@@ -44,6 +44,7 @@ botmop history
 | `Intent` | A durable record was saved before a move. | Check both paths. Restore can recognize an unchanged original if the move never happened. |
 | `Staged` | A whole checkout is waiting for the one-hour deadline. | Restore it to the original vacant path. |
 | `Held` | A move needs review or a check failed. | Inspect the staged path shown in history. Restore when the destination is vacant. |
+| `Trashed` | macOS moved the folder to Trash. | Use `botmop restore` before the item is permanently deleted. |
 | `Removing` | A purge started and completion is uncertain. | Preserve any remaining files. A restore may return only the surviving portion. |
 | `Removed` | Removal completed. | Rebuild outputs. A retired checkout can be recreated while its recovery ref exists. |
 | `Restored` | The checkout or output was returned. | It stays pinned until you explicitly unpin it. |
@@ -56,7 +57,13 @@ botmop restore R000001
 
 Restore refuses to overwrite a replacement. If a build has already recreated the directory, inspect both versions before moving the new one aside. If the registration or parent has changed, preserve both paths and recover manually.
 
-Completed output cleanup has **no backup**. Whole-worktree retirement keeps the original branch. After removal, restore checks out the saved commit on `botmop/recover-R000001`. The extra reference lives under `refs/botmop/recovery/` for at least 30 days after removal. A later run can expire it only if a surviving local branch contains the commit and the reference is unchanged.
+**macOS Trash.** Botmop stages each folder under its receipt ID, then asks macOS to move it to Trash. `botmop history` shows the resulting name and original path. A Trash move counts as **0 B reclaimed**. Botmop never empties Trash or switches to permanent deletion if the move fails. If the operation was interrupted, check both staging and Trash for the receipt ID.
+
+If macOS blocks direct recovery, locate the item in [Finder’s Trash](https://support.apple.com/guide/mac-help/delete-files-and-folders-on-mac-mchlp1093/mac). Choose **Put Back** if available. Otherwise move the original folder to the staging path printed by Botmop, using the exact receipt ID as its name. Retry `botmop restore R000001` with your receipt ID. Botmop verifies the folder’s identity before returning it to the worktree.
+
+**Permanent deletion.** There is no backup of deleted outputs. Rebuild them from source.
+
+**Whole worktrees.** A separate rule uses Git to retire the worktree and keeps the original branch. After removal, restore checks out the saved commit on `botmop/recover-R000001`. The extra reference lives under `refs/botmop/recovery/` for at least 30 days after removal. A later run can expire it only if a surviving local branch contains the commit and the reference is unchanged.
 
 ## State and privacy
 

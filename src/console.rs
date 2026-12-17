@@ -48,6 +48,45 @@ pub fn human_path(p: &Path) -> String {
     }
     safe(&p.display().to_string())
 }
+pub fn rule(rule: &botmop::journal::Rule) {
+    use botmop::journal::Action;
+    println!(
+        "{}  {}  ·  {}",
+        rule.id,
+        human_path(&rule.repo),
+        human_path(&rule.root)
+    );
+    match &rule.action {
+        Action::Outputs {
+            paths,
+            days,
+            method,
+            ..
+        } => {
+            let paths = paths.iter().map(|p| human_path(p)).collect::<Vec<_>>();
+            println!(
+                "  {}  ·  {days} quiet days  ·  {}",
+                method.label(),
+                paths.join(", ")
+            );
+        }
+        Action::Merged {
+            prefix,
+            base,
+            existing,
+            ..
+        } => println!(
+            "  Retire merged worktrees  ·  {}* → {}  ·  {}",
+            safe(prefix),
+            safe(base),
+            if *existing {
+                "Includes past merges"
+            } else {
+                "Future merges only"
+            }
+        ),
+    }
+}
 fn fit(s: &str, n: usize) -> String {
     if s.width() <= n {
         return format!("{s}{}", " ".repeat(n - s.width()));
@@ -193,7 +232,9 @@ pub fn report(r: &Report, plan: bool, width: usize, color: bool) {
                 );
             }
         }
-        println!("\nInspect with botmop explain <ID>  ·  Review paths with botmop plan");
+        println!(
+            "\nInspect with botmop explain <ID>  ·  Review a one-time cleanup with botmop clean"
+        );
     } else {
         for (code, label) in [
             ("ready", "Ready for review"),
@@ -301,7 +342,7 @@ pub fn select(items: &[Target], color: bool) -> Result<BTreeSet<std::path::PathB
         let mut view = vec![
             (
                 format!(
-                    "First cleanup    {} selected    {} paths",
+                    "One-time cleanup    {} selected    {} paths",
                     bytes(total),
                     paths.len()
                 ),
@@ -418,7 +459,7 @@ pub fn browse(report: &Report, color: bool) -> Result<()> {
                     safe(warning)
                 } else {
                     format!(
-                        "Preview only   ·   {} days idle   ·   {}",
+                        "Read-only   ·   {} days idle   ·   {}",
                         report.days,
                         if recent {
                             "oldest first"
@@ -460,7 +501,7 @@ pub fn browse(report: &Report, color: bool) -> Result<()> {
                 } else if width < 70 {
                     "↑↓ move  enter details  / find  q quit"
                 } else {
-                    "↑↓ move   space exclude   enter details   / find   s sort   q quit"
+                    "↑↓ move  space omit from total  enter details  / find  s sort  q quit"
                 }
                 .into(),
                 false,

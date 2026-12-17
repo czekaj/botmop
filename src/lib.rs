@@ -10,6 +10,7 @@ pub mod journal;
 pub mod maintenance;
 pub mod policy;
 pub mod provider;
+pub mod removal;
 
 pub fn now() -> u64 {
     std::time::UNIX_EPOCH

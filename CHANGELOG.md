@@ -6,6 +6,8 @@ Initial source release.
 
 - Inspect linked Codex, Claude Code and Git checkouts in the terminal or JSON.
 - Estimate private storage on APFS and review generated files by repository and type.
-- Clean an approved first batch or queue waiting paths for up to 24 hours.
+- Review a one-time batch with `botmop clean` or queue waiting paths for up to 24 hours.
+- Choose macOS Trash or permanent deletion during setup and change the default with `botmop config deletion`.
+- Set up a repository rule with `botmop init`.
 - Enable output cleanup and merged-PR retirement independently.
 - Inspect receipts, pin a checkout, pause cleanup and restore staged worktrees.

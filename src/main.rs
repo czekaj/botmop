@@ -1,6 +1,8 @@
 mod console;
+mod setup;
 
 use anyhow::{Context, Result, ensure};
+use botmop::removal::Method;
 use botmop::{
     artifact::Kind,
     disk, git,
@@ -22,7 +24,7 @@ use std::{
 #[command(
     version,
     about = "Reclaim space from idle Git worktrees",
-    after_help = "Start with botmop scan. Run botmop in a terminal to browse the results.\nUse botmop init --preview to see the exact files eligible for cleanup."
+    after_help = "botmop              Browse worktrees without changing files.\nbotmop clean        Choose outputs and confirm a one-time cleanup.\nbotmop init         Set up automatic cleanup for this repository."
 )]
 struct Cli {
     /// Limit discovery to this repository. Repeat for multiple repositories.
@@ -54,6 +56,11 @@ struct Scope {
 }
 #[derive(Subcommand, Debug)]
 enum Cmd {
+    /// Show or change the default for future output cleanup.
+    Config {
+        #[command(subcommand)]
+        setting: Setting,
+    },
     /// Report storage by linked checkout. No changes.
     Scan(Scope),
     /// Show eligible paths, waiting apps and reasons for protection.
@@ -67,8 +74,10 @@ enum Cmd {
         #[arg(long,value_name="SIZE",value_parser=parse_size)]
         free: Option<u64>,
     },
-    /// Review existing outputs and approve one batch from a terminal.
-    Init {
+    /// Review and remove generated files once. Requires confirmation.
+    Clean {
+        #[command(flatten)]
+        removal: Removal,
         #[command(flatten)]
         scope: Scope,
         /// Show the report only.
@@ -80,6 +89,12 @@ enum Cmd {
     },
     /// Show the files and checks behind a worktree ID.
     Explain { id: String },
+    /// Set up future cleanup for one repository. No files are removed.
+    Init {
+        /// List detected roots and existing rules without prompting.
+        #[arg(long)]
+        preview: bool,
+    },
     /// Preview, enable or revoke a repository rule.
     Auto {
         #[command(subcommand)]
@@ -99,7 +114,7 @@ enum Cmd {
     Pause,
     /// Restart observation for existing rules.
     Resume,
-    /// Undo a staged move or recover a removed checkout from its commit.
+    /// Recover a folder from Trash, undo a staged move or recover a checkout.
     Restore { receipt: String },
     /// Record a session lifecycle event from JSON on stdin.
     Hook,
@@ -122,13 +137,18 @@ struct Grant {
 }
 #[derive(Subcommand, Debug)]
 enum Auto {
-    /// Discard verified outputs after 72 quiet hours.
+    /// Discard verified outputs after an observed quiet period.
     Outputs {
+        #[command(flatten)]
+        removal: Removal,
         #[command(flatten)]
         grant: Grant,
         /// Exact relative path in each checkout. Repeat for more paths.
         #[arg(long, required = true)]
         path: Vec<PathBuf>,
+        /// Required quiet days, at least three.
+        #[arg(long, default_value="3",value_parser=clap::value_parser!(u64).range(3..=3650))]
+        days: u64,
         /// Include supported reinstallable packages and browsers.
         #[arg(long)]
         downloads: bool,
@@ -151,6 +171,34 @@ enum Auto {
     Disable { id: String },
 }
 
+#[derive(Subcommand, Debug)]
+enum Setting {
+    /// Choose Trash or permanent deletion. Existing jobs keep their approved method.
+    Deletion {
+        #[arg(value_enum)]
+        method: Option<Method>,
+    },
+}
+#[derive(Args, Debug, Default)]
+struct Removal {
+    /// Move outputs to macOS Trash. Space returns when Trash is emptied.
+    #[arg(long, conflicts_with = "delete")]
+    trash: bool,
+    /// Permanently remove outputs without sending them to Trash.
+    #[arg(long)]
+    delete: bool,
+}
+impl Removal {
+    fn explicit(&self) -> Option<Method> {
+        if self.trash {
+            Some(Method::Trash)
+        } else if self.delete {
+            Some(Method::Permanent)
+        } else {
+            None
+        }
+    }
+}
 fn parse_size(s: &str) -> std::result::Result<u64, String> {
     let s = s.to_ascii_uppercase();
     let n = s.bytes().take_while(u8::is_ascii_digit).count();
@@ -220,7 +268,7 @@ fn show(cli: &Cli) -> Result<()> {
         ..Default::default()
     };
     let scope = match &cli.cmd {
-        Some(Cmd::Scan(s) | Cmd::Init { scope: s, .. } | Cmd::Plan { scope: s, .. }) => s,
+        Some(Cmd::Scan(s) | Cmd::Clean { scope: s, .. } | Cmd::Plan { scope: s, .. }) => s,
         _ => &fallback,
     };
     let options = Options {
@@ -247,7 +295,7 @@ fn show(cli: &Cli) -> Result<()> {
     if progress {
         eprint!("\r\x1b[2K");
     }
-    let plan = matches!(cli.cmd, Some(Cmd::Init { .. } | Cmd::Plan { .. }));
+    let plan = matches!(cli.cmd, Some(Cmd::Clean { .. } | Cmd::Plan { .. }));
     match &cli.cmd {
         None if interactive && !report.rows.is_empty() => return console::browse(&report, color),
         Some(Cmd::Explain { id }) => {
@@ -313,18 +361,43 @@ fn show(cli: &Cli) -> Result<()> {
         }
         _ => {}
     }
+    if let Some(Cmd::Clean {
+        removal, preview, ..
+    }) = &cli.cmd
+    {
+        let method = removal.explicit().or(state.default_method);
+        if cli.json {
+            let mut value = serde_json::to_value(&report)?;
+            value["method"] = serde_json::to_value(method)?;
+            return json(&value);
+        }
+        if *preview || !tty() {
+            println!(
+                "{}",
+                match method {
+                    Some(Method::Trash) =>
+                        "macOS Trash  ·  No space reclaimed until Trash is emptied.",
+                    Some(Method::Permanent) => "Permanent deletion  ·  No undo.",
+                    None if cfg!(target_os = "macos") =>
+                        "Choose Trash or permanent deletion at your first cleanup.",
+                    None => "Permanent deletion  ·  No undo.",
+                }
+            );
+        }
+    }
     if cli.json {
         return json(&report);
     }
-    if !matches!(cli.cmd, Some(Cmd::Init { preview: false, .. }))
+    if !matches!(cli.cmd, Some(Cmd::Clean { preview: false, .. }))
         || report.ready_bytes + report.waiting_bytes == 0
         || !tty()
     {
         console::report(&report, plan, width, color);
     }
-    if let Some(Cmd::Init {
+    if let Some(Cmd::Clean {
         preview: false,
         when_quiet,
+        ref removal,
         ..
     }) = cli.cmd
     {
@@ -357,6 +430,9 @@ fn show(cli: &Cli) -> Result<()> {
             ready.retain(|t| selected.contains(&t.path()));
             waiting.retain(|t| selected.contains(&t.path()));
         }
+        let Some((method, remember)) = setup::choice(removal, state.default_method, false)? else {
+            return Ok(());
+        };
         if !ready.is_empty() {
             println!("Ready for review");
             console::print_targets(&ready);
@@ -365,10 +441,19 @@ fn show(cli: &Cli) -> Result<()> {
             println!("Waiting for apps to quit");
             console::print_targets(&waiting);
         }
-        println!(
-            "\nPermanently delete {} folders and any edits inside them.",
-            ready.len() + waiting.len()
-        );
+        let count = ready.len() + waiting.len();
+        let noun = if count == 1 { "folder" } else { "folders" };
+        match method {
+            Method::Permanent => {
+                println!("\nPermanently delete {count} {noun}, including any edits.")
+            }
+            Method::Trash => println!(
+                "\nMove {count} {noun} to macOS Trash. Space returns when Trash is emptied."
+            ),
+        }
+        if remember {
+            println!("Save as my default  ·  {}", method.label());
+        }
         if !waiting.is_empty() {
             println!(
                 "Queue {} waiting directories for up to 24 hours. Run botmop run after quitting the apps.",
@@ -379,22 +464,46 @@ fn show(cli: &Cli) -> Result<()> {
         if scope.downloads {
             println!("Reinstallation may require downloads and install scripts.")
         }
-        if !confirm("CLEAN")? {
+        if !confirm(if method == Method::Trash {
+            "TRASH"
+        } else {
+            "CLEAN"
+        })? {
             return Ok(());
         }
 
         let now = botmop::now();
         ensure!(
             (report.scanned_at..=report.scanned_at + 900).contains(&now),
-            "preview expired, run init again"
+            "preview expired, run botmop clean again"
         );
         let mut j = Journal::open(journal::location()?)?;
         if !waiting.is_empty() {
-            maintenance::queue(&mut j, waiting, scope.days, now)?;
+            maintenance::queue(&mut j, waiting, method, scope.days, now)?;
         }
         let start = j.data.receipts.len();
-        let log = maintenance::clean(&mut j, &ready, scope.days, &System, now)?;
+        if remember {
+            j.data.default_method = Some(method);
+            j.save()?;
+        }
+        let log = maintenance::clean(&mut j, &ready, method, scope.days, &System, now)?;
         write_log(&log, false)?;
+        if method == Method::Trash {
+            let moved = j.data.receipts[start..]
+                .iter()
+                .filter(|r| r.phase == journal::Phase::Trashed)
+                .filter_map(|r| r.output.as_ref())
+                .map(|t| t.bytes)
+                .sum();
+            println!(
+                "\n{} moved to Trash  ·  0 B reclaimed",
+                console::bytes(moved)
+            );
+            if moved > 0 {
+                println!("Find receipt IDs with botmop history. Undo with botmop restore <ID>.");
+            }
+            return Ok(());
+        }
         let delta: i64 = j.data.receipts[start..]
             .iter()
             .filter_map(|r| r.observed_delta)
@@ -446,9 +555,13 @@ fn auto(cli: &Cli, auto: &Auto) -> Result<()> {
         .iter()
         .filter(|t| t.path.starts_with(&root) && t.path != root)
         .collect();
+    let mut decision = None;
     let summary = match auto {
         Auto::Outputs {
-            path, downloads, ..
+            path,
+            downloads,
+            days,
+            ..
         } => {
             for p in path {
                 ensure!(
@@ -458,8 +571,28 @@ fn auto(cli: &Cli, auto: &Auto) -> Result<()> {
                     "unsupported path or missing --downloads"
                 );
             }
+            let Auto::Outputs { removal, .. } = auto else {
+                unreachable!()
+            };
+            let saved = journal::load(&journal::location()?)?.default_method;
+            if grant.enable {
+                ensure!(tty() && !cli.json, "enabling a rule requires a terminal");
+                decision =
+                    setup::choice(removal, saved, matches!(cli.cmd, Some(Cmd::Init { .. })))?;
+                if decision.is_none() {
+                    return Ok(());
+                }
+            }
+            let method = decision.map(|v| v.0).or(removal.explicit()).or(saved);
+            let effect = match method {
+                Some(Method::Trash) => "Move to macOS Trash. Space returns when Trash is emptied.",
+                Some(Method::Permanent) => {
+                    "Delete permanently. Edits inside these directories will be lost."
+                }
+                None => "Choose Trash or permanent deletion when enabling this rule.",
+            };
             format!(
-                "Permanently remove verified outputs after 72 quiet hours.\nPaths  {}\nEdits inside these directories will be lost.{}",
+                "After {days} quiet days  ·  {effect}\nPaths  {}{}",
                 path.iter()
                     .map(|p| p.display().to_string())
                     .collect::<Vec<_>>()
@@ -492,7 +625,7 @@ fn auto(cli: &Cli, auto: &Auto) -> Result<()> {
                 "choose a Git-owned root outside agent storage"
             );
             format!(
-                "Read PRs from github.com/{} via gh. Retire clean {prefix}* branches merged into {base}.\n{}  ·  24 quiet hours  ·  1 hour to undo  ·  branches kept",
+                "Read PRs from github.com/{} via gh. Retire clean checkouts for {prefix}* branches merged into {base}.\n{}  ·  24 quiet hours  ·  1 hour to undo  ·  branches kept",
                 provider::origin(&repo)?,
                 if *include_existing {
                     "Includes past merges"
@@ -525,14 +658,22 @@ fn auto(cli: &Cli, auto: &Auto) -> Result<()> {
         return Ok(());
     }
     println!("\nThis also covers future checkouts. Confirm you control this root and its jobs.");
+    if let Some((method, true)) = decision {
+        println!("Save as my default  ·  {}", method.label());
+    }
     if !confirm("ENABLE")? {
         return Ok(());
     }
     let action = match auto {
         Auto::Outputs {
-            path, downloads, ..
+            path,
+            downloads,
+            days,
+            ..
         } => Action::Outputs {
             paths: path.clone(),
+            days: *days,
+            method: decision.context("missing method approval")?.0,
             downloads: *downloads,
         },
         Auto::Merged {
@@ -570,9 +711,14 @@ fn auto(cli: &Cli, auto: &Auto) -> Result<()> {
             && std::mem::discriminant(&r.action) == std::mem::discriminant(&rule.action)),
         "overlapping rule already enabled"
     );
+    if let Some((method, true)) = decision {
+        j.data.default_method = Some(method);
+    }
     j.data.rules.push(rule);
     j.save()?;
-    println!("Enabled {id}. Schedule botmop run hourly to start observation.");
+    println!(
+        "Saved {id}. Checks run through botmop run. Schedule it hourly for automatic cleanup."
+    );
     Ok(())
 }
 
@@ -641,6 +787,7 @@ fn execute(cli: Cli) -> Result<()> {
                         | Cmd::Explain { .. }
                         | Cmd::Keep { .. }
                         | Cmd::Unkeep { .. }
+                        | Cmd::Clean { .. }
                         | Cmd::Init { .. }
                         | Cmd::Auto {
                             rule: Auto::Outputs { .. } | Auto::Merged { .. }
@@ -654,8 +801,12 @@ fn execute(cli: Cli) -> Result<()> {
             clap_complete::generate(*shell, &mut Cli::command(), "botmop", &mut io::stdout());
             Ok(())
         }
+        Some(Cmd::Config {
+            setting: Setting::Deletion { method },
+        }) => setup::configure(*method, cli.json),
         Some(Cmd::Launchd) => launchd(),
         Some(Cmd::Hook) => hook(),
+        Some(Cmd::Init { preview }) => setup::init(&cli, *preview),
         Some(Cmd::Auto { rule }) => auto(&cli, rule),
         Some(Cmd::History | Cmd::Status) => {
             let state = journal::load(&journal::location()?)?;
@@ -681,18 +832,20 @@ fn execute(cli: Cli) -> Result<()> {
                         .map(console::date)
                         .unwrap_or_else(|| "never".into())
                 );
-                for r in state.rules {
-                    println!(
-                        "{}  {}  {}",
-                        r.id,
-                        console::human_path(&r.root),
-                        safe(&serde_json::to_string(&r.action)?)
-                    );
+                println!(
+                    "Default for outputs  {}",
+                    state
+                        .default_method
+                        .map_or("Choose at first cleanup", Method::label)
+                );
+                for r in &state.rules {
+                    console::rule(r);
                 }
                 for item in state.queue {
                     println!(
-                        "Until {}  {}",
+                        "Until {}  ·  {}  ·  {}",
                         console::date(item.created + DAY),
+                        item.method.label(),
                         console::human_path(&item.target.path())
                     );
                 }
@@ -717,6 +870,12 @@ fn execute(cli: Cli) -> Result<()> {
                 );
                 if r.phase == journal::Phase::Staged {
                     println!("         Undo before {}", console::date(r.changed + UNDO));
+                }
+                if r.phase == journal::Phase::Trashed {
+                    println!("         macOS Trash  ·  botmop restore {}", r.id);
+                    if let Some(path) = &r.trash_path {
+                        println!("         {}", console::human_path(path));
+                    }
                 }
                 if r.pending() {
                     println!(

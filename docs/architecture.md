@@ -12,7 +12,7 @@ GitHub PR evidence ─── merged rule only ───────────�
                                                        ▼
                                           intent → move → recheck
                                                       │
-                                               hold / discard
+                                          hold / Trash / remove
 ```
 
 | Module | Responsibility |
@@ -26,6 +26,8 @@ GitHub PR evidence ─── merged rule only ───────────�
 | [provider](../src/provider.rs) | Isolate GitHub reads and check source identity |
 | [journal](../src/journal.rs) | Persist grants, session observations, pins and receipts |
 | [maintenance](../src/maintenance.rs) | Revalidate, stage, restore and remove approved items |
+| [removal](../src/removal.rs) | Model the chosen method and ask macOS to move a staged folder to Trash |
+| [setup](../src/setup.rs) | Collect and confirm cleanup preferences and repository rules |
 | [console](../src/console.rs) | Render reports and keyboard controls without creating permissions |
 
 ## Execution boundaries
@@ -34,7 +36,9 @@ A scan reads local data and creates no journal. Approval records a bounded scope
 
 One exclusive writer locks the private journal. A snapshot is written to a temporary file, synchronized, atomically replaced and followed by a directory sync. An intent precedes each move. A later command can identify a possible interruption without replaying deletion.
 
-Output removal walks a fresh staged manifest in reverse. Each regular file is checked again before unlinking. Newly introduced entries keep their parent directory from being removed. Checkout retirement goes through Git and keeps its own recovery reference. Neither path has a recursive force-delete fallback.
+The selected method is stored with each queued job and output rule. A later settings change cannot redirect an approved job. For Trash, Botmop records the destination returned by [FileManager](https://developer.apple.com/documentation/foundation/filemanager/trashitem%28at%3Aresultingitemurl%3A%29). A failed Trash move stops the operation.
+
+Permanent deletion walks a fresh staged manifest in reverse. Each regular file is checked again before unlinking. Newly introduced entries keep their parent directory from being removed. Checkout retirement goes through Git and keeps its own recovery reference. No operation falls back to recursive force deletion.
 
 ## Trust boundary
 

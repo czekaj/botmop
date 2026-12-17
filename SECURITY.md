@@ -1,6 +1,6 @@
 # Security and data loss
 
-If a cleanup may have removed the wrong files, run `botmop pause` and preserve the state directory. Check `botmop history` before running another build. A staged copy may still exist. See [recovery](docs/safety.md#recovery).
+If a cleanup may have removed the wrong files, run `botmop pause` and preserve the state directory. Check `botmop history` before running another build. Check staging and macOS Trash for the receipt ID. Preserve the item while you investigate. See [recovery](docs/safety.md#recovery).
 
 Please report a vulnerability privately through [GitHub security advisories](https://github.com/czekaj/botmop/security/advisories/new) when available. If private reporting is unavailable, open a public issue asking for a private contact channel. Keep sensitive details out of the issue.
 

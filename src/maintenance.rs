@@ -1,4 +1,5 @@
 //! Journal-backed execution. A preview is never accepted as CLI input.
+use crate::removal::Method;
 use crate::{
     activity::Activity,
     disk,
@@ -14,17 +15,23 @@ use std::{
     path::Path,
 };
 
-pub trait Processes {
+pub trait Host {
     fn snapshot(&self) -> Activity;
+    fn trash(&self, _: &Path) -> Result<std::path::PathBuf> {
+        bail!("Trash unavailable")
+    }
 }
 pub struct System;
-impl Processes for System {
+impl Host for System {
+    fn trash(&self, path: &Path) -> Result<std::path::PathBuf> {
+        crate::removal::trash(path)
+    }
     fn snapshot(&self) -> Activity {
         Activity::observe()
     }
 }
 
-fn check_idle(p: &dyn Processes, t: &Tree, additional: &Path) -> Result<()> {
+fn check_idle(p: &dyn Host, t: &Tree, additional: &Path) -> Result<()> {
     let a = p.snapshot();
     if let Some(code) = a.reason(&t.path, t.owner) {
         bail!("{code}")
@@ -38,7 +45,7 @@ fn commit_delta(j: &mut Journal, i: usize, before: u64, now: u64) -> Result<()> 
         .map(|after| after as i64 - before as i64);
     j.mark(i, Phase::Removed, now)
 }
-fn check_target(j: &Journal, target: &Target, p: &dyn Processes) -> Result<()> {
+fn check_target(j: &Journal, target: &Target, p: &dyn Host) -> Result<()> {
     let t = &target.tree;
     ensure!(j.data.held(t).is_none(), "paused or protected");
     ensure!(t.refresh()? == *t, "worktree changed");
@@ -53,7 +60,13 @@ fn check_target(j: &Journal, target: &Target, p: &dyn Processes) -> Result<()> {
     );
     check_idle(p, t, &target.path())
 }
-fn clean_one(j: &mut Journal, target: &Target, p: &dyn Processes, now: u64) -> Result<String> {
+fn clean_one(
+    j: &mut Journal,
+    target: &Target,
+    method: Method,
+    p: &dyn Host,
+    now: u64,
+) -> Result<String> {
     check_target(j, target, p)?;
     let t = &target.tree;
     let original = target.path();
@@ -74,6 +87,7 @@ fn clean_one(j: &mut Journal, target: &Target, p: &dyn Processes, now: u64) -> R
         created: now,
         changed: now,
         observed_delta: None,
+        trash_path: None,
     })?;
     disk::move_unique(
         &original,
@@ -96,6 +110,16 @@ fn clean_one(j: &mut Journal, target: &Target, p: &dyn Processes, now: u64) -> R
         disk::identity(parent)? == target.parent_id && disk::vacant(&original),
         "output recreated"
     );
+    if method == Method::Trash {
+        let destination = p.trash(&staged)?;
+        ensure!(
+            destination.is_absolute() && disk::valid_path(&destination) && disk::vacant(&staged),
+            "Trash move incomplete"
+        );
+        j.data.receipts[i].trash_path = Some(destination);
+        j.mark(i, Phase::Trashed, now)?;
+        return Ok(id);
+    }
     let before = disk::available(&j.dir)?;
     j.mark(i, Phase::Removing, now)?;
     disk::discard(&staged, &frozen)?;
@@ -109,8 +133,9 @@ fn clean_one(j: &mut Journal, target: &Target, p: &dyn Processes, now: u64) -> R
 pub fn clean(
     j: &mut Journal,
     targets: &[Target],
+    method: Method,
     days: u64,
-    p: &dyn Processes,
+    p: &dyn Host,
     now: u64,
 ) -> Result<Vec<String>> {
     ensure!(!j.data.paused, "cleanup paused");
@@ -144,8 +169,16 @@ pub fn clean(
                 ));
                 continue;
             }
-            match clean_one(j, t, p, now) {
-                Ok(id) => messages.push(format!("{id}  Removed {}", t.path().display())),
+            match clean_one(j, t, method, p, now) {
+                Ok(id) => messages.push(format!(
+                    "{id}  {} {}",
+                    if method == Method::Trash {
+                        "Moved to Trash"
+                    } else {
+                        "Removed"
+                    },
+                    t.path().display()
+                )),
                 Err(e) => {
                     messages.push(format!("Held {} · {e}", t.path().display()));
                     if j.data
@@ -163,12 +196,19 @@ pub fn clean(
     Ok(messages)
 }
 
-pub fn queue(j: &mut Journal, targets: Vec<Target>, days: u64, now: u64) -> Result<()> {
+pub fn queue(
+    j: &mut Journal,
+    targets: Vec<Target>,
+    method: Method,
+    days: u64,
+    now: u64,
+) -> Result<()> {
     ensure!(!j.data.paused, "cleanup paused");
     for target in targets {
         ensure!(j.data.held(&target.tree).is_none(), "protected");
         j.data.queue.retain(|x| x.target.path() != target.path());
         j.data.queue.push(Pending {
+            method,
             target,
             days,
             created: now,
@@ -176,8 +216,8 @@ pub fn queue(j: &mut Journal, targets: Vec<Target>, days: u64, now: u64) -> Resu
     }
     j.save()
 }
-fn queued(j: &mut Journal, p: &dyn Processes, now: u64, log: &mut Vec<String>) -> Result<()> {
-    let mut ready: BTreeMap<u64, Vec<Target>> = BTreeMap::new();
+fn queued(j: &mut Journal, p: &dyn Host, now: u64, log: &mut Vec<String>) -> Result<()> {
+    let mut ready: BTreeMap<(u64, Method), Vec<Target>> = BTreeMap::new();
     let mut again = vec![];
     for item in std::mem::take(&mut j.data.queue) {
         let t = &item.target;
@@ -202,16 +242,17 @@ fn queued(j: &mut Journal, p: &dyn Processes, now: u64, log: &mut Vec<String>) -
         };
         match check() {
             Ok(reason) if reason == "app_open" => again.push(item),
-            Ok(reason) if reason == "ready" => {
-                ready.entry(item.days).or_default().push(item.target)
-            }
+            Ok(reason) if reason == "ready" => ready
+                .entry((item.days, item.method))
+                .or_default()
+                .push(item.target),
             _ => log.push(format!("Cancelled {}", path.display())),
         }
     }
     j.data.queue = again;
     j.save()?;
-    for (days, targets) in ready {
-        log.extend(clean(j, &targets, days, p, now)?);
+    for ((days, method), targets) in ready {
+        log.extend(clean(j, &targets, method, days, p, now)?);
     }
     Ok(())
 }
@@ -282,7 +323,7 @@ fn moved_matches(a: &Tree, b: &Tree) -> bool {
 }
 struct Contexts<'a> {
     initial: Activity,
-    processes: &'a dyn Processes,
+    processes: &'a dyn Host,
     provider: &'a dyn Provider,
     now: u64,
 }
@@ -326,6 +367,7 @@ fn stage_checkout(
         created: now,
         changed: now,
         observed_delta: None,
+        trash_path: None,
     })?;
     git::run(&t.repo, &["update-ref", &name, &t.head, ""])?;
     reference(t, &name)?;
@@ -429,7 +471,14 @@ fn run_rule(
         "protected or active"
     );
     match &rule.action {
-        Action::Outputs { paths, downloads } => {
+        Action::Outputs {
+            paths,
+            downloads,
+            method,
+            days,
+        } => {
+            ensure!((3..=3650).contains(days), "invalid observation period");
+            let wait = (*days * DAY).max(OUTPUT_WAIT);
             if t.owner != Owner::Git {
                 ensure!(
                     j.data.release_time(t).is_some_and(|s| s >= rule.created),
@@ -452,20 +501,15 @@ fn run_rule(
                     );
                     let fingerprint = crate::id(&serde_json::to_vec(&(&target, row.usage.latest))?);
                     keys.insert(path_key.clone());
-                    if observe(
-                        &mut j.data.watches,
-                        path_key,
-                        &fingerprint,
-                        now,
-                        OUTPUT_WAIT,
-                    ) && row.usage.latest <= now.saturating_sub(OUTPUT_WAIT)
+                    if observe(&mut j.data.watches, path_key, &fingerprint, now, wait)
+                        && row.usage.latest <= now.saturating_sub(wait)
                     {
                         ready.push(target);
                     }
                 }
             }
             if !ready.is_empty() {
-                log.extend(clean(j, &ready, 3, ctx.processes, now)?);
+                log.extend(clean(j, &ready, *method, *days, ctx.processes, now)?);
             }
         }
         Action::Merged { prefix, .. } => {
@@ -536,7 +580,7 @@ fn expire_reference(r: &Receipt, now: u64) -> Result<()> {
 }
 pub fn run(
     j: &mut Journal,
-    p: &dyn Processes,
+    p: &dyn Host,
     provider: &dyn Provider,
     now: u64,
 ) -> Result<Vec<String>> {
@@ -645,13 +689,37 @@ pub fn restore(j: &mut Journal, id: &str, now: u64) -> Result<()> {
             "permanently discarded output must be rebuilt"
         );
         ensure!(r.tree.refresh()? == r.tree, "checkout changed");
-        disk::move_unique(
-            &staged,
-            &original,
-            &output.root_id,
-            &disk::identity(&j.dir)?,
-            &output.parent_id,
-        )?;
+        // Finder may already have put the item back in Botmop staging.
+        let source = if r.phase == Phase::Trashed && disk::vacant(&staged) {
+            r.trash_path
+                .as_deref()
+                .context("no Trash location recorded")?
+        } else {
+            &staged
+        };
+        let parent = source.parent().context("missing source parent")?;
+        let move_back = || {
+            let parent_id = disk::identity(parent)?;
+            ensure!(
+                disk::identity(source)? == output.root_id,
+                "folder was replaced"
+            );
+            disk::move_unique(
+                source,
+                &original,
+                &output.root_id,
+                &parent_id,
+                &output.parent_id,
+            )
+        };
+        if source == staged {
+            move_back().context("Cannot restore the staged folder")?;
+        } else {
+            move_back().with_context(|| format!(
+                "Could not restore {}. Check Trash in Finder. If the original item is there, use Put Back or move it to {} and retry botmop restore {id}",
+                source.display(), staged.display()
+            ))?;
+        }
     } else {
         let retirement = r.retirement.context("missing recovery record")?;
         let parent = original.parent().unwrap();

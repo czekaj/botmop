@@ -2,25 +2,46 @@
 
 A rule authorizes cleanup under one dedicated root in one repository. The scheduler only decides **when to check**. Nothing runs on a timer until you set one up.
 
-Start in the primary checkout. In these examples, `~/worktrees/beacon` already exists and contains only worktrees you intend to enroll.
+## Set up a repository
 
-## Generated files
+From your primary checkout, run
+
+```sh
+botmop init
+```
+
+1. Select a worktree root by number or enter an existing directory. Use a dedicated folder containing only checkouts you control.
+2. Choose generated files or, for a Git-owned root, retirement after a verified merge.
+3. For generated files, choose exact paths, at least three quiet days and a [cleanup method](first-run.md#choose-how-to-clean). For retirement, choose a branch prefix, destination branch and whether past merges count.
+4. Review the scope and type `ENABLE` to save it. Return at the confirmation prompt cancels. Setup never removes files or installs a scheduler. If you already scheduled `botmop run`, the new rule applies on its next check.
+
+Rules live in your private Botmop state. They are not committed to the repository. `botmop init --preview` lists candidate roots and existing rules without prompting. Use `botmop status` for the saved scope.
+
+[Schedule the hourly job](#schedule-on-macos) to start observing. To clear existing files immediately, use [one-time cleanup](first-run.md) instead.
+
+## Configure a rule directly
+
+The following commands provide the same controls with explicit flags. In these examples, `~/worktrees/beacon` already exists and contains only worktrees you intend to enroll.
+
+### Generated files
 
 ```sh
 botmop auto outputs --root ~/worktrees/beacon --path dist --path node_modules/.vite --preview
 ```
 
-Review the repository, root and exact paths. To authorize permanent removal, repeat the command with `--enable` and type `ENABLE`.
+Review the repository, root, exact paths and cleanup method. Use `--trash` or `--delete` to select the method for this rule. Without a flag, Botmop uses your saved default or asks you to pick one at approval. To save the rule, add `--enable` and type `ENABLE`.
 
 ```sh
-botmop auto outputs --root ~/worktrees/beacon --path dist --path node_modules/.vite --enable
+botmop auto outputs --root ~/worktrees/beacon --path dist --path node_modules/.vite --trash --enable
 ```
 
-A path must pass its format checks, remain unchanged under observation for 72 hours and be idle when checked again. A changed fingerprint, a failed check, a backwards clock or a gap longer than two hours restarts observation. A sleeping laptop may need several more days to qualify.
+This example sends folders to macOS Trash. The space stays in use until Trash is emptied. Changing your default leaves approved rules and queued jobs unchanged. To change a rule, disable it with `botmop auto disable <RULE_ID>` and approve a new one.
 
-Use `--downloads` when enrolling an installation path. The rule also covers future worktrees under the approved root. Limit it to folders that can always be replaced. The rule does not look up PRs.
+A path must pass its format checks, remain unchanged for the chosen quiet period (72 hours by default) and be idle when checked again. A changed fingerprint, a failed check, a backwards clock or a gap longer than two hours restarts observation. A sleeping laptop may need several more days to qualify.
 
-## Agent sessions
+Use `--days 7` to wait a week or `--downloads` when enrolling an installation path. The rule also covers future worktrees under the approved root. Limit it to folders that can always be replaced. The rule does not look up PRs.
+
+### Agent sessions
 
 For scheduled outputs in a Codex or Claude location, Botmop also requires a recorded session release since enrollment. Configure **both** `SessionStart` and `SessionEnd` as command hooks invoking the absolute path to `botmop hook`. Use the agent’s existing hook settings and review its trust prompts. See [Codex hooks](https://developers.openai.com/codex/hooks/) and [Claude Code hooks](https://code.claude.com/docs/en/hooks).
 
@@ -38,9 +59,9 @@ An observed start protects the checkout. An end must match a recorded session ID
 
 Botmop does not install hooks, read conversations, inspect remote queues or control the desktop apps. Event delivery depends on the agent, settings and launch method. A reused session ID or an unobserved start can make local history incomplete. Reserve automation for roots where you control the session lifecycle. Use [first cleanup](first-run.md) for pre-existing outputs.
 
-## Merged pull requests
+### Merged pull requests
 
-This rule is for ordinary Git worktrees under a dedicated root **outside** Codex and Claude storage. Botmop leaves managed checkout retirement to the owning app. Use an origin hosted on github.com and sign in to `gh` with read access to the repository.
+This rule is for ordinary Git worktrees under a dedicated root **outside** Codex and Claude storage. Botmop leaves managed checkout retirement to the owning app. Whole worktrees follow Git’s removal and recovery process regardless of the default for generated files. Use an origin hosted on github.com and sign in to `gh` with read access to the repository.
 
 ```sh
 botmop auto merged --root ~/worktrees/beacon --prefix agent/ --base main --preview

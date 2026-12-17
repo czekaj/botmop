@@ -34,6 +34,8 @@ impl Target {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Pending {
+    #[serde(default)]
+    pub method: crate::removal::Method,
     pub target: Target,
     pub created: u64,
     pub days: u64,
@@ -45,6 +47,10 @@ pub enum Action {
     Outputs {
         paths: Vec<PathBuf>,
         downloads: bool,
+        #[serde(default = "default_days")]
+        days: u64,
+        #[serde(default)]
+        method: crate::removal::Method,
     },
     Merged {
         remote: Remote,
@@ -62,6 +68,9 @@ pub struct Rule {
     pub root: PathBuf,
     pub root_id: Identity,
     pub action: Action,
+}
+fn default_days() -> u64 {
+    crate::policy::OUTPUT_WAIT / crate::policy::DAY
 }
 impl Rule {
     pub fn valid(&self) -> Result<()> {
@@ -94,6 +103,7 @@ pub enum Phase {
     Held,
     Removing,
     Removed,
+    Trashed,
     Restored,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -106,6 +116,8 @@ pub struct Receipt {
     pub created: u64,
     pub changed: u64,
     pub observed_delta: Option<i64>,
+    #[serde(default)]
+    pub trash_path: Option<PathBuf>,
 }
 impl Receipt {
     pub fn source(&self) -> PathBuf {
@@ -114,13 +126,18 @@ impl Receipt {
             .map_or_else(|| self.tree.path.clone(), Target::path)
     }
     pub fn pending(&self) -> bool {
-        !matches!(self.phase, Phase::Removed | Phase::Restored)
+        !matches!(
+            self.phase,
+            Phase::Removed | Phase::Trashed | Phase::Restored
+        )
     }
 }
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct State {
     pub version: u32,
+    #[serde(default)]
+    pub default_method: Option<crate::removal::Method>,
     pub paused: bool,
     pub pins: BTreeSet<String>,
     pub rules: Vec<Rule>,
