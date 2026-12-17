@@ -191,9 +191,14 @@ pub fn inspect(t: &Tree, options: &Options, state: &State, activity: &Activity) 
         } else {
             None
         };
-        usage.add(&m, bytes);
+        let changed = if m.is_dir() {
+            state.changed(&m)
+        } else {
+            disk::latest(&m)
+        };
+        usage.add(&m, bytes, changed);
         if let Some(parent) = stack.last() {
-            groups.get_mut(parent).unwrap().1.add(&m, bytes);
+            groups.get_mut(parent).unwrap().1.add(&m, bytes, changed);
         }
     }
     for name in ["HEAD", "index", "logs/HEAD", "gitdir"] {

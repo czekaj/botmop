@@ -30,6 +30,24 @@ impl From<&Metadata> for Identity {
     }
 }
 
+/// When a folder last changed, as precisely as the disk records it.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Stamp {
+    mtime: (i64, i64),
+    ctime: (i64, i64),
+}
+impl From<&Metadata> for Stamp {
+    fn from(m: &Metadata) -> Self {
+        Self {
+            mtime: (m.mtime(), m.mtime_nsec()),
+            ctime: (m.ctime(), m.ctime_nsec()),
+        }
+    }
+}
+pub fn latest(m: &Metadata) -> u64 {
+    m.mtime().max(m.ctime()).max(0) as u64
+}
+
 pub fn identity(path: &Path) -> Result<Identity> {
     let m = fs::symlink_metadata(path)?;
     ensure!(
@@ -120,8 +138,8 @@ pub struct Usage {
     pub latest: u64,
 }
 impl Usage {
-    pub fn add(&mut self, m: &Metadata, private: Option<u64>) {
-        self.latest = self.latest.max(m.mtime().max(m.ctime()).max(0) as u64);
+    pub fn add(&mut self, m: &Metadata, private: Option<u64>, changed: u64) {
+        self.latest = self.latest.max(changed);
         if !m.is_file() {
             return;
         }
@@ -316,26 +334,28 @@ fn record(root: &Path, skip: Option<&dyn Fn(&Path) -> bool>) -> Result<Manifest>
     })
 }
 
+/// Returns the folder it moved from, just before and just after the move.
 pub fn move_unique(
     from: &Path,
     to: &Path,
     expected: &Identity,
     from_parent: &Identity,
     to_parent: &Identity,
-) -> Result<()> {
+) -> Result<[Metadata; 2]> {
     let (a, x) = parent(from)?;
     let (b, y) = parent(to)?;
+    ensure!(identity(from)? == *expected, "source changed");
+    let before = a.metadata()?;
     ensure!(
-        Identity::from(&a.metadata()?) == *from_parent
-            && Identity::from(&b.metadata()?) == *to_parent,
+        Identity::from(&before) == *from_parent && Identity::from(&b.metadata()?) == *to_parent,
         "parent replaced"
     );
-    ensure!(identity(from)? == *expected, "source changed");
     at::renameat_with(&a, x, &b, y, RenameFlags::NOREPLACE)?;
+    let after = a.metadata()?;
     a.sync_all()?;
     b.sync_all()?;
     ensure!(identity(to)? == *expected, "moved item changed");
-    Ok(())
+    Ok([before, after])
 }
 
 /// Only the entries in the verified manifest can be unlinked. A newly added

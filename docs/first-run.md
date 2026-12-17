@@ -32,7 +32,7 @@ The numbers show [estimated space](safety.md#estimates). Nothing has moved.
 | After apps quit | Quit the named app and its helpers, then scan again or [queue the folders](#finish-once-the-apps-quit). |
 | Protected | Check the reason on the worktree, such as **Local changes** or **Locked in Git**. Botmop skips these files. |
 
-**1 of 3 days idle** means one full day has passed since the last change. Botmop needs three by default. File and directory changes, Git activity and recorded session endings can restart the clock. Age alone can’t tell you whether an agent has finished.
+**1 of 3 days idle** means one full day has passed since the last change. Botmop needs three by default. File and directory changes, Git activity and recorded session endings can restart the clock. Botmop’s own cleanup doesn’t. Age alone can’t tell you whether an agent has finished.
 
 ## Choose folders
 

@@ -2,7 +2,7 @@
 //! intent before touching a checkout. Read-only commands never create state.
 use crate::{
     artifact::Kind,
-    disk::{self, Identity},
+    disk::{self, Identity, Stamp},
     git::Tree,
     policy::Watch,
     provider::{Merge, Remote},
@@ -11,13 +11,13 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::{DirBuilder, File},
+    fs::{DirBuilder, File, Metadata},
     io::{Read, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Target {
     pub tree: Tree,
     pub rel: PathBuf,
@@ -30,6 +30,25 @@ pub struct Target {
 impl Target {
     pub fn path(&self) -> PathBuf {
         self.tree.path.join(&self.rel)
+    }
+    /// What has to stay the same until cleanup. The size estimate doesn't:
+    /// on APFS, cleaning one copy of a file changes the estimate for others.
+    pub fn approved(&self) -> impl PartialEq + Serialize {
+        let Self {
+            tree,
+            rel,
+            kind,
+            digest,
+            parent_id,
+            root_id,
+            bytes: _,
+        } = self;
+        (tree, rel, kind, digest, parent_id, root_id)
+    }
+}
+impl PartialEq for Target {
+    fn eq(&self, other: &Self) -> bool {
+        self.approved() == other.approved()
     }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -112,6 +131,14 @@ pub enum Phase {
     Trashed,
     Restored,
 }
+/// The folder above a cleaned folder. Moving a folder out updates its
+/// timestamps, which would otherwise look like someone working there.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Left {
+    /// The last change that wasn't Botmop's.
+    pub changed: u64,
+    pub stamp: Stamp,
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Receipt {
     pub id: String,
@@ -124,6 +151,8 @@ pub struct Receipt {
     pub observed_delta: Option<i64>,
     #[serde(default)]
     pub trash_path: Option<PathBuf>,
+    #[serde(default)]
+    pub left: Option<Left>,
 }
 impl Receipt {
     pub fn source(&self) -> PathBuf {
@@ -171,6 +200,17 @@ impl State {
             self.released
                 .insert(t.path.clone(), (t.root_id.clone(), now));
         }
+    }
+    /// When something other than Botmop last changed this folder. Any change
+    /// after Botmop's own gives it new timestamps, so it counts again.
+    pub fn changed(&self, folder: &Metadata) -> u64 {
+        let own = self.receipts.iter().rev().find_map(|r| {
+            let left = r.left.as_ref()?;
+            let same = left.stamp == Stamp::from(folder)
+                && r.output.as_ref()?.parent_id == Identity::from(folder);
+            same.then_some(left.changed)
+        });
+        own.unwrap_or_else(|| disk::latest(folder))
     }
     pub fn active(&self, path: &Path) -> bool {
         self.sessions.get(path).is_some_and(|s| !s.is_empty())
