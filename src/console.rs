@@ -259,6 +259,7 @@ pub fn report(r: &Report, plan: bool, width: usize, color: bool) {
         eprintln!("Skipped check · {}", safe(warning));
     }
 }
+pub const SHARED: &str = "Shared by these folders, freed once all copies are gone";
 pub fn print_targets(items: &[Target]) {
     for item in items {
         println!(
@@ -267,5 +268,9 @@ pub fn print_targets(items: &[Target]) {
             item.kind.label(),
             human_path(&item.path())
         );
+    }
+    let shared = Target::shared(items);
+    if shared > 0 {
+        println!("{:>10}  {SHARED}", bytes(shared));
     }
 }

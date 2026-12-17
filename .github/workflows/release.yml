@@ -89,6 +89,8 @@ jobs:
           name="botmop-$VERSION-$TARGET"
           mkdir "$name"
           cp "target/$TARGET/release/botmop" README.md CHANGELOG.md LICENSE "$name/"
+          # Rust signs programs only for Apple silicon.
+          if [ "$RUNNER_OS" = macOS ]; then codesign --force --sign - "$name/botmop"; fi
           tar -czf "$name.tar.gz" "$name"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
