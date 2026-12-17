@@ -664,6 +664,7 @@ fn npm_accepts_its_own_links_and_caches_but_nothing_else() {
     assert_eq!(f.inspect().outputs.len(), 2);
     let cache = |file: &str| {
         let path = f.put(file, "mine");
+        age(&path);
         let reasons: Vec<_> = f
             .downloads()
             .outputs
