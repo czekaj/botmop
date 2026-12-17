@@ -15,7 +15,9 @@ Botmop checks ignored, untracked directories in registered Git worktrees. Each p
 | npm packages | `node_modules` | Tracked `package-lock.json` and matching version 3 installation record, package versions, integrity metadata and command links. Vite, Vitest and Playwright folders inside must pass their own checks. Other later writes block cleanup. |
 | Playwright browsers | `node_modules/.cache/*playwright` | Known browser revisions and installation markers. Cleanup stops if Playwright’s `.links` folder names another checkout. |
 
-**Files copied from `public` are fine when Git tracks an identical original.** Botmop compares the contents, so an edited copy blocks the whole build folder. So does a file that a plugin generates under a name Botmop doesn’t know, such as `sw.js`.
+**Files copied from `public` are fine when Git tracks an identical original.** Botmop compares the contents, so an edited copy blocks the whole build folder. So does a file that a plugin generates under a name Botmop doesn’t know.
+
+**Service workers from `vite-plugin-pwa` are fine.** The package must declare the plugin, and the service worker must list this build’s own files and be at least as new as them. A handwritten `sw.js` blocks the build folder unless Git tracks the original in `public`.
 
 **npm and Playwright require `--downloads`.** Botmop can’t verify that a package is still available or compare every installed file with its original archive. The command links npm creates in `.bin` are fine. A link to anything else, such as a workspace package, blocks the whole folder. **Cleaning `node_modules` also removes the caches inside it.** Shared package stores and global browser caches stay in place.
 

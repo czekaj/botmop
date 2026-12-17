@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Accept Vite builds with the service worker and other files that `vite-plugin-pwa` adds.
+
 ## 0.2.0
 
 - Install the latest version with Homebrew on macOS and Linux without building it or installing Rust.

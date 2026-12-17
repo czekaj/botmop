@@ -17,3 +17,9 @@ npm install --ignore-scripts --no-audit --no-fund
 # A normal install also runs this script, which hard-links esbuild's program.
 npm rebuild esbuild
 npm run docs:build
+cd /real/offline
+npm install --ignore-scripts --no-audit --no-fund
+npm run build
+npm run build:own
+# The tests only need the builds.
+rm -rf node_modules
