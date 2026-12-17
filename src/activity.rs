@@ -9,8 +9,8 @@ use std::{
 #[derive(Debug, Default, Clone)]
 pub struct Activity {
     paths: BTreeSet<PathBuf>,
-    codex: bool,
-    claude: bool,
+    pub codex: bool,
+    pub claude: bool,
     /// An agent whose files we can't see could be working anywhere.
     hidden_agent: bool,
     pub unavailable: bool,

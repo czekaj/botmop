@@ -6,7 +6,7 @@ use crate::{
     git::{self, Owner, Tree},
     inventory::{self, Options},
     journal::{Action, Journal, Pending, Phase, Receipt, Retirement, Rule, Target},
-    policy::{DAY, MERGE_WAIT, OUTPUT_WAIT, UNDO, Watch},
+    policy::{self, DAY, MERGE_WAIT, OUTPUT_WAIT, UNDO, Watch},
     provider::{Merge, Provider},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -466,10 +466,17 @@ fn run_rule(
     };
     let activity = &ctx.initial;
     let mut keys = BTreeSet::new();
-    ensure!(
-        j.data.held(t).is_none() && activity.reason(&t.path, t.owner).is_none(),
-        "protected or active"
-    );
+    ensure!(j.data.held(t).is_none(), "protected");
+    match activity.reason(&t.path, t.owner) {
+        // Neither one shows that this worktree changed, so keep the time
+        // already counted and look again later.
+        Some(code @ ("app_open" | "activity_unavailable")) => {
+            log.push(format!("{}  Waiting · {}", t.id(), policy::describe(code)));
+            return Ok(());
+        }
+        Some(_) => bail!("active"),
+        None => {}
+    }
     match &rule.action {
         Action::Outputs {
             paths,

@@ -30,7 +30,12 @@ This rule moves verified builds and Vite caches to macOS Trash after three quiet
 - Replace `--trash` with `--delete` for permanent deletion. Omit both flags to use your saved default or choose a method at approval.
 - Add `--downloads` for [supported installations](safety.md#supported-outputs) you can replace.
 
-Botmop must observe the folder throughout the idle period. A change, a failed check, a clock moving backward or a gap of more than two hours between checks restarts the clock. A laptop that sleeps overnight may never meet this requirement.
+Botmop looks for these signs at each hourly check.
+
+- **Starts the idle period again:** a file or Git change, a new session, a program using the worktree or a clock that moves backward.
+- **Only delays cleanup:** an open Codex or Claude Code app, for that app’s worktrees, or a check that can’t read open files.
+
+Time asleep counts as idle. After more than two hours without a check, Botmop waits for the next one before cleaning, in case you’ve just come back.
 
 ### Agent sessions
 

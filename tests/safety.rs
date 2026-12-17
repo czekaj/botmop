@@ -1048,8 +1048,11 @@ fn real_linux_processes_hold_only_the_worktree_they_use() {
     assert_eq!(reason(&idle, Owner::Git), None);
     stop(child);
 
+    // Copy it in another process. A test that starts a program while this one
+    // holds the file open for writing would make Linux refuse to run it.
     let agent = home.join("claude");
-    fs::copy(cat, &agent).unwrap();
+    let copied = Command::new("cp").arg(cat).arg(&agent).status().unwrap();
+    assert!(copied.success());
     let child = start(&agent, &home, Stdio::null());
     assert_eq!(reason(&busy, Owner::Claude), Some("app_open"));
     assert_eq!(reason(&busy, Owner::Git), None);
@@ -1089,4 +1092,99 @@ fn linux_schedule_runs_this_executable_every_hour() {
     let (ok, timer) = print(&["systemd", "timer"]);
     assert!(ok && timer.contains("OnCalendar=hourly\n"));
     assert!(!print(&["launchd"]).0);
+}
+/// Run the hourly check for up to ten days and return the hour that cleaned
+/// `dist`. `host` returns None while the computer is asleep.
+fn cleaned_after(f: &mut Fixture, host: impl Fn(u64) -> Option<Activity>) -> Option<u64> {
+    struct At(Activity);
+    impl Host for At {
+        fn snapshot(&self) -> Activity {
+            self.0.clone()
+        }
+    }
+    let provider = Local {
+        merged: 0,
+        failed: Cell::new(true),
+    };
+    (0..240).find(|hour| {
+        if let Some(activity) = host(*hour) {
+            let now = f.now + hour * HOUR;
+            maintenance::run(&mut f.j, &At(activity), &provider, now).unwrap();
+        }
+        !f.tree.path.join("dist").exists()
+    })
+}
+fn three_day_rule(f: &mut Fixture) {
+    f.enroll(Action::Outputs {
+        paths: vec!["dist".into()],
+        days: 3,
+        method: Method::Permanent,
+        downloads: false,
+    });
+}
+#[test]
+fn sleeping_every_night_does_not_prevent_cleanup() {
+    let mut f = Fixture::new();
+    f.site();
+    three_day_rule(&mut f);
+    let awake = |hour: u64| (hour % 24 < 16).then(Activity::default);
+    let hour = cleaned_after(&mut f, awake).unwrap();
+    assert!((72..96).contains(&hour), "{hour}");
+}
+#[test]
+fn cleanup_waits_for_a_second_check_after_a_long_absence() {
+    let mut f = Fixture::new();
+    f.site();
+    three_day_rule(&mut f);
+    let away = |hour: u64| (hour == 0 || hour >= 100).then(Activity::default);
+    assert_eq!(cleaned_after(&mut f, away), Some(101));
+}
+#[test]
+fn an_agent_open_for_an_hour_a_day_only_delays_its_worktrees() {
+    let mut f = Fixture::new();
+    let path = f.tree.repo.join(".claude/worktrees/fix");
+    git(
+        &f.tree.repo,
+        &["worktree", "add", "-b", "claude", path.to_str().unwrap()],
+    );
+    f.tree = git::lookup(&f.tree.repo, &path).unwrap();
+    f.site();
+    three_day_rule(&mut f);
+    // Claude Code was used here once, after the rule began.
+    f.j.data.session(&f.tree, "one".into(), true, f.now);
+    f.j.data.session(&f.tree, "one".into(), false, f.now);
+    let open = |hour: u64| {
+        let mut a = Activity::default();
+        a.claude = hour.is_multiple_of(24);
+        Some(a)
+    };
+    // Hour 72 is due, but Claude is open again.
+    let hour = cleaned_after(&mut f, open).unwrap();
+    assert!((73..96).contains(&hour), "{hour}");
+}
+#[test]
+fn changes_sessions_and_pins_still_stop_a_scheduled_cleanup() {
+    let mut f = Fixture::new();
+    f.site();
+    three_day_rule(&mut f);
+    let dist = f.tree.path.join("dist/assets/app-1234abcd.js");
+    let edit = |hour: u64| {
+        if hour == 50 {
+            fs::write(&dist, "console.log(2)").unwrap();
+        }
+        Some(Activity::default())
+    };
+    assert_eq!(cleaned_after(&mut f, edit), Some(122));
+
+    let mut f = Fixture::new();
+    f.site();
+    three_day_rule(&mut f);
+    f.j.data.session(&f.tree, "open".into(), true, f.now);
+    assert_eq!(cleaned_after(&mut f, |_| Some(Activity::default())), None);
+
+    let mut f = Fixture::new();
+    f.site();
+    three_day_rule(&mut f);
+    f.j.data.pins.insert(f.tree.id());
+    assert_eq!(cleaned_after(&mut f, |_| Some(Activity::default())), None);
 }
