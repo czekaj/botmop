@@ -4,7 +4,9 @@ Start in your main checkout. Botmop scans the linked worktrees and leaves the ma
 
 ## Install with Cargo
 
-Use [Homebrew](../README.md#quick-start) or build from GitHub with Rust 1.89 or newer.
+[Homebrew](../README.md#quick-start) installs the latest version ready to run. If you installed Botmop with `--HEAD` before, run `brew update` and `brew uninstall botmop`, then install it again.
+
+To build the newest code from GitHub instead, use Rust 1.89 or newer.
 
 ```sh
 cargo install --locked --git https://github.com/czekaj/botmop
