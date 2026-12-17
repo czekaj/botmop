@@ -1,74 +1,80 @@
 # Safety and recovery
 
-**Treat an approved output directory as disposable.** Botmop checks structure and contents, but a hand edit that looks like generated code can pass those checks. Keep source files, credentials, test evidence and unique assets outside enrolled paths.
+**Only approve folders you can replace.** A hand edit that looks like generated code can pass Botmop’s checks. Keep source files, credentials, test results and unique assets outside these folders.
 
 ## Supported outputs
 
-Every target must be a real, ignored, untracked directory in a registered linked checkout. The package metadata must be tracked. A name alone never authorizes removal.
+Botmop checks ignored, untracked directories in registered Git worktrees. Each package needs a tracked `package.json`.
 
-| Type | Recognized paths | Evidence and common holds |
+| Output | Path | What Botmop checks |
 | --- | --- | --- |
-| Vite site | `dist`, `dist-test` inside a package | A build script, an HTML entry referencing a hashed JavaScript bundle and an allowed file layout. Additional HTML pages need indexed routes. Later writes relative to a recognized completion record block cleanup. |
-| Vite dependencies | `node_modules/.vite`, `.vite-cache/deps` | Declared Vite dependency, cache index and matching optimized files. Unknown folders or entries block cleanup. |
-| Vitest | `node_modules/.vitest-cache` | Declared Vitest dependency, cache signature, lockfile hash and known entry names. Temporary entries block cleanup. |
-| npm | `node_modules` with `--downloads` | Tracked package lock, version 3 installation record and matching package versions and integrity metadata. Links, nested cache candidates and later file writes block the parent. |
-| Playwright | Checkout-local directories ending in `playwright` under `node_modules/.cache` with `--downloads` | Known browser revisions and installation markers. A consumer directory such as `.links` blocks cleanup. |
+| Vite or VitePress build | `dist`, `dist-test` | Build script, HTML entry, hashed bundle and known file layout. Extra pages need indexed routes. Writes after a recognized build record block cleanup. |
+| Vite cache | `node_modules/.vite`, `.vite-cache/deps` | Declared dependency, cache index and matching optimized files. Unknown entries block cleanup. |
+| Vitest cache | `node_modules/.vitest-cache` | Declared dependency, cache signature, lockfile hash and known entries. Temporary files block cleanup. |
+| npm packages | `node_modules` | Tracked lockfile and matching version 3 installation record, package versions and integrity metadata. Nested caches and later writes block cleanup. |
+| Playwright browsers | `node_modules/.cache/*playwright` | Known browser revisions and installation markers. A `.links` folder blocks cleanup. |
 
-npm package metadata does not guarantee the registry is reachable or verify every installed file against its original archive. Many npm installations have executable symlinks and will be protected. Shared package stores, global browser caches, generic build directories and other ecosystems are outside the cleanup scope.
+**npm and Playwright require `--downloads`.** Botmop can’t verify that a package is still available or compare every installed file with its original archive. Many npm installations contain executable symlinks, which prevent cleanup. Shared package stores and global browser caches stay in place.
 
 ## What blocks cleanup
 
-- Git reports a locked checkout, an in-progress operation, untracked work, local changes, hidden index flags, submodules or unsupported configuration.
-- The checkout is pinned in Botmop, a recorded session remains open, a process is using the worktree, or process inspection failed.
-- A candidate contains a symlink, a multiply linked regular file, a special file, recognizable sensitive data, a different owner or a different device.
-- The Git registration, approved path, parent, contents, PR or permissions changed. An approval for one target cannot be applied to a replacement.
-- The private state directory is unavailable on the same volume. Botmop does not fall back to copying and deleting across devices.
+- **Git** reports local changes, untracked work, a lock, an operation in progress, hidden index flags, submodules or unsupported settings.
+- **Activity** includes an open session, a running agent or a process using the worktree. Botmop also skips pinned worktrees and those it can’t inspect.
+- **Files** include symlinks, hard links, special files, potentially sensitive data, another owner or a different volume.
+- **Something changed** after review, such as the checkout, folder, parent directory, permissions, contents or PR.
+- **Staging failed.** Botmop needs private storage on the same volume. It won’t copy files across devices and delete the originals.
 
-Botmop uses local ownership hints, current-user process names, open files, working directories and any recorded session events. App identification is conservative for standard paths. A live app can hold several checkouts. Custom locations and external supervisors may be invisible. Botmop cannot guarantee that a remote task, another user or a concurrent process will stay idle. Avoid automation on shared machines, network mounts or untrusted checkouts.
+One open app can block several worktrees. Botmop checks local processes, open files, working directories and recorded session events. It can miss custom app locations, other users and remote jobs. Avoid automation on shared machines, network mounts and untrusted repositories.
 
-### Estimates
+## Estimates
 
-Sizes use decimal units. The estimate combines available private-file sizes and allocated bytes for files without private-size information. Botmop counts hard-linked storage separately. On other filesystems a clone can still inflate the estimate. Free space after deletion depends on snapshots, open handles and unrelated filesystem activity. Staging alone receives no credit.
+A file can share disk space with another copy on APFS. Botmop uses the file’s private size when available. Otherwise it uses allocated space, which can overstate the savings. Hard links count separately. Sizes use decimal units.
+
+After permanent deletion, the receipt shows the observed change in free space. Snapshots, open files and other disk activity can affect it. Moving files to staging or Trash counts as zero reclaimed bytes.
 
 ## Recovery
 
-Start with
+Before rebuilding, pause cleanup and look up the receipt. Pausing also cancels your queue and holds staged worktrees.
 
 ```sh
 botmop pause
 botmop history
 ```
 
-| Receipt | What happened | Available action |
-| --- | --- | --- |
-| `Intent` | A durable record was saved before a move. | Check both paths. Restore can recognize an unchanged original if the move never happened. |
-| `Staged` | A whole checkout is waiting for the one-hour deadline. | Restore it to the original vacant path. |
-| `Held` | A move needs review or a check failed. | Inspect the staged path shown in history. Restore when the destination is vacant. |
-| `Trashed` | macOS moved the folder to Trash. | Use `botmop restore` before the item is permanently deleted. |
-| `Removing` | A purge started and completion is uncertain. | Preserve any remaining files. A restore may return only the surviving portion. |
-| `Removed` | Removal completed. | Rebuild outputs. A retired checkout can be recreated while its recovery ref exists. |
-| `Restored` | The checkout or output was returned. | It stays pinned until you explicitly unpin it. |
+| Receipt | What you can do |
+| --- | --- |
+| `Intent` | Check the original and staging paths. Restore can recognize an unchanged original if the move never happened. |
+| `Staged` | Restore the worktree during the one-hour undo window. |
+| `Held` | Inspect the staging path in history before restoring. |
+| `Trashed` | Restore the folder while it remains in Trash. |
+| `Removing` | Preserve what remains. Restore may recover only part of the folder. |
+| `Removed` | Rebuild generated files. You can recover a whole worktree while its Git recovery reference exists. |
+| `Restored` | The worktree stays pinned until you run `botmop unkeep <ID>`. |
 
-Use the receipt ID from your history.
+Replace `R000001` with the receipt ID from your history.
 
 ```sh
 botmop restore R000001
 ```
 
-Restore refuses to overwrite a replacement. If a build has already recreated the directory, inspect both versions before moving the new one aside. If the registration or parent has changed, preserve both paths and recover manually.
+Restore won’t overwrite a new folder. If a build recreated the path, inspect both copies before moving the new one aside. If the parent or Git registration changed, preserve both paths and recover manually.
 
-**macOS Trash.** Botmop stages each folder under its receipt ID, then asks macOS to move it to Trash. `botmop history` shows the resulting name and original path. A Trash move counts as **0 B reclaimed**. Botmop never empties Trash or switches to permanent deletion if the move fails. If the operation was interrupted, check both staging and Trash for the receipt ID.
+### If macOS blocks access to Trash
 
-If macOS blocks direct recovery, locate the item in [Finder’s Trash](https://support.apple.com/guide/mac-help/delete-files-and-folders-on-mac-mchlp1093/mac). Choose **Put Back** if available. Otherwise move the original folder to the staging path printed by Botmop, using the exact receipt ID as its name. Retry `botmop restore R000001` with your receipt ID. Botmop verifies the folder’s identity before returning it to the worktree.
+Botmop stages each folder under its receipt ID before moving it to Trash. It never empties Trash or switches to permanent deletion if the move fails.
 
-**Permanent deletion.** There is no backup of deleted outputs. Rebuild them from source.
+1. Look up the name in `botmop history`. If the move stopped midway, check both staging and [Finder’s Trash](https://support.apple.com/guide/mac-help/delete-files-and-folders-on-mac-mchlp1093/mac) for the receipt ID.
+2. Choose **Put Back** in Finder. If unavailable, move the original folder to the staging path Botmop printed. Use the exact receipt ID as its name.
+3. Retry `botmop restore` with that ID. Botmop verifies the folder before returning it to the worktree.
 
-**Whole worktrees.** A separate rule uses Git to retire the worktree and keeps the original branch. After removal, restore checks out the saved commit on `botmop/recover-R000001`. The extra reference lives under `refs/botmop/recovery/` for at least 30 days after removal. A later run can expire it only if a surviving local branch contains the commit and the reference is unchanged.
+### After Git removes a worktree
+
+The [merged PR rule](automation.md#merged-pull-requests) keeps the original branch. Restore checks out the saved commit on a new branch such as `botmop/recover-R000001`. Botmop keeps the reference under `refs/botmop/recovery/` for at least 30 days. A later run can remove it only if it’s unchanged and a local branch still contains the commit.
 
 ## State and privacy
 
-The journal and private staging live in `$XDG_STATE_HOME/botmop` or `~/.local/state/botmop`. The journal records local paths, identities, commit IDs, content digests, rule scopes, hashed session IDs and decisions. The staging directory can temporarily hold actual files. **Do not delete the state directory while receipts are pending.**
+**Keep the state directory while receipts are pending.** It can contain staged files. The default is `~/.local/state/botmop`, or `$XDG_STATE_HOME/botmop` when set. The journal stores paths, file identities, commit IDs, content hashes, rules, hashed session IDs and decisions.
 
-The scanner does not send telemetry, read agent transcripts or run builds. A merged-PR rule uses the authenticated `gh` CLI to read GitHub repository and PR metadata, including the source branch name. Other rules operate locally.
+The scanner runs locally without telemetry, agent transcripts or builds. Only the merged PR rule contacts GitHub. It uses `gh` to read repository and PR metadata, including source branch names.
 
-To stop using Botmop, pause it, unload the [hourly job](automation.md#schedule-on-macos), remove hook entries you installed and resolve pending receipts before uninstalling the binary.
+Before uninstalling, [stop the hourly job](automation.md#change-or-stop-automation), remove hooks you configured and resolve pending receipts.
