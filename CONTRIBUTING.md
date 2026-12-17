@@ -17,6 +17,12 @@ cargo test --locked
 
 To inspect the CLI from a checkout, use `cargo run --locked -- --help`. Specify `--repo` with a disposable repository when trying discovery. Keep real user worktrees, network services and personal agent settings out of tests.
 
+## Website
+
+Open [site/index.html](site/index.html) in a browser. To test clipboard access on localhost, run `python3 -m http.server 8000 --bind 127.0.0.1 --directory site` from the repository root.
+
+Check both install methods and both demo outcomes with a keyboard and on a narrow screen. Keep the demo on sample data. The site bundles its fonts and artwork and needs no build step.
+
 ## Adding an output format
 
 1. Describe the producer, default path, expected contents, how to regenerate the data and what could be unique.
