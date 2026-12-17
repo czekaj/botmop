@@ -1,0 +1,10 @@
+# Send only what the checks need. Everything else stays on the host.
+*
+!Cargo.toml
+!Cargo.lock
+!.cargo
+!clippy.toml
+!scripts
+!README.md
+!src
+!tests

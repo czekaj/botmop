@@ -4,6 +4,7 @@
 pub mod activity;
 pub mod artifact;
 pub mod disk;
+pub mod disposable;
 pub mod git;
 pub mod inventory;
 pub mod journal;

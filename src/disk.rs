@@ -81,6 +81,14 @@ fn regular(dir: &File, name: &std::ffi::OsStr) -> Result<File> {
     Ok(f)
 }
 
+/// Matches the digest a manifest records for the same contents.
+pub fn digest(path: &Path) -> Result<String> {
+    let (dir, name) = parent(path)?;
+    let file = regular(&dir, name)?;
+    let m = file.metadata()?;
+    file_digest(file, &m)
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Usage {
     pub allocated: u64,

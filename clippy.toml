@@ -1,0 +1,16 @@
+# Botmop's own file changes go through src/disk.rs and src/journal.rs. These
+# calls mostly appear in tests, which must stay off personal computers.
+disallowed-methods = [
+  { path = "tempfile::tempdir", reason = "use botmop::disposable::folder, which refuses to run outside a container" },
+  { path = "tempfile::tempdir_in", reason = "use botmop::disposable::folder, which refuses to run outside a container" },
+  { path = "tempfile::TempDir::new", reason = "use botmop::disposable::folder, which refuses to run outside a container" },
+  { path = "tempfile::TempDir::new_in", reason = "use botmop::disposable::folder, which refuses to run outside a container" },
+  { path = "std::env::temp_dir", reason = "use botmop::disposable::folder, which refuses to run outside a container" },
+  { path = "std::fs::write", reason = "start from botmop::disposable::folder, then allow this lint on the test" },
+  { path = "std::fs::rename", reason = "start from botmop::disposable::folder, then allow this lint on the test" },
+  { path = "std::fs::create_dir", reason = "start from botmop::disposable::folder, then allow this lint on the test" },
+  { path = "std::fs::create_dir_all", reason = "start from botmop::disposable::folder, then allow this lint on the test" },
+  { path = "std::fs::remove_file", reason = "start from botmop::disposable::folder, then allow this lint on the test" },
+  { path = "std::fs::remove_dir", reason = "start from botmop::disposable::folder, then allow this lint on the test" },
+  { path = "std::fs::remove_dir_all", reason = "delete only entries from a verified manifest" },
+]

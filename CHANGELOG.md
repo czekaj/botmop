@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Notice programs using a worktree whose path contains accented or other non-English letters, including during scheduled cleanup.
+- Accept Vite builds with a dash in a generated file name and files copied from a tracked `public` folder.
+- Recognize VitePress builds in `.vitepress/dist`.
+- Accept Vitest results inside Vite’s cache, and hold the cache while its record of a running Vite server exists.
+- Run tests and development builds only in a container or on GitHub’s hosted runners.
+
 ## 0.1.0
 
 Initial source release.

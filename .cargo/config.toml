@@ -1,0 +1,4 @@
+# Cargo starts every test, benchmark and `cargo run` through this script. It
+# refuses to continue on a personal computer, so new tests are covered too.
+[target.'cfg(unix)']
+runner = "scripts/disposable-only.sh"

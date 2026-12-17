@@ -1,0 +1,17 @@
+#!/bin/sh
+# Build the sample projects with the published tools. Runs inside an image.
+set -eu
+cd /real/app
+mkdir src/pages
+i=0
+while [ $i -lt 40 ]; do
+  echo "export default 'page $i'" > src/pages/page$i.js
+  i=$((i + 1))
+done
+npm install --ignore-scripts --no-audit --no-fund
+npx vite build
+npx vite optimize
+npx vitest run
+cd /real/docs
+npm install --ignore-scripts --no-audit --no-fund
+npm run docs:build

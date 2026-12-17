@@ -1,9 +1,12 @@
 //! End-to-end tests only touch fresh repositories. No GitHub or user state.
+//! They delete real folders. Start each one with `Fixture::new`, which refuses
+//! to run on a personal computer.
+#![allow(clippy::disallowed_methods)]
 use anyhow::{Result, bail};
 use botmop::{
     activity::Activity,
     artifact::Kind,
-    disk,
+    disk, disposable,
     git::{self, Tree},
     inventory::{self, Options},
     journal::{Action, Journal, Phase, Rule, Target},
@@ -51,7 +54,7 @@ struct Fixture {
 }
 impl Fixture {
     fn new() -> Self {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = disposable::folder().unwrap();
         let dir = tmp.path().canonicalize().unwrap();
         let main = dir.join("app");
         fs::create_dir(&main).unwrap();
@@ -83,6 +86,62 @@ impl Fixture {
             j,
             now: botmop::now() + 4 * DAY,
         }
+    }
+    /// Use output from the published build tools. scripts/test.sh provides it.
+    fn real(project: &str, outputs: &[&str]) -> Option<Self> {
+        let Some(root) = std::env::var_os("BOTMOP_REAL_OUTPUT") else {
+            eprintln!("skipped: no sample builds here");
+            return None;
+        };
+        let root = PathBuf::from(root).join(project);
+        let mut f = Self::new();
+        for e in fs::read_dir(&root).unwrap() {
+            let name = e.unwrap().file_name();
+            if name != "node_modules" {
+                f.copy(&root, Path::new(&name));
+            }
+        }
+        git(&f.tree.path, &["add", "."]);
+        git(&f.tree.path, &["commit", "-m", "Sample project"]);
+        f.tree = f.tree.refresh().unwrap();
+        for output in outputs.iter().filter(|p| p.starts_with("node_modules")) {
+            f.copy(&root, Path::new(output));
+        }
+        Some(f)
+    }
+    /// Keep timestamps, because some checks compare them.
+    fn copy(&self, from: &Path, rel: &Path) {
+        let parent = self.tree.path.join(rel).parent().unwrap().to_owned();
+        fs::create_dir_all(&parent).unwrap();
+        let status = Command::new("cp")
+            .arg("-a")
+            .arg(from.join(rel))
+            .arg(parent)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+    fn reason(&self, path: &str) -> String {
+        let row = self.inspect();
+        let output = row.outputs.iter().find(|o| o.path == Path::new(path));
+        output.unwrap_or_else(|| panic!("{row:?}")).reason.clone()
+    }
+    /// Add or replace one file, then put things back as they were. The file
+    /// looks old, so only its name or contents can give it away.
+    fn reason_with(&self, path: &str, file: &str, content: &str) -> String {
+        let full = self.tree.path.join(file);
+        let aside = self.tree.repo.join("aside");
+        let existed = full.exists();
+        if existed {
+            fs::rename(&full, &aside).unwrap();
+        }
+        age(&self.put(file, content));
+        let reason = self.reason(path);
+        fs::remove_file(&full).unwrap();
+        if existed {
+            fs::rename(&aside, &full).unwrap();
+        }
+        reason
     }
     fn put(&self, name: &str, content: &str) -> PathBuf {
         let path = self.tree.path.join(name);
@@ -151,6 +210,10 @@ impl Fixture {
         assert!(!self.tree.path.exists());
         provider
     }
+}
+fn age(path: &Path) {
+    let file = fs::File::options().write(true).open(path).unwrap();
+    file.set_modified(std::time::UNIX_EPOCH).unwrap();
 }
 struct Idle;
 impl Host for Idle {
@@ -629,9 +692,135 @@ fn output_rule_keeps_its_own_method_and_age() {
 }
 #[test]
 fn opposed_methods_are_rejected_by_the_cli() {
+    disposable::check().unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_botmop"))
         .args(["clean", "--trash", "--delete"])
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
+}
+#[test]
+fn builds_accept_dashed_hashes_and_tracked_public_files() {
+    let mut f = Fixture::new();
+    for (name, content) in [
+        ("public/404.html", "<p>Not found</p>"),
+        ("public/_headers", "/*"),
+        ("public/.nojekyll", ""),
+        ("public/.config/site.txt", "site"),
+    ] {
+        f.put(name, content);
+        f.put(&name.replace("public", "dist"), content);
+    }
+    git(&f.tree.path, &["add", "public"]);
+    git(&f.tree.path, &["commit", "-m", "Public files"]);
+    f.tree = f.tree.refresh().unwrap();
+    f.put(
+        "dist/index.html",
+        "<script type=module src=/assets/index-BlUFRH9-.js></script>",
+    );
+    f.put(
+        "dist/assets/index-BlUFRH9-.js",
+        "import('./page-C-xkXlZU.js')",
+    );
+    f.put("dist/assets/page-C-xkXlZU.js", "export default 1");
+    assert_eq!(f.reason("dist"), "ready");
+    for (file, content) in [
+        // An edited copy, and a copy whose original isn't tracked here.
+        ("dist/404.html", "<p>Edited</p>"),
+        ("dist/notes.txt", "handwritten"),
+        // The end looks like a hash, but nothing in the build loads it.
+        (
+            "dist/assets/data-old-copy.js",
+            "handwritten data-old-copy.js",
+        ),
+    ] {
+        assert_eq!(
+            f.reason_with("dist", file, content),
+            "unexpected_build_entry",
+            "{file}"
+        );
+    }
+    assert_eq!(f.reason("dist"), "ready");
+}
+#[test]
+fn vite_cache_may_hold_vitest_results_but_not_a_running_server() {
+    let f = Fixture::new();
+    let cache = "node_modules/.vite";
+    let project = "node_modules/.vite/vitest/da39a3ee5e6b4b0d3255bfef95601890afd80709";
+    f.put(
+        &format!("{project}/results.json"),
+        r#"{"version":1,"projects":{}}"#,
+    );
+    fs::create_dir(f.tree.path.join("node_modules/.vite/lock")).unwrap();
+    assert_eq!(f.reason(cache), "ready");
+    assert_eq!(
+        f.reason_with(cache, "node_modules/.vite/lock/0123456789abcdef.json", "{}"),
+        "cache_locked"
+    );
+    assert_eq!(
+        f.reason_with(cache, &format!("{project}/notes.md"), "keep"),
+        "unknown_cache_file"
+    );
+    assert_eq!(
+        f.reason_with(cache, &format!("{project}/results.json"), "[]"),
+        "cache_metadata"
+    );
+}
+#[test]
+fn real_vite_and_vitest_output_is_cleaned_without_touching_the_source() {
+    let cache = "node_modules/.vite";
+    let Some(mut f) = Fixture::real("app", &[cache]) else {
+        return;
+    };
+    assert_eq!(f.reason("dist"), "ready");
+    assert_eq!(f.reason(cache), "ready");
+    assert_eq!(
+        f.reason_with("dist", "dist/llms.txt", "# Edited"),
+        "unexpected_build_entry"
+    );
+    assert_eq!(
+        f.reason_with(cache, "node_modules/.vite/deps/notes.js", "keep"),
+        "unknown_cache_file"
+    );
+    let targets: Vec<_> = f
+        .inspect()
+        .outputs
+        .into_iter()
+        .filter_map(|o| o.target)
+        .collect();
+    assert_eq!(targets.len(), 2);
+    maintenance::clean(&mut f.j, &targets, Method::Permanent, 3, &Idle, f.now).unwrap();
+    assert!(!f.tree.path.join("dist").exists());
+    assert!(!f.tree.path.join(cache).exists());
+    assert!(f.tree.path.join("public/llms.txt").is_file());
+    f.tree.check().unwrap();
+}
+#[test]
+fn real_vitepress_output_is_cleaned_without_touching_the_source() {
+    let Some(mut f) = Fixture::real("docs", &[]) else {
+        return;
+    };
+    let dist = "docs/.vitepress/dist";
+    assert_eq!(f.reason(dist), "ready");
+    for file in [
+        "guide/Draft.html",
+        "humans.txt",
+        "assets/chunks/notes.abcd1234.js",
+    ] {
+        let path = format!("{dist}/{file}");
+        assert_eq!(
+            f.reason_with(dist, &path, "keep"),
+            "unexpected_build_entry",
+            "{file}"
+        );
+    }
+    let copy = f.tree.path.join(dist).join("humans.txt");
+    fs::write(&copy, fs::read(&copy).unwrap()).unwrap();
+    assert_eq!(f.reason(dist), "later_writes");
+    age(&copy);
+    let target = f.target();
+    maintenance::clean(&mut f.j, &[target], Method::Permanent, 3, &Idle, f.now).unwrap();
+    assert!(!f.tree.path.join(dist).exists());
+    assert!(f.tree.path.join("docs/guide/Start.md").is_file());
+    f.tree.check().unwrap();
 }
