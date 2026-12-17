@@ -824,3 +824,100 @@ fn real_vitepress_output_is_cleaned_without_touching_the_source() {
     assert!(f.tree.path.join("docs/guide/Start.md").is_file());
     f.tree.check().unwrap();
 }
+/// One test, because a program named after an agent is visible to every check
+/// that runs at the same time.
+#[cfg(target_os = "linux")]
+#[test]
+fn real_linux_processes_hold_only_the_worktree_they_use() {
+    use botmop::git::Owner;
+    use std::{
+        os::unix::fs::PermissionsExt,
+        process::{Child, Stdio},
+    };
+    struct Real;
+    impl Host for Real {
+        fn snapshot(&self) -> Activity {
+            Activity::observe()
+        }
+    }
+    // cat waits for input, so it stays open until the test stops it.
+    fn start(program: &Path, dir: &Path, out: Stdio) -> Child {
+        Command::new(program)
+            .env_clear()
+            .current_dir(dir)
+            .stdin(Stdio::piped())
+            .stdout(out)
+            .spawn()
+            .unwrap()
+    }
+    fn stop(mut child: Child) {
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+    let mut f = Fixture::new();
+    f.site();
+    let target = f.target();
+    let home = f.tree.repo.parent().unwrap().to_owned();
+    let cat = Path::new("/bin/cat");
+    let busy = f.tree.path.clone();
+    let idle = home.join("workers/fi");
+    let reason = |path: &Path, owner| Activity::observe().reason(path, owner);
+    let accented = home.join("café 工作");
+    fs::create_dir(&accented).unwrap();
+
+    assert_eq!(reason(&busy, Owner::Git), None);
+    let child = start(cat, &accented, Stdio::null());
+    assert_eq!(reason(&accented, Owner::Git), Some("in_use"));
+    assert_eq!(reason(&busy, Owner::Git), None);
+    stop(child);
+
+    // An open file counts even when the program runs somewhere else.
+    let log = fs::File::create(f.tree.path.join("dist/assets/open.css")).unwrap();
+    let child = start(cat, &home, log.into());
+    fs::remove_file(f.tree.path.join("dist/assets/open.css")).unwrap();
+    assert_eq!(reason(&busy, Owner::Git), Some("in_use"));
+    assert_eq!(reason(&idle, Owner::Git), None);
+    stop(child);
+
+    let agent = home.join("claude");
+    fs::copy(cat, &agent).unwrap();
+    let child = start(&agent, &home, Stdio::null());
+    assert_eq!(reason(&busy, Owner::Claude), Some("app_open"));
+    assert_eq!(reason(&busy, Owner::Git), None);
+    stop(child);
+
+    // Linux hides the files of a program its user can't read.
+    fs::set_permissions(&agent, fs::Permissions::from_mode(0o111)).unwrap();
+    let child = start(&agent, &busy, Stdio::null());
+    assert_eq!(reason(&busy, Owner::Git), Some("app_open"));
+    stop(child);
+
+    let target = Target {
+        digest: f.target().digest,
+        ..target
+    };
+    let batch = [target];
+    let child = start(cat, &f.tree.path.join("dist"), Stdio::null());
+    maintenance::clean(&mut f.j, &batch, Method::Permanent, 3, &Real, f.now).unwrap();
+    assert!(f.tree.path.join("dist/index.html").is_file());
+    assert!(f.j.data.receipts.is_empty());
+    stop(child);
+    maintenance::clean(&mut f.j, &batch, Method::Permanent, 3, &Real, f.now).unwrap();
+    assert!(!f.tree.path.join("dist").exists());
+    assert_eq!(f.j.data.receipts[0].phase, Phase::Removed);
+}
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_schedule_runs_this_executable_every_hour() {
+    disposable::check().unwrap();
+    let botmop = env!("CARGO_BIN_EXE_botmop");
+    let print = |args: &[&str]| {
+        let out = Command::new(botmop).args(args).output().unwrap();
+        (out.status.success(), String::from_utf8(out.stdout).unwrap())
+    };
+    let (ok, service) = print(&["systemd", "service"]);
+    assert!(ok && service.contains(&format!("ExecStart=\"{botmop}\" run\n")));
+    let (ok, timer) = print(&["systemd", "timer"]);
+    assert!(ok && timer.contains("OnCalendar=hourly\n"));
+    assert!(!print(&["launchd"]).0);
+}

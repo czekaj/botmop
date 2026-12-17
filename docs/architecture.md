@@ -20,7 +20,7 @@ GitHub PR evidence ─── merged rule only ───────────�
 | [git](../src/git.rs) | Discover repositories, verify both ends of a registration, inspect Git state and compare tracked bytes to the commit |
 | [disk](../src/disk.rs) | Account for private storage, hash manifests, anchor filesystem operations to directory handles and rename without overwriting |
 | [artifact](../src/artifact.rs) | Check supported output formats and reject unfamiliar layouts |
-| [activity](../src/activity.rs) | Capture local process and open-path evidence |
+| [activity](../src/activity.rs) | Capture local process and open-path evidence from `ps` and `lsof` on macOS or `/proc` on Linux |
 | [inventory](../src/inventory.rs) | Combine checks into a report and prevent overlapping output estimates |
 | [policy](../src/policy.rs) | Apply observation windows and explain reason codes |
 | [provider](../src/provider.rs) | Isolate GitHub reads and check source identity |

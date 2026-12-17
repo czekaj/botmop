@@ -1,0 +1,26 @@
+name: Homebrew
+
+# Installing compiles Botmop from the main branch, so run this only when the
+# formula changes.
+on:
+  pull_request:
+    paths: [Formula/**, .github/workflows/homebrew.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  install:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install and test the formula on Linux
+        run: |
+          eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"
+          brew tap-new --no-git local/botmop
+          cp Formula/botmop.rb "$(brew --repository local/botmop)/Formula/"
+          brew install --HEAD local/botmop/botmop
+          brew test --HEAD local/botmop/botmop

@@ -27,7 +27,7 @@ Botmop checks ignored, untracked directories in registered Git worktrees. Each p
 - **Something changed** after review, such as the checkout, folder, parent directory, permissions, contents or PR.
 - **Staging failed.** Botmop needs private storage on the same volume. It won’t copy files across devices and delete the originals.
 
-One open app can block several worktrees. Botmop checks local processes, open files, working directories and recorded session events. It can miss custom app locations, other users and remote jobs. Avoid automation on shared machines, network mounts and untrusted repositories.
+One open app can block several worktrees. Botmop checks local processes, open files, working directories and recorded session events. It can miss custom app locations, other users and remote jobs. On Linux, it also finds your own programs in a container that shares the worktree. If Codex or Claude Code hides its open files, Botmop holds every worktree until it quits. Other programs that hide their files can go unnoticed. Avoid automation on shared machines, network mounts and untrusted repositories.
 
 ## Estimates
 
@@ -36,6 +36,8 @@ A file can share disk space with another copy on APFS. Botmop uses the file’s 
 After permanent deletion, the receipt shows the observed change in free space. Snapshots, open files and other disk activity can affect it. Moving files to staging or Trash counts as zero reclaimed bytes.
 
 ## Recovery
+
+Cleaning generated files on Linux is always permanent, because Botmop doesn’t support Trash there.
 
 Before rebuilding, pause cleanup and look up the receipt. Pausing also cancels your queue and holds staged worktrees.
 

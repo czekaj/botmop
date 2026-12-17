@@ -10,21 +10,21 @@
     gtag('js', new Date());
   </script>
   <meta name="theme-color" content="#030b1b">
-  <title>Automate Git worktree cleanup on macOS | Botmop</title>
+  <title>Automate Git worktree cleanup on macOS and Linux | Botmop</title>
   <meta name="description" content="Set up a Botmop rule for Codex or Claude Code, check session hooks and idle time, and learn when a merged GitHub PR can qualify a worktree for removal.">
   <meta name="robots" content="max-image-preview:large">
   <link rel="canonical" href="https://botmop.dev/guides/automation/">
   <meta property="og:site_name" content="Botmop">
   <meta property="og:type" content="article">
   <meta property="og:url" content="https://botmop.dev/guides/automation/">
-  <meta property="og:title" content="Automate Git worktree cleanup on macOS | Botmop">
+  <meta property="og:title" content="Automate Git worktree cleanup on macOS and Linux | Botmop">
   <meta property="og:description" content="Set up a Botmop rule for Codex or Claude Code, check session hooks and idle time, and learn when a merged GitHub PR can qualify a worktree for removal.">
   <meta property="og:image" content="https://botmop.dev/assets/botmop-social.jpg">
   <meta property="og:image:type" content="image/jpeg">
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="630">
   <meta property="og:image:alt" content="Botmop, a pixel robot cleaning up after Codex and Claude Code">
-  <meta name="twitter:title" content="Automate Git worktree cleanup on macOS | Botmop">
+  <meta name="twitter:title" content="Automate Git worktree cleanup on macOS and Linux | Botmop">
   <meta name="twitter:description" content="Set up a Botmop rule for Codex or Claude Code, check session hooks and idle time, and learn when a merged GitHub PR can qualify a worktree for removal.">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:image" content="https://botmop.dev/assets/botmop-social.jpg">
@@ -37,7 +37,7 @@
         "@type": "TechArticle",
         "@id": "https://botmop.dev/guides/automation/#guide",
         "url": "https://botmop.dev/guides/automation/",
-        "headline": "Automate Git worktree cleanup on macOS",
+        "headline": "Automate Git worktree cleanup on macOS and Linux",
         "description": "Set up a Botmop rule for Codex or Claude Code, check session hooks and idle time, and learn when a merged GitHub PR can qualify a worktree for removal.",
         "inLanguage": "en",
         "isPartOf": {
@@ -67,14 +67,14 @@
   </header>
   <main class="wrap" id="main">
     <article>
-      <h1>Automate Git worktree cleanup on macOS</h1>
+      <h1>Automate Git worktree cleanup on macOS and Linux</h1>
       <p>Botmop can clean generated folders in idle Codex and Claude Code worktrees without asking each time. You approve the rule once. Session hooks tell Botmop when agents finish, and an hourly check looks for activity.</p>
 
       <h2 id="rule">Choose what Botmop can clean</h2>
       <p>After you <a href="../../#install">install Botmop</a>, run these commands in your main checkout.</p>
       <pre><code>botmop init
 botmop status</code></pre>
-      <p>Choose the directory that holds your worktrees, select generated files and pick exact paths, such as <code>dist</code> and <code>node_modules/.vite</code>. Set the idle period and choose macOS Trash or permanent deletion. Trash holds the space until you empty it.</p>
+      <p>Choose the directory that holds your worktrees, select generated files and pick exact paths, such as <code>dist</code> and <code>node_modules/.vite</code>. Set the idle period and choose macOS Trash or permanent deletion. Trash holds the space until you empty it. Linux uses permanent deletion.</p>
       <p>Type <code>ENABLE</code> to save the rule for current and future worktrees in that directory. Setup leaves files in place. The next <code>botmop run</code> applies all enabled rules and processes all queued folders.</p>
 
       <h2 id="sessions">How does Botmop know an agent finished?</h2>
@@ -83,11 +83,11 @@ botmop status</code></pre>
       <p>Botmop needs a matching start and end in the same worktree after you enable the rule. Every recorded session must end. A finished response or a quiet terminal can still belong to an open session.</p>
       <p>For worktrees that predate your hooks, use a <a href="../worktree-cleanup/#preview">one-time preview</a>. Botmop can’t see remote jobs, so check for those before cleaning.</p>
 
-      <h2 id="schedule">Schedule checks on macOS</h2>
-      <p>Use <a href="https://github.com/czekaj/botmop/blob/main/docs/automation.md#schedule-on-macos">the launchd setup commands</a> to run Botmop hourly while you’re logged in. Check the last run with <code>botmop status</code>. To stop cleanup and cancel queued approvals, run <code>botmop pause</code>.</p>
+      <h2 id="schedule">Schedule hourly checks</h2>
+      <p>Use the setup commands for <a href="https://github.com/czekaj/botmop/blob/main/docs/automation.md#schedule-on-macos">macOS</a> or <a href="https://github.com/czekaj/botmop/blob/main/docs/automation.md#schedule-on-linux">Linux</a> to run Botmop hourly while you’re logged in. Check the last run with <code>botmop status</code>. To stop cleanup and cancel queued approvals, run <code>botmop pause</code>.</p>
 
       <h2 id="idle">Why is a week-old build still there?</h2>
-      <p>Automatic cleanup requires at least 72 hours of observed inactivity. A change, a failed check or a gap of more than two hours between runs restarts the clock. If your Mac sleeps overnight, the folder may never qualify. Use <a href="../worktree-cleanup/">manual cleanup</a> to review it directly.</p>
+      <p>Automatic cleanup requires at least 72 hours of observed inactivity. A change, a failed check or a gap of more than two hours between runs restarts the clock. If your computer sleeps overnight, the folder may never qualify. Use <a href="../worktree-cleanup/">manual cleanup</a> to review it directly.</p>
 
       <h2 id="merged-prs">Can Botmop remove worktrees after a PR merges?</h2>
       <p>Yes, for ordinary Git worktrees <strong>outside Codex and Claude Code storage</strong>. A <a href="https://github.com/czekaj/botmop/blob/main/docs/automation.md#merged-pull-requests">separate rule</a> uses the GitHub CLI to verify that exactly one merged pull request matches the repository, target branch, source branch and commit. Even ignored files can block removal.</p>

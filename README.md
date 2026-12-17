@@ -5,7 +5,7 @@
 
 # Disk cleanup for Codex and Claude Code
 
-**[Botmop](https://botmop.dev/)** frees space on your Mac by removing build files and caches from idle Git worktrees. Your branches and checkouts stay in place.
+**[Botmop](https://botmop.dev/)** frees disk space on macOS and Linux by removing build files and caches from idle Git worktrees. Your branches and checkouts stay in place.
 
 ## Why not just an agent skill?
 
@@ -27,7 +27,7 @@ brew install --HEAD botmop
 
 - `botmop` shows where the space went. Press `c` to review what you can clean.
 - `botmop clean` lets you pick folders and confirm a [one-time cleanup](docs/first-run.md#choose-folders).
-- `botmop init` sets up a rule for this repo without cleaning it. [Schedule checks](docs/automation.md#schedule-on-macos) separately.
+- `botmop init` sets up a rule for this repo without cleaning it. Schedule checks on [macOS](docs/automation.md#schedule-on-macos) or [Linux](docs/automation.md#schedule-on-linux) separately.
 
 ## Demo
 
@@ -46,7 +46,7 @@ Two copies of a file can share space on APFS. Botmop accounts for shared data in
 
 You can clean existing worktrees on the first run. Botmop skips worktrees with local changes, Git locks or open files. If an agent is still running, you can [queue cleanup for later](docs/first-run.md#finish-once-the-apps-quit).
 
-Choose [macOS Trash or permanent deletion](docs/first-run.md#choose-how-to-clean) when you confirm. Files in Trash still use space until you empty it.
+Choose [macOS Trash or permanent deletion](docs/first-run.md#choose-how-to-clean) when you confirm. Files in Trash still use space until you empty it. On Linux, cleaning generated files is always permanent.
 
 ## Can I automate it?
 

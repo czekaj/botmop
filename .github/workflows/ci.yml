@@ -36,6 +36,12 @@ jobs:
           cargo +stable clippy --locked --all-targets -- -D warnings
           cargo +stable test --locked
       - run: cargo +stable build --release --locked
+      - name: Check the Linux schedule
+        if: runner.os == 'Linux'
+        run: |
+          target/release/botmop systemd service > "$RUNNER_TEMP/botmop.service"
+          target/release/botmop systemd timer > "$RUNNER_TEMP/botmop.timer"
+          systemd-analyze verify --user "$RUNNER_TEMP/botmop.service" "$RUNNER_TEMP/botmop.timer"
       - name: Check the macOS schedule and tap
         if: runner.os == 'macOS'
         run: |
