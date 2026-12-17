@@ -12,6 +12,7 @@ use botmop::{
     maintenance::{self, System},
     policy::{DAY, UNDO},
     provider::{self, Github, Provider},
+    report::{self, Channel},
     safe,
 };
 use clap::{Args, CommandFactory, Parser, Subcommand};
@@ -186,6 +187,12 @@ enum Setting {
     Deletion {
         #[arg(value_enum)]
         method: Option<Method>,
+    },
+    /// Send scheduled cleanup reports to a Discord or Fluxer channel.
+    Reports {
+        /// Stop sending reports and forget the webhook address.
+        #[arg(long)]
+        remove: bool,
     },
 }
 #[derive(Args, Debug, Default)]
@@ -834,6 +841,93 @@ fn hook() -> Result<()> {
         .session(&t, key, event == "SessionStart", botmop::now());
     j.save()
 }
+/// Read one line without showing it. The address also works through a pipe,
+/// which keeps it out of shell history.
+fn secret(prompt: &str) -> Result<String> {
+    use crossterm::{
+        event::{Event, KeyCode, KeyEventKind, KeyModifiers, read},
+        terminal::{disable_raw_mode, enable_raw_mode},
+    };
+    let mut input = String::new();
+    if !tty() {
+        io::stdin().take(4096).read_to_string(&mut input)?;
+        return Ok(input);
+    }
+    print!("{prompt}  ");
+    io::stdout().flush()?;
+    enable_raw_mode()?;
+    let result = loop {
+        let key = match read() {
+            Ok(Event::Key(key)) if key.kind != KeyEventKind::Release => key,
+            Ok(_) => continue,
+            Err(e) => break Err(e.into()),
+        };
+        match key.code {
+            KeyCode::Enter => break Ok(std::mem::take(&mut input)),
+            KeyCode::Esc => break Ok(String::new()),
+            KeyCode::Char('c' | 'd') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                break Ok(String::new());
+            }
+            KeyCode::Char(c) if input.len() < 4096 => input.push(c),
+            KeyCode::Backspace => {
+                input.pop();
+            }
+            _ => {}
+        }
+    };
+    disable_raw_mode()?;
+    println!();
+    result
+}
+fn reports(remove: bool) -> Result<()> {
+    // Opening the journal creates the private folder and keeps others out.
+    let j = Journal::open(journal::location()?)?;
+    if remove {
+        println!(
+            "{}",
+            if Channel::remove(&j.dir)? {
+                "Reports are off."
+            } else {
+                "Reports were already off."
+            }
+        );
+        return Ok(());
+    }
+    let url = secret("Paste a Discord or Fluxer webhook address (hidden as you type)")?;
+    if url.trim().is_empty() {
+        println!("Cancelled. No changes.");
+        return Ok(());
+    }
+    let channel = Channel::new(&url)?;
+    channel
+        .send("**Botmop is connected.** Scheduled cleanup reports will appear here.")
+        .context("the test message was not accepted, so nothing was saved")?;
+    channel.save(&j.dir)?;
+    println!(
+        "Sent a test message to {}. Scheduled checks will report there.",
+        channel.host()
+    );
+    Ok(())
+}
+fn run(structured: bool) -> Result<()> {
+    let dir = journal::location()?;
+    let mut changes = String::new();
+    // Close the journal before sending, so a slow connection can't hold up
+    // another Botmop command.
+    let result = Journal::open(dir.clone()).and_then(|mut j| {
+        let before = report::before(&j.data);
+        let log = maintenance::run(&mut j, &System, &Github, botmop::now());
+        changes = report::changes(&before, &j.data);
+        log
+    });
+    let failure = result.as_ref().err().and_then(report::failure);
+    let sent = Channel::load(&dir)
+        .and_then(|channel| channel.map_or(Ok(()), |mut c| c.deliver(&dir, &changes, failure)));
+    if let Err(e) = sent {
+        eprintln!("botmop · report not sent: {}", safe(&format!("{e:#}")));
+    }
+    write_log(&result?, structured)
+}
 #[derive(Clone, Copy, Debug, clap::ValueEnum)]
 enum Unit {
     /// Runs Botmop once. Save it as botmop.service.
@@ -931,6 +1025,10 @@ fn execute(cli: Cli) -> Result<()> {
         Some(Cmd::Config {
             setting: Setting::Deletion { method },
         }) => setup::configure(&cli, *method),
+        Some(Cmd::Config {
+            setting: Setting::Reports { remove },
+        }) => reports(*remove),
+        Some(Cmd::Run) => run(cli.json),
         Some(Cmd::Launchd) => launchd(),
         Some(Cmd::Systemd { unit }) => systemd(*unit),
         Some(Cmd::Hook) => hook(),
@@ -966,6 +1064,9 @@ fn execute(cli: Cli) -> Result<()> {
                         .default_method
                         .map_or("Choose at first cleanup", Method::label)
                 );
+                if let Some(channel) = Channel::load(&journal::location()?)? {
+                    println!("Reports  {}", safe(channel.host()));
+                }
                 for r in &state.rules {
                     console::rule(r);
                 }
@@ -1025,13 +1126,9 @@ fn execute(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
-        Some(Cmd::Run | Cmd::Pause | Cmd::Resume | Cmd::Restore { .. }) => {
+        Some(Cmd::Pause | Cmd::Resume | Cmd::Restore { .. }) => {
             let mut j = Journal::open(journal::location()?)?;
             match &cli.cmd {
-                Some(Cmd::Run) => write_log(
-                    &maintenance::run(&mut j, &System, &Github, botmop::now())?,
-                    cli.json,
-                ),
                 Some(Cmd::Restore { receipt }) => {
                     maintenance::restore(&mut j, receipt, botmop::now())?;
                     write_log(

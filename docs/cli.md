@@ -52,6 +52,7 @@ These filters apply to `scan`, `plan` and `clean`.
 | `config deletion` | Choose a default and type `SAVE`. Add `--plain` to print the current default. |
 | `config deletion trash` | Choose macOS Trash |
 | `config deletion permanent` | Choose permanent deletion |
+| `config reports` | Send [scheduled cleanup reports](automation.md#get-reports-in-discord-or-fluxer) to a Discord or Fluxer channel. Add `--remove` to stop. |
 | `keep <ID>` | Protect a worktree and cancel its queued cleanup |
 | `unkeep <ID>` | Remove a Botmop pin |
 | `history` | List receipts and observed changes in free space |

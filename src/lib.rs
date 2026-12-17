@@ -12,6 +12,7 @@ pub mod maintenance;
 pub mod policy;
 pub mod provider;
 pub mod removal;
+pub mod report;
 
 pub fn now() -> u64 {
     std::time::UNIX_EPOCH
@@ -30,6 +31,24 @@ pub fn safe(s: &str) -> String {
             }
         })
         .collect()
+}
+
+/// Decimal units, like Finder.
+pub fn bytes(n: u64) -> String {
+    let mut value = n as f64;
+    for unit in ["B", "KB", "MB", "GB", "TB", "PB"] {
+        if value < 1000.0 {
+            return if value >= 100.0 || unit == "B" {
+                format!("{value:.0} {unit}")
+            } else if value >= 10.0 {
+                format!("{value:.1} {unit}")
+            } else {
+                format!("{value:.2} {unit}")
+            };
+        }
+        value /= 1000.0;
+    }
+    format!("{n} B")
 }
 
 pub fn id(value: &[u8]) -> String {
