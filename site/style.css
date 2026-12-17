@@ -193,7 +193,21 @@
 }
 
 @layer demo {
-  .demo { border: 0; padding-top: clamp(3.75rem, 6.3vw, 7rem); }
+  .why {
+    border: 0;
+    align-items: center;
+    padding-block: clamp(3rem, 5vw, 5rem);
+    scroll-margin-top: 1rem;
+  }
+  .why p {
+    font-size: clamp(1rem, 1.45vw, 1.15rem);
+    line-height: 1.65;
+    color: var(--muted);
+    text-wrap: pretty;
+  }
+  .why p + p { margin-top: .8rem; }
+  .why strong { color: var(--ink); font-weight: 600; }
+  .why a { color: var(--mint); text-decoration: underline; text-underline-offset: .2em; }
   .demo .explain { padding-top: 1rem; }
   .terminal, .installer {
     border: 1px solid #354157;
@@ -367,6 +381,7 @@
     .split { grid-template-columns: minmax(0, 1fr); gap: 1.7rem; padding-block: 3.5rem; }
     h2 { font-size: clamp(2.1rem, 7vw, 3rem); }
     h2 br { display: none; }
+    .why { gap: 1rem; padding-block: 2.75rem; }
     .demo .explain { padding: 0; }
     .explain p { font-size: 1rem; max-inline-size: 32rem; margin-top: .9rem; }
     .explain .text-link { margin-top: .6rem; }

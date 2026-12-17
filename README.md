@@ -7,6 +7,12 @@
 
 **[Botmop](https://botmop.dev/)** frees space on your Mac by removing build files and caches from idle Git worktrees. Your branches and checkouts stay in place.
 
+## Why not just an agent skill?
+
+A skill can run [`botmop scan --repo . --json`](docs/cli.md#scripting) and explain where the space went. But if Codex is still using the worktree you want to clean, Botmop skips it.
+
+[Schedule Botmop](docs/automation.md) to check again days after the session ends. You choose which folders it can clean. Botmop runs the same checks for local edits, open files and unexpected folder contents across Codex and Claude Code, without calling a model.
+
 ## Quick start
 
 Install with Homebrew or [use Cargo](docs/first-run.md#install-with-cargo).
