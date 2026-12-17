@@ -9,9 +9,11 @@
 
 ## Why not just an agent skill?
 
-A skill can run [`botmop scan --repo . --json`](docs/cli.md#scripting) and explain where the space went. But if Codex is still using the worktree you want to clean, Botmop skips it.
+**I like my deletions deterministic.**
 
-[Schedule Botmop](docs/automation.md) to check again days after the session ends. You choose which folders it can clean. Botmop runs the same checks for local edits, open files and unexpected folder contents across Codex and Claude Code, without calling a model.
+A skill can run [`botmop scan --repo . --json`](docs/cli.md#scripting) and explain where the space went. You choose what to clean. Botmop rechecks every approved folder without calling a model. If a build changes one file in `dist` between review and cleanup, Botmop skips the whole folder.
+
+The agent running the skill can also keep the worktree busy. [Schedule Botmop](docs/automation.md) to check again after the agent quits.
 
 ## Quick start
 

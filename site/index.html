@@ -118,8 +118,9 @@
     <section class="wrap split why" id="why-not-a-skill" aria-labelledby="skill-heading">
       <h2 id="skill-heading">Why not just an agent skill?</h2>
       <div>
-        <p>A skill can run a preview. But if you ask Codex to clean its own worktree, <strong>Codex is still using it.</strong></p>
-        <p><a href="guides/automation/">Schedule Botmop</a> to check again after the agent quits. You choose the folders. Botmop checks for local edits, open files and unexpected contents every time, so a model never has to decide what to delete.</p>
+        <p><strong>I like my deletions deterministic.</strong></p>
+        <p>A skill can explain a scan. Botmop runs the same checks every time, without a model call. If a build changes one file in <code>dist</code> after you approve cleanup, Botmop skips the whole folder.</p>
+        <p>The agent running the skill can also keep the worktree busy. <a href="guides/automation/">Schedule Botmop</a> to check again after the agent quits.</p>
       </div>
     </section>
 
