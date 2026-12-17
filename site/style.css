@@ -207,7 +207,7 @@
   }
   .why p + p { margin-top: .8rem; }
   .why strong { color: var(--ink); font-weight: 600; }
-  .why a { color: var(--mint); text-decoration: underline; text-underline-offset: .2em; }
+  .why a, .explain p a { color: var(--mint); text-decoration: underline; text-underline-offset: .2em; }
   .demo .explain { padding-top: 1rem; }
   .terminal, .installer {
     border: 1px solid #354157;

@@ -40,7 +40,7 @@ brew install botmop
 
 ## What can I clean?
 
-By default, Botmop checks [Vite builds, Vite caches and Vitest caches](docs/safety.md#supported-outputs). Use `botmop clean --downloads` to include npm packages and Playwright browsers you can reinstall.
+By default, Botmop checks [Vite and VitePress builds, Vite caches and Vitest caches](docs/safety.md#supported-outputs). Use `botmop clean --downloads` to include npm packages and Playwright browsers you can reinstall.
 
 Two copies of a file can share space on APFS. Botmop accounts for shared data in its [cleanup estimate](docs/safety.md#estimates) when macOS reports it.
 

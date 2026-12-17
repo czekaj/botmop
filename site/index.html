@@ -134,7 +134,7 @@
       <div class="explain">
         <h2 id="demo-heading">See what you<br> can clean.</h2>
         <p>Pick folders from this sample scan. Botmop shows what you could reclaim and why it skipped the rest.</p>
-        <p>On APFS, two copies of a file can share space. Botmop uses the size unique to each copy when macOS reports it.</p>
+        <p>On APFS, copies of a file can share space. Botmop counts that space when you select every copy.</p>
         <a class="text-link" href="guides/worktree-cleanup/">Your first worktree cleanup <svg aria-hidden="true"><use href="#next"/></svg></a>
       </div>
       <noscript><a href="https://github.com/czekaj/botmop#demo">Watch the terminal demo on GitHub</a></noscript>
@@ -185,7 +185,7 @@
     <section class="wrap split install" id="install" aria-labelledby="install-heading">
       <div class="explain">
         <h2 id="install-heading">Install Botmop</h2>
-        <p>Install with Homebrew or Cargo, then run <code>botmop</code> to preview your Git worktrees.</p>
+        <p>Homebrew installs the <a href="https://github.com/czekaj/botmop/releases/latest">latest version</a> ready to run. Cargo builds the newest code with Rust. Then run <code>botmop</code> to preview your Git worktrees.</p>
       </div>
       <div class="installer">
         <div class="methods">
@@ -224,7 +224,7 @@ botmop</code></pre>
         </details>
         <details id="supported-files">
           <summary>Which files can Botmop remove?</summary>
-          <p>Botmop checks Vite builds, Vite caches and Vitest caches against the project and folder contents. Use <code>botmop clean --preview --downloads</code> to check <a href="guides/worktree-cleanup/#node-modules">npm installations</a> and Playwright browsers. Only approve folders you can rebuild. A hand edit can look like generated code.</p>
+          <p>Botmop checks Vite and VitePress builds, Vite caches and Vitest caches against the project and folder contents. Use <code>botmop clean --preview --downloads</code> to check <a href="guides/worktree-cleanup/#node-modules">npm installations</a> and Playwright browsers. Only approve folders you can rebuild. A hand edit can look like generated code.</p>
         </details>
         <details>
           <summary>How does Botmop decide a worktree is idle?</summary>
