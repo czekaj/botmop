@@ -313,6 +313,36 @@ fn private(path: &Path) -> Result<File> {
         .open(path)?)
 }
 
+/// Replace a private file in one step.
+pub fn store(dir: &Path, name: &str, value: &impl Serialize) -> Result<()> {
+    prepare(dir)?;
+    // Only the owner can read a temporary file, and renaming keeps that.
+    let mut file = tempfile::NamedTempFile::new_in(dir)?;
+    serde_json::to_writer(&mut file, value)?;
+    file.as_file().sync_all()?;
+    file.persist(dir.join(name))?;
+    Ok(())
+}
+
+/// What the last `botmop run` did. A run can fail before it can change the
+/// journal, so this has its own file.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Check {
+    pub at: u64,
+    pub failure: Option<String>,
+    pub events: Vec<String>,
+}
+impl Check {
+    const FILE: &str = "last-check.json";
+    pub fn save(&self, dir: &Path) -> Result<()> {
+        store(dir, Self::FILE, self)
+    }
+    pub fn load(dir: &Path) -> Option<Self> {
+        let saved = disk::read(&dir.join(Self::FILE), 16 * 1024 * 1024).ok()?;
+        serde_json::from_slice(&saved).ok()
+    }
+}
+
 /// A session that started or ended. Agents give hooks about a second, so
 /// events go to their own file instead of waiting for a running cleanup.
 #[derive(Debug, Serialize, Deserialize)]
@@ -359,14 +389,19 @@ fn read(dir: &Path) -> Result<State> {
             ..Default::default()
         });
     }
-    let state: State = serde_json::from_slice(&disk::read(&path, 64 * 1024 * 1024)?)
+    let mut state: State = serde_json::from_slice(&disk::read(&path, 64 * 1024 * 1024)?)
         .context("unreadable journal, cleanup stopped")?;
     ensure!(state.version == 1, "unsupported journal version");
-    for r in &state.receipts {
+    for r in &mut state.receipts {
         ensure!(
             r.id.starts_with('R') && r.id.bytes().all(|c| c.is_ascii_alphanumeric()),
             "invalid receipt"
         );
+        // The folder itself goes last. If it's gone, Botmop only stopped
+        // before it could save the result.
+        if r.phase == Phase::Removing && disk::vacant(&dir.join(&r.id)) {
+            r.phase = Phase::Removed;
+        }
     }
     Ok(state)
 }

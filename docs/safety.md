@@ -50,9 +50,9 @@ botmop history
 | --- | --- |
 | `Intent` | Check the original and staging paths. Restore can recognize an unchanged original if the move never happened. |
 | `Staged` | Restore the worktree during the one-hour undo window. |
-| `Held` | Inspect the staging path in history before restoring. |
+| `Held` | Inspect the staging path in history, then restore the folder or [finish the cleanup](#finish-an-interrupted-cleanup). |
 | `Trashed` | Restore the folder while it remains in Trash. |
-| `Removing` | Preserve what remains. Restore may recover only part of the folder. |
+| `Removing` | Restore what remains, which may be only part of the folder, or [finish the cleanup](#finish-an-interrupted-cleanup). |
 | `Removed` | Rebuild generated files. You can recover a whole worktree while its Git recovery reference exists. |
 | `Restored` | The worktree stays pinned until you run `botmop unkeep <ID>`. |
 
@@ -63,6 +63,18 @@ botmop restore R000001
 ```
 
 Restore won’t overwrite a new folder. If a build recreated the path, inspect both copies before moving the new one aside. If the parent or Git registration changed, preserve both paths and recover manually.
+
+### Finish an interrupted cleanup
+
+A held folder keeps its worktree out of later cleanups. If you don’t need the folder, delete Botmop’s copy.
+
+```sh
+botmop discard R000001
+```
+
+**This permanently deletes the copy, including any edits.** Type `DISCARD R000001` to confirm. The folder in your worktree stays as it is.
+
+Botmop refuses while a program uses the copy, or if the copy contains something Botmop doesn’t delete, such as a link to another folder. It never discards a whole worktree. Restore that and remove it with `git worktree remove`.
 
 ### If macOS blocks access to Trash
 

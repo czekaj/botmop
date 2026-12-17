@@ -58,6 +58,7 @@ These filters apply to `scan`, `plan` and `clean`.
 | `clear-sessions <ID>` | Clear [sessions that crashed](automation.md#agent-sessions) without reporting their end |
 | `history` | List receipts and observed changes in free space |
 | `restore <RECEIPT>` | [Recover files or a worktree](safety.md#recovery) and pin the checkout |
+| `discard <RECEIPT>` | Permanently delete the folder an [interrupted cleanup](safety.md#finish-an-interrupted-cleanup) left behind |
 
 `--trash` and `--delete` apply only to the requested cleanup or rule. Existing rules and queued items keep the method you approved.
 
@@ -72,7 +73,7 @@ Worktree IDs start with `W`. A unique prefix works. Use full IDs for receipts (`
 | `auto outputs --root DIR --path PATH` | Preview a generated-file rule |
 | `auto merged --root DIR --prefix agent/ --base main` | Preview a GitHub merge rule |
 | `auto disable <RULE_ID>` | Revoke a rule and hold its staged worktrees |
-| `status` | Inspect rules, queued folders, pins and pending receipts |
+| `status` | See the last run and any failure, rules, queued folders, pins and pending receipts |
 | `run` | Process all queued folders and enabled rules once |
 | `pause` | Cancel the queue, hold staged worktrees and pause cleanup |
 | `resume` | Restart observation for enabled rules |
@@ -94,7 +95,7 @@ botmop plan --json | jq '[.rows[].outputs[] | select(.reason == "ready")]'
 - `scan` and `plan` use `schema: 1`. Reports include `scanned_at` in Unix seconds, `ready_bytes`, `waiting_bytes`, `estimated_bytes`, `allocated_bytes`, `unknown_bytes`, `warnings` and `rows`.
 - Each row separates `exclusive`, `unknown` and `shared_links` in `usage`. Each output has a path, type, size and reason. Check `warnings` for incomplete scans.
 - `clean` adds `method`. Values are `trash`, `permanent` or `null` if you haven’t specified a method. `config deletion --json` reports `default_method`.
-- `status --json` and `history --json` return the full local journal (`version: 1`). Reports and journals can contain private paths.
+- `status --json` and `history --json` return the full local journal (`version: 1`). `status` adds `last_check` with the time (`at`), `failure` and `events` of the last `botmop run`, or `null` before the first one. Reports and journals can contain private paths.
 
 Only `ready` means a folder can be cleaned now. Other reasons include `recent`, `locked`, `local_changes`, `app_open`, `in_use`, `kept`, `unverified` and `activity_unavailable`. Treat unknown codes as protected.
 

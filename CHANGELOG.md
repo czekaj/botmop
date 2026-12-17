@@ -14,6 +14,9 @@
 - Remove merged worktrees that still contain verified build and package folders. Rules approved in 0.1.0 still refuse every ignored file until you approve them again.
 - Keep the other folders in a worktree ready after cleaning one of them.
 - Clean approved copies that share disk space on APFS in one batch. Deleting one no longer blocks the others.
+- Show when the last scheduled check failed and why in `botmop status`, along with the folders it skipped.
+- Finish an interrupted cleanup with `botmop discard`. If Botmop stopped just after deleting the last file, it closes the receipt itself.
+- Explain every reason a folder is held or a queued cleanup is cancelled.
 - Notice programs using a worktree whose path contains accented or other non-English letters, including during scheduled cleanup.
 - Accept Vite builds with a dash in a generated file name and files copied from a tracked `public` folder.
 - Recognize VitePress builds in `.vitepress/dist`.

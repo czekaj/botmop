@@ -203,7 +203,8 @@ pub fn clean(
                     t.path().display()
                 )),
                 Err(e) => {
-                    messages.push(format!("Held {} · {e}", t.path().display()));
+                    let reason = policy::reason(&e);
+                    messages.push(format!("Held {} · {reason}", t.path().display()));
                     if j.data
                         .receipts
                         .last()
@@ -228,7 +229,9 @@ pub fn queue(
 ) -> Result<()> {
     ensure!(!j.data.paused, "cleanup paused");
     for target in targets {
-        ensure!(j.data.held(&target.tree).is_none(), "protected");
+        if let Some(code) = j.data.held(&target.tree) {
+            bail!("{}", policy::describe(code));
+        }
         j.data.queue.retain(|x| x.target.path() != target.path());
         j.data.queue.push(Pending {
             method,
@@ -247,7 +250,7 @@ fn queued(j: &mut Journal, p: &dyn Host, now: u64, log: &mut Vec<String>) -> Res
         let path = t.path();
         let check = || -> Result<String> {
             ensure!(now >= item.created && now - item.created < DAY, "expired");
-            ensure!(t.tree.refresh()? == t.tree, "registration changed");
+            ensure!(t.tree.refresh()? == t.tree, "worktree changed");
             let opts = Options {
                 days: item.days,
                 at: now,
@@ -260,7 +263,7 @@ fn queued(j: &mut Journal, p: &dyn Host, now: u64, log: &mut Vec<String>) -> Res
                 .outputs
                 .iter()
                 .find(|o| o.target.as_ref() == Some(t))
-                .context("inventory changed")?;
+                .context("folder changed since approval")?;
             Ok(output.reason.clone())
         };
         match check() {
@@ -269,7 +272,13 @@ fn queued(j: &mut Journal, p: &dyn Host, now: u64, log: &mut Vec<String>) -> Res
                 .entry((item.days, item.method))
                 .or_default()
                 .push(item.target),
-            _ => log.push(format!("Cancelled {}", path.display())),
+            other => {
+                let reason = match &other {
+                    Ok(code) => policy::describe(code).into(),
+                    Err(e) => policy::reason(e),
+                };
+                log.push(format!("Cancelled {} · {reason}", path.display()));
+            }
         }
     }
     j.data.queue = again;
@@ -436,7 +445,7 @@ fn purge(j: &mut Journal, i: usize, ctx: &Contexts<'_>) -> Result<()> {
             && rule.covers(t)
             && ctx.now.saturating_sub(r.changed) >= UNDO
             && r.phase == Phase::Staged,
-        "held"
+        "paused, pinned or outside its rule"
     );
     let staged = j.stage(&r.id);
     let current = git::lookup(&t.repo, &staged)?;
@@ -506,7 +515,9 @@ fn run_rule(
         ..Default::default()
     };
     let mut keys = BTreeSet::new();
-    ensure!(j.data.held(t).is_none(), "protected");
+    if let Some(code) = j.data.held(t) {
+        bail!("{code}")
+    }
     let recorded = j.data.release_time(t).is_some_and(|s| s >= rule.created);
     let finished = Finished(ctx.processes);
     let (host, activity): (&dyn Host, _) = if recorded {
@@ -521,7 +532,7 @@ fn run_rule(
             log.push(format!("{}  Waiting · {}", t.id(), policy::describe(code)));
             return Ok(());
         }
-        Some(_) => bail!("active"),
+        Some(code) => bail!("{code}"),
         None => {}
     }
     match &rule.action {
@@ -540,7 +551,9 @@ fn run_rule(
                 ..opts
             };
             let row = inventory::inspect(t, &opts, &j.data, &activity)?;
-            ensure!(row.reasons.is_empty(), "worktree is protected");
+            if let Some(code) = row.reasons.first() {
+                bail!("{code}")
+            }
             let mut ready = vec![];
             for item in row.outputs {
                 if let Some(target) = item.target {
@@ -674,7 +687,7 @@ pub fn run(
                 if j.data.receipts[i].phase == Phase::Staged {
                     j.mark(i, Phase::Held, now)?
                 }
-                log.push(format!("{id}  Held · {e}"));
+                log.push(format!("{id}  Held · {}", policy::reason(&e)));
             } else {
                 log.push(format!("{id}  Removed checkout · branch kept"))
             }
@@ -706,7 +719,7 @@ pub fn run(
             live.push(key.clone());
             if let Err(e) = run_rule(j, &rule, &t, &ctx, &mut log) {
                 j.data.watches.retain(|k, _| !k.starts_with(&key));
-                log.push(format!("{}  Held · {e}", t.id()));
+                log.push(format!("{}  Skipped · {}", t.id(), policy::reason(&e)));
             }
         }
         j.data
@@ -718,13 +731,60 @@ pub fn run(
     Ok(log)
 }
 
-pub fn restore(j: &mut Journal, id: &str, now: u64) -> Result<()> {
-    let i = j
-        .data
-        .receipts
-        .iter()
+/// Whether an unfinished cleanup left a folder that can be deleted. A whole
+/// worktree may hold someone's work, so only Git should remove it.
+pub fn leftover(dir: &Path, r: &Receipt) -> Result<bool> {
+    let id = &r.id;
+    ensure!(r.pending(), "{id} is already finished");
+    if disk::vacant(&dir.join(id)) {
+        ensure!(
+            r.phase != Phase::Intent || disk::vacant(&r.source()),
+            "nothing was moved, so run botmop restore {id}"
+        );
+        return Ok(false);
+    }
+    ensure!(
+        r.output.is_some(),
+        "{id} is a whole worktree. Run botmop restore {id}, then remove it with git worktree remove"
+    );
+    Ok(true)
+}
+/// Finish a cleanup that stopped partway. The person agreed to lose what is
+/// left, so it doesn't have to match what they approved at first.
+pub fn discard(j: &mut Journal, id: &str, p: &dyn Host, now: u64) -> Result<()> {
+    let i = position(j, id)?;
+    let r = &j.data.receipts[i];
+    if !leftover(&j.dir, r)? {
+        return j.mark(i, Phase::Removed, now);
+    }
+    let staged = j.stage(id);
+    let target = r.output.as_ref().context("missing folder record")?;
+    ensure!(
+        disk::identity(&staged)? == target.root_id,
+        "folder was replaced"
+    );
+    if let Some(code) = p.snapshot().reason(&staged, Owner::Git) {
+        bail!("{}", policy::describe(code))
+    }
+    let rest = disk::manifest(&staged).with_context(|| {
+        format!(
+            "{} holds something Botmop won't delete. Remove the folder yourself, then run botmop discard {id} again",
+            staged.display()
+        )
+    })?;
+    let before = disk::available(&j.dir)?;
+    j.mark(i, Phase::Removing, now)?;
+    disk::discard(&staged, &rest)?;
+    commit_delta(j, i, before, now)
+}
+fn position(j: &Journal, id: &str) -> Result<usize> {
+    let mut receipts = j.data.receipts.iter();
+    receipts
         .position(|r| r.id == id)
-        .context("receipt not found")?;
+        .context("receipt not found")
+}
+pub fn restore(j: &mut Journal, id: &str, now: u64) -> Result<()> {
+    let i = position(j, id)?;
     let r = j.data.receipts[i].clone();
     let original = r.source();
     let staged = j.stage(id);

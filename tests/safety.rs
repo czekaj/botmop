@@ -373,8 +373,8 @@ fn vite_checks_the_index() {
     f.put("node_modules/.vite/deps/notes.js", "new");
     assert!(f.inspect().outputs.iter().all(|o| o.target.is_none()));
 }
-#[test]
-fn interrupted_output_restores_without_overwrite() {
+/// Clean `dist`, but lose sight of open files right after it moves.
+fn interrupted() -> Fixture {
     struct Race(Cell<u8>);
     impl Host for Race {
         fn snapshot(&self) -> Activity {
@@ -387,16 +387,14 @@ fn interrupted_output_restores_without_overwrite() {
     let mut f = Fixture::new();
     f.site();
     let t = f.target();
-    maintenance::clean(
-        &mut f.j,
-        &[t],
-        Method::Permanent,
-        3,
-        &Race(Cell::new(0)),
-        f.now,
-    )
-    .unwrap();
+    let host = Race(Cell::new(0));
+    maintenance::clean(&mut f.j, &[t], Method::Permanent, 3, &host, f.now).unwrap();
     assert_eq!(f.j.data.receipts[0].phase, Phase::Held);
+    f
+}
+#[test]
+fn interrupted_output_restores_without_overwrite() {
+    let mut f = interrupted();
     let path = f.tree.path.join("dist");
     fs::create_dir(&path).unwrap();
     assert!(maintenance::restore(&mut f.j, "R000001", f.now).is_err());
@@ -410,7 +408,7 @@ fn queue_expires_without_deleting() {
     f.site();
     let t = f.target();
     maintenance::queue(&mut f.j, vec![t], Method::Permanent, 3, f.now).unwrap();
-    maintenance::run(
+    let log = maintenance::run(
         &mut f.j,
         &Idle,
         &Local {
@@ -420,6 +418,10 @@ fn queue_expires_without_deleting() {
         f.now + DAY,
     )
     .unwrap();
+    assert!(
+        log[0].ends_with("Approval expired after 24 hours"),
+        "{log:?}"
+    );
     assert!(f.j.data.queue.is_empty() && f.tree.path.join("dist").exists());
 }
 #[test]
@@ -1620,6 +1622,126 @@ fn copies_that_share_space_are_cleaned_together() {
     }
 }
 #[test]
+fn an_unwanted_held_folder_can_be_discarded() {
+    struct Blind;
+    impl Host for Blind {
+        fn snapshot(&self) -> Activity {
+            let mut a = Activity::default();
+            a.unavailable = true;
+            a
+        }
+    }
+    let mut f = interrupted();
+    let staged = f.j.stage("R000001");
+    f.site();
+    assert_eq!(f.j.data.held(&f.tree), Some("staged"));
+    assert!(maintenance::discard(&mut f.j, "R000001", &Blind, f.now).is_err());
+    // Another folder with the same name isn't the one that was set aside.
+    let aside = f.tree.repo.join("aside");
+    fs::rename(&staged, &aside).unwrap();
+    fs::create_dir(&staged).unwrap();
+    assert!(maintenance::discard(&mut f.j, "R000001", &Idle, f.now).is_err());
+    fs::remove_dir(&staged).unwrap();
+    fs::rename(&aside, &staged).unwrap();
+    // A link to somewhere else could be anything, so a person should look.
+    symlink(&f.tree.repo, staged.join("elsewhere")).unwrap();
+    let error = maintenance::discard(&mut f.j, "R000001", &Idle, f.now).unwrap_err();
+    assert!(error.to_string().contains("yourself"), "{error:#}");
+    assert!(staged.join("index.html").exists());
+    assert_eq!(f.j.data.receipts[0].phase, Phase::Held);
+    fs::remove_file(staged.join("elsewhere")).unwrap();
+
+    fs::write(staged.join("index.html"), "edited").unwrap();
+    maintenance::discard(&mut f.j, "R000001", &Idle, f.now).unwrap();
+    assert!(!staged.exists() && f.tree.path.join("dist/index.html").exists());
+    assert_eq!(f.j.data.receipts[0].phase, Phase::Removed);
+    assert_eq!(f.j.data.held(&f.tree), None);
+    assert!(maintenance::discard(&mut f.j, "R000001", &Idle, f.now).is_err());
+
+    // Botmop stopped after the move to Trash, so only the record is left.
+    let mut f = interrupted();
+    let trash = f.tree.repo.join("trash");
+    fs::rename(f.j.stage("R000001"), &trash).unwrap();
+    maintenance::discard(&mut f.j, "R000001", &Idle, f.now).unwrap();
+    assert!(trash.join("index.html").exists());
+    assert_eq!(f.j.data.held(&f.tree), None);
+}
+#[test]
+fn a_held_worktree_is_never_discarded() {
+    let mut f = Fixture::new();
+    f.retire();
+    let staged = f.j.stage("R000001");
+    for phase in [Phase::Staged, Phase::Held, Phase::Removing] {
+        f.j.data.receipts[0].phase = phase;
+        let error = maintenance::discard(&mut f.j, "R000001", &Idle, f.now).unwrap_err();
+        assert!(error.to_string().contains("whole worktree"), "{error:#}");
+        assert!(staged.join("package.json").exists());
+    }
+}
+#[test]
+fn stopping_after_the_last_deletion_does_not_block_the_worktree() {
+    let mut f = Fixture::new();
+    f.site();
+    f.clean("dist");
+    f.j.data.receipts[0].phase = Phase::Removing;
+    f.j.save().unwrap();
+    let state = journal::load(&f.j.dir).unwrap();
+    assert_eq!(state.receipts[0].phase, Phase::Removed);
+    assert_eq!(state.held(&f.tree), None);
+    // Anything left over still needs a person.
+    fs::create_dir(f.j.stage("R000001")).unwrap();
+    let state = journal::load(&f.j.dir).unwrap();
+    assert_eq!(state.receipts[0].phase, Phase::Removing);
+    assert_eq!(state.held(&f.tree), Some("staged"));
+
+    let mut f = Fixture::new();
+    let provider = f.retire();
+    let later = f.now + 26 * HOUR;
+    maintenance::run(&mut f.j, &Idle, &provider, later).unwrap();
+    assert_eq!(f.j.data.receipts[0].phase, Phase::Removed);
+    f.j.data.receipts[0].phase = Phase::Removing;
+    f.j.save().unwrap();
+    f.j.data = journal::load(&f.j.dir).unwrap();
+    maintenance::restore(&mut f.j, "R000001", later).unwrap();
+    assert!(f.tree.path.join("package.json").exists());
+}
+#[test]
+fn status_explains_the_last_check() {
+    let mut f = Fixture::new();
+    three_day_rule(&mut f);
+    let dir = f.tree.repo.parent().unwrap().join("xdg/botmop");
+    let show = |args: &[&str]| {
+        let out = botmop(&f, args).output().unwrap();
+        String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).into_owned()
+    };
+    let mut j = Journal::open(dir.clone()).unwrap();
+    j.data.rules = f.j.data.rules.clone();
+    j.data.pins.insert(f.tree.id());
+    j.data.last_run = Some(botmop::now() + DAY);
+    j.save().unwrap();
+    drop(j);
+    show(&["run"]);
+    let failed = |text: &str| text.contains("Last run failed") && text.contains("clock moved");
+    let status = show(&["status"]);
+    assert!(failed(&status), "{status}");
+    // Another command is using Botmop. That says nothing about the failure.
+    let mut j = Journal::open(dir).unwrap();
+    assert!(show(&["run"]).contains("another Botmop command"));
+    let status = show(&["status"]);
+    assert!(failed(&status), "{status}");
+
+    j.data.last_run = None;
+    j.save().unwrap();
+    drop(j);
+    show(&["run"]);
+    let status = show(&["status"]);
+    assert!(status.contains("Last run  20"), "{status}");
+    assert!(status.contains("Skipped · Pinned in Botmop"), "{status}");
+    let saved: serde_json::Value = serde_json::from_str(&show(&["status", "--json"])).unwrap();
+    assert!(saved["last_check"]["failure"].is_null() && saved["version"] == 1);
+    assert_eq!(saved["last_check"]["events"].as_array().unwrap().len(), 1);
+}
+#[test]
 fn reports_name_what_changed_without_full_paths() {
     let mut f = Fixture::new();
     f.site();
@@ -1639,10 +1761,10 @@ fn reports_name_what_changed_without_full_paths() {
     assert_eq!(report::changes(&report::before(&f.j.data), &f.j.data), "");
 
     let error = anyhow::anyhow!("cannot read {home}/app: denied");
-    let text = report::failure(&error).unwrap();
+    let text = report::failure(&error);
     assert!(text.contains("cannot read app: denied"), "{text}");
     let busy = anyhow::anyhow!("another Botmop command is writing state");
-    assert_eq!(report::failure(&busy), None);
+    assert!(report::busy(&busy) && !report::busy(&error));
 
     let mut f = Fixture::new();
     let before = report::before(&f.j.data);
