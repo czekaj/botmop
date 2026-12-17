@@ -7,7 +7,11 @@ on:
     branches: [main]
     paths: [Cargo.toml]
   pull_request:
-    paths: [Cargo.toml, .github/workflows/release.yml, scripts/release-notes.sh]
+    paths:
+      - Cargo.toml
+      - .github/workflows/release.yml
+      - scripts/formula.sh
+      - scripts/release-notes.sh
 
 permissions:
   contents: read
@@ -125,8 +129,42 @@ jobs:
           git -C app worktree add --quiet -b fix "$PWD/fix"
           "$botmop" scan --repo app --json | jq --exit-status '.rows | length == 1'
 
+  # Install the same files through Homebrew before anyone else can.
+  homebrew:
+    needs: [version, build]
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-15-intel, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      HOMEBREW_NO_AUTO_UPDATE: 1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: downloads
+          merge-multiple: true
+      - name: Install and test the new formula
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"
+          fi
+          (cd downloads && shasum -a 256 botmop-*.tar.gz > SHA256SUMS)
+          brew tap-new --no-git local/botmop
+          scripts/formula.sh "$VERSION" downloads/SHA256SUMS "file://$PWD/downloads" \
+            > "$(brew --repository local/botmop)/Formula/botmop.rb"
+          test -z "$(brew deps --include-build local/botmop/botmop)"
+          brew install local/botmop/botmop
+          brew test local/botmop/botmop
+          test "$("$(brew --prefix)/bin/botmop" --version)" = "botmop $VERSION"
+
   publish:
-    needs: [version, test, build, try]
+    needs: [version, test, build, try, homebrew]
     if: needs.version.outputs.publish == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -157,3 +195,37 @@ jobs:
           scripts/release-notes.sh "$VERSION" > notes.md
           gh release create "v$VERSION" downloads/* --repo "$GITHUB_REPOSITORY" \
             --target "$GITHUB_SHA" --title "Botmop $VERSION" --notes-file notes.md
+
+  # main accepts only pull requests, so this opens one and merges it.
+  formula:
+    needs: [version, publish]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+      - name: Point Homebrew to the new version
+        run: |
+          branch="homebrew-$VERSION"
+          gh release download "v$VERSION" --pattern SHA256SUMS --dir "$RUNNER_TEMP"
+          scripts/formula.sh "$VERSION" "$RUNNER_TEMP/SHA256SUMS" > formula.rb
+          mv formula.rb Formula/botmop.rb
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch --create "$branch"
+          git commit --message "Install Botmop $VERSION with Homebrew" Formula/botmop.rb
+          git push origin "$branch"
+          if ! gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$branch" \
+            --title "Install Botmop $VERSION with Homebrew" \
+            --body "The release workflow installed and tested these files with Homebrew before it published them." ||
+            ! gh pr merge "$branch" --repo "$GITHUB_REPOSITORY" --merge --delete-branch; then
+            echo "::error::Homebrew still installs the previous version. Merge $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/compare/main...$branch"
+            exit 1
+          fi
