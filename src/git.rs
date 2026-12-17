@@ -3,7 +3,7 @@ use crate::disk::{self, Identity};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     env, fs,
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -180,7 +180,7 @@ fn owner(path: &Path, admin: &Path) -> Result<Owner> {
     })
 }
 
-pub fn list(repo: &Path) -> Result<Vec<Result<Tree>>> {
+fn records(repo: &Path) -> Result<Vec<String>> {
     let raw = run(repo, &["worktree", "list", "--porcelain", "-z"])?;
     let mut records = raw.split("\0\0").filter(|s| !s.is_empty());
     let main = records.next().context("no primary checkout")?;
@@ -188,7 +188,23 @@ pub fn list(repo: &Path) -> Result<Vec<Result<Tree>>> {
         main.split('\0').next() == Some(&format!("worktree {}", repo.display())),
         "primary path mismatch"
     );
-    Ok(records.map(|item| parse(repo, item)).collect())
+    Ok(records.map(str::to_owned).collect())
+}
+pub fn list(repo: &Path) -> Result<Vec<Result<Tree>>> {
+    Ok(records(repo)?.iter().map(|r| parse(repo, r)).collect())
+}
+/// Inspect only the worktrees whose path matches.
+fn matching(repo: &Path, test: impl Fn(&Path) -> bool) -> Result<Vec<Tree>> {
+    let path = |r: &str| {
+        Some(PathBuf::from(
+            r.split('\0').next()?.strip_prefix("worktree ")?,
+        ))
+    };
+    Ok(records(repo)?
+        .iter()
+        .filter(|r| path(r).is_some_and(|p| test(&p)))
+        .filter_map(|r| parse(repo, r).ok())
+        .collect())
 }
 fn parse(repo: &Path, record: &str) -> Result<Tree> {
     let field = |key: &str| record.split('\0').find_map(|line| line.strip_prefix(key));
@@ -341,7 +357,8 @@ impl Tree {
     }
     /// A clean status alone can hide ignored data, empty directories, or
     /// files whose bytes differ from the index after Git normalization.
-    pub fn pristine(&self) -> Result<String> {
+    /// `generated` lists the only extra folders allowed, with their digests.
+    pub fn pristine(&self, generated: &BTreeMap<PathBuf, String>) -> Result<String> {
         use sha1::{Digest, Sha1};
         self.check()?;
         ensure!(
@@ -369,7 +386,13 @@ impl Tree {
             files.insert(rel);
             dirs.extend(rel.ancestors().skip(1));
         }
-        let manifest = disk::manifest(&self.path, true)?;
+        for (rel, digest) in generated {
+            ensure!(
+                disk::manifest(&self.path.join(rel))?.digest == *digest,
+                "generated_files_changed"
+            );
+        }
+        let manifest = disk::checkout(&self.path, &|rel| generated.contains_key(rel))?;
         for e in &manifest.entries {
             if !e.relative.as_os_str().is_empty() {
                 ensure!(
@@ -387,9 +410,14 @@ impl Tree {
     }
 }
 pub fn lookup(repo: &Path, path: &Path) -> Result<Tree> {
-    list(repo)?
+    matching(repo, |p| p == path)?
+        .pop()
+        .context("worktree registration unavailable")
+}
+/// Find the worktree that holds a folder.
+pub fn containing(repo: &Path, folder: &Path) -> Result<Tree> {
+    matching(repo, |p| folder.starts_with(p))?
         .into_iter()
-        .flatten()
-        .find(|t| t.path == path)
+        .max_by_key(|t| t.path.as_os_str().len())
         .context("worktree registration unavailable")
 }

@@ -8,7 +8,7 @@ use botmop::{
     artifact::Kind,
     disk, git,
     inventory::{self, Options},
-    journal::{self, Action, Journal, Rule},
+    journal::{self, Action, Event, Journal, Rule},
     maintenance::{self, System},
     policy::{DAY, UNDO},
     provider::{self, Github, Provider},
@@ -115,6 +115,8 @@ enum Cmd {
     Keep { id: String },
     /// Remove a Botmop pin.
     Unkeep { id: String },
+    /// Clear sessions that crashed or never reported their end.
+    ClearSessions { id: String },
     /// Stop cleanup and cancel queued items. Staged worktrees stay held.
     Pause,
     /// Restart observation for existing rules.
@@ -337,6 +339,30 @@ fn show(cli: &Cli) -> Result<()> {
             };
             j.save()?;
             return write_log(&[format!("{action} {id}")], cli.json);
+        }
+        Some(Cmd::ClearSessions { id }) => {
+            let tree = &report.find(id)?.tree;
+            let id = tree.id();
+            ensure!(
+                state.active(&tree.path),
+                "no open sessions recorded in this worktree"
+            );
+            println!(
+                "{}\nMake sure that no agent is still working here.",
+                console::human_path(&tree.path)
+            );
+            ensure!(
+                !cli.json && confirm(&format!("CLEAR {id}"))?,
+                "sessions unchanged"
+            );
+            let mut j = Journal::open(journal::location()?)?;
+            ensure!(
+                j.data.sessions.get(&tree.path) == state.sessions.get(&tree.path),
+                "another session started, so nothing was cleared"
+            );
+            j.data.clear_sessions(tree, botmop::now());
+            j.save()?;
+            return write_log(&[format!("Cleared sessions in {id}")], false);
         }
         Some(Cmd::Plan {
             free: Some(goal), ..
@@ -690,7 +716,7 @@ fn auto(cli: &Cli, auto: &Auto, mut form: Option<ui::Wizard>) -> Result<()> {
                 "choose a Git-owned root outside agent storage"
             );
             format!(
-                "Read PRs from github.com/{} via gh. Retire clean checkouts for {prefix}* branches merged into {base}.\n{}  ·  24 quiet hours  ·  1 hour to undo  ·  branches kept",
+                "Read PRs from github.com/{} via gh. Retire clean checkouts for {prefix}* branches merged into {base}.\nBuild and package folders that Botmop can verify go with them. Any other ignored file blocks removal.\n{}  ·  24 quiet hours  ·  1 hour to undo  ·  branches kept",
                 provider::origin(&repo)?,
                 if *include_existing {
                     "Includes past merges"
@@ -774,6 +800,7 @@ fn auto(cli: &Cli, auto: &Auto, mut form: Option<ui::Wizard>) -> Result<()> {
             base: base.clone(),
             prefix: prefix.clone(),
             existing: *include_existing,
+            generated: true,
         },
         _ => unreachable!(),
     };
@@ -824,22 +851,26 @@ fn hook() -> Result<()> {
     if disk::vacant(&path) {
         return Ok(());
     }
-    let mut j = Journal::open(path)?;
-    let tree = j
-        .data
+    let state = journal::load(&path)?;
+    let tree = state
         .rules
         .iter()
         .filter(|r| cwd.starts_with(&r.root))
-        .flat_map(|r| git::list(&r.repo).unwrap_or_default())
-        .flatten()
-        .chain(j.data.queue.iter().map(|x| x.target.tree.clone()))
-        .find(|t| cwd.starts_with(&t.path));
+        .find_map(|r| git::containing(&r.repo, &cwd).ok())
+        .or_else(|| {
+            let mut queue = state.queue.into_iter().map(|x| x.target.tree);
+            queue.find(|t| cwd.starts_with(&t.path))
+        });
     let Some(t) = tree else { return Ok(()) };
     ensure!(!string("session_id")?.is_empty(), "empty session id");
     let key = botmop::id(&serde_json::to_vec(&(id, &t.admin_id, &t.root_id))?);
-    j.data
-        .session(&t, key, event == "SessionStart", botmop::now());
-    j.save()
+    let event = Event {
+        tree: t,
+        session: key,
+        start: event == "SessionStart",
+        at: botmop::now(),
+    };
+    journal::record(&path, &event)
 }
 /// Read one line without showing it. The address also works through a pipe,
 /// which keeps it out of shell history.
@@ -1008,6 +1039,7 @@ fn execute(cli: Cli) -> Result<()> {
                         | Cmd::Explain { .. }
                         | Cmd::Keep { .. }
                         | Cmd::Unkeep { .. }
+                        | Cmd::ClearSessions { .. }
                         | Cmd::Clean { .. }
                         | Cmd::Init { .. }
                         | Cmd::Auto {
@@ -1070,7 +1102,7 @@ fn execute(cli: Cli) -> Result<()> {
                 for r in &state.rules {
                     console::rule(r);
                 }
-                for item in state.queue {
+                for item in &state.queue {
                     println!(
                         "Until {}  ·  {}  ·  {}",
                         console::date(item.created + DAY),
@@ -1078,8 +1110,18 @@ fn execute(cli: Cli) -> Result<()> {
                         console::human_path(&item.target.path())
                     );
                 }
-                for pin in state.pins {
+                for pin in &state.pins {
                     println!("Pinned  {pin}");
+                }
+                for path in state.sessions.keys().filter(|p| state.active(p)) {
+                    // A worktree that no longer exists has nothing to clear.
+                    if let Ok(t) = git::primary(path).and_then(|repo| git::lookup(&repo, path)) {
+                        println!(
+                            "Open session  {}  ·  If it crashed, run botmop clear-sessions {}",
+                            console::human_path(path),
+                            t.id()
+                        );
+                    }
                 }
             }
             let mut shown = 0;

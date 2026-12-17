@@ -27,7 +27,7 @@ Botmop checks ignored, untracked directories in registered Git worktrees. Each p
 - **Something changed** after review, such as the checkout, folder, parent directory, permissions, contents or PR.
 - **Staging failed.** Botmop needs private storage on the same volume. It won’t copy files across devices and delete the originals.
 
-One open app can block several worktrees. Botmop checks local processes, open files, working directories and recorded session events. It can miss custom app locations, other users and remote jobs. On Linux, it also finds your own programs in a container that shares the worktree. If Codex or Claude Code hides its open files, Botmop holds every worktree until it quits. Other programs that hide their files can go unnoticed. Avoid automation on shared machines, network mounts and untrusted repositories.
+In a one-time cleanup, an open app protects all of its worktrees. [Scheduled cleanup](automation.md#agent-sessions) skips only those without a record that every session ended. Botmop checks local processes, open files, working directories and recorded session events. It can miss custom app locations, other users and remote jobs. On Linux, it also finds your own programs in a container that shares the worktree. If Codex or Claude Code hides its open files, Botmop holds every worktree until it quits. Other programs that hide their files can go unnoticed. Avoid automation on shared machines, network mounts and untrusted repositories.
 
 ## Estimates
 

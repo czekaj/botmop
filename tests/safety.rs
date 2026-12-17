@@ -9,7 +9,7 @@ use botmop::{
     disk, disposable,
     git::{self, Tree},
     inventory::{self, Options},
-    journal::{Action, Journal, Phase, Rule, Target},
+    journal::{self, Action, Event, Journal, Phase, Rule, Target},
     maintenance::{self, Host},
     policy::{DAY, HOUR},
     provider::{Merge, Provider, Remote},
@@ -19,9 +19,10 @@ use botmop::{
 use std::{
     cell::Cell,
     fs,
+    io::Write,
     os::unix::fs::symlink,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
 };
 
 fn git(p: &Path, args: &[&str]) {
@@ -220,6 +221,7 @@ impl Fixture {
             base: "main".into(),
             prefix: "agent/".into(),
             existing: true,
+            generated: true,
         });
         let provider = Local {
             merged: self.now,
@@ -393,9 +395,108 @@ fn queue_expires_without_deleting() {
 #[test]
 fn pristine_refuses_even_ignored_extras() {
     let f = Fixture::new();
-    f.tree.pristine().unwrap();
+    f.tree.pristine(&Default::default()).unwrap();
     f.put(".env", "keep");
-    assert!(f.tree.pristine().is_err());
+    assert!(f.tree.pristine(&Default::default()).is_err());
+}
+#[test]
+fn merged_worktrees_take_verified_build_and_package_folders_along() {
+    let Some(mut f) = Fixture::real("app", &["node_modules"]) else {
+        return;
+    };
+    let dist = f.tree.path.join("dist/index.html");
+    let link = f.tree.path.join("node_modules/.bin/vite");
+    assert!(dist.is_file() && link.metadata().unwrap().is_file());
+    let outside = f.tree.repo.join("package.json");
+    let provider = f.retire();
+    assert!(
+        !f.j.data.receipts[0]
+            .retirement
+            .as_ref()
+            .unwrap()
+            .generated
+            .is_empty()
+    );
+
+    // Undo brings back everything, ready to use.
+    maintenance::restore(&mut f.j, "R000001", f.now + DAY).unwrap();
+    assert!(dist.is_file() && link.metadata().unwrap().is_file());
+    assert_eq!(f.tree.refresh().unwrap(), f.tree);
+
+    f.j.data.pins.clear();
+    let start = f.now + 2 * DAY;
+    for i in 0..=26 {
+        maintenance::run(&mut f.j, &Idle, &provider, start + i * HOUR).unwrap();
+    }
+    assert_eq!(f.j.data.receipts[1].phase, Phase::Removed);
+    assert!(!f.j.stage("R000002").exists() && !f.tree.path.exists());
+    assert!(outside.is_file());
+    git(
+        &f.tree.repo,
+        &["rev-parse", "--verify", "refs/heads/agent/fix"],
+    );
+}
+/// Follow an hourly merged rule for two days.
+fn retired(f: &mut Fixture, generated: bool) -> bool {
+    f.enroll(Action::Merged {
+        remote: Remote {
+            name: "test/app".into(),
+            id: 1,
+        },
+        base: "main".into(),
+        prefix: "agent/".into(),
+        existing: true,
+        generated,
+    });
+    let provider = Local {
+        merged: f.now,
+        failed: Cell::new(false),
+    };
+    for i in 0..=48 {
+        maintenance::run(&mut f.j, &Idle, &provider, f.now + i * HOUR).unwrap();
+    }
+    assert_eq!(f.tree.path.exists(), f.j.data.receipts.is_empty());
+    !f.tree.path.exists()
+}
+#[test]
+fn merged_worktrees_stay_when_any_other_ignored_file_is_there() {
+    let mut f = Fixture::new();
+    f.site();
+    assert!(retired(&mut f, true));
+    for file in [".env", "dist/notes.html", "node_modules/left-behind.js"] {
+        let mut f = Fixture::new();
+        f.site();
+        f.put(file, "keep");
+        assert!(!retired(&mut f, true), "{file}");
+        assert!(f.tree.path.join(file).is_file());
+    }
+}
+#[test]
+fn rules_approved_earlier_still_refuse_build_folders() {
+    let mut f = Fixture::new();
+    f.site();
+    assert!(!retired(&mut f, false));
+    let mut saved = serde_json::to_value(&f.j.data.rules[0].action).unwrap();
+    saved.as_object_mut().unwrap().remove("generated").unwrap();
+    let action: Action = serde_json::from_value(saved).unwrap();
+    assert!(matches!(
+        action,
+        Action::Merged {
+            generated: false,
+            ..
+        }
+    ));
+}
+#[test]
+fn a_changed_build_folder_holds_a_staged_worktree() {
+    let mut f = Fixture::new();
+    f.site();
+    let provider = f.retire();
+    let page = f.j.stage("R000001").join("dist/index.html");
+    fs::write(&page, "edited").unwrap();
+    maintenance::run(&mut f.j, &Idle, &provider, f.now + DAY + HOUR).unwrap();
+    assert_eq!(f.j.data.receipts[0].phase, Phase::Held);
+    assert_eq!(fs::read_to_string(page).unwrap(), "edited");
 }
 #[test]
 fn staged_checkout_can_be_undone() {
@@ -1141,8 +1242,8 @@ fn cleanup_waits_for_a_second_check_after_a_long_absence() {
     let away = |hour: u64| (hour == 0 || hour >= 100).then(Activity::default);
     assert_eq!(cleaned_after(&mut f, away), Some(101));
 }
-#[test]
-fn an_agent_open_for_an_hour_a_day_only_delays_its_worktrees() {
+/// A Claude Code worktree with a build and a three-day rule.
+fn claude_worktree() -> Fixture {
     let mut f = Fixture::new();
     let path = f.tree.repo.join(".claude/worktrees/fix");
     git(
@@ -1152,17 +1253,196 @@ fn an_agent_open_for_an_hour_a_day_only_delays_its_worktrees() {
     f.tree = git::lookup(&f.tree.repo, &path).unwrap();
     f.site();
     three_day_rule(&mut f);
-    // Claude Code was used here once, after the rule began.
+    f
+}
+fn claude_open(_: u64) -> Option<Activity> {
+    let mut a = Activity::default();
+    a.claude = true;
+    Some(a)
+}
+#[test]
+fn an_open_app_protects_worktrees_until_their_sessions_end() {
+    let mut f = claude_worktree();
+    assert_eq!(cleaned_after(&mut f, claude_open), None);
+
+    let mut f = claude_worktree();
+    for id in ["one", "two"] {
+        f.j.data.session(&f.tree, id.into(), true, f.now);
+    }
+    f.j.data.session(&f.tree, "one".into(), false, f.now);
+    assert_eq!(cleaned_after(&mut f, claude_open), None);
+
+    let mut f = claude_worktree();
     f.j.data.session(&f.tree, "one".into(), true, f.now);
     f.j.data.session(&f.tree, "one".into(), false, f.now);
-    let open = |hour: u64| {
+    assert_eq!(cleaned_after(&mut f, claude_open), Some(72));
+
+    // The record must be newer than the rule.
+    let mut f = claude_worktree();
+    f.j.data.session(&f.tree, "one".into(), true, f.now - 1);
+    f.j.data.session(&f.tree, "one".into(), false, f.now - 1);
+    assert_eq!(cleaned_after(&mut f, claude_open), None);
+}
+#[test]
+fn unreadable_processes_only_delay_cleanup() {
+    let mut f = Fixture::new();
+    f.site();
+    three_day_rule(&mut f);
+    let host = |hour: u64| {
         let mut a = Activity::default();
-        a.claude = hour.is_multiple_of(24);
+        a.unavailable = hour.is_multiple_of(24);
         Some(a)
     };
-    // Hour 72 is due, but Claude is open again.
-    let hour = cleaned_after(&mut f, open).unwrap();
-    assert!((73..96).contains(&hour), "{hour}");
+    // Hour 72 is due, but Botmop can't see open files then.
+    assert_eq!(cleaned_after(&mut f, host), Some(73));
+}
+#[test]
+fn a_session_that_starts_during_cleanup_stops_it() {
+    /// Starts a session at the given look at running programs.
+    struct Starts {
+        dir: PathBuf,
+        tree: Tree,
+        looks: Cell<u32>,
+        at: u32,
+    }
+    impl Host for Starts {
+        fn snapshot(&self) -> Activity {
+            self.looks.set(self.looks.get() + 1);
+            if self.looks.get() == self.at {
+                let event = Event {
+                    tree: self.tree.clone(),
+                    session: "new".into(),
+                    start: true,
+                    at: 0,
+                };
+                journal::record(&self.dir, &event).unwrap();
+            }
+            claude_open(0).unwrap()
+        }
+    }
+    let provider = Local {
+        merged: 0,
+        failed: Cell::new(true),
+    };
+    let mut stopped = [0, 0];
+    for at in 1..=4 {
+        let mut f = claude_worktree();
+        f.j.data.session(&f.tree, "one".into(), true, f.now);
+        f.j.data.session(&f.tree, "one".into(), false, f.now);
+        let quiet = |hour: u64| (hour < 72).then(|| claude_open(0).unwrap());
+        assert_eq!(cleaned_after(&mut f, quiet), None);
+        let host = Starts {
+            dir: f.j.dir.clone(),
+            tree: f.tree.clone(),
+            looks: Cell::new(0),
+            at,
+        };
+        let now = f.now + 72 * HOUR;
+        f.j.data.last_run = Some(now - HOUR);
+        for w in f.j.data.watches.values_mut() {
+            w.last = now - HOUR;
+        }
+        let log = maintenance::run(&mut f.j, &host, &provider, now).unwrap();
+        let dist = f.tree.path.join("dist");
+        match f.j.data.receipts.first() {
+            // Nothing moved yet.
+            None => {
+                stopped[0] += 1;
+                assert!(dist.exists(), "look {at}: {log:?}");
+            }
+            // The folder had moved, so it waits for a person to restore it.
+            Some(r) if r.phase == Phase::Held => {
+                stopped[1] += 1;
+                maintenance::restore(&mut f.j, "R000001", now).unwrap();
+                assert!(dist.join("index.html").exists(), "look {at}: {log:?}");
+            }
+            // The last look comes after the last moment to stop.
+            Some(r) => assert!(at == 4 && r.phase == Phase::Removed, "look {at}: {log:?}"),
+        }
+    }
+    assert_eq!(stopped, [2, 1]);
+}
+/// Run the real command against a private folder of its own.
+fn botmop(f: &Fixture, args: &[&str]) -> Command {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_botmop"));
+    c.args(args)
+        .current_dir(&f.tree.repo)
+        .env("XDG_STATE_HOME", f.tree.repo.parent().unwrap().join("xdg"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    c
+}
+#[test]
+fn every_session_is_recorded_while_a_cleanup_runs() {
+    let mut f = Fixture::new();
+    three_day_rule(&mut f);
+    // An open journal is what a running cleanup holds.
+    let dir = f.tree.repo.parent().unwrap().join("xdg/botmop");
+    let mut running = Journal::open(dir.clone()).unwrap();
+    running.data = f.j.data.clone();
+    running.save().unwrap();
+    let send = |event: &str| {
+        let hooks: Vec<_> = (0..8)
+            .map(|id| {
+                let mut child = botmop(&f, &["hook"]).spawn().unwrap();
+                let body = serde_json::json!({
+                    "hook_event_name": event,
+                    "session_id": format!("s{id}"),
+                    "cwd": f.tree.path,
+                });
+                let mut input = child.stdin.take().unwrap();
+                input.write_all(body.to_string().as_bytes()).unwrap();
+                child
+            })
+            .collect();
+        for hook in hooks {
+            let out = hook.wait_with_output().unwrap();
+            assert!(out.status.success(), "{out:?}");
+        }
+    };
+    let show = |args: &[&str]| {
+        let out = botmop(&f, args).output().unwrap();
+        String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).into_owned()
+    };
+    send("SessionStart");
+    // Commands that only read see them before the journal does.
+    assert_eq!(journal::load(&dir).unwrap().sessions[&f.tree.path].len(), 8);
+    assert!(running.data.sessions.is_empty());
+    running.receive().unwrap();
+    assert_eq!(running.data.sessions[&f.tree.path].len(), 8);
+    let status = show(&["status"]);
+    assert!(status.contains("Open session"), "{status}");
+    let clear = format!("clear-sessions {}", f.tree.id());
+    assert!(status.contains(&clear), "{status}");
+
+    send("SessionEnd");
+    running.receive().unwrap();
+    assert_eq!(running.data.held(&f.tree), None);
+    assert!(running.data.release_time(&f.tree).is_some());
+    running.receive().unwrap();
+    assert_eq!(fs::read(dir.join("sessions.jsonl")).unwrap(), b"");
+    assert!(!show(&["status"]).contains("Open session"));
+
+    // Only a person at a terminal can clear one that never ended.
+    send("SessionStart");
+    drop(running);
+    let refused = show(&["clear-sessions", &f.tree.id()]);
+    assert!(refused.contains("requires a terminal"), "{refused}");
+    let mut j = Journal::open(dir).unwrap();
+    assert_eq!(j.data.held(&f.tree), Some("session_open"));
+    j.data.clear_sessions(&f.tree, f.now);
+    assert_eq!(j.data.held(&f.tree), None);
+    assert_eq!(j.data.release_time(&f.tree), Some(f.now));
+}
+#[test]
+fn a_damaged_session_event_makes_every_worktree_wait_again() {
+    let mut f = claude_worktree();
+    f.j.data.session(&f.tree, "one".into(), true, f.now);
+    f.j.data.session(&f.tree, "one".into(), false, f.now);
+    fs::write(f.j.dir.join("sessions.jsonl"), "{\"tree\":").unwrap();
+    f.j.receive().unwrap();
+    assert_eq!(f.j.data.release_time(&f.tree), None);
 }
 #[test]
 fn changes_sessions_and_pins_still_stop_a_scheduled_cleanup() {

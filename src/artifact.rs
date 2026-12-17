@@ -150,7 +150,7 @@ pub fn verify(t: &Tree, rel: &Path, kind: Kind) -> Result<Manifest> {
             "missing_install_record"
         );
     }
-    let m = disk::manifest(&root, false)?;
+    let m = disk::manifest(&root)?;
     ensure!(m.entries.iter().any(|e| !e.directory), "empty");
     ensure!(
         !m.entries.iter().any(|e| suspect(&e.relative)),

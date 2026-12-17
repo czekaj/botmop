@@ -12,7 +12,7 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 pub trait Host {
@@ -31,7 +31,25 @@ impl Host for System {
     }
 }
 
-fn check_idle(p: &dyn Host, t: &Tree, additional: &Path) -> Result<()> {
+/// Every session recorded in a worktree has ended, so its agent's app may stay
+/// open. Each check still looks for programs using the worktree.
+struct Finished<'a>(&'a dyn Host);
+impl Host for Finished<'_> {
+    fn trash(&self, path: &Path) -> Result<std::path::PathBuf> {
+        self.0.trash(path)
+    }
+    fn snapshot(&self) -> Activity {
+        self.0.snapshot().without_apps()
+    }
+}
+
+/// Sessions can start while Botmop works, so look for new ones each time.
+fn check_idle(j: &mut Journal, p: &dyn Host, t: &Tree, additional: &Path) -> Result<()> {
+    j.receive()?;
+    ensure!(
+        !j.data.active(&t.path) && !j.data.active(additional),
+        "session_open"
+    );
     let a = p.snapshot();
     if let Some(code) = a.reason(&t.path, t.owner) {
         bail!("{code}")
@@ -45,7 +63,7 @@ fn commit_delta(j: &mut Journal, i: usize, before: u64, now: u64) -> Result<()> 
         .map(|after| after as i64 - before as i64);
     j.mark(i, Phase::Removed, now)
 }
-fn check_target(j: &Journal, target: &Target, p: &dyn Host) -> Result<()> {
+fn check_target(j: &mut Journal, target: &Target, p: &dyn Host) -> Result<()> {
     let t = &target.tree;
     ensure!(j.data.held(t).is_none(), "paused or protected");
     ensure!(t.refresh()? == *t, "worktree changed");
@@ -58,7 +76,7 @@ fn check_target(j: &Journal, target: &Target, p: &dyn Host) -> Result<()> {
         inventory::verify(t, &target.rel, target.kind, target.bytes)? == *target,
         "target changed"
     );
-    check_idle(p, t, &target.path())
+    check_idle(j, p, t, &target.path())
 }
 fn clean_one(
     j: &mut Journal,
@@ -99,13 +117,13 @@ fn clean_one(
     // Until every post-move check succeeds the only permitted next action
     // on an interrupted output is a manual restore.
     j.mark(i, Phase::Held, now)?;
-    let frozen = disk::manifest(&staged, false)?;
+    let frozen = disk::manifest(&staged)?;
     ensure!(
         target.digest == frozen.digest && t.refresh()? == *t,
         "contents or Git registration changed"
     );
     t.check()?;
-    check_idle(p, t, &staged)?;
+    check_idle(j, p, t, &staged)?;
     ensure!(
         disk::identity(parent)? == target.parent_id && disk::vacant(&original),
         "output recreated"
@@ -264,6 +282,7 @@ fn merge_proof(t: &Tree, rule: &Rule, provider: &dyn Provider, now: u64) -> Resu
         base,
         prefix,
         existing,
+        ..
     } = &rule.action
     else {
         bail!("wrong grant")
@@ -334,6 +353,7 @@ fn stage_checkout(
     rule: &Rule,
     proof: Merge,
     digest: String,
+    generated: BTreeMap<PathBuf, String>,
     ctx: &Contexts<'_>,
 ) -> Result<String> {
     let now = ctx.now;
@@ -346,10 +366,10 @@ fn stage_checkout(
         "cannot stage on this volume"
     );
     ensure!(
-        merge_proof(t, rule, ctx.provider, now)? == proof && t.pristine()? == digest,
+        merge_proof(t, rule, ctx.provider, now)? == proof && t.pristine(&generated)? == digest,
         "merge or files changed"
     );
-    check_idle(ctx.processes, t, &t.path)?;
+    check_idle(j, ctx.processes, t, &t.path)?;
     let id = j.new_id();
     let staged = j.stage(&id);
     let name = format!("refs/botmop/recovery/{id}");
@@ -361,6 +381,7 @@ fn stage_checkout(
             grant: rule.id.clone(),
             evidence: proof,
             digest: digest.clone(),
+            generated: generated.clone(),
             recovery_ref: name.clone(),
         }),
         phase: Phase::Intent,
@@ -383,10 +404,12 @@ fn stage_checkout(
     )?;
     let current = git::lookup(&t.repo, &staged)?;
     ensure!(
-        moved_matches(t, &current) && current.pristine()? == digest && disk::vacant(&t.path),
+        moved_matches(t, &current)
+            && current.pristine(&generated)? == digest
+            && disk::vacant(&t.path),
         "staged checkout changed"
     );
-    check_idle(ctx.processes, &current, &t.path)?;
+    check_idle(j, ctx.processes, &current, &t.path)?;
     j.mark(i, Phase::Staged, now)?;
     Ok(id)
 }
@@ -399,6 +422,7 @@ fn purge(j: &mut Journal, i: usize, ctx: &Contexts<'_>) -> Result<()> {
         .rules
         .iter()
         .find(|x| x.id == retire.grant)
+        .cloned()
         .context("rule revoked")?;
     ensure!(
         !j.data.paused
@@ -411,22 +435,33 @@ fn purge(j: &mut Journal, i: usize, ctx: &Contexts<'_>) -> Result<()> {
     let staged = j.stage(&r.id);
     let current = git::lookup(&t.repo, &staged)?;
     ensure!(
-        moved_matches(t, &current) && current.pristine()? == retire.digest,
+        moved_matches(t, &current) && current.pristine(&retire.generated)? == retire.digest,
         "staged checkout changed"
     );
     ensure!(
-        merge_proof(&current, rule, ctx.provider, ctx.now)? == retire.evidence,
+        merge_proof(&current, &rule, ctx.provider, ctx.now)? == retire.evidence,
         "PR changed"
     );
     reference(&current, &retire.recovery_ref)?;
     ensure!(
-        current.refresh()? == current && current.pristine()? == retire.digest,
+        current.refresh()? == current && current.pristine(&retire.generated)? == retire.digest,
         "checkout changed"
     );
-    check_idle(ctx.processes, &current, &t.path)?;
-    ensure!(disk::vacant(&t.path), "original path reused");
+    check_idle(j, ctx.processes, &current, &t.path)?;
+    ensure!(
+        j.data.receipts[i].phase == Phase::Staged && disk::vacant(&t.path),
+        "original path reused"
+    );
     let before = disk::available(&j.dir)?;
     j.mark(i, Phase::Removing, ctx.now)?;
+    for (rel, digest) in &retire.generated {
+        let folder = staged.join(rel);
+        let frozen = disk::manifest(&folder)?;
+        ensure!(frozen.digest == *digest, "generated_files_changed");
+        disk::discard(&folder, &frozen)?;
+    }
+    // Git deletes ignored files without asking, so leave it only tracked ones.
+    current.pristine(&BTreeMap::new())?;
     git::run(
         &t.repo,
         &["worktree", "remove", "--", staged.to_str().unwrap()],
@@ -464,9 +499,15 @@ fn run_rule(
         days: 0,
         ..Default::default()
     };
-    let activity = &ctx.initial;
     let mut keys = BTreeSet::new();
     ensure!(j.data.held(t).is_none(), "protected");
+    let recorded = j.data.release_time(t).is_some_and(|s| s >= rule.created);
+    let finished = Finished(ctx.processes);
+    let (host, activity): (&dyn Host, _) = if recorded {
+        (&finished, ctx.initial.clone().without_apps())
+    } else {
+        (ctx.processes, ctx.initial.clone())
+    };
     match activity.reason(&t.path, t.owner) {
         // Neither one shows that this worktree changed, so keep the time
         // already counted and look again later.
@@ -486,18 +527,13 @@ fn run_rule(
         } => {
             ensure!((3..=3650).contains(days), "invalid observation period");
             let wait = (*days * DAY).max(OUTPUT_WAIT);
-            if t.owner != Owner::Git {
-                ensure!(
-                    j.data.release_time(t).is_some_and(|s| s >= rule.created),
-                    "no recorded session end"
-                );
-            }
+            ensure!(t.owner == Owner::Git || recorded, "no recorded session end");
             let opts = Options {
                 paths: paths.clone(),
                 downloads: *downloads,
                 ..opts
             };
-            let row = inventory::inspect(t, &opts, &j.data, activity)?;
+            let row = inventory::inspect(t, &opts, &j.data, &activity)?;
             ensure!(row.reasons.is_empty(), "worktree is protected");
             let mut ready = vec![];
             for item in row.outputs {
@@ -516,16 +552,30 @@ fn run_rule(
                 }
             }
             if !ready.is_empty() {
-                log.extend(clean(j, &ready, *method, *days, ctx.processes, now)?);
+                log.extend(clean(j, &ready, *method, *days, host, now)?);
             }
         }
-        Action::Merged { prefix, .. } => {
+        Action::Merged {
+            prefix,
+            generated: allowed,
+            ..
+        } => {
             if !t.branch.as_ref().is_some_and(|b| b.starts_with(prefix)) {
                 return Ok(());
             }
-            let digest = t.pristine()?;
+            let mut generated = BTreeMap::new();
+            if *allowed {
+                let opts = Options {
+                    downloads: true,
+                    ..opts
+                };
+                let row = inventory::inspect(t, &opts, &j.data, &activity)?;
+                let ready = row.outputs.into_iter().filter(|o| o.reason == "ready");
+                generated.extend(ready.filter_map(|o| o.target).map(|t| (t.rel, t.digest)));
+            }
+            let digest = t.pristine(&generated)?;
             let proof = merge_proof(t, rule, ctx.provider, now)?;
-            let fingerprint = crate::id(&serde_json::to_vec(&(t, &proof, &digest))?);
+            let fingerprint = crate::id(&serde_json::to_vec(&(t, &proof, &digest, &generated))?);
             keys.insert(key.clone());
             if observe(
                 &mut j.data.watches,
@@ -534,7 +584,7 @@ fn run_rule(
                 now,
                 MERGE_WAIT,
             ) {
-                let id = stage_checkout(j, t, rule, proof, digest, ctx)?;
+                let id = stage_checkout(j, t, rule, proof, digest, generated, ctx)?;
                 log.push(format!(
                     "{id}  Staged {} · undo with botmop restore {id}",
                     t.path.display()
