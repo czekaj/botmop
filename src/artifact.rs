@@ -7,7 +7,10 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::{collections::BTreeSet, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "snake_case")]
@@ -220,24 +223,26 @@ fn build(t: &Tree, pkg: &Path, root: &Path, meta: &Value, m: &Manifest) -> Resul
         .entries
         .iter()
         .any(|e| e.relative == Path::new("hashmap.json"));
-    let unknown = if indexed && runs(meta, "vitepress build") {
-        vitepress_site(root, m)?
+    if indexed && runs(meta, "vitepress build") {
+        let unknown = originals(t, pkg, vitepress_site(root, m)?)?;
+        ensure!(unknown.is_empty(), "unexpected_build_entry");
+        Ok(())
     } else {
-        vite_site(root, m)?
-    };
-    copied(t, pkg, &unknown)
+        offline(root, meta, m, &originals(t, pkg, vite_site(root, m)?)?)
+    }
 }
 
 /// Vite and VitePress copy the `public` folder unchanged. An identical tracked
-/// original stays in the worktree, so removing the copy loses nothing.
-fn copied(t: &Tree, pkg: &Path, unknown: &[&Entry]) -> Result<()> {
+/// original stays in the worktree, so removing the copy loses nothing. Return
+/// the files without one.
+fn originals<'a>(t: &Tree, pkg: &Path, mut unknown: Vec<&'a Entry>) -> Result<Vec<&'a Entry>> {
     if unknown.is_empty() {
-        return Ok(());
+        return Ok(unknown);
     }
     let tracked = t.files(pkg)?;
-    for e in unknown {
+    unknown.retain(|e| {
         let copy = Path::new("public").join(&e.relative);
-        let found = if e.directory {
+        !if e.directory {
             tracked
                 .iter()
                 .any(|p| p.ancestors().skip(1).any(|dir| dir.ends_with(&copy)))
@@ -246,10 +251,108 @@ fn copied(t: &Tree, pkg: &Path, unknown: &[&Entry]) -> Result<()> {
                 .iter()
                 .filter(|p| p.ends_with(&copy))
                 .any(|p| disk::digest(&t.path.join(p)).is_ok_and(|d| d == e.digest))
+        }
+    });
+    Ok(unknown)
+}
+
+/// Accept the service worker that vite-plugin-pwa adds. It lists the build's
+/// own files and is written after them, so a handwritten one or one from an
+/// earlier build doesn't fit.
+fn offline(root: &Path, meta: &Value, m: &Manifest, unknown: &[&Entry]) -> Result<()> {
+    const UNEXPECTED: &str = "unexpected_build_entry";
+    if unknown.is_empty() {
+        return Ok(());
+    }
+    ensure!(producer(meta, &["vite-plugin-pwa"]).is_ok(), UNEXPECTED);
+    let read = |rel: &Path| {
+        let text = disk::read(&root.join(rel), 64 * 1024 * 1024)?;
+        String::from_utf8(text).ok().context(UNEXPECTED)
+    };
+    let mut added = BTreeMap::new();
+    for e in unknown {
+        let name = e.relative.to_str().unwrap();
+        ensure!(!e.directory && !name.contains('/'), UNEXPECTED);
+        added.insert(name, (read(&e.relative)?, e.mtime));
+    }
+    let files: BTreeMap<_, _> = m
+        .entries
+        .iter()
+        .filter(|e| !e.directory)
+        .map(|e| (e.relative.to_str().unwrap(), e.mtime))
+        .collect();
+    let index = read(Path::new("index.html"))?;
+    let (worker, (code, end)) = added
+        .iter()
+        .find(|(name, (code, _))| {
+            let listed = precached(code);
+            name.ends_with(".js")
+                && listed.iter().all(|f| files.contains_key(f))
+                && listed
+                    .iter()
+                    .any(|f| f.starts_with("assets/") && f.ends_with("js") && index.contains(f))
+        })
+        .context(UNEXPECTED)?;
+    ensure!(
+        files
+            .iter()
+            .all(|(name, mtime)| added.contains_key(name) || mtime <= end),
+        "later_writes"
+    );
+    for (name, (text, _)) in &added {
+        let known = if let Some(file) = name.strip_suffix(".map") {
+            let link = format!("//# sourceMappingURL={name}");
+            added
+                .get(file)
+                .is_some_and(|(code, _)| code.trim_end().ends_with(&link))
+                && serde_json::from_str::<Value>(text)
+                    .is_ok_and(|v| v["version"] == 3 && v["mappings"].is_string())
+        } else if *name == "registerSW.js" {
+            registers(text, worker)
+        } else {
+            name == worker || (runtime(name, text) && code.contains(&format!("./{}", &name[..16])))
         };
-        ensure!(found, "unexpected_build_entry");
+        ensure!(known, UNEXPECTED);
     }
     Ok(())
+}
+/// The files in a Workbox list, such as `{url:"index.html",revision:null}`.
+fn precached(code: &str) -> Vec<&str> {
+    code.split('{').skip(1).filter_map(listed).collect()
+}
+fn listed(item: &str) -> Option<&str> {
+    let (mut url, mut revision) = (None, false);
+    for field in item.split_once('}')?.0.split(',') {
+        let (key, value) = field.split_once(':')?;
+        let value = value.trim();
+        let text = value.strip_prefix('"').and_then(|v| v.strip_suffix('"'));
+        match key.trim().trim_matches('"') {
+            "url" => url = text,
+            "revision" => revision = value == "null" || text.is_some_and(|s| hex(s, 32)),
+            _ => return None,
+        }
+    }
+    url.filter(|_| revision)
+}
+fn hex(s: &str, len: usize) -> bool {
+    s.len() == len && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+/// The plugin's script does nothing but start the service worker.
+fn registers(text: &str, worker: &str) -> bool {
+    text.strip_prefix("if('serviceWorker' in navigator) {window.addEventListener('load', () => {navigator.serviceWorker.register('")
+        .and_then(|s| s.strip_suffix("' })})}"))
+        .and_then(|s| s.split_once("', { scope: '"))
+        .is_some_and(|(path, scope)| {
+            path.rsplit('/').next() == Some(worker) && !path.contains('\'') && !scope.contains('\'')
+        })
+}
+/// Workbox's own code, which the service worker loads by its hashed name.
+fn runtime(name: &str, text: &str) -> bool {
+    name.strip_prefix("workbox-")
+        .and_then(|s| s.strip_suffix(".js"))
+        .is_some_and(|id| hex(id, 8))
+        && text.starts_with("define(")
+        && text.contains("workbox:core:")
 }
 
 /// Drop each name that another page, script or style in the build loads.

@@ -1100,6 +1100,93 @@ fn real_npm_installs_are_restored_from_trash_and_then_cleaned() {
     }
 }
 #[test]
+fn real_offline_app_builds_are_cleaned_but_handwritten_workers_are_not() {
+    let Some(mut f) = Fixture::real("offline", &[]) else {
+        return;
+    };
+    let read = |file: &str| fs::read_to_string(f.tree.path.join(file)).unwrap();
+    for dist in ["dist", "dist-test"] {
+        assert_eq!(f.reason(dist), "ready", "{dist}");
+        let worker = read(&format!("{dist}/sw.js"));
+        let start = read(&format!("{dist}/registerSW.js"));
+        let index = read(&format!("{dist}/index.html"));
+        let bundle = index.split('"').find(|s| s.starts_with("/assets/"));
+        let bundle = bundle.unwrap().trim_start_matches('/');
+        for (file, content) in [
+            (
+                "sw.js",
+                "self.addEventListener('fetch', () => {})".to_owned(),
+            ),
+            ("sw.js", format!("const files = ['{bundle}']")),
+            // A real one from an earlier build.
+            ("sw.js", worker.replace(bundle, "assets/index-0ldBu1ld.js")),
+            (
+                "sw.js",
+                format!(r#"{worker}[{{url:"assets/gone-0ldBu1ld.js",revision:null}}]"#),
+            ),
+            ("sw.js.map", "notes".into()),
+            ("registerSW.js", format!("{start}\nnotes()")),
+            ("registerSW.js", start.replace("/sw.js", "/mine.js")),
+            ("workbox-a.js", "define([], () => 'workbox:core:')".into()),
+            (
+                "workbox-0123abcd.js",
+                "define([], () => 'workbox:core:')".into(),
+            ),
+            ("notes.js", "notes()".into()),
+            ("notes.js.map", r#"{"version":3,"mappings":""}"#.into()),
+            ("extra/sw.js", worker.clone()),
+        ] {
+            let path = format!("{dist}/{file}");
+            assert_eq!(
+                f.reason_with(dist, &path, &content),
+                "unexpected_build_entry",
+                "{path}: {content:.80}"
+            );
+            let _ = fs::remove_dir(f.tree.path.join(dist).join("extra"));
+        }
+        assert_eq!(f.reason(dist), "ready", "{dist}");
+    }
+
+    let worker = read("dist/sw.js");
+    let runtime = worker.split("./").nth(1).unwrap();
+    let runtime = format!("{}.js", runtime.split('"').next().unwrap());
+    let link = format!("//# sourceMappingURL={runtime}.map");
+    assert!(read(&format!("dist/{runtime}")).contains(&link));
+    assert_eq!(
+        f.reason_with(
+            "dist",
+            &format!("dist/{runtime}"),
+            &format!("define([], notes)\n{link}")
+        ),
+        "unexpected_build_entry"
+    );
+
+    let page = f.tree.path.join("dist/index.html");
+    fs::write(&page, read("dist/index.html")).unwrap();
+    assert_eq!(f.reason("dist"), "later_writes");
+    age(&page);
+
+    // Without the plugin, nothing explains the same files.
+    let package = read("package.json");
+    let plain = package.replace("vite-plugin-pwa", "another-plugin");
+    f.put("package.json", &plain);
+    git(&f.tree.path, &["commit", "-am", "Remove the plugin"]);
+    f.tree = f.tree.refresh().unwrap();
+    assert_eq!(f.reason("dist"), "unexpected_build_entry");
+    f.put("package.json", &package);
+    git(&f.tree.path, &["commit", "-am", "Add the plugin"]);
+    f.tree = f.tree.refresh().unwrap();
+
+    let outputs = f.inspect().outputs.into_iter();
+    let targets: Vec<_> = outputs.filter_map(|o| o.target).collect();
+    assert_eq!(targets.len(), 2);
+    maintenance::clean(&mut f.j, &targets, Method::Permanent, 3, &Idle, f.now).unwrap();
+    assert!(!f.tree.path.join("dist").exists());
+    assert!(!f.tree.path.join("dist-test").exists());
+    assert!(f.tree.path.join("src/sw.js").is_file());
+    f.tree.check().unwrap();
+}
+#[test]
 fn real_vitepress_output_is_cleaned_without_touching_the_source() {
     let Some(mut f) = Fixture::real("docs", &[]) else {
         return;

@@ -1,0 +1,13 @@
+{
+  "name": "sample-offline",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "vite build",
+    "build:own": "vite build --mode own --outDir dist-test"
+  },
+  "devDependencies": {
+    "vite": "8.4.4",
+    "vite-plugin-pwa": "2.0.0"
+  }
+}
