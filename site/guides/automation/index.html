@@ -85,6 +85,7 @@ botmop status</code></pre>
 
       <h2 id="schedule">Schedule hourly checks</h2>
       <p>Use the setup commands for <a href="https://github.com/czekaj/botmop/blob/main/docs/automation.md#schedule-on-macos">macOS</a> or <a href="https://github.com/czekaj/botmop/blob/main/docs/automation.md#schedule-on-linux">Linux</a> to run Botmop hourly while you’re logged in. Check the last run with <code>botmop status</code>. To stop cleanup and cancel queued approvals, run <code>botmop pause</code>.</p>
+      <p>To see results in Discord or Fluxer, run <code>botmop config reports</code> and paste a channel’s webhook address. Botmop posts when a check cleans something, needs your review or fails. <a href="https://github.com/czekaj/botmop/blob/main/docs/automation.md#get-reports-in-discord-or-fluxer">See what a report contains</a>.</p>
 
       <h2 id="idle">Why is a week-old build still there?</h2>
       <p>Automatic cleanup waits for at least 72 quiet hours. A file change, a new session or a program using the worktree starts the wait again. Time asleep counts, but Botmop checks twice after your computer wakes before it cleans anything. While Codex or Claude Code is open, that app’s worktrees stay in place. Use <a href="../worktree-cleanup/">manual cleanup</a> to review a folder directly.</p>

@@ -14,6 +14,7 @@ use botmop::{
     policy::{DAY, HOUR},
     provider::{Merge, Provider, Remote},
     removal::Method,
+    report,
 };
 use std::{
     cell::Cell,
@@ -1188,4 +1189,39 @@ fn changes_sessions_and_pins_still_stop_a_scheduled_cleanup() {
     three_day_rule(&mut f);
     f.j.data.pins.insert(f.tree.id());
     assert_eq!(cleaned_after(&mut f, |_| Some(Activity::default())), None);
+}
+#[test]
+fn reports_name_what_changed_without_full_paths() {
+    let mut f = Fixture::new();
+    f.site();
+    let before = report::before(&f.j.data);
+    assert_eq!(report::changes(&before, &f.j.data), "");
+    let target = f.target();
+    maintenance::clean(&mut f.j, &[target], Method::Permanent, 3, &Idle, f.now).unwrap();
+    let text = report::changes(&before, &f.j.data);
+    assert!(
+        text.starts_with("**Botmop cleaned 1 folder** · about "),
+        "{text}"
+    );
+    assert!(text.contains("- `app / fix / dist` · "), "{text}");
+    let home = f.tree.repo.parent().unwrap().to_str().unwrap();
+    assert!(!text.contains(home), "{text}");
+    // The next check has nothing new to say.
+    assert_eq!(report::changes(&report::before(&f.j.data), &f.j.data), "");
+
+    let error = anyhow::anyhow!("cannot read {home}/app: denied");
+    let text = report::failure(&error).unwrap();
+    assert!(text.contains("cannot read app: denied"), "{text}");
+    let busy = anyhow::anyhow!("another Botmop command is writing state");
+    assert_eq!(report::failure(&busy), None);
+
+    let mut f = Fixture::new();
+    let before = report::before(&f.j.data);
+    f.retire();
+    let text = report::changes(&before, &f.j.data);
+    assert!(text.contains("set aside 1 merged worktree"), "{text}");
+    assert!(
+        text.contains("`app / fix` · `botmop restore R000001`"),
+        "{text}"
+    );
 }

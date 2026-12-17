@@ -108,6 +108,23 @@ systemctl --user enable --now botmop.timer
 
 The timer runs hourly while you’re logged in. Check the last run with `botmop status`, or read its output with `journalctl --user --unit botmop`.
 
+## Get reports in Discord or Fluxer
+
+Botmop can post to a channel when a scheduled check cleans something, needs your review or fails. Create a webhook in the channel’s settings, copy its address and run this command.
+
+```sh
+botmop config reports
+```
+
+Paste the address when asked. Botmop sends a test message and saves the address only if the channel accepts it. Run the command again to switch channels, or add `--remove` to stop.
+
+- **Messages contain** repository, worktree and folder names, sizes and the reason for a failure. Anyone in the channel can read them. Full paths stay on your computer.
+- **Quiet checks send nothing.** A failure that repeats every hour is reported once.
+- **Keep the address private.** Anyone who has it can post to the channel. Botmop stores it in its private state folder and never prints it.
+- **Cleanup doesn’t wait for the message.** If you’re offline, Botmop sends the report after a later check.
+
+Reports use `curl`, which comes with macOS and most Linux systems.
+
 ## Change or stop automation
 
 To change one rule, find its ID in `botmop status`, run `botmop auto disable <RULE_ID>` and approve a replacement. Changing your default cleanup method leaves existing rules and queued folders unchanged.

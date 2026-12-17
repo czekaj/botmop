@@ -36,12 +36,22 @@ jobs:
           cargo +stable clippy --locked --all-targets -- -D warnings
           cargo +stable test --locked
       - run: cargo +stable build --release --locked
-      - name: Check the Linux schedule
+      - name: Follow the documented Linux schedule steps
         if: runner.os == 'Linux'
         run: |
-          target/release/botmop systemd service > "$RUNNER_TEMP/botmop.service"
-          target/release/botmop systemd timer > "$RUNNER_TEMP/botmop.timer"
-          systemd-analyze verify --user "$RUNNER_TEMP/botmop.service" "$RUNNER_TEMP/botmop.timer"
+          # A hosted runner has no login session, so start one for systemd.
+          sudo loginctl enable-linger "$(id -un)"
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          units=~/.config/systemd/user
+          mkdir -p "$units"
+          target/release/botmop systemd service > "$units/botmop.service"
+          target/release/botmop systemd timer > "$units/botmop.timer"
+          systemd-analyze verify --user "$units/botmop.service" "$units/botmop.timer"
+          systemctl --user daemon-reload
+          systemctl --user enable --now botmop.timer
+          systemctl --user is-active botmop.timer
+          systemctl --user start botmop.service
+          target/release/botmop status | grep 'Last run  20'
       - name: Check the macOS schedule and tap
         if: runner.os == 'macOS'
         run: |

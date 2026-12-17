@@ -1,0 +1,160 @@
+//! Reports never reach a real service here. A stand-in for curl records what
+//! Botmop would send.
+#![allow(clippy::disallowed_methods)]
+use botmop::{disposable, report::Channel};
+use std::{
+    fs,
+    io::Write,
+    os::unix::fs::MetadataExt,
+    path::PathBuf,
+    process::{Command, Output, Stdio},
+};
+
+const URL: &str = "https://discord.example.invalid/api/webhooks/12345/secret-token_1";
+
+struct Setup {
+    _tmp: tempfile::TempDir,
+    dir: PathBuf,
+}
+impl Setup {
+    fn new() -> Self {
+        let tmp = disposable::folder().unwrap();
+        let dir = tmp.path().canonicalize().unwrap();
+        fs::create_dir(dir.join("bin")).unwrap();
+        fs::create_dir(dir.join("home")).unwrap();
+        let s = Self { _tmp: tmp, dir };
+        s.curl(0);
+        s
+    }
+    /// Replace the stand-in. It saves its arguments and input, then exits.
+    fn curl(&self, code: u8) {
+        let dir = self.dir.display();
+        let next = self.dir.join("bin/next");
+        // Another process writes the script, so no test holds it open.
+        let mut child = Command::new("sh")
+            .args(["-c", "cat > \"$0\" && chmod 755 \"$0\" && mv \"$0\" \"$1\""])
+            .args([&next, &self.dir.join("bin/curl")])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        write!(
+            child.stdin.take().unwrap(),
+            "#!/bin/sh\necho \"$@\" > '{dir}/args'\ncat >> '{dir}/sent'\necho 'curl: (22) refused' >&2\nexit {code}\n"
+        )
+        .unwrap();
+        assert!(child.wait().unwrap().success());
+    }
+    fn botmop(&self, args: &[&str], input: &str) -> Output {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_botmop"))
+            .args(args)
+            .env("PATH", format!("{}/bin:/usr/bin:/bin", self.dir.display()))
+            .env("HOME", self.dir.join("home"))
+            .env("XDG_STATE_HOME", self.dir.join("state"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let _ = child.stdin.take().unwrap().write_all(input.as_bytes());
+        let out = child.wait_with_output().unwrap();
+        let shown = text(&out);
+        assert!(!shown.contains("secret-token"), "{shown}");
+        out
+    }
+    fn state(&self) -> PathBuf {
+        self.dir.join("state/botmop")
+    }
+    /// Return the messages sent since the last call.
+    fn sent(&self) -> Vec<String> {
+        let path = self.dir.join("sent");
+        let all = fs::read_to_string(&path).unwrap_or_default();
+        let _ = fs::remove_file(&path);
+        all.lines()
+            .filter_map(|line| line.strip_prefix("data-raw = \"")?.strip_suffix('"'))
+            .map(|raw| {
+                // Undo curl's quoting, which escapes one character at a time.
+                let mut json = String::new();
+                let mut chars = raw.chars();
+                while let Some(c) = chars.next() {
+                    json.push(if c == '\\' { chars.next().unwrap() } else { c });
+                }
+                let body: serde_json::Value = serde_json::from_str(&json).unwrap();
+                assert_eq!(body["allowed_mentions"], serde_json::json!({"parse": []}));
+                body["content"].as_str().unwrap().to_owned()
+            })
+            .collect()
+    }
+}
+fn text(out: &Output) -> String {
+    String::from_utf8_lossy(&[out.stdout.as_slice(), &out.stderr].concat()).into_owned()
+}
+
+#[test]
+fn the_address_is_tested_kept_private_and_forgotten() {
+    let s = Setup::new();
+    // A refused test message saves nothing.
+    s.curl(22);
+    let out = s.botmop(&["config", "reports"], URL);
+    assert!(!out.status.success() && text(&out).contains("nothing was saved"));
+    assert!(Channel::load(&s.state()).unwrap().is_none());
+    s.sent();
+
+    s.curl(0);
+    let out = s.botmop(&["config", "reports"], &format!("{URL}\n"));
+    assert!(out.status.success(), "{}", text(&out));
+    assert_eq!(s.sent().len(), 1);
+    let args = fs::read_to_string(s.dir.join("args")).unwrap();
+    assert!(args.contains("--config -") && !args.contains("secret-token"));
+    let file = s.state().join("webhook.json").metadata().unwrap();
+    assert_eq!(file.mode() & 0o777, 0o600);
+    assert!(text(&s.botmop(&["status"], "")).contains("Reports  discord.example.invalid"));
+    s.botmop(&["status", "--json"], "");
+
+    let out = s.botmop(&["config", "reports", "--remove"], "");
+    assert!(text(&out).contains("Reports are off."));
+    let saved = fs::read_to_string(s.state().join("webhook.json")).unwrap();
+    assert!(!saved.contains("secret-token"));
+    s.botmop(&["run"], "");
+    assert!(s.sent().is_empty());
+}
+#[test]
+fn a_quiet_check_sends_nothing_and_a_repeated_failure_is_sent_once() {
+    let s = Setup::new();
+    assert!(s.botmop(&["config", "reports"], URL).status.success());
+    s.sent();
+    assert!(s.botmop(&["run"], "").status.success());
+    assert!(s.sent().is_empty());
+
+    let journal = s.state().join("journal.json");
+    let good = fs::read(&journal).unwrap();
+    fs::write(&journal, "broken").unwrap();
+    for expected in [1, 0] {
+        assert!(!s.botmop(&["run"], "").status.success());
+        let sent = s.sent();
+        assert_eq!(sent.len(), expected, "{sent:?}");
+        assert!(sent.iter().all(|m| m.contains("scheduled check failed")));
+    }
+    // Once it works again, the same failure is news again.
+    fs::write(&journal, good).unwrap();
+    assert!(s.botmop(&["run"], "").status.success());
+    assert!(s.sent().is_empty());
+    fs::write(&journal, "broken").unwrap();
+    assert!(!s.botmop(&["run"], "").status.success());
+    assert_eq!(s.sent().len(), 1);
+}
+#[test]
+fn only_a_complete_webhook_address_is_accepted() {
+    assert_eq!(Channel::new(URL).unwrap().host(), "discord.example.invalid");
+    for bad in [
+        "",
+        "http://discord.example.invalid/api/webhooks/1/token",
+        "https://discord.example.invalid/channels/1/2",
+        "https://discord.example.invalid/api/webhooks/1",
+        "https:///api/webhooks/1/token",
+        "https://me@discord.example.invalid/api/webhooks/1/token",
+        "https://discord.example.invalid/api/webhooks/1/to\"ken",
+        "https://discord.example.invalid/api/webhooks/1/token\nurl=x",
+    ] {
+        assert!(Channel::new(bad).is_err(), "{bad}");
+    }
+}

@@ -4,6 +4,7 @@
 
 - Support Linux with permanent deletion. Botmop reads open files from `/proc`, including those of your own programs in a container that shares the worktree.
 - Print a systemd service and hourly timer with `botmop systemd`.
+- Send scheduled cleanup reports to a Discord or Fluxer channel with `botmop config reports`.
 - Clean ordinary npm installations with `--downloads`, including their command links, esbuild’s hard-linked program and the Vite and Vitest caches inside `node_modules`.
 - Accept Playwright browsers that only the same checkout uses.
 - Count sleep as quiet time in scheduled cleanup. An open Codex or Claude Code app now delays cleanup instead of restarting the wait.
