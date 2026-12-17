@@ -4,9 +4,11 @@ use anyhow::{Context, Result, ensure};
 use rustix::fs::{self as at, AtFlags, Mode, OFlags, RenameFlags};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeMap,
+    ffi::{OsStr, OsString},
     fs::{self, File, Metadata},
     io::Read,
-    os::unix::fs::MetadataExt,
+    os::unix::{ffi::OsStringExt, fs::MetadataExt},
     path::{Component, Path, PathBuf},
 };
 
@@ -48,7 +50,7 @@ pub fn valid_path(path: &Path) -> bool {
             .all(|c| matches!(c, Component::Normal(_) | Component::RootDir))
 }
 
-fn parent(path: &Path) -> Result<(File, &std::ffi::OsStr)> {
+fn parent(path: &Path) -> Result<(File, &OsStr)> {
     ensure!(path.is_absolute() && valid_path(path), "unsafe path");
     let mut dir = File::open("/")?;
     let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::DIRECTORY;
@@ -70,7 +72,7 @@ pub fn read(path: &Path, limit: u64) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
-fn regular(dir: &File, name: &std::ffi::OsStr) -> Result<File> {
+fn regular(dir: &File, name: &OsStr) -> Result<File> {
     let f = File::from(at::openat(
         dir,
         name,
@@ -79,6 +81,25 @@ fn regular(dir: &File, name: &std::ffi::OsStr) -> Result<File> {
     )?);
     ensure!(f.metadata()?.is_file(), "expected a regular file");
     Ok(f)
+}
+
+fn link(dir: &File, name: &OsStr) -> Result<PathBuf> {
+    let target = at::readlinkat(dir, name, vec![])?;
+    Ok(OsString::from_vec(target.into_bytes()).into())
+}
+/// Work out where a relative link points without following it. Both paths
+/// start at the same folder, and a link that leaves that folder has no answer.
+pub fn resolve(link: &Path, target: &Path) -> Option<PathBuf> {
+    let mut path = link.parent()?.to_owned();
+    for part in target.components() {
+        match part {
+            Component::Normal(name) => path.push(name),
+            Component::ParentDir if path.pop() => {}
+            Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    valid_path(&path).then_some(path)
 }
 
 /// Matches the digest a manifest records for the same contents.
@@ -114,6 +135,14 @@ impl Usage {
         } else {
             self.unknown += blocks;
         }
+    }
+    pub fn merge(&mut self, other: &Self) {
+        self.allocated += other.allocated;
+        self.exclusive += other.exclusive;
+        self.unknown += other.unknown;
+        self.files += other.files;
+        self.shared_links += other.shared_links;
+        self.latest = self.latest.max(other.latest);
     }
     pub fn estimate(&self) -> u64 {
         self.exclusive + self.unknown
@@ -162,10 +191,14 @@ pub fn available(path: &Path) -> Result<u64> {
     Ok(stat.f_bavail.saturating_mul(stat.f_frsize))
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Entry {
     pub relative: PathBuf,
     pub directory: bool,
+    /// Where a symbolic link points. It never leaves the manifest's folder.
+    pub link: Option<PathBuf>,
+    /// The same file appears more than once, always inside this manifest.
+    pub shared: bool,
     pub mtime: i64,
     pub identity: Identity,
     pub digest: String,
@@ -183,7 +216,7 @@ fn file_digest(mut file: File, expected: &Metadata) -> Result<String> {
             && m.len() == expected.len()
             && m.mtime() == expected.mtime()
             && m.mtime_nsec() == expected.mtime_nsec()
-            && m.nlink() == 1
+            && m.nlink() == expected.nlink()
             && m.uid() == uid()
     };
     ensure!(same(&file.metadata()?), "file replaced before hashing");
@@ -197,6 +230,7 @@ pub fn manifest(root: &Path, checkout: bool) -> Result<Manifest> {
     let volume = identity(root)?.dev;
     let mut hash = blake3::Hasher::new();
     let mut entries = Vec::new();
+    let mut shared: BTreeMap<u64, u64> = BTreeMap::new();
     for e in walkdir::WalkDir::new(root)
         .follow_root_links(false)
         .sort_by_file_name()
@@ -211,14 +245,28 @@ pub fn manifest(root: &Path, checkout: bool) -> Result<Manifest> {
             valid_path(rel)
                 && m.dev() == volume
                 && m.uid() == uid()
-                && (m.is_dir() || (m.is_file() && m.nlink() == 1)),
+                && (m.is_dir()
+                    || (m.is_file() && (m.nlink() == 1 || !checkout))
+                    || (m.is_symlink() && m.nlink() == 1 && !checkout)),
             "unsafe entry in manifest"
         );
-        let digest = if m.is_file() {
-            let (dir, name) = parent(e.path())?;
-            file_digest(regular(&dir, name)?, &m)?
-        } else {
+        let mut target = None;
+        let digest = if m.is_dir() {
             String::new()
+        } else {
+            let (dir, name) = parent(e.path())?;
+            if m.is_file() {
+                if m.nlink() > 1 {
+                    *shared.entry(m.ino()).or_insert(m.nlink()) -= 1;
+                }
+                file_digest(regular(&dir, name)?, &m)?
+            } else {
+                let to = link(&dir, name)?;
+                ensure!(resolve(rel, &to).is_some(), "unsafe entry in manifest");
+                let digest = format!("link to {}", to.display());
+                target = Some(to);
+                digest
+            }
         };
         // A Git worktree move may rewrite .git and touch the checkout root.
         let timestamp = if checkout && rel.as_os_str().is_empty() {
@@ -237,11 +285,18 @@ pub fn manifest(root: &Path, checkout: bool) -> Result<Manifest> {
         entries.push(Entry {
             relative: rel.into(),
             directory: m.is_dir(),
+            link: target,
+            shared: m.is_file() && m.nlink() > 1,
             mtime: m.mtime(),
             identity: (&m).into(),
             digest,
         });
     }
+    // Every other name for the same file must be in this folder too.
+    ensure!(
+        shared.values().all(|missing| *missing == 0),
+        "unsafe entry in manifest"
+    );
     Ok(Manifest {
         entries,
         digest: hash.finalize().to_hex().to_string(),
@@ -282,10 +337,14 @@ pub(crate) fn discard(root: &Path, manifest: &Manifest) -> Result<()> {
         let (dir, name) = parent(&path)?;
         let m = path.symlink_metadata()?;
         ensure!(
-            Identity::from(&m) == e.identity && m.is_dir() == e.directory,
+            Identity::from(&m) == e.identity
+                && m.is_dir() == e.directory
+                && m.is_symlink() == e.link.is_some(),
             "staged entry replaced"
         );
-        if !e.directory {
+        if let Some(target) = &e.link {
+            ensure!(link(&dir, name)? == *target, "staged link changed");
+        } else if !e.directory {
             ensure!(
                 file_digest(regular(&dir, name)?, &m)? == e.digest,
                 "staged file edited"

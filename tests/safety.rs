@@ -168,6 +168,28 @@ impl Fixture {
         )
         .unwrap()
     }
+    /// Include packages and browsers that can be installed again.
+    fn downloads(&self) -> inventory::Row {
+        let options = Options {
+            at: self.now,
+            downloads: true,
+            ..Default::default()
+        };
+        inventory::inspect(&self.tree, &options, &self.j.data, &Activity::default()).unwrap()
+    }
+    /// Swap one link for another and report the verdict on node_modules.
+    fn reason_with_link(&self, link: &str, target: &str) -> String {
+        let path = self.tree.path.join("node_modules").join(link);
+        let before = fs::read_link(&path).ok();
+        let _ = fs::remove_file(&path);
+        symlink(target, &path).unwrap();
+        let reason = self.downloads().outputs[0].reason.clone();
+        fs::remove_file(&path).unwrap();
+        if let Some(before) = before {
+            symlink(before, &path).unwrap();
+        }
+        reason
+    }
     fn target(&self) -> Target {
         let row = self.inspect();
         row.outputs[0]
@@ -562,8 +584,104 @@ fn browser_consumers_block_removal() {
             .clone()
     };
     assert!(candidate().is_some());
+    // Playwright records the folder of each copy that uses these browsers.
+    let ours = f.tree.path.join("node_modules/playwright-core");
+    f.put(
+        "node_modules/.cache/playwright/.links/3f1a",
+        ours.to_str().unwrap(),
+    );
+    assert!(candidate().is_some());
+    let app = f
+        .tree
+        .path
+        .join("node_modules/.cache/playwright/chromium-123/App");
+    fs::create_dir_all(app.join("Versions/1")).unwrap();
+    symlink("1", app.join("Versions/Current")).unwrap();
+    assert!(candidate().is_some());
+    symlink("../../../../demo", app.join("Outside")).unwrap();
+    assert!(candidate().is_none());
+    fs::remove_file(app.join("Outside")).unwrap();
     f.put("node_modules/.cache/playwright/.links/consumer", "other");
     assert!(candidate().is_none());
+}
+#[test]
+fn npm_accepts_its_own_links_and_caches_but_nothing_else() {
+    let mut f = Fixture::new();
+    let lock = r#"{"lockfileVersion":3,"packages":{"node_modules/demo":{"version":"1.0.0","integrity":"sha512-ZGVtbw==","resolved":"https://example.invalid/demo.tgz","bin":{"demo":"bin/demo.js"}}}}"#;
+    f.put("package-lock.json", lock);
+    git(&f.tree.path, &["add", "package-lock.json"]);
+    git(&f.tree.path, &["commit", "-m", "Tracked package lock"]);
+    f.tree = f.tree.refresh().unwrap();
+    f.put("node_modules/demo/package.json", r#"{"version":"1.0.0"}"#);
+    let program = f.put("node_modules/demo/bin/demo.js", "demo");
+    f.put("node_modules/demo/other.js", "other");
+    let root = f.tree.path.join("node_modules");
+    fs::create_dir(root.join(".bin")).unwrap();
+    symlink("../demo/bin/demo.js", root.join(".bin/demo")).unwrap();
+    f.put("node_modules/.package-lock.json", lock);
+    let reason = || f.downloads().outputs[0].reason.clone();
+    assert_eq!(reason(), "ready");
+
+    // Only the link npm recorded is accepted.
+    for target in [
+        "/etc/hosts",
+        "../../package.json",
+        "../demo/other.js",
+        "../demo",
+    ] {
+        assert_eq!(f.reason_with_link(".bin/demo", target), "unsafe_entry");
+    }
+    assert_eq!(
+        f.reason_with_link(".bin/mine", "../demo/bin/demo.js"),
+        "unsafe_entry"
+    );
+    assert_eq!(
+        f.reason_with_link("demo/linked.js", "bin/demo.js"),
+        "unsafe_entry"
+    );
+    assert_eq!(reason(), "ready");
+
+    // A second name for the same file is fine only inside node_modules.
+    fs::hard_link(&program, root.join("demo/bin/copy.js")).unwrap();
+    assert_eq!(reason(), "ready");
+    let outside = f.tree.repo.join("kept.js");
+    fs::hard_link(&program, &outside).unwrap();
+    assert_eq!(reason(), "unsafe_entry");
+    fs::remove_file(&outside).unwrap();
+
+    // Caches are written after the install and follow their own rules.
+    f.put(
+        "node_modules/.tmp/tsconfig.app.tsbuildinfo",
+        r#"{"root":["./src/main.ts"],"version":"5.9.3"}"#,
+    );
+    f.put(
+        "node_modules/.vite/deps/_metadata.json",
+        r#"{"hash":"a","optimized":{}}"#,
+    );
+    let row = f.downloads();
+    assert_eq!(row.outputs.len(), 1, "{row:?}");
+    assert_eq!(row.outputs[0].reason, "ready");
+    assert_eq!(f.inspect().outputs.len(), 2);
+    let cache = |file: &str| {
+        let path = f.put(file, "mine");
+        let reasons: Vec<_> = f
+            .downloads()
+            .outputs
+            .into_iter()
+            .map(|o| o.reason)
+            .collect();
+        fs::remove_file(path).unwrap();
+        reasons
+    };
+    assert_eq!(
+        cache("node_modules/.vite/deps/a.js"),
+        ["unknown_cache_file"; 2]
+    );
+    assert_eq!(
+        cache("node_modules/.tmp/notes.txt"),
+        ["unknown_package", "ready"]
+    );
+    assert_eq!(reason(), "ready");
 }
 #[test]
 fn ignored_file_is_not_enough_to_authorize_deletion() {
@@ -794,6 +912,57 @@ fn real_vite_and_vitest_output_is_cleaned_without_touching_the_source() {
     assert!(!f.tree.path.join(cache).exists());
     assert!(f.tree.path.join("public/llms.txt").is_file());
     f.tree.check().unwrap();
+}
+#[test]
+fn real_npm_installs_are_restored_from_trash_and_then_cleaned() {
+    for (project, program) in [("app", "vite"), ("docs", "esbuild")] {
+        let Some(mut f) = Fixture::real(project, &["node_modules"]) else {
+            return;
+        };
+        let root = f.tree.path.join("node_modules");
+        let npm = |f: &Fixture| {
+            let row = f.downloads();
+            let found: Vec<_> = row
+                .outputs
+                .iter()
+                .filter(|o| o.path.starts_with("node_modules"))
+                .map(|o| (o.kind, o.reason.as_str()))
+                .collect();
+            assert_eq!(found, [(Kind::Npm, "ready")], "{project}");
+            row.outputs
+                .into_iter()
+                .find_map(|o| o.target.filter(|t| t.kind == Kind::Npm))
+                .unwrap()
+        };
+        npm(&f);
+        if project == "docs" {
+            use std::os::unix::fs::MetadataExt;
+            let shared = root.join("esbuild/bin/esbuild").metadata().unwrap();
+            assert_eq!(shared.nlink(), 2, "the install script did not run");
+        }
+        let link = format!(".bin/{program}");
+        for target in ["/bin/sh", "../../package.json", "../nanoid/package.json"] {
+            assert_eq!(f.reason_with_link(&link, target), "unsafe_entry");
+        }
+
+        // The links were replaced, so an earlier approval no longer counts.
+        let target = npm(&f);
+        let bin = Bin(f.tree.repo.clone());
+        let log = maintenance::clean(&mut f.j, &[target], Method::Trash, 3, &bin, f.now).unwrap();
+        assert!(!root.exists(), "{project}: {log:?}");
+        maintenance::restore(&mut f.j, "R000001", f.now).unwrap();
+        assert!(root.join(&link).metadata().unwrap().is_file());
+        f.j.data.pins.clear();
+
+        let target = npm(&f);
+        let log =
+            maintenance::clean(&mut f.j, &[target], Method::Permanent, 3, &Idle, f.now).unwrap();
+        assert!(!root.exists(), "{project}: {log:?}");
+        assert_eq!(f.j.data.receipts[1].phase, Phase::Removed);
+        assert_eq!(f.tree.refresh().unwrap(), f.tree);
+        f.tree.check().unwrap();
+        assert!(f.tree.path.join("package-lock.json").is_file());
+    }
 }
 #[test]
 fn real_vitepress_output_is_cleaned_without_touching_the_source() {

@@ -219,8 +219,13 @@ pub fn inspect(t: &Tree, options: &Options, state: &State, activity: &Activity) 
     }
     reasons.dedup();
     let mut outputs = vec![];
-    let paths: Vec<_> = groups.keys().cloned().collect();
-    for (path, (kind, u)) in groups {
+    // A node_modules folder comes before the caches inside it.
+    let all = groups.clone();
+    let mut whole: Vec<PathBuf> = vec![];
+    for (path, (kind, mut u)) in groups {
+        if whole.iter().any(|p| path.starts_with(p)) {
+            continue;
+        }
         if (!options.kinds.is_empty() && !options.kinds.contains(&kind))
             || (!options.paths.is_empty() && !options.paths.contains(&path))
         {
@@ -230,13 +235,20 @@ pub fn inspect(t: &Tree, options: &Options, state: &State, activity: &Activity) 
         if kind.download() && !options.downloads {
             reason = "downloads_off".into();
         }
-        if kind == Kind::Npm && paths.iter().any(|p| p != &path && p.starts_with(&path)) {
-            reason = "nested_cache".into();
-        }
         let mut target = None;
         if matches!(reason.as_str(), "ready" | "app_open") {
-            match verify(t, &path, kind, u.estimate()) {
-                Ok(plan) => target = Some(plan),
+            let mut total = u.clone();
+            for (p, (_, nested)) in &all {
+                if p != &path && p.starts_with(&path) {
+                    total.merge(nested);
+                }
+            }
+            match verify(t, &path, kind, total.estimate()) {
+                Ok(plan) => {
+                    target = Some(plan);
+                    u = total;
+                    whole.push(path.clone());
+                }
                 Err(e) => reason = policy::code(&e),
             }
         }

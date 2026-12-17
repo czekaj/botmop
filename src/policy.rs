@@ -57,7 +57,6 @@ pub fn describe(code: &str) -> &'static str {
         "incomplete" => "Incomplete inventory",
         "unknown_cache_file" => "Unrecognized cache contents",
         "extra_files" => "Extra files or directories",
-        "nested_cache" => "Review nested caches separately",
         "missing_install_record" => "No npm installation record",
         "unknown_build" => "Cannot verify the build command",
         "unknown_producer" => "Required build tool not declared",
