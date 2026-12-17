@@ -22,6 +22,16 @@ Press Enter on a worktree to see its paths and the checks that passed or failed.
 
 ![Sample worktrees with size estimates and reasons for skipping an open app, local changes and a Git lock](media/worktrees.png)
 
+## Include your other projects
+
+Run `botmop` without `--repo` to scan all your projects. It checks `~/dev`. If it finds worktrees in another common folder, such as `~/Code` or `~/src`, it offers to include that folder.
+
+Add any other folder yourself.
+
+```sh
+botmop config folders ~/Clients
+```
+
 ## Read the estimate
 
 The numbers show [estimated space](safety.md#estimates). Nothing has moved.

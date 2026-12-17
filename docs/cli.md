@@ -34,7 +34,9 @@ The browser needs at least 48 columns and 14 rows. Use `--no-motion` for static 
 | `clean --delete` | Delete the selected folders permanently |
 | `clean --when-quiet` | Also [queue folders](first-run.md#finish-once-the-apps-quit) blocked by open apps for up to 24 hours |
 
-Without `--repo`, Botmop checks the current repository, worktrees under `$CODEX_HOME/worktrees` (usually `~/.codex/worktrees`) and projects with `.claude/worktrees` up to two levels under `~/dev`. It scans linked worktrees for each repository, including siblings outside those directories. Repeat `--repo DIR` to limit the scan to specific repositories.
+Without `--repo`, Botmop checks the current repository, worktrees under `$CODEX_HOME/worktrees` (usually `~/.codex/worktrees`) and projects up to two levels under `~/dev` and your [project folders](#preferences-and-recovery). It scans linked worktrees for each repository, including siblings outside those directories. Repeat `--repo DIR` to limit the scan to specific repositories.
+
+If Botmop can’t read a folder or repository, it skips it, prints a warning and scans the rest.
 
 These filters apply to `scan`, `plan` and `clean`.
 
@@ -52,6 +54,8 @@ These filters apply to `scan`, `plan` and `clean`.
 | `config deletion` | Choose a default and type `SAVE`. Add `--plain` to print the current default. |
 | `config deletion trash` | Choose macOS Trash |
 | `config deletion permanent` | Choose permanent deletion |
+| `config folders` | List your project folders and suggest common ones that hold worktrees |
+| `config folders ~/Code` | Include projects in `~/Code` in every scan. Add `--remove` to stop. |
 | `config reports` | Send [scheduled cleanup reports](automation.md#get-reports-in-discord-or-fluxer) to a Discord or Fluxer channel. Add `--remove` to stop. |
 | `keep <ID>` | Protect a worktree and cancel its queued cleanup |
 | `unkeep <ID>` | Remove a Botmop pin |
@@ -94,7 +98,7 @@ botmop plan --json | jq '[.rows[].outputs[] | select(.reason == "ready")]'
 
 - `scan` and `plan` use `schema: 1`. Reports include `scanned_at` in Unix seconds, `ready_bytes`, `waiting_bytes`, `estimated_bytes`, `allocated_bytes`, `unknown_bytes`, `warnings` and `rows`.
 - Each row separates `exclusive`, `unknown` and `shared_links` in `usage`. Each output has a path, type, size and reason. Check `warnings` for incomplete scans.
-- `clean` adds `method`. Values are `trash`, `permanent` or `null` if you haven’t specified a method. `config deletion --json` reports `default_method`.
+- `clean` adds `method`. Values are `trash`, `permanent` or `null` if you haven’t specified a method. `config deletion --json` reports `default_method`. `config folders --json` reports `folders` and `suggested`.
 - `status --json` and `history --json` return the full local journal (`version: 1`). `status` adds `last_check` with the time (`at`), `failure` and `events` of the last `botmop run`, or `null` before the first one. Reports and journals can contain private paths.
 
 Only `ready` means a folder can be cleaned now. Other reasons include `recent`, `locked`, `local_changes`, `app_open`, `in_use`, `kept`, `unverified` and `activity_unavailable`. Treat unknown codes as protected.

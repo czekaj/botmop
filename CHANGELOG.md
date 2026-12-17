@@ -14,6 +14,11 @@
 - Remove merged worktrees that still contain verified build and package folders. Rules approved in 0.1.0 still refuse every ignored file until you approve them again.
 - Keep the other folders in a worktree ready after cleaning one of them.
 - Clean approved copies that share disk space on APFS in one batch. Deleting one no longer blocks the others.
+- Scan more than `~/dev`. Save your project folders with `botmop config folders`. The first run offers common ones such as `~/Code`.
+- Find ordinary Git worktrees in project folders, not only those with `.claude/worktrees`.
+- Keep scanning when a folder or repository can’t be read, and say which one was skipped.
+- Set up rules in a repository that still lists a deleted worktree.
+- Stop treating files you ignore in every project, such as `.DS_Store`, as local changes. A worktree that contains one still isn’t removed after a merge.
 - Show when the last scheduled check failed and why in `botmop status`, along with the folders it skipped.
 - Finish an interrupted cleanup with `botmop discard`. If Botmop stopped just after deleting the last file, it closes the receipt itself.
 - Explain every reason a folder is held or a queued cleanup is cancelled.

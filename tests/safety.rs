@@ -1405,6 +1405,203 @@ fn botmop(f: &Fixture, args: &[&str]) -> Command {
         .stderr(Stdio::piped());
     c
 }
+/// A home folder with nothing but the projects a test adds.
+struct Home(Fixture, PathBuf);
+impl Home {
+    fn new() -> Self {
+        let f = Fixture::new();
+        let home = f.tree.repo.parent().unwrap().join("home");
+        fs::create_dir(&home).unwrap();
+        Self(f, home)
+    }
+    /// Add a repository with one linked worktree outside the projects folder.
+    fn project(&self, path: &str) -> PathBuf {
+        let repo = self.1.join(path);
+        fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-b", "main"]);
+        fs::write(
+            repo.join("package.json"),
+            r#"{"scripts":{"build":"vite build"}}"#,
+        )
+        .unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-m", "Fixture"]);
+        let tree = self.1.join("trees").join(path);
+        git(
+            &repo,
+            &["worktree", "add", "-b", "fix", tree.to_str().unwrap()],
+        );
+        tree
+    }
+    fn run(&self, args: &[&str]) -> (bool, String) {
+        let mut c = botmop(&self.0, args);
+        c.current_dir(&self.1).env("HOME", &self.1);
+        for name in ["CODEX_HOME", "XDG_CONFIG_HOME", "GIT_CONFIG_GLOBAL"] {
+            c.env_remove(name);
+        }
+        let out = c.output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        let errors = String::from_utf8_lossy(&out.stderr).into_owned();
+        (out.status.success(), text + &errors)
+    }
+    /// Scan without naming a repository.
+    fn scan(&self) -> (Vec<serde_json::Value>, String) {
+        let (ok, text) = self.run(&["scan", "--json"]);
+        assert!(ok, "{text}");
+        let report: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let rows = report["rows"].as_array().unwrap().clone();
+        (rows, report["warnings"].to_string())
+    }
+}
+#[test]
+fn saved_project_folders_are_scanned() {
+    let home = Home::new();
+    let tree = home.project("Code/team/app");
+    let code = home.1.join("Code");
+    let code = code.to_str().unwrap();
+    assert!(home.scan().0.is_empty());
+    let hint = "botmop config folders ~/Code";
+    let (_, text) = home.run(&["scan"]);
+    assert!(text.contains(hint), "{text}");
+
+    // The home folder holds far more than projects.
+    let (ok, text) = home.run(&["config", "folders", home.1.to_str().unwrap()]);
+    assert!(!ok && text.contains("not your whole home folder"), "{text}");
+    let (ok, text) = home.run(&["config", "folders", code]);
+    assert!(
+        ok && text.contains("  ~/Code") && !text.contains(hint),
+        "{text}"
+    );
+    let (rows, warnings) = home.scan();
+    assert_eq!(rows.len(), 1, "{warnings}");
+    assert_eq!(rows[0]["tree"]["path"], tree.to_str().unwrap());
+
+    // A missing folder doesn't hide the others, and can still be removed.
+    let gone = home.1.join("gone");
+    fs::create_dir(&gone).unwrap();
+    assert!(home.run(&["config", "folders", gone.to_str().unwrap()]).0);
+    fs::remove_dir(&gone).unwrap();
+    let (rows, warnings) = home.scan();
+    assert!(rows.len() == 1 && warnings.contains("gone"), "{warnings}");
+    let remove = |path: &str| home.run(&["config", "folders", "--remove", path]);
+    assert!(remove(gone.to_str().unwrap()).0);
+    assert!(remove(code).0 && !remove(code).0);
+    assert!(home.scan().0.is_empty());
+    // They know about the folder and took it out.
+    let (_, text) = home.run(&["scan"]);
+    assert!(!text.contains(hint), "{text}");
+}
+#[test]
+fn one_unreadable_project_does_not_hide_the_others() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = Home::new();
+    let tree = home.project("dev/app");
+    fs::create_dir_all(home.1.join("dev/broken/.git/worktrees")).unwrap();
+    fs::create_dir_all(home.1.join("dev/group/private")).unwrap();
+    fs::create_dir(home.1.join("dev/locked")).unwrap();
+    let closed = [home.1.join("dev/locked"), home.1.join("dev/group/private")];
+    let allow = |mode| {
+        for dir in &closed {
+            fs::set_permissions(dir, fs::Permissions::from_mode(mode)).unwrap();
+        }
+    };
+    allow(0o000);
+    let (rows, warnings) = home.scan();
+    allow(0o700);
+    assert_eq!(rows.len(), 1, "{warnings}");
+    assert_eq!(rows[0]["tree"]["path"], tree.to_str().unwrap());
+    for name in ["dev/broken", "dev/locked", "dev/group/private"] {
+        assert_eq!(warnings.matches(name).count(), 1, "{name}: {warnings}");
+    }
+
+    let folders = home.0.tree.repo.parent().unwrap().join("xdg/botmop");
+    assert!(
+        home.run(&["config", "folders", closed[0].to_str().unwrap()])
+            .0
+    );
+    fs::write(folders.join("folders.json"), "damaged").unwrap();
+    let (rows, warnings) = home.scan();
+    assert!(
+        rows.len() == 1 && warnings.contains("folders.json"),
+        "{warnings}"
+    );
+}
+#[test]
+fn personally_ignored_files_are_not_local_changes() {
+    let home = Home::new();
+    let tree = home.project("dev/app");
+    let blocked = |code: &str| home.scan().0[0]["reasons"].to_string().contains(code);
+    assert!(!blocked("local_changes"));
+    fs::write(tree.join(".DS_Store"), "Finder").unwrap();
+    assert!(blocked("local_changes"));
+    fs::create_dir_all(home.1.join(".config/git")).unwrap();
+    fs::write(home.1.join(".config/git/ignore"), ".DS_Store\n").unwrap();
+    assert!(!blocked("local_changes"));
+    fs::write(tree.join("notes.txt"), "mine").unwrap();
+    assert!(blocked("local_changes"));
+    fs::remove_file(tree.join("notes.txt")).unwrap();
+
+    // A file named in the settings replaces the usual one.
+    fs::write(home.1.join("mine"), "nothing\n").unwrap();
+    let settings = "[core]\n\texcludesFile = ~/mine\n";
+    fs::write(home.1.join(".gitconfig"), settings).unwrap();
+    assert!(blocked("local_changes"));
+    fs::write(home.1.join("mine"), ".DS_Store\n").unwrap();
+    assert!(!blocked("local_changes"));
+}
+/// Botmop reads the personal list once, so this starts again in a new process
+/// with its own home folder.
+#[test]
+fn personal_ignores_never_allow_a_deletion() {
+    let name = "personal_ignores_never_allow_a_deletion";
+    if std::env::var_os("BOTMOP_PERSONAL_IGNORES").is_none() {
+        let home = disposable::folder().unwrap();
+        fs::create_dir_all(home.path().join(".config/git")).unwrap();
+        fs::write(home.path().join(".config/git/ignore"), ".DS_Store\ndist/\n").unwrap();
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args([name, "--exact"])
+            .env("BOTMOP_PERSONAL_IGNORES", "1")
+            .env("HOME", home.path())
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("GIT_CONFIG_GLOBAL")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).into_owned();
+        assert!(out.status.success() && text.contains("1 passed"), "{text}");
+        return;
+    }
+    let mut f = Fixture::new();
+    f.site();
+    assert_eq!(f.reason("dist"), "ready");
+    // Only the project can say that a folder is generated.
+    f.put(".gitignore", "node_modules/\n");
+    git(&f.tree.path, &["commit", "-am", "Keep dist"]);
+    f.tree = f.tree.refresh().unwrap();
+    assert!(f.tree.check().is_ok());
+    assert_eq!(f.reason("dist"), "not_ignored");
+    // Git would delete an extra file along with the worktree.
+    fs::remove_dir_all(f.tree.path.join("dist")).unwrap();
+    assert!(f.tree.pristine(&Default::default()).is_ok());
+    f.put(".DS_Store", "Finder");
+    assert!(f.tree.check().is_ok());
+    let error = f.tree.pristine(&Default::default()).unwrap_err();
+    assert_eq!(error.to_string(), "extra_files");
+}
+#[test]
+fn a_deleted_worktree_does_not_stop_setup() {
+    let home = Home::new();
+    let tree = home.project("dev/app");
+    let repo = home.1.join("dev/app");
+    let gone = home.1.join("trees/dev/gone");
+    git(
+        &repo,
+        &["worktree", "add", "-b", "gone", gone.to_str().unwrap()],
+    );
+    fs::remove_dir_all(&gone).unwrap();
+    let (ok, text) = home.run(&["init", "--preview", "--repo", repo.to_str().unwrap()]);
+    assert!(ok && text.contains("trees/dev"), "{text}");
+    assert!(text.contains("Skipped") && tree.exists(), "{text}");
+}
 #[test]
 fn every_session_is_recorded_while_a_cleanup_runs() {
     let mut f = Fixture::new();

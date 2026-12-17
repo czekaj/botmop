@@ -4,9 +4,13 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    env, fs,
+    env,
+    ffi::{OsStr, OsString},
+    fs,
+    os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::OnceLock,
 };
 
 fn command(dir: &Path) -> Command {
@@ -48,8 +52,49 @@ fn command(dir: &Path) -> Command {
         ]);
     c
 }
+/// The file that lists what this person ignores in every project, such as
+/// `.DS_Store`. Reading it doesn't apply any other personal setting.
+fn personal_ignores() -> &'static OsStr {
+    static FILE: OnceLock<OsString> = OnceLock::new();
+    FILE.get_or_init(|| {
+        let mut c = Command::new("git");
+        for (k, _) in env::vars_os() {
+            let name = k.to_string_lossy();
+            if name.starts_with("GIT_")
+                && !matches!(
+                    name.as_ref(),
+                    "GIT_CONFIG_GLOBAL" | "GIT_CONFIG_SYSTEM" | "GIT_CONFIG_NOSYSTEM"
+                )
+            {
+                c.env_remove(k);
+            }
+        }
+        // No repository starts at the root folder, so this skips theirs.
+        let answer = c
+            .current_dir("/")
+            .stdin(Stdio::null())
+            .args(["config", "--includes", "--type=path", "--get"])
+            .arg("core.excludesFile")
+            .output();
+        match answer {
+            Ok(r) if r.status.success() => {
+                OsStr::from_bytes(r.stdout.strip_suffix(b"\n").unwrap_or(&r.stdout)).into()
+            }
+            // Git uses this file when the setting is missing.
+            Ok(r) if r.status.code() == Some(1) => env::var_os("XDG_CONFIG_HOME")
+                .filter(|p| !p.is_empty())
+                .map(PathBuf::from)
+                .or_else(|| Some(env::home_dir()?.join(".config")))
+                .map_or("/dev/null".into(), |p| p.join("git/ignore").into()),
+            _ => "/dev/null".into(),
+        }
+    })
+}
 pub(crate) fn run(dir: &Path, args: &[&str]) -> Result<String> {
-    let r = command(dir)
+    finish(command(dir), dir, args)
+}
+fn finish(mut c: Command, dir: &Path, args: &[&str]) -> Result<String> {
+    let r = c
         .arg("--literal-pathspecs")
         .args(args)
         .output()
@@ -78,57 +123,6 @@ pub fn primary(dir: &Path) -> Result<PathBuf> {
     let repo = common.parent().context("missing primary checkout")?;
     ensure!(disk::valid_path(repo), "unsupported repository path");
     Ok(repo.into())
-}
-
-pub fn defaults() -> Result<BTreeSet<PathBuf>> {
-    let home = env::home_dir().context("no home directory")?;
-    let codex = env::var_os("CODEX_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home.join(".codex"))
-        .join("worktrees");
-    let mut repos = BTreeSet::new();
-    if let Ok(p) = primary(&env::current_dir()?) {
-        repos.insert(p);
-    }
-    if codex.is_dir() {
-        for entry in walkdir::WalkDir::new(codex)
-            .min_depth(1)
-            .max_depth(3)
-            .follow_root_links(false)
-            .into_iter()
-            .filter_entry(|e| {
-                e.depth() == 0 || !e.path().parent().is_some_and(|p| p.join(".git").exists())
-            })
-        {
-            let e = entry?;
-            if e.file_type().is_dir()
-                && e.path().join(".git").is_file()
-                && let Ok(repo) = primary(e.path())
-            {
-                repos.insert(repo);
-            }
-        }
-    }
-    let dev = home.join("dev");
-    if dev.is_dir() {
-        for entry in walkdir::WalkDir::new(dev)
-            .min_depth(1)
-            .max_depth(2)
-            .follow_root_links(false)
-            .into_iter()
-            .filter_entry(|e| e.depth() < 2 || !e.path().parent().unwrap().join(".git").exists())
-        {
-            let e = entry?;
-            if e.file_type().is_dir()
-                && e.path().join(".git").is_dir()
-                && e.path().join(".claude/worktrees").is_dir()
-                && let Ok(repo) = primary(e.path())
-            {
-                repos.insert(repo);
-            }
-        }
-    }
-    Ok(repos)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -303,7 +297,14 @@ impl Tree {
                 .all(|s| s.starts_with("H ") && !s.starts_with("H 160000")),
             "hidden_index"
         );
-        let status = run(
+        // Generated folders still have to be ignored by the project itself,
+        // and removing a whole worktree still refuses every extra file.
+        let mut c = command(&self.path);
+        let mut ignores = OsString::from("core.excludesFile=");
+        ignores.push(personal_ignores());
+        c.arg("-c").arg(ignores);
+        let status = finish(
+            c,
             &self.path,
             &[
                 "status",

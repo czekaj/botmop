@@ -21,7 +21,7 @@ Botmop checks ignored, untracked directories in registered Git worktrees. Each p
 
 ## What blocks cleanup
 
-- **Git** reports local changes, untracked work, a lock, an operation in progress, hidden index flags, submodules or unsupported settings.
+- **Git** reports local changes, untracked work, a lock, an operation in progress, hidden index flags, submodules or unsupported settings. Files on your [global ignore list](https://git-scm.com/docs/gitignore), such as `.DS_Store`, don’t count as untracked work. They still keep the [merged PR rule](automation.md#merged-pull-requests) from removing the worktree, and only the project’s own rules can mark a folder as generated.
 - **Activity** includes an open session, a running agent or a process using the worktree. Botmop also skips pinned worktrees and those it can’t inspect.
 - **Files** include unexpected symlinks and hard links, special files, potentially sensitive data, another owner or a different volume.
 - **Something changed** after review, such as the checkout, folder, parent directory, permissions, contents or PR.
