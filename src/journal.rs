@@ -249,7 +249,12 @@ pub fn load(dir: &Path) -> Result<State> {
     Ok(state)
 }
 impl Journal {
+    /// Every file change needs an open journal. Development builds can't get
+    /// one on a personal computer.
     pub fn open(dir: PathBuf) -> Result<Self> {
+        if cfg!(debug_assertions) {
+            crate::disposable::check()?;
+        }
         DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
         validate(&dir)?;
         let lock = File::options()

@@ -329,6 +329,16 @@ impl Tree {
         run(&self.path, &["ls-files", "--error-unmatch", "--", rel])?;
         Ok(())
     }
+    /// Tracked files under a folder, relative to the worktree.
+    pub fn files(&self, dir: &Path) -> Result<Vec<PathBuf>> {
+        let rel = dir
+            .strip_prefix(&self.path)?
+            .to_str()
+            .context("invalid path")?;
+        let scope = if rel.is_empty() { "." } else { rel };
+        let list = run(&self.path, &["ls-files", "-z", "--", scope])?;
+        Ok(list.split_terminator('\0').map(PathBuf::from).collect())
+    }
     /// A clean status alone can hide ignored data, empty directories, or
     /// files whose bytes differ from the index after Git normalization.
     pub fn pristine(&self) -> Result<String> {

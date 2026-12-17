@@ -1,13 +1,13 @@
 //! A path is a hint for discovery. Every candidate also needs repository
 //! evidence, a recognized file set, and an explicit disposal grant.
 use crate::{
-    disk::{self, Manifest},
+    disk::{self, Entry, Manifest},
     git::Tree,
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::path::Path;
+use std::{collections::BTreeSet, path::Path};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "snake_case")]
@@ -130,6 +130,15 @@ pub fn verify(t: &Tree, rel: &Path, kind: Kind) -> Result<Manifest> {
             .and_then(Path::parent)
             .context("missing package")?;
     }
+    if root.ends_with(".vitepress/dist") {
+        // The docs folder can sit at any depth below the package that builds it.
+        pkg = pkg
+            .ancestors()
+            .skip(1)
+            .take_while(|p| p.starts_with(&t.path))
+            .find(|p| json(&p.join("package.json")).is_ok_and(|v| runs(&v, "vitepress build")))
+            .context("unknown_build")?;
+    }
     ensure!(pkg.starts_with(&t.path), "external_package");
     let package = pkg.join("package.json");
     t.tracked(&package)?;
@@ -147,13 +156,14 @@ pub fn verify(t: &Tree, rel: &Path, kind: Kind) -> Result<Manifest> {
         "sensitive_file"
     );
     match kind {
-        Kind::Build => build(&root, &meta, &m)?,
+        Kind::Build => build(t, pkg, &root, &meta, &m)?,
         Kind::Vite => {
-            producer(&meta, "vite")?;
+            // Vitest and VitePress bring their own Vite.
+            producer(&meta, &["vite", "vitest", "vitepress"])?;
             vite(&root, &m)?;
         }
         Kind::Vitest => {
-            producer(&meta, "vitest")?;
+            producer(&meta, &["vitest"])?;
             vitest(&root, &m)?;
         }
         Kind::Npm => npm(t, pkg, &root, &m)?,
@@ -161,17 +171,25 @@ pub fn verify(t: &Tree, rel: &Path, kind: Kind) -> Result<Manifest> {
     }
     Ok(m)
 }
-fn producer(meta: &Value, name: &str) -> Result<()> {
+fn producer(meta: &Value, names: &[&str]) -> Result<()> {
     ensure!(
         ["dependencies", "devDependencies"]
             .iter()
-            .any(|k| meta[k][name].is_string()),
+            .any(|k| names.iter().any(|name| meta[k][name].is_string())),
         "unknown_producer"
     );
     Ok(())
 }
-fn build(root: &Path, pkg: &Value, m: &Manifest) -> Result<()> {
-    let scripts = pkg["scripts"].as_object().context("no_build_script")?;
+fn runs(pkg: &Value, command: &str) -> bool {
+    pkg["scripts"].as_object().is_some_and(|scripts| {
+        scripts
+            .values()
+            .filter_map(Value::as_str)
+            .any(|s| s.contains(command))
+    })
+}
+fn build(t: &Tree, pkg: &Path, root: &Path, meta: &Value, m: &Manifest) -> Result<()> {
+    let scripts = meta["scripts"].as_object().context("no_build_script")?;
     let test = root.ends_with("dist-test");
     ensure!(
         scripts
@@ -183,14 +201,98 @@ fn build(root: &Path, pkg: &Value, m: &Manifest) -> Result<()> {
             ),
         "unknown_build"
     );
+    let indexed = m
+        .entries
+        .iter()
+        .any(|e| e.relative == Path::new("hashmap.json"));
+    let unknown = if indexed && runs(meta, "vitepress build") {
+        vitepress_site(root, m)?
+    } else {
+        vite_site(root, m)?
+    };
+    copied(t, pkg, &unknown)
+}
+
+/// Vite and VitePress copy the `public` folder unchanged. An identical tracked
+/// original stays in the worktree, so removing the copy loses nothing.
+fn copied(t: &Tree, pkg: &Path, unknown: &[&Entry]) -> Result<()> {
+    if unknown.is_empty() {
+        return Ok(());
+    }
+    let tracked = t.files(pkg)?;
+    for e in unknown {
+        let copy = Path::new("public").join(&e.relative);
+        let found = if e.directory {
+            tracked
+                .iter()
+                .any(|p| p.ancestors().skip(1).any(|dir| dir.ends_with(&copy)))
+        } else {
+            tracked
+                .iter()
+                .filter(|p| p.ends_with(&copy))
+                .any(|p| disk::digest(&t.path.join(p)).is_ok_and(|d| d == e.digest))
+        };
+        ensure!(found, "unexpected_build_entry");
+    }
+    Ok(())
+}
+
+/// Drop each name that another page, script or style in the build loads.
+fn loaded(root: &Path, m: &Manifest, names: &mut BTreeSet<String>) -> Result<()> {
+    for e in m.entries.iter().filter(|e| !e.directory) {
+        if names.is_empty() {
+            break;
+        }
+        let ext = e.relative.extension().and_then(|s| s.to_str());
+        if !matches!(ext, Some("html" | "js" | "mjs" | "css")) {
+            continue;
+        }
+        let own = e.relative.file_name().unwrap().to_str().unwrap();
+        let text = disk::read(&root.join(&e.relative), 64 * 1024 * 1024)?;
+        for word in String::from_utf8_lossy(&text)
+            .split(|c: char| c.is_whitespace() || "/\\\"'`()<>=,?#&".contains(c))
+        {
+            if word != own {
+                names.remove(word);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn hash(s: &[u8]) -> bool {
+    s.len() >= 8
+        && s.iter()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(b))
+}
+
+/// Vite names files `name-hash`, where the 8-character hash can contain a
+/// dash. `Some(true)` means an ordinary name could look the same.
+fn vite_hash(stem: &str) -> Option<bool> {
+    if stem
+        .rsplit_once('-')
+        .is_some_and(|(_, s)| hash(s.as_bytes()))
+    {
+        return Some(false);
+    }
+    let (name, tail) = stem
+        .as_bytes()
+        .split_at_checked(stem.len().checked_sub(8)?)?;
+    (name.len() > 1 && name.ends_with(b"-") && hash(tail)).then_some(true)
+}
+
+/// Return the files that need another explanation.
+fn vite_site<'a>(root: &Path, m: &'a Manifest) -> Result<Vec<&'a Entry>> {
     let index = String::from_utf8(disk::read(&root.join("index.html"), 16 * 1024 * 1024)?)?;
     let mut bundle = false;
     let mut completed = None;
+    let mut unknown = vec![];
+    let mut unclear = BTreeSet::new();
     let pages = json(&root.join("indexnow-manifest.json"))
         .ok()
         .and_then(|v| v["urls"].as_object().cloned())
         .unwrap_or_default();
-    let mut routes = std::collections::BTreeSet::new();
+    let mut routes = BTreeSet::new();
     for url in pages.keys() {
         if let Some((_, path)) = url.split_once("://").and_then(|(_, s)| s.split_once('/')) {
             routes.insert(path.trim_matches('/'));
@@ -202,73 +304,45 @@ fn build(root: &Path, pkg: &Value, m: &Manifest) -> Result<()> {
             continue;
         }
         let name = p.file_name().unwrap().to_str().unwrap();
-        ensure!(
-            !name.starts_with('.') || name == ".vite" || name == ".well-known",
-            "unexpected_build_entry"
-        );
+        if name.starts_with('.') && name != ".vite" && name != ".well-known" {
+            unknown.push(e);
+            continue;
+        }
         if e.directory {
             continue;
         }
         let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("");
-        ensure!(
-            matches!(
-                ext,
-                "html"
-                    | "js"
-                    | "mjs"
-                    | "css"
-                    | "woff"
-                    | "woff2"
-                    | "ttf"
-                    | "ico"
-                    | "png"
-                    | "jpg"
-                    | "jpeg"
-                    | "webp"
-                    | "svg"
-                    | "avif"
-                    | "gif"
-                    | "xml"
-                    | "webmanifest"
-                    | "wasm"
-                    | "map"
-                    | "br"
-                    | "gz"
-            ) || matches!(
+        let known = match ext {
+            "html" => {
+                let page = p
+                    .to_str()
+                    .unwrap()
+                    .trim_end_matches(".html")
+                    .trim_end_matches("/index");
+                p == Path::new("index.html") || routes.contains(page)
+            }
+            "js" | "mjs" | "css" | "map" | "wasm" => {
+                let file = name.trim_end_matches(".map");
+                let found = file
+                    .rsplit_once('.')
+                    .and_then(|(stem, _)| vite_hash(stem))
+                    .filter(|_| p.starts_with("assets"));
+                if found == Some(true) {
+                    unclear.insert(file.to_owned());
+                }
+                bundle |= found.is_some() && matches!(ext, "js" | "mjs") && index.contains(name);
+                found.is_some()
+            }
+            "woff" | "woff2" | "ttf" | "ico" | "png" | "jpg" | "jpeg" | "webp" | "svg" | "avif"
+            | "gif" | "xml" | "webmanifest" | "br" | "gz" => true,
+            "json" if p.starts_with("assets") || p.starts_with("data") => true,
+            _ => matches!(
                 name,
                 "robots.txt" | "indexnow-manifest.json" | "manifest.json" | "sitemap.txt"
-            ) || (ext == "json" && (p.starts_with("assets") || p.starts_with("data"))),
-            "unexpected_build_entry"
-        );
-        if ext == "html" && p != Path::new("index.html") {
-            let page = p
-                .to_str()
-                .unwrap()
-                .trim_end_matches(".html")
-                .trim_end_matches("/index");
-            ensure!(routes.contains(page), "unexpected_build_entry");
-        }
-        if matches!(ext, "js" | "mjs" | "css" | "map" | "wasm") {
-            let stem = name
-                .trim_end_matches(".map")
-                .rsplit_once('.')
-                .map_or("", |(s, _)| s);
-            ensure!(
-                p.starts_with("assets")
-                    && stem.rsplit_once('-').is_some_and(|(_, s)| s.len() >= 8
-                        && s.bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))),
-                "unexpected_build_entry"
-            );
-        }
-        if p.starts_with("assets")
-            && matches!(ext, "js" | "mjs")
-            && index.contains(name)
-            && name
-                .rsplit_once('-')
-                .is_some_and(|(_, s)| s.split('.').next().unwrap_or("").len() >= 8)
-        {
-            bundle = true
+            ),
+        };
+        if !known {
+            unknown.push(e);
         }
         if p == Path::new("indexnow-manifest.json") || p == Path::new(".vite/manifest.json") {
             let obj = json(&root.join(p))?;
@@ -280,18 +354,109 @@ fn build(root: &Path, pkg: &Value, m: &Manifest) -> Result<()> {
         }
     }
     ensure!(bundle, "missing_bundle");
+    loaded(root, m, &mut unclear)?;
+    ensure!(unclear.is_empty(), "unexpected_build_entry");
     if let Some(end) = completed {
         ensure!(m.entries.iter().all(|e| e.mtime <= end), "later_writes");
     }
+    Ok(unknown)
+}
+
+/// VitePress names files `name.hash` and records every page in hashmap.json,
+/// which it writes after the pages. Only the sitemap comes later.
+fn vitepress_site<'a>(root: &Path, m: &'a Manifest) -> Result<Vec<&'a Entry>> {
+    let record = json(&root.join("hashmap.json"))?;
+    let pages = record
+        .as_object()
+        .filter(|o| !o.is_empty() && o.values().all(Value::is_string))
+        .context("invalid_build_record")?;
+    let shell = String::from_utf8(disk::read(&root.join("404.html"), 16 * 1024 * 1024)?)?;
+    let mut bundle = false;
+    let mut unknown = vec![];
+    let mut unclear = BTreeSet::new();
+    let mut end = 0;
+    for e in m.entries.iter().skip(1) {
+        let p = e.relative.to_str().unwrap();
+        let name = e.relative.file_name().unwrap().to_str().unwrap();
+        if e.directory {
+            if name.starts_with('.') {
+                unknown.push(e);
+            }
+            continue;
+        }
+        let known = if let Some(page) = p.strip_suffix(".html") {
+            let key = format!("{}.md", page.replace('/', "_").to_lowercase());
+            p == "404.html" || pages.contains_key(&key)
+        } else if e.relative.starts_with("assets") {
+            let file = name.trim_end_matches(".map");
+            match file
+                .rsplit_once('.')
+                .and_then(|(stem, _)| stem.trim_end_matches(".lean").rsplit_once('.'))
+            {
+                Some((page, id)) if hash(id.as_bytes()) => {
+                    if pages.get(&page.to_lowercase()).and_then(Value::as_str) != Some(id) {
+                        unclear.insert(file.to_owned());
+                    }
+                    bundle |= page == "app" && shell.contains(name);
+                    true
+                }
+                _ => false,
+            }
+        } else {
+            matches!(p, "hashmap.json" | "vp-icons.css" | "sitemap.xml")
+        };
+        if !known {
+            unknown.push(e);
+        }
+        if p == "hashmap.json" {
+            end = e.mtime;
+        }
+    }
+    ensure!(bundle, "missing_bundle");
+    loaded(root, m, &mut unclear)?;
+    ensure!(unclear.is_empty(), "unexpected_build_entry");
+    ensure!(
+        m.entries
+            .iter()
+            .filter(|e| !e.directory && e.relative != Path::new("sitemap.xml"))
+            .all(|e| e.mtime <= end),
+        "later_writes"
+    );
+    Ok(unknown)
+}
+
+fn cache_tag(path: &Path) -> Result<()> {
+    ensure!(
+        disk::read(path, 8192)?.starts_with(b"Signature: 8a477f597d28d172789f06886806bc55"),
+        "cache_signature"
+    );
     Ok(())
+}
+/// Vitest keeps the last run's timings inside Vite's cache, in one folder per
+/// project. Return whether this entry is a results file.
+fn vitest_results(root: &Path, e: &Entry, rel: &Path) -> Result<bool> {
+    let parts: Vec<_> = rel.iter().filter_map(|s| s.to_str()).collect();
+    let project = |s: &str| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit());
+    match parts[..] {
+        [] if e.directory => Ok(false),
+        [dir] if e.directory && project(dir) => Ok(false),
+        ["CACHEDIR.TAG"] if !e.directory => cache_tag(&root.join(&e.relative)).map(|()| false),
+        ["results.json"] if !e.directory => results(root, e),
+        [dir, "results.json"] if !e.directory && project(dir) => results(root, e),
+        _ => bail!("unknown_cache_file"),
+    }
+}
+fn results(root: &Path, e: &Entry) -> Result<bool> {
+    let v = json(&root.join(&e.relative))?;
+    ensure!(
+        !v["version"].is_null() && (v["projects"].is_object() || v["results"].is_array()),
+        "cache_metadata"
+    );
+    Ok(true)
 }
 
 fn vitest(root: &Path, m: &Manifest) -> Result<()> {
-    let tag = disk::read(&root.join("CACHEDIR.TAG"), 8192)?;
-    ensure!(
-        tag.starts_with(b"Signature: 8a477f597d28d172789f06886806bc55"),
-        "cache_signature"
-    );
+    cache_tag(&root.join("CACHEDIR.TAG"))?;
     ensure!(
         json(&root.join("_metadata.json"))?["lockfileHash"]
             .as_str()
@@ -316,6 +481,20 @@ fn vitest(root: &Path, m: &Manifest) -> Result<()> {
 fn vite(root: &Path, m: &Manifest) -> Result<()> {
     let mut count = 0;
     for e in &m.entries {
+        if !root.ends_with("deps") {
+            if e.relative.starts_with("lock") {
+                // A running server keeps a record here and removes it on exit.
+                ensure!(
+                    e.directory && e.relative == Path::new("lock"),
+                    "cache_locked"
+                );
+                continue;
+            }
+            if let Ok(rel) = e.relative.strip_prefix("vitest") {
+                count += usize::from(vitest_results(root, e, rel)?);
+                continue;
+            }
+        }
         if e.directory {
             if e.relative.as_os_str().is_empty() && !root.ends_with("deps") {
                 continue;

@@ -64,6 +64,7 @@ pub fn describe(code: &str) -> &'static str {
         "missing_bundle" => "No matching compiled bundle",
         "unexpected_build_entry" => "Unrecognized build contents",
         "unknown_cache_folder" => "Unexpected cache directory",
+        "cache_locked" => "Vite may still be using this cache",
         "browser_consumers" => "Browser installation has shared consumers",
         "lock_mismatch" => "Installed packages differ from the lockfile",
         "unknown_package" => "Unexpected package data",

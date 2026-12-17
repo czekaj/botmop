@@ -8,11 +8,14 @@ Botmop checks ignored, untracked directories in registered Git worktrees. Each p
 
 | Output | Path | What Botmop checks |
 | --- | --- | --- |
-| Vite or VitePress build | `dist`, `dist-test` | Build script, HTML entry, hashed bundle and known file layout. Extra pages need indexed routes. Writes after a recognized build record block cleanup. |
-| Vite cache | `node_modules/.vite`, `.vite-cache/deps` | Declared dependency, cache index and matching optimized files. Unknown entries block cleanup. |
+| Vite build | `dist`, `dist-test` | Build script, HTML entry, hashed bundle and known file layout. Extra pages need indexed routes. Writes after a recognized build record block cleanup. |
+| VitePress build | `.vitepress/dist`, `dist` | Build script, the page record in `hashmap.json`, and a page or loaded file behind every name. Writes after that record block cleanup, except the sitemap. |
+| Vite cache | `node_modules/.vite`, `.vite-cache/deps` | Declared dependency, cache index and matching optimized files. Vitest results can sit beside them. Unknown entries and the record a running Vite server keeps block cleanup. |
 | Vitest cache | `node_modules/.vitest-cache` | Declared dependency, cache signature, lockfile hash and known entries. Temporary files block cleanup. |
 | npm packages | `node_modules` | Tracked lockfile and matching version 3 installation record, package versions and integrity metadata. Nested caches and later writes block cleanup. |
 | Playwright browsers | `node_modules/.cache/*playwright` | Known browser revisions and installation markers. A `.links` folder blocks cleanup. |
+
+**Files copied from `public` are fine when Git tracks an identical original.** Botmop compares the contents, so an edited copy blocks the whole build folder. So does a file that a plugin generates under a name Botmop doesn’t know, such as `sw.js`.
 
 **npm and Playwright require `--downloads`.** Botmop can’t verify that a package is still available or compare every installed file with its original archive. Many npm installations contain executable symlinks, which prevent cleanup. Shared package stores and global browser caches stay in place.
 

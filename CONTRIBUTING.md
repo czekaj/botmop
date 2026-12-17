@@ -6,16 +6,25 @@ For potential data loss, use the [private reporting instructions](SECURITY.md).
 
 ## Local development
 
-Use a recent stable Rust toolchain and Git. The project targets macOS first. Linux CI exercises portable behavior and allocation-based estimates.
+**Botmop deletes folders. Run it and its tests only in a container, never on your own computer.** Use any Docker-compatible tool, such as OrbStack or Docker Desktop.
 
 ```sh
-cargo build --locked
-cargo fmt --all -- --check
-cargo clippy --locked --all-targets -- -D warnings
-cargo test --locked
+scripts/test.sh
 ```
 
-To inspect the CLI from a checkout, use `cargo run --locked -- --help`. Specify `--repo` with a disposable repository when trying discovery. Keep real user worktrees, network services and personal agent settings out of tests.
+The script copies the source into a disposable Linux container, then runs the format, lint and test checks. The container can’t see your files, and its network is off while the checks run. The image also builds small [sample projects](tests/real) with Vite, Vitest and VitePress, so the tests cover real output.
+
+To try a command, pass it to the script.
+
+```sh
+scripts/test.sh cargo run --locked --offline -- --help
+```
+
+`cargo test` and `cargo run` refuse to start anywhere else, and so does a development build started directly. `cargo build`, `cargo clippy` and `cargo fmt` work as usual.
+
+In a new test, get folders from `botmop::disposable::folder()`. The lint check rejects other ways to create or delete them. Keep real worktrees, network services and personal agent settings out of tests.
+
+GitHub’s hosted macOS runners check behavior that Linux can’t, such as APFS sizes.
 
 ## Website
 
