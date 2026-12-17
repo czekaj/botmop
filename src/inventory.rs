@@ -116,7 +116,14 @@ pub fn scan(
     }
     let mut trees = vec![];
     for repo in repos {
-        for result in git::list(repo)? {
+        let listed = match git::list(repo) {
+            Ok(listed) => listed,
+            Err(e) => {
+                warnings.push(format!("{} · {e}", repo.display()));
+                continue;
+            }
+        };
+        for result in listed {
             match result {
                 Ok(tree) if !tree.path.starts_with(crate::journal::location()?) => trees.push(tree),
                 Ok(_) => {}

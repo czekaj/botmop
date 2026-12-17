@@ -205,7 +205,9 @@ pub fn report(r: &Report, plan: bool, width: usize, color: bool) {
         );
     }
     if r.rows.is_empty() {
-        println!("\nNo linked worktrees found. Try botmop scan --repo /path/to/repo");
+        println!(
+            "\nNo linked worktrees found. Try botmop scan --repo DIR, or add the folder that holds your projects with botmop config folders DIR"
+        );
     } else if !plan {
         println!();
         for row in &r.rows {

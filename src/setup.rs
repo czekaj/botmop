@@ -6,7 +6,8 @@ use botmop::{
     artifact::Kind,
     disk,
     git::{self, Owner, Tree},
-    journal,
+    journal::{self, Journal},
+    projects,
     removal::Method,
 };
 use std::{
@@ -60,7 +61,7 @@ pub fn configure(cli: &Cli, next: Option<Method>) -> Result<()> {
             super::confirm("SAVE")?
         };
         if approved {
-            let mut j = journal::Journal::open(dir)?;
+            let mut j = Journal::open(dir)?;
             j.data.default_method = Some(method);
             j.save()?;
             println!("Default saved  ·  {}", method.label());
@@ -74,6 +75,85 @@ pub fn configure(cli: &Cli, next: Option<Method>) -> Result<()> {
         "Default for outputs  {}",
         saved.map_or("Choose at first cleanup", Method::label)
     );
+    Ok(())
+}
+
+/// List, add or remove the folders to search for projects.
+pub fn folders(cli: &Cli, dirs: &[PathBuf], remove: bool) -> Result<()> {
+    let dir = journal::location()?;
+    if !dirs.is_empty() {
+        // An open journal keeps other Botmop commands out.
+        let j = Journal::open(dir.clone())?;
+        let mut saved = projects::saved(&j.dir)?.unwrap_or_default();
+        for path in dirs {
+            if remove {
+                // The folder may be gone already.
+                let folder = path.canonicalize().or_else(|_| std::path::absolute(path))?;
+                ensure!(
+                    saved.remove(&folder),
+                    "{} is not a saved folder",
+                    human_path(&folder)
+                );
+            } else {
+                saved.insert(projects::choose(path)?);
+            }
+        }
+        projects::save(&j.dir, &saved)?;
+    }
+    let saved = projects::saved(&dir)?.unwrap_or_default();
+    let suggested = projects::suggest(&dir);
+    if cli.json {
+        return json(&serde_json::json!({"schema":1,"folders":saved,"suggested":suggested}));
+    }
+    println!("Project folders\n  ~/dev  ·  Always included");
+    for folder in &saved {
+        println!("  {}", human_path(folder));
+    }
+    mention_folders(&suggested);
+    Ok(())
+}
+fn names(folders: &[PathBuf], separator: &str) -> String {
+    let names: Vec<_> = folders.iter().map(|p| human_path(p)).collect();
+    names.join(separator)
+}
+pub fn mention_folders(suggested: &[PathBuf]) {
+    if !suggested.is_empty() {
+        println!(
+            "\nFound projects with worktrees in {}. Include them with botmop config folders {}",
+            names(suggested, ", "),
+            names(suggested, " ")
+        );
+    }
+}
+/// Offer common project folders once. Either answer is remembered.
+pub fn offer_folders(dir: &Path) -> Result<()> {
+    if !projects::saved(dir).is_ok_and(|s| s.is_none()) {
+        return Ok(());
+    }
+    let suggested = projects::suggest(dir);
+    if suggested.is_empty() {
+        return Ok(());
+    }
+    println!(
+        "Found projects with worktrees in {}.",
+        names(&suggested, ", ")
+    );
+    let folders = loop {
+        print!("Include them in every scan? [Y/n]  ");
+        io::stdout().flush()?;
+        let mut answer = String::new();
+        if io::stdin().read_line(&mut answer)? == 0 {
+            return Ok(());
+        }
+        match answer.trim().to_lowercase().as_str() {
+            "" | "y" | "yes" => break suggested.into_iter().collect(),
+            "n" | "no" => break BTreeSet::new(),
+            _ => println!("Enter y or n."),
+        }
+    };
+    let j = Journal::open(dir.to_owned())?;
+    projects::save(&j.dir, &folders)?;
+    println!("Saved. Change this with botmop config folders.");
     Ok(())
 }
 
@@ -387,7 +467,7 @@ pub fn init(cli: &Cli, preview: bool) -> Result<()> {
         .context("run inside a Git repository or pass --repo DIR")?;
     let state = journal::load(&journal::location()?)?;
     let existing: Vec<_> = state.rules.iter().filter(|r| r.repo == repo).collect();
-    let trees = git::list(&repo)?.into_iter().collect::<Result<Vec<_>>>()?;
+    let trees = super::worktrees(&repo)?;
     let options = roots(&trees);
     if cli.json {
         return json(

@@ -17,7 +17,8 @@ GitHub PR evidence ─── merged rule only ───────────�
 
 | Module | Responsibility |
 | --- | --- |
-| [git](../src/git.rs) | Discover repositories, verify both ends of a registration, inspect Git state and compare tracked bytes to the commit |
+| [projects](../src/projects.rs) | Find repositories in the current folder, agent storage and project folders |
+| [git](../src/git.rs) | Verify both ends of a registration, inspect Git state and compare tracked bytes to the commit |
 | [disk](../src/disk.rs) | Account for private storage, hash manifests, anchor filesystem operations to directory handles and rename without overwriting |
 | [artifact](../src/artifact.rs) | Check supported output formats and reject unfamiliar layouts |
 | [activity](../src/activity.rs) | Capture local process and open-path evidence from `ps` and `lsof` on macOS or `/proc` on Linux |
@@ -46,6 +47,6 @@ Queued jobs and rules keep the method approved at setup.
 
 ## Trust boundary
 
-Botmop assumes a trusted machine, Git installation, executable search path, repository and state directory. Its Git commands ignore inherited Git variables and disable hooks, filesystem monitors and lazy fetching. Botmop rejects unsupported filters and submodules. A process with the same user privileges can still change state or race the final filesystem check.
+Botmop assumes a trusted machine, Git installation, executable search path, repository and state directory. Its Git commands ignore inherited Git variables and disable hooks, filesystem monitors and lazy fetching. The only personal setting they use is the global ignore list, and only to look for local changes. Botmop rejects unsupported filters and submodules. A process with the same user privileges can still change state or race the final filesystem check.
 
 The [integration tests](../tests/safety.rs) use temporary repositories, simulated GitHub responses, process snapshots and clocks to reproduce failures and waiting periods offline.

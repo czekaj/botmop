@@ -11,6 +11,7 @@ use botmop::{
     journal::{self, Action, Check, Event, Journal, Rule},
     maintenance::{self, System},
     policy::{DAY, UNDO},
+    projects,
     provider::{self, Github, Provider},
     report::{self, Channel},
     safe,
@@ -192,6 +193,15 @@ enum Setting {
         #[arg(value_enum)]
         method: Option<Method>,
     },
+    /// List or add folders that hold your projects. Botmop always checks ~/dev.
+    Folders {
+        /// Search these folders and up to two levels below them.
+        #[arg(value_name = "DIR")]
+        dirs: Vec<PathBuf>,
+        /// Stop searching these folders.
+        #[arg(long, requires = "dirs")]
+        remove: bool,
+    },
     /// Send scheduled cleanup reports to a Discord or Fluxer channel.
     Reports {
         /// Stop sending reports and forget the webhook address.
@@ -275,12 +285,26 @@ fn write_log(log: &[String], structured: bool) -> Result<()> {
     }
     Ok(())
 }
-fn repos(cli: &Cli) -> Result<BTreeSet<PathBuf>> {
+fn repos(cli: &Cli) -> Result<projects::Found> {
     if cli.repo.is_empty() {
-        git::defaults()
-    } else {
-        cli.repo.iter().map(|p| git::primary(p)).collect()
+        return projects::find(&journal::location()?);
     }
+    let repos = cli.repo.iter().map(|p| git::primary(p));
+    Ok(projects::Found {
+        repos: repos.collect::<Result<_>>()?,
+        ..Default::default()
+    })
+}
+/// List the worktrees Botmop can read and mention the others.
+fn worktrees(repo: &Path) -> Result<Vec<git::Tree>> {
+    let mut trees = vec![];
+    for tree in git::list(repo)? {
+        match tree {
+            Ok(tree) => trees.push(tree),
+            Err(e) => eprintln!("Skipped · {}", safe(&e.to_string())),
+        }
+    }
+    Ok(trees)
 }
 fn show(cli: &Cli) -> Result<()> {
     let fallback = Scope {
@@ -298,15 +322,22 @@ fn show(cli: &Cli) -> Result<()> {
         paths: scope.path.clone(),
         at: botmop::now(),
     };
-    let state = journal::load(&journal::location()?)?;
+    let dir = journal::location()?;
+    let state = journal::load(&dir)?;
     let interactive = ui::enabled(cli);
+    if interactive && cli.cmd.is_none() && cli.repo.is_empty() {
+        setup::offer_folders(&dir)?;
+    }
     let color = interactive && std::env::var_os("NO_COLOR").is_none();
     let progress = interactive && io::stderr().is_terminal();
     let width = crossterm::terminal::size().map_or(80, |s| s.0 as usize);
     let report = ui::progress::run(progress, !cli.no_motion, "Scanning worktrees", |p| {
-        inventory::scan(&repos(cli)?, &options, &state, |i, count, path| {
+        let found = repos(cli)?;
+        let mut report = inventory::scan(&found.repos, &options, &state, |i, count, path| {
             p.checking(i, count, path)
-        })
+        })?;
+        report.warnings.extend(found.warnings);
+        anyhow::Ok(report)
     })?;
     let plan = matches!(cli.cmd, Some(Cmd::Clean { .. } | Cmd::Plan { .. }));
     match &cli.cmd {
@@ -435,6 +466,9 @@ fn show(cli: &Cli) -> Result<()> {
         || !tty()
     {
         console::report(&report, plan, width, color);
+        if cli.repo.is_empty() && projects::saved(&dir).is_ok_and(|s| s.is_none()) {
+            setup::mention_folders(&projects::suggest(&dir));
+        }
     }
     if let Some(Cmd::Clean {
         preview: false,
@@ -627,7 +661,7 @@ fn auto(cli: &Cli, auto: &Auto, mut form: Option<ui::Wizard>) -> Result<()> {
             && !root.starts_with(journal::location()?),
         "choose a dedicated checkout root"
     );
-    let trees = git::list(&repo)?.into_iter().collect::<Result<Vec<_>>>()?;
+    let trees = worktrees(&repo)?;
     let eligible: Vec<_> = trees
         .iter()
         .filter(|t| t.path.starts_with(&root) && t.path != root)
@@ -1119,6 +1153,9 @@ fn execute(cli: Cli) -> Result<()> {
         Some(Cmd::Config {
             setting: Setting::Deletion { method },
         }) => setup::configure(&cli, *method),
+        Some(Cmd::Config {
+            setting: Setting::Folders { dirs, remove },
+        }) => setup::folders(&cli, dirs, *remove),
         Some(Cmd::Config {
             setting: Setting::Reports { remove },
         }) => reports(*remove),

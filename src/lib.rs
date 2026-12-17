@@ -10,6 +10,7 @@ pub mod inventory;
 pub mod journal;
 pub mod maintenance;
 pub mod policy;
+pub mod projects;
 pub mod provider;
 pub mod removal;
 pub mod report;
