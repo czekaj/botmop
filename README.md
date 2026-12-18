@@ -5,6 +5,10 @@
 
 # Disk cleanup for Codex and Claude Code
 
+[![Checks on the main branch](https://github.com/czekaj/botmop/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/czekaj/botmop/actions/workflows/ci.yml)
+[![Latest release](https://img.shields.io/github/v/release/czekaj/botmop)](https://github.com/czekaj/botmop/releases)
+[![MIT license](https://img.shields.io/github/license/czekaj/botmop)](LICENSE)
+
 **[Botmop](https://botmop.dev/)** frees disk space on macOS and Linux by removing build files and caches from idle Git worktrees. Your branches and checkouts stay in place.
 
 ## Why not just an agent skill?
