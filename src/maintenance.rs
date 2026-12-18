@@ -13,7 +13,17 @@ use anyhow::{Context, Result, bail, ensure};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering::Relaxed},
 };
+
+/// How a caller follows a cleanup and ends it early.
+pub struct Control<'a> {
+    /// Set it to end the cleanup. A folder that has already moved is finished
+    /// first. One that hasn't is left as it was, like every folder after it.
+    pub stop: &'a AtomicBool,
+    /// Hears the place of each folder, counted from 0, when its turn comes.
+    pub each: &'a mut dyn FnMut(usize, &Target),
+}
 
 pub trait Host {
     fn snapshot(&self) -> Activity;
@@ -84,7 +94,8 @@ fn clean_one(
     method: Method,
     p: &dyn Host,
     now: u64,
-) -> Result<String> {
+    stop: &AtomicBool,
+) -> Result<Option<String>> {
     check_target(j, target, p)?;
     let t = &target.tree;
     let original = target.path();
@@ -92,6 +103,10 @@ fn clean_one(
     // read stops the cleanup here, before anything moves.
     let reviewed = disk::manifest(&original)?;
     ensure!(reviewed.matches(&target.digest), "target changed");
+    // The last moment to stop. Nothing has moved, so the folder is as it was.
+    if stop.load(Relaxed) {
+        return Ok(None);
+    }
     let parent = original.parent().unwrap();
     let id = j.new_id();
     let staged = j.stage(&id);
@@ -145,13 +160,13 @@ fn clean_one(
         );
         j.data.receipts[i].trash_path = Some(destination);
         j.mark(i, Phase::Trashed, now)?;
-        return Ok(id);
+        return Ok(Some(id));
     }
     let before = disk::available(&j.dir)?;
     j.mark(i, Phase::Removing, now)?;
     disk::discard(&staged, &frozen)?;
     commit_delta(j, i, before, now)?;
-    Ok(id)
+    Ok(Some(id))
 }
 
 /// A second inventory is taken per checkout before the first move. Later
@@ -165,6 +180,23 @@ pub fn clean(
     p: &dyn Host,
     now: u64,
 ) -> Result<Vec<String>> {
+    let control = Control {
+        stop: &AtomicBool::new(false),
+        each: &mut |_, _| {},
+    };
+    clean_with(j, targets, method, days, p, now, control)
+}
+
+/// As `clean`, for a caller that shows where the cleanup is or may stop it.
+pub fn clean_with(
+    j: &mut Journal,
+    targets: &[Target],
+    method: Method,
+    days: u64,
+    p: &dyn Host,
+    now: u64,
+    control: Control,
+) -> Result<Vec<String>> {
     ensure!(!j.data.paused, "cleanup paused");
     let mut messages = Vec::new();
     let mut groups = BTreeMap::new();
@@ -174,17 +206,27 @@ pub fn clean(
             .or_insert_with(Vec::new)
             .push(target);
     }
-    for (_, batch) in groups {
-        let first = batch[0];
-        let options = Options {
-            at: now,
-            days,
-            downloads: true,
-            paths: batch.iter().map(|t| t.rel.clone()).collect(),
-            ..Default::default()
-        };
-        let checked = inventory::inspect(&first.tree, &options, &j.data, &p.snapshot());
-        for t in batch {
+    // How many folders have had their turn.
+    let mut reached = 0;
+    'all: for (_, batch) in groups {
+        let mut checked = None;
+        for t in batch.iter().copied() {
+            if control.stop.load(Relaxed) {
+                break 'all;
+            }
+            (control.each)(reached, t);
+            reached += 1;
+            // One fresh look at the worktree covers all of its folders.
+            let checked = checked.get_or_insert_with(|| {
+                let options = Options {
+                    at: now,
+                    days,
+                    downloads: true,
+                    paths: batch.iter().map(|t| t.rel.clone()).collect(),
+                    ..Default::default()
+                };
+                inventory::inspect(&t.tree, &options, &j.data, &p.snapshot())
+            });
             if !checked.as_ref().is_ok_and(|row| {
                 row.outputs
                     .iter()
@@ -196,8 +238,8 @@ pub fn clean(
                 ));
                 continue;
             }
-            match clean_one(j, t, method, p, now) {
-                Ok(id) => messages.push(format!(
+            match clean_one(j, t, method, p, now, control.stop) {
+                Ok(Some(id)) => messages.push(format!(
                     "{id}  {} {}",
                     if method == Method::Trash {
                         "Moved to Trash"
@@ -206,6 +248,11 @@ pub fn clean(
                     },
                     t.path().display()
                 )),
+                // Stopped before this folder moved, so it counts as left.
+                Ok(None) => {
+                    reached -= 1;
+                    break 'all;
+                }
                 Err(e) => {
                     let reason = policy::reason(&e);
                     messages.push(format!("Held {} · {reason}", t.path().display()));
@@ -220,6 +267,13 @@ pub fn clean(
                 }
             }
         }
+    }
+    match targets.len() - reached {
+        0 => {}
+        1 => messages.push("Stopped · 1 folder left as it was. Run botmop to clean it.".into()),
+        left => messages.push(format!(
+            "Stopped · {left} folders left as they were. Run botmop to clean them."
+        )),
     }
     Ok(messages)
 }

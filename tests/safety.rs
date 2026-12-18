@@ -2231,6 +2231,92 @@ fn worktrees_are_checked_together_and_a_stop_ends_the_scan() {
     });
 }
 #[test]
+fn a_stop_ends_a_cleanup_and_leaves_the_other_folders_alone() {
+    let mut f = Fixture::new();
+    f.site();
+    let mut trees = vec![f.tree.clone()];
+    for name in ["three", "two"] {
+        let path = f.tree.path.with_file_name(name);
+        git(
+            &f.tree.repo,
+            &["worktree", "add", "-b", name, path.to_str().unwrap()],
+        );
+        fs::create_dir_all(path.join("dist/assets")).unwrap();
+        fs::write(
+            path.join("dist/index.html"),
+            "<script type=module src=/assets/app-1234abcd.js></script>",
+        )
+        .unwrap();
+        fs::write(path.join("dist/assets/app-1234abcd.js"), "console.log(1)").unwrap();
+        trees.push(git::lookup(&f.tree.repo, &path).unwrap());
+    }
+    let options = Options {
+        at: f.now,
+        ..Default::default()
+    };
+    let target = |t: &Tree| {
+        let row = inventory::inspect(t, &options, &f.j.data, &Activity::default()).unwrap();
+        let found = row.outputs.iter().find_map(|o| o.target.clone());
+        found.unwrap_or_else(|| panic!("{row:?}"))
+    };
+    let targets: Vec<Target> = trees.iter().map(target).collect();
+    let dist = |i: usize| trees[i].path.join("dist");
+    fn clean(
+        j: &mut Journal,
+        targets: &[Target],
+        now: u64,
+        c: maintenance::Control,
+    ) -> Vec<String> {
+        maintenance::clean_with(j, targets, Method::Permanent, 3, &Idle, now, c).unwrap()
+    }
+
+    // A key is pressed while Botmop reads the second folder, before it moves.
+    let stop = AtomicBool::new(false);
+    let mut turns = vec![];
+    let control = maintenance::Control {
+        stop: &stop,
+        each: &mut |i, t: &Target| {
+            turns.push((i, t.path()));
+            stop.store(i == 1, Relaxed);
+        },
+    };
+    let log = clean(&mut f.j, &targets, f.now, control);
+    assert_eq!(turns, [(0, dist(0)), (1, dist(1))]);
+    assert_eq!(log.len(), 2, "{log:?}");
+    assert!(log[0].contains("Removed") && log[0].ends_with(dist(0).to_str().unwrap()));
+    let two_left = "Stopped · 2 folders left as they were. Run botmop to clean them.";
+    assert_eq!(log[1], two_left);
+    assert!(!dist(0).exists());
+    assert!(dist(1).join("index.html").is_file() && dist(2).join("index.html").is_file());
+    // Nothing is half done: one finished receipt, and none that waits.
+    assert_eq!(f.j.data.receipts.len(), 1);
+    assert!(f.j.data.receipts[0].phase == Phase::Removed && !f.j.data.receipts[0].pending());
+
+    // A stop before the first folder gives no folder a turn.
+    let mut never = |_: usize, _: &Target| panic!("no folder gets a turn");
+    let control = maintenance::Control {
+        stop: &stop,
+        each: &mut never,
+    };
+    assert_eq!(clean(&mut f.j, &targets[1..], f.now, control), [two_left]);
+    let one_left = "Stopped · 1 folder left as it was. Run botmop to clean it.";
+    let control = maintenance::Control {
+        stop: &stop,
+        each: &mut never,
+    };
+    assert_eq!(clean(&mut f.j, &targets[2..], f.now, control), [one_left]);
+    assert_eq!(f.j.data.receipts.len(), 1);
+
+    // The folders left are still the ones reviewed, so they clean as usual.
+    let log = maintenance::clean(&mut f.j, &targets[1..], Method::Permanent, 3, &Idle, f.now);
+    let log = log.unwrap();
+    assert!(
+        log.len() == 2 && log.iter().all(|line| line.contains("Removed")),
+        "{log:?}"
+    );
+    assert!(!dist(1).exists() && !dist(2).exists());
+}
+#[test]
 fn a_removal_staged_by_an_older_version_still_finishes() {
     let mut f = Fixture::new();
     f.site();

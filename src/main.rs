@@ -597,11 +597,17 @@ fn execute_batch(approved: ui::Approved, scanned_at: u64, days: u64, cli: &Cli) 
         j.data.default_method = Some(method);
         j.save()?;
     }
-    let log = ui::progress::run(
+    let log = ui::progress::clean(
         ui::enabled(cli) && io::stderr().is_terminal() && !ready.is_empty(),
         !cli.no_motion,
-        "Rechecking and cleaning folders",
-        || maintenance::clean(&mut j, &ready, method, days, &System, now),
+        ready.len(),
+        |stop, place| {
+            let control = maintenance::Control {
+                stop,
+                each: &mut |i, target| place(i, &target.path()),
+            };
+            maintenance::clean_with(&mut j, &ready, method, days, &System, now, control)
+        },
     )?;
     if ui::enabled(cli) {
         return ui::receipts(&log, &j.data.receipts[start..], method, queued, remember);

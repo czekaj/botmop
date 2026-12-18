@@ -20,6 +20,8 @@ Run `botmop help <command>` for flags. With no command, Botmop opens the worktre
 
 The list opens as soon as Botmop has found your worktrees. Each row shows its size and status when that worktree’s check ends, and `c` becomes available after the last one. Press `q` or Ctrl-C to quit at any time, including while Botmop is still looking.
 
+While Botmop cleans, the screen names the folder it is on and counts them. Press `q` or Ctrl-C to stop. Botmop finishes a folder it has already moved and leaves the others as they were. The summary says how many it left.
+
 The browser needs at least 48 columns and 14 rows. Use `--no-motion` for static progress, `NO_COLOR` for monochrome or `--plain` for scrollback.
 
 ## Inventory and one-time cleanup

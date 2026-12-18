@@ -72,7 +72,9 @@ On first use, press Space to clear **Save as my default** if you want to choose 
 
 ## Confirm the paths
 
-Read the full paths, then type `TRASH` or `CLEAN` as shown. The review expires after 15 minutes. Botmop rechecks each folder before moving it.
+Read the full paths, then type `TRASH` or `CLEAN` as shown. The review expires after 15 minutes. Botmop rechecks each folder before moving it. The screen names the folder it is on and counts them.
+
+Press `q` or Ctrl-C to stop a cleanup. Botmop finishes a folder it has already moved and leaves the others as they were.
 
 ![A cleanup receipt lists two removed folders and the observed change in free space](media/cleanup.png)
 
