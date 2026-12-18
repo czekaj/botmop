@@ -1,11 +1,12 @@
 [package]
 name = "botmop"
-version = "0.2.4"
+version = "0.2.5"
 edition = "2024"
 rust-version = "1.89"
 description = "Find and clean generated files in idle Git worktrees used by coding agents"
 license = "MIT"
 repository = "https://github.com/czekaj/botmop"
+homepage = "https://botmop.dev/"
 readme = "README.md"
 keywords = ["git", "worktree", "codex", "claude", "cleanup"]
 categories = ["command-line-utilities", "development-tools"]

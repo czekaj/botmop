@@ -179,11 +179,11 @@ fn contents(
         Kind::Build => build(t, pkg, root, meta, m),
         Kind::Vite => {
             // Vitest and VitePress bring their own Vite.
-            producer(meta, &["vite", "vitest", "vitepress"])?;
+            declared(t, pkg, meta, &["vite", "vitest", "vitepress"])?;
             vite(root, m)
         }
         Kind::Vitest => {
-            producer(meta, &["vitest"])?;
+            declared(t, pkg, meta, &["vitest"])?;
             vitest(root, m)
         }
         Kind::Npm => npm(t, pkg, root, meta, m),
@@ -195,6 +195,28 @@ fn producer(meta: &Value, names: &[&str]) -> Result<()> {
         ["dependencies", "devDependencies"]
             .iter()
             .any(|k| names.iter().any(|name| meta[k][name].is_string())),
+        "unknown_producer"
+    );
+    Ok(())
+}
+/// The most package files read to find the one that lists a tool.
+const MEMBERS: usize = 512;
+/// A cache in a project of several packages sits beside the first of them,
+/// while any of them can list the tool that fills it. Accept the cache when
+/// its own package or one below it does. Only package files that Git tracks
+/// count, and they are read, never run.
+fn declared(t: &Tree, pkg: &Path, meta: &Value, names: &[&str]) -> Result<()> {
+    if producer(meta, names).is_ok() {
+        return Ok(());
+    }
+    let tracked = t.files(pkg)?;
+    let member = |p: &&PathBuf| {
+        p.file_name().is_some_and(|name| name == "package.json")
+            && !p.components().any(|c| c.as_os_str() == "node_modules")
+    };
+    let lists = |p: &PathBuf| json(&t.path.join(p)).is_ok_and(|v| producer(&v, names).is_ok());
+    ensure!(
+        tracked.iter().filter(member).take(MEMBERS).any(lists),
         "unknown_producer"
     );
     Ok(())
@@ -225,31 +247,36 @@ fn build(t: &Tree, pkg: &Path, root: &Path, meta: &Value, m: &Manifest) -> Resul
         .iter()
         .any(|e| e.relative == Path::new("hashmap.json"));
     if indexed && runs(meta, "vitepress build") {
-        let unknown = originals(t, pkg, root, vitepress_site(root, m)?)?;
+        let unknown = originals(t, pkg, root, m, vitepress_site(root, m)?, None)?;
         ensure!(unknown.is_empty(), "unexpected_build_entry");
         Ok(())
     } else {
-        offline(
-            root,
-            meta,
-            m,
-            &originals(t, pkg, root, vite_site(root, m)?)?,
-        )
+        let (unknown, run) = vite_site(root, m)?;
+        offline(root, meta, m, &originals(t, pkg, root, m, unknown, run)?)
     }
 }
 
 /// Vite and VitePress copy the `public` folder unchanged. An identical tracked
 /// original stays in the worktree, so removing the copy loses nothing. Return
-/// the files without one.
+/// the files that are still unexplained.
+///
+/// A copy that differs from its tracked original was edited after the build
+/// made it, or a build step wrote over it. Nothing explains it, whatever its
+/// name and whenever it was written, and no later check may: a service worker
+/// that lists the build's files is one such check. So every file of the
+/// build with such an original is compared, not only the `unknown` ones, and
+/// the first that differs ends the check. Any other file from the build's
+/// own `run`, from its start to its end, needs no original. A script does: a
+/// browser can run one as a service worker, so its time alone never explains
+/// it.
 fn originals<'a>(
     t: &Tree,
     pkg: &Path,
     root: &Path,
+    m: &'a Manifest,
     mut unknown: Vec<&'a Entry>,
+    run: Option<(i64, i64)>,
 ) -> Result<Vec<&'a Entry>> {
-    if unknown.is_empty() {
-        return Ok(unknown);
-    }
     // Index the tracked files by their path below a `public` folder. A build
     // can hold a hundred thousand pages, too many to compare with each file.
     let tracked = t.files(pkg)?;
@@ -266,16 +293,47 @@ fn originals<'a>(
             files.entry(below).or_default().push(p);
         }
     }
+    if files.is_empty() && unknown.is_empty() {
+        return Ok(unknown);
+    }
+    // Whether a file is the same as one of its originals. A different size
+    // settles it without reading either.
+    let copied = |e: &Entry, sources: &[&Path]| {
+        let size = |p: &Path| p.symlink_metadata().map(|m| m.len()).ok();
+        let own = size(&root.join(&e.relative));
+        let sized: Vec<_> = sources
+            .iter()
+            .map(|p| t.path.join(p))
+            .filter(|p| own.is_some() && size(p) == own)
+            .collect();
+        !sized.is_empty()
+            && disk::contents(root, e).is_ok_and(|own| {
+                sized
+                    .iter()
+                    .any(|p| disk::digest(p).is_ok_and(|d| d == own))
+            })
+    };
+    for e in m
+        .entries
+        .iter()
+        .filter(|e| !e.directory && e.link.is_none())
+    {
+        if let Some(sources) = files.get(&e.relative) {
+            ensure!(copied(e, sources), "unexpected_build_entry");
+        }
+    }
+    let built = |e: &Entry| run.is_some_and(|(start, end)| (start..=end).contains(&e.mtime));
+    let script = |e: &Entry| {
+        let ext = e.relative.extension().and_then(|s| s.to_str());
+        ext.is_some_and(|ext| ["js", "mjs"].iter().any(|s| ext.eq_ignore_ascii_case(s)))
+    };
     unknown.retain(|e| {
         !if e.directory {
-            folders.contains(&e.relative)
+            folders.contains(&e.relative) || built(e)
         } else {
-            files.get(&e.relative).is_some_and(|sources| {
-                disk::contents(root, e).is_ok_and(|own| {
-                    let same = |p: &&Path| disk::digest(&t.path.join(p)).is_ok_and(|d| d == own);
-                    sources.iter().any(same)
-                })
-            })
+            // A file with an original is the same as it, or the check ended
+            // above.
+            files.contains_key(&e.relative) || (built(e) && !script(e))
         }
     });
     Ok(unknown)
@@ -424,8 +482,64 @@ fn vite_hash(stem: &str) -> Option<bool> {
     (name.len() > 1 && name.ends_with(b"-") && hash(tail)).then_some(true)
 }
 
-/// Return the files that need another explanation.
-fn vite_site<'a>(root: &Path, m: &'a Manifest) -> Result<Vec<&'a Entry>> {
+/// The longest pause between two writes of one build run, in seconds.
+const PAUSE: i64 = 60;
+/// When the build run that wrote `record` began and ended: the stretch of
+/// writes around it with no pause longer than a minute. A build's own plugins
+/// and the steps after it keep writing once its record is on disk, so the
+/// record's time alone is not when the build ended.
+///
+/// Only a file that was written is such a write. A folder's time also changes
+/// when a file in it is removed or renamed, which says nothing of a build
+/// still writing, so it can't join a later file to the run.
+fn run(m: &Manifest, record: i64) -> (i64, i64) {
+    let written = m.entries.iter().filter(|e| !e.directory);
+    let mut times: Vec<i64> = written.map(|e| e.mtime).collect();
+    times.sort_unstable();
+    let (mut start, mut end) = (record, record);
+    for &time in times.iter().filter(|&&time| time > record) {
+        if time - end > PAUSE {
+            break;
+        }
+        end = time;
+    }
+    for &time in times.iter().rev().filter(|&&time| time < record) {
+        if start - time > PAUSE {
+            break;
+        }
+        start = time;
+    }
+    (start, end)
+}
+/// Vite's own list of what a build wrote, kept when `build.manifest` is on.
+/// Returns when it was written, if every file it names is in the folder: each
+/// chunk's own file, its styles and the other files it loads.
+fn vite_record(root: &Path, m: &Manifest) -> Option<i64> {
+    let at = Path::new(".vite/manifest.json");
+    let file = |e: &&Entry| !e.directory && e.link.is_none();
+    let entry = m.entries.iter().filter(file).find(|e| e.relative == at)?;
+    let record = json(&root.join(at)).ok()?;
+    let chunks = record.as_object().filter(|o| !o.is_empty())?;
+    let files: BTreeSet<&Path> = m
+        .entries
+        .iter()
+        .filter(file)
+        .map(|e| &*e.relative)
+        .collect();
+    let here = |f: &Value| f.as_str().is_some_and(|f| files.contains(Path::new(f)));
+    // A chunk names its own file and, in two lists, the styles and the other
+    // files it loads. A list that isn't one names nothing Botmop can check.
+    let all = |list: &Value| list.is_null() || list.as_array().is_some_and(|l| l.iter().all(here));
+    let written =
+        |chunk: &Value| here(&chunk["file"]) && all(&chunk["css"]) && all(&chunk["assets"]);
+    chunks.values().all(written).then_some(entry.mtime)
+}
+
+/// The files that need another explanation, and the build run that Vite's own
+/// list places them in, when the folder holds that list.
+type Unexplained<'a> = (Vec<&'a Entry>, Option<(i64, i64)>);
+/// Sort a Vite build's files into the ones its layout explains and the rest.
+fn vite_site<'a>(root: &Path, m: &'a Manifest) -> Result<Unexplained<'a>> {
     let index = String::from_utf8(disk::read(&root.join("index.html"), 16 * 1024 * 1024)?)?;
     let mut bundle = false;
     let mut completed = None;
@@ -499,10 +613,21 @@ fn vite_site<'a>(root: &Path, m: &'a Manifest) -> Result<Vec<&'a Entry>> {
     ensure!(bundle, "missing_bundle");
     loaded(root, m, &mut unclear)?;
     ensure!(unclear.is_empty(), "unexpected_build_entry");
-    if let Some(end) = completed {
-        ensure!(m.entries.iter().all(|e| e.mtime <= end), "later_writes");
+    // Nothing is written once the build has ended. With Vite's list that is
+    // the end of the run around it, and every other record has to fall inside
+    // the same run. Without the list there is no run to go by, so the record
+    // itself is the last write.
+    //
+    // A run ends when a minute passes without a write. A step that removes or
+    // renames a file in that minute changes its folder's time and is still
+    // part of the run, though it doesn't keep the run going.
+    let run = vite_record(root, m).map(|record| run(m, record));
+    if let Some(end) = run.map(|(_, end)| end).or(completed) {
+        let tidied = |e: &Entry| e.directory && run.is_some() && e.mtime - end <= PAUSE;
+        let later = |e: &Entry| e.mtime > end && !tidied(e);
+        ensure!(!m.entries.iter().any(later), "later_writes");
     }
-    Ok(unknown)
+    Ok((unknown, run))
 }
 
 /// VitePress names files `name.hash` and records every page in hashmap.json,

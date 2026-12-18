@@ -142,6 +142,16 @@ struct Shared {
 #[derive(Clone, Debug, Default)]
 pub struct Copies(Vec<Shared>);
 impl Copies {
+    /// One of the `total` copies of a file that share `bytes`, for a test.
+    #[cfg(test)]
+    pub(crate) fn one(file: u64, member: u64, total: u64, bytes: u64) -> Self {
+        Self(vec![Shared {
+            group: (1, file),
+            member,
+            total,
+            bytes,
+        }])
+    }
     /// The shared space that deleting all of these frees.
     fn freed(&self) -> u64 {
         let mut all = self.0.clone();

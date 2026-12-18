@@ -799,6 +799,28 @@ fn npm_accepts_its_own_links_and_caches_but_nothing_else() {
     assert_eq!(row.outputs.len(), 1, "{row:?}");
     assert_eq!(row.outputs[0].reason, "ready");
     assert_eq!(f.inspect().outputs.len(), 2);
+    // Offered without --downloads, the install counts the cache inside it,
+    // also when a filter keeps the cache out of the list.
+    let offered = |kinds: Vec<Kind>| {
+        let options = Options {
+            at: f.now,
+            kinds,
+            ..Default::default()
+        };
+        let activity = Activity::default();
+        let row = inventory::inspect(&f.tree, &options, &f.j.data, &activity).unwrap();
+        let own = row.outputs.iter().find(|o| o.kind == Kind::Npm).unwrap();
+        (
+            row.outputs.len(),
+            row.offers()[0].usage.estimate(),
+            own.usage.estimate(),
+        )
+    };
+    let whole = row.outputs[0].usage.estimate();
+    let (listed, offer, own) = offered(vec![Kind::Npm]);
+    assert_eq!((listed, offer), (1, whole));
+    assert!(own < whole, "{own} {whole}");
+    assert_eq!(offered(vec![]), (2, whole, own));
     let cache = |file: &str| {
         let path = f.put(file, "mine");
         age(&path);
@@ -1179,6 +1201,22 @@ fn real_offline_app_builds_are_cleaned_but_handwritten_workers_are_not() {
     f.put("package.json", &package);
     git(&f.tree.path, &["commit", "-am", "Add the plugin"]);
     f.tree = f.tree.refresh().unwrap();
+
+    // A worker that differs from a tracked original in `public` is an edited
+    // copy of that file. The files it lists don't make it the plugin's.
+    f.put("public/sw.js", "self.addEventListener('fetch', () => {})");
+    git(&f.tree.path, &["add", "public"]);
+    git(&f.tree.path, &["commit", "-m", "Add a worker"]);
+    f.tree = f.tree.refresh().unwrap();
+    for dist in ["dist", "dist-test"] {
+        assert_eq!(f.reason(dist), "unexpected_build_entry", "{dist}");
+    }
+    git(&f.tree.path, &["rm", "-q", "public/sw.js"]);
+    git(&f.tree.path, &["commit", "-m", "Remove the worker"]);
+    f.tree = f.tree.refresh().unwrap();
+    for dist in ["dist", "dist-test"] {
+        assert_eq!(f.reason(dist), "ready", "{dist}");
+    }
 
     let outputs = f.inspect().outputs.into_iter();
     let targets: Vec<_> = outputs.filter_map(|o| o.target).collect();
@@ -2589,6 +2627,59 @@ fn a_worktree_says_when_main_already_holds_its_changes() {
     git(&f.tree.repo, &["cherry-pick", "agent/fix~1"]);
     assert_eq!(read(&f).landed, Some(Missing));
 
+    // A twin makes the same change to the letter. Git also pairs two commits
+    // whose lines differ only in their spaces, and those are two changes.
+    let f = Fixture::new();
+    commit(&f.tree.path, "one", "Fix the login redirect");
+    commit(&f.tree.path, "two", "  indent: kept");
+    commit(&f.tree.repo, "three", "Write the release notes");
+    git(&f.tree.repo, &["cherry-pick", "agent/fix~1"]);
+    commit(&f.tree.repo, "two", "indent: kept");
+    let mut paired = Command::new("git");
+    paired.args(["rev-list", "--count", "--cherry-pick", "--right-only"]);
+    paired.arg("main...agent/fix").current_dir(&f.tree.repo);
+    assert_eq!(paired.output().unwrap().stdout, b"0\n");
+    let h = read(&f);
+    assert_eq!((h.ahead, h.landed), (2, Some(Missing)));
+
+    // Git pairs commits without looking at where an edit is, so it also
+    // pairs the same edit to two blocks that read alike. A twin makes the
+    // edit at the same lines.
+    let block = |wait: u8| {
+        format!("retries: 3\nmode: fast\nsize: 9\nwait: {wait}\ndepth: 2\nwidth: 4\ncolor: red\n")
+    };
+    let limits = |first: u8, second: u8| format!("a:\n{}b:\n{}", block(first), block(second));
+    for (first, second, landed) in [(2, 1, Merged), (1, 2, Missing)] {
+        let f = Fixture::new();
+        let main = &f.tree.repo;
+        commit(main, "limits", &limits(1, 1));
+        git(&f.tree.path, &["merge", "-q", "--ff-only", "main"]);
+        commit(&f.tree.path, "one", "Fix the login redirect");
+        // The worktree raises the first block's limit.
+        commit(&f.tree.path, "limits", &limits(2, 1));
+        commit(main, "three", "Write the release notes");
+        git(main, &["cherry-pick", "agent/fix~1"]);
+        commit(main, "limits", &limits(first, second));
+        let mut paired = Command::new("git");
+        paired.args(["rev-list", "--count", "--cherry-pick", "--right-only"]);
+        paired.arg("main...agent/fix").current_dir(main);
+        assert_eq!(paired.output().unwrap().stdout, b"0\n", "{first}");
+        let h = read(&f);
+        assert_eq!((h.ahead, h.landed), (2, Some(landed)), "{first}");
+    }
+    // Lines that main added above the edit move it down, and the twin is
+    // still found.
+    let f = Fixture::new();
+    let main = &f.tree.repo;
+    commit(main, "limits", &limits(1, 1));
+    git(&f.tree.path, &["merge", "-q", "--ff-only", "main"]);
+    commit(&f.tree.path, "one", "Fix the login redirect");
+    commit(&f.tree.path, "limits", &limits(1, 2));
+    commit(main, "limits", &format!("# Limits\n\n{}", limits(1, 1)));
+    git(main, &["cherry-pick", "agent/fix~1", "agent/fix"]);
+    let h = read(&f);
+    assert_eq!((h.ahead, h.landed), (2, Some(Merged)));
+
     // Commits that undo each other leave nothing to merge.
     let f = Fixture::new();
     commit(&f.tree.path, "one", "Try a redirect");
@@ -2615,4 +2706,713 @@ fn a_worktree_says_when_main_already_holds_its_changes() {
     save(main, 1, 2, "Raise the second limit");
     let h = read(&f);
     assert_eq!((h.ahead, h.behind, h.landed), (1, 1, Some(Missing)));
+}
+
+#[test]
+fn a_squash_is_found_after_main_changed_the_lines_around_it() {
+    use git::Landed::{Merged, Missing};
+    let read = |f: &Fixture| f.tree.refresh().unwrap().history().unwrap().unwrap();
+    let save = |dir: &Path, text: &str, message: &str| {
+        fs::write(dir.join("limits"), text).unwrap();
+        git(dir, &["add", "."]);
+        git(dir, &["commit", "-m", message]);
+    };
+    // `added` lines follow the limit, which is two lines below `setting`.
+    let limits = |setting: &str, wait: u8, added: usize| {
+        let more: String = (0..added).map(|i| format!("retry {i}: on\n")).collect();
+        format!("a\n{setting}\nc\nwait: {wait}\n{more}d\ne\nf\n")
+    };
+    // The worktree changes the limit. Main renames a setting two lines above
+    // it and then takes the worktree's change as one squashed commit.
+    let merged = |added: usize, ours: &str, theirs: &str| {
+        let f = Fixture::new();
+        let main = &f.tree.repo;
+        save(main, &limits("b", 1, 0), "Add the limits");
+        git(&f.tree.path, &["merge", "--ff-only", "main"]);
+        save(&f.tree.path, &limits("b", 2, added), ours);
+        save(main, &limits("B", 1, 0), "Rename a setting");
+        assert_eq!(read(&f).landed, Some(Missing));
+        git(main, &["merge", "--squash", "agent/fix"]);
+        git(main, &["commit", "-m", theirs]);
+        let text = fs::read_to_string(main.join("limits")).unwrap();
+        assert_eq!(text, limits("B", 2, added));
+        f
+    };
+
+    // GitHub titles the squash after the commit and adds the pull request.
+    let f = merged(0, "Raise the limit", "Raise the limit (#7)");
+    let main = f.tree.repo.clone();
+    let objects = || {
+        let mut count = Command::new("git");
+        count.args(["count-objects", "-v"]).current_dir(&main);
+        String::from_utf8(count.output().unwrap().stdout).unwrap()
+    };
+    let before = objects();
+    let h = read(&f);
+    assert_eq!((h.ahead, h.behind, h.landed), (1, 2, Some(Merged)));
+    let standing = "The same changes were merged into main.";
+    assert_eq!(h.standing().as_deref(), Some(standing));
+    assert!(!h.unmerged() && h.held.is_none() && h.elsewhere().is_none());
+    // Looking added nothing to the repository, and Git stayed out of the
+    // worktree: the answer holds once its folder is gone.
+    assert_eq!(objects(), before);
+    let tree = f.tree.refresh().unwrap();
+    fs::rename(&tree.path, tree.path.with_extension("moved")).unwrap();
+    assert_eq!(tree.history().unwrap(), Some(h));
+
+    // The title alone, without the number, is the same commit too.
+    let f = merged(0, "Raise the limit", "Raise the limit");
+    assert_eq!(read(&f).landed, Some(Merged));
+
+    // Under another title the squash is found by where it is: it edits the
+    // very lines the worktree does, however few.
+    for theirs in ["Tune the timeouts (#8)", "Raise the limit (again)"] {
+        let f = merged(0, "Raise the limit", theirs);
+        let h = read(&f);
+        assert_eq!((h.landed, h.unmerged()), (Some(Merged), false), "{theirs}");
+    }
+    let f = merged(8, "Retry more often", "Tune the timeouts (#8)");
+    assert_eq!(read(&f).landed, Some(Merged));
+    // Lines that main added above the edit move it down. It is still found.
+    let f = Fixture::new();
+    let main = &f.tree.repo;
+    save(main, &limits("b", 1, 0), "Add the limits");
+    git(&f.tree.path, &["merge", "--ff-only", "main"]);
+    save(&f.tree.path, &limits("b", 2, 0), "Raise the limit");
+    let above = format!("new\nlines\n{}", limits("B", 1, 0));
+    save(main, &above, "Add settings");
+    git(main, &["merge", "--squash", "agent/fix"]);
+    git(main, &["commit", "-m", "Tune the timeouts (#8)"]);
+    assert_eq!(read(&f).landed, Some(Merged));
+
+    // The same edit to other lines is another change, such as the same
+    // number raised in a second place.
+    let twice =
+        |first: u8, second: u8| format!("a\nwait: {first}\nb\nc\nd\ne\nwait: {second}\nf\n");
+    // A title in common doesn't make it the worktree's change.
+    for theirs in ["Raise the second limit", "Raise the first limit"] {
+        let f = Fixture::new();
+        let main = &f.tree.repo;
+        save(main, &twice(1, 1), "Add two limits");
+        git(&f.tree.path, &["merge", "--ff-only", "main"]);
+        save(&f.tree.path, &twice(2, 1), "Raise the first limit");
+        save(main, &twice(1, 2), theirs);
+        let h = read(&f);
+        assert_eq!((h.landed, h.unmerged()), (Some(Missing), true), "{theirs}");
+    }
+
+    // Git gives two edits one name when they differ only in their spaces.
+    // They are two edits all the same, with or without a change nearby, and
+    // the title a squash would have doesn't change that.
+    let value = |note: &str, text: &str| format!("# {note}\nname: demo\nvalue: \"{text}\"\nend\n");
+    let spaced = |theirs: &str, note: &str| {
+        let f = Fixture::new();
+        let main = &f.tree.repo;
+        save(main, &value("old", "a b"), "Add the value");
+        git(&f.tree.path, &["merge", "--ff-only", "main"]);
+        save(&f.tree.path, &value("old", "x y"), "Change the value");
+        if note != "old" {
+            save(main, &value(note, "a b"), "Reword a note");
+        }
+        save(main, &value(note, theirs), "Change the value (#9)");
+        read(&f).landed
+    };
+    for note in ["old", "new"] {
+        assert_eq!(spaced("xy", note), Some(Missing), "{note}");
+        assert_eq!(spaced("x  y", note), Some(Missing), "{note}");
+    }
+    // To the letter, it is the worktree's change.
+    assert_eq!(spaced("x y", "old"), Some(git::Landed::Same));
+    assert_eq!(spaced("x y", "new"), Some(Merged));
+
+    // When main moved the lines first, there is no place to compare. The
+    // commit that then makes the same edit may be the squash or not, and its
+    // title doesn't settle it. Botmop says that it can't tell.
+    let unsure = "Botmop couldn't tell whether main has these changes.";
+    for theirs in ["Raise the limit (#7)", "Tune the timeouts (#8)"] {
+        let f = Fixture::new();
+        let main = &f.tree.repo;
+        save(main, &limits("b", 1, 0), "Add the limits");
+        git(&f.tree.path, &["merge", "--ff-only", "main"]);
+        save(&f.tree.path, &limits("b", 2, 0), "Raise the limit");
+        save(main, "a\nb\nc\nd\ne\nf\nwait: 1\n", "Move the limit");
+        save(main, "a\nb\nc\nd\ne\nf\nwait: 2\n", theirs);
+        let h = read(&f);
+        assert_eq!((h.landed, h.unmerged()), (None, false), "{theirs}");
+        assert_eq!(h.standing().as_deref(), Some(unsure), "{theirs}");
+    }
+    // Here it is not the squash: main moved the first of two limits to the
+    // end and raised the second one, under the worktree's own title. The
+    // worktree's change to the first limit is nowhere on main.
+    let f = Fixture::new();
+    let main = &f.tree.repo;
+    save(main, &twice(1, 1), "Add two limits");
+    git(&f.tree.path, &["merge", "--ff-only", "main"]);
+    save(&f.tree.path, &twice(2, 1), "Raise the limit");
+    let moved = |second: u8| format!("a\nb\nc\nd\ne\nwait: {second}\nf\nwait: 1\n");
+    save(main, &moved(1), "Move the first limit");
+    save(main, &moved(2), "Raise the limit");
+    let h = read(&f);
+    assert_eq!((h.landed, h.standing().as_deref()), (None, Some(unsure)));
+
+    // The squash is found however many later commits make the same edit.
+    let f = merged(0, "Raise the limit", "Raise the limit (#7)");
+    for round in 0..17 {
+        let main = &f.tree.repo;
+        save(
+            main,
+            &limits("B", 1, 0),
+            &format!("Lower it, round {round}"),
+        );
+        save(
+            main,
+            &limits("B", 2, 0),
+            &format!("Raise it, round {round}"),
+        );
+    }
+    assert_eq!(read(&f).landed, Some(Merged));
+
+    // Ten changed lines somewhere else are another change, also between the
+    // same two lines. The worktree edits the first of two equal blocks, and
+    // main the second one.
+    let block = |speed: u8| -> String { (0..5).map(|i| format!("step {i}: {speed}\n")).collect() };
+    let steps = |first: u8, second: u8| {
+        format!(
+            "first\nedge\n{}edge\nbetween\nmore\nedge\n{}edge\nlast\n",
+            block(first),
+            block(second)
+        )
+    };
+    let f = Fixture::new();
+    let main = &f.tree.repo;
+    save(main, &steps(1, 1), "Add the steps");
+    git(&f.tree.path, &["merge", "--ff-only", "main"]);
+    save(&f.tree.path, &steps(2, 1), "Speed up the first steps");
+    save(main, &steps(1, 2), "Speed up the second steps");
+    let h = read(&f);
+    assert_eq!((h.landed, h.unmerged()), (Some(Missing), true));
+    // The same edit to the same block is the squash, whatever it is called.
+    save(main, &steps(2, 2), "Speed up every step");
+    assert_eq!(read(&f).landed, Some(Merged));
+}
+
+#[test]
+fn a_worktree_says_where_else_its_unmerged_commits_are() {
+    let f = Fixture::new();
+    let main = &f.tree.repo;
+    fs::write(f.tree.path.join("one"), "one").unwrap();
+    git(&f.tree.path, &["add", "."]);
+    git(&f.tree.path, &["commit", "-m", "Fix the login redirect"]);
+    let tree = f.tree.refresh().unwrap();
+    let h = tree.history().unwrap().unwrap();
+    assert!(h.unmerged());
+    assert_eq!(h.held, Some(git::Held::Here(1)));
+    let only = "Only this computer has it.";
+    assert_eq!(h.elsewhere().as_deref(), Some(only));
+
+    // The remote's main branch is no copy of this branch's work.
+    let base = format!("{}~1", tree.head);
+    git(main, &["update-ref", "refs/remotes/origin/main", &base]);
+    let head = ["symbolic-ref", "refs/remotes/origin/HEAD"];
+    git(main, &[head[0], head[1], "refs/remotes/origin/main"]);
+    let here = Some(git::Held::Here(1));
+    assert_eq!(tree.history().unwrap().unwrap().held, here);
+
+    // A branch may be called HEAD. Only the remote's own HEAD is another
+    // name for a branch.
+    let odd = "refs/remotes/origin/feature/HEAD";
+    git(main, &["update-ref", odd, &tree.head]);
+    let remote = git::Held::Remote("origin/feature/HEAD".into());
+    assert_eq!(tree.history().unwrap().unwrap().held, Some(remote));
+    git(main, &["update-ref", "-d", odd]);
+
+    // A pushed branch is, and its name can't redraw the terminal.
+    let pushed = "refs/remotes/origin/agent/fix";
+    git(main, &["update-ref", pushed, &tree.head]);
+    let h = tree.history().unwrap().unwrap();
+    let remote = git::Held::Remote("origin/agent/fix".into());
+    assert_eq!((h.unmerged(), h.held.clone()), (true, Some(remote)));
+    let has = "origin/agent/fix has it as of your last fetch.";
+    assert_eq!(h.elsewhere().as_deref(), Some(has));
+
+    // A commit made since the push is on no remote. The pushed branch still
+    // holds the older one, so only the new one has its single copy here.
+    fs::write(f.tree.path.join("two"), "two").unwrap();
+    git(&f.tree.path, &["add", "."]);
+    git(&f.tree.path, &["commit", "-m", "Cover the redirect"]);
+    let newer = f.tree.refresh().unwrap();
+    let h = newer.history().unwrap().unwrap();
+    assert_eq!((h.ahead, h.held.clone()), (2, Some(git::Held::Here(1))));
+    let part = "Only this computer has 1 of them.";
+    assert_eq!(h.elsewhere().as_deref(), Some(part));
+    // With no pushed branch, it has the only copy of both.
+    git(main, &["update-ref", "-d", pushed]);
+    let h = newer.history().unwrap().unwrap();
+    assert_eq!(h.held, Some(git::Held::Here(2)));
+    let both = "Only this computer has them.";
+    assert_eq!(h.elsewhere().as_deref(), Some(both));
+    // An answer rests on one listing of the branches. A branch that a fetch
+    // brings after that listing is no part of it.
+    let listed = git::tips(main).unwrap();
+    git(main, &["update-ref", pushed, &newer.head]);
+    let then = newer.history_from(&listed).unwrap().unwrap();
+    assert_eq!(then.held, Some(git::Held::Here(2)));
+    let now = newer.history().unwrap().unwrap();
+    let remote = git::Held::Remote("origin/agent/fix".into());
+    assert_eq!(now.held, Some(remote));
+    // Neither does it lose a branch that a fetch removes after the listing:
+    // the older commit still counts as held there.
+    git(main, &["update-ref", pushed, &tree.head]);
+    let listed = git::tips(main).unwrap();
+    git(main, &["update-ref", "-d", pushed]);
+    let then = newer.history_from(&listed).unwrap().unwrap();
+    assert_eq!(then.held, Some(git::Held::Here(1)));
+    git(main, &["update-ref", pushed, &tree.head]);
+
+    // Once main has the commits, nothing is said about copies.
+    git(main, &["merge", "--ff-only", &newer.head]);
+    git(
+        main,
+        &["update-ref", "refs/remotes/origin/main", &newer.head],
+    );
+    let h = newer.history().unwrap().unwrap();
+    assert_eq!((h.ahead, h.unmerged(), h.held.clone()), (0, false, None));
+    // A listing of the worktree from before its second commit reads the
+    // same: the branch counts as it is now.
+    assert_eq!(tree.history().unwrap(), Some(h));
+}
+
+#[test]
+fn an_answer_about_commits_is_dated_by_the_branches_it_rests_on() {
+    let f = Fixture::new();
+    let main = &f.tree.repo;
+    let basis = || git::basis(&git::tips(main).unwrap());
+    let first = basis();
+    let seen = std::cell::RefCell::new(vec![first]);
+    let changed = |what: &str| {
+        let now = basis();
+        assert!(!seen.borrow().contains(&now), "{what}");
+        seen.borrow_mut().push(now);
+    };
+    // Nothing changed, and another worktree's own branch can move freely.
+    assert_eq!(first, basis());
+    git(main, &["branch", "agent/other"]);
+    assert_eq!(first, basis());
+    // A worktree's own branch is another matter for that worktree. A commit
+    // made in it after the scan changes what its answer rests on, and the
+    // answer counts the commit though the scan's listing of the worktree
+    // doesn't know it.
+    let own = |tree: &git::Tree| tree.basis(&git::tips(main).unwrap());
+    let scanned = own(&f.tree);
+    assert_eq!(f.tree.history().unwrap().map(|h| h.ahead), Some(0));
+    fs::write(f.tree.path.join("late"), "late").unwrap();
+    git(&f.tree.path, &["add", "."]);
+    git(&f.tree.path, &["commit", "-m", "Add a late fix"]);
+    assert_ne!(scanned, own(&f.tree));
+    assert_eq!(first, basis());
+    let h = f.tree.history().unwrap().unwrap();
+    assert_eq!(
+        (h.ahead, h.commits[0].subject.as_str()),
+        (1, "Add a late fix")
+    );
+    git(&f.tree.path, &["reset", "-q", "--hard", "HEAD~1"]);
+    assert_eq!(scanned, own(&f.tree));
+    // A worktree on no branch is at a commit that no branch names. Git's own
+    // list of the worktrees says where it is now.
+    git(&f.tree.path, &["checkout", "-q", "--detach"]);
+    let detached = f.tree.now(&git::heads(main).unwrap());
+    assert_eq!(
+        (detached.branch.as_deref(), &detached.head),
+        (None, &f.tree.head)
+    );
+    let scanned = own(&detached);
+    fs::write(f.tree.path.join("late"), "late").unwrap();
+    git(&f.tree.path, &["add", "."]);
+    git(&f.tree.path, &["commit", "-m", "Add a late fix"]);
+    // The worktree as the scan listed it can't tell.
+    assert_eq!(scanned, own(&detached));
+    assert_eq!(detached.history().unwrap().map(|h| h.ahead), Some(0));
+    let moved = detached.now(&git::heads(main).unwrap());
+    assert_ne!(scanned, own(&moved));
+    let h = moved.history().unwrap().unwrap();
+    assert_eq!(
+        (h.ahead, h.commits[0].subject.as_str()),
+        (1, "Add a late fix")
+    );
+    git(&f.tree.path, &["checkout", "-q", "agent/fix"]);
+    assert_eq!(f.tree.now(&git::heads(main).unwrap()), f.tree);
+
+    // A fetch brings the remote's main branch. The local one didn't move,
+    // and a comparison could still come out differently.
+    let head = f.tree.head.clone();
+    git(main, &["update-ref", "refs/remotes/origin/main", &head]);
+    changed("the remote's main branch appeared");
+    // A copy of a branch on any remote says where else commits are.
+    git(main, &["update-ref", "refs/remotes/fork/agent/fix", &head]);
+    changed("a branch on a remote appeared");
+    let named = ["symbolic-ref", "refs/remotes/origin/HEAD"];
+    git(main, &[named[0], named[1], "refs/remotes/origin/main"]);
+    changed("the remote named its main branch");
+    // The main branch moves.
+    fs::write(main.join("new"), "new").unwrap();
+    git(main, &["add", "."]);
+    git(main, &["commit", "-m", "Move main"]);
+    changed("main moved");
+    // The main checkout changes branch, and that branch can be the base.
+    git(main, &["checkout", "-q", "-b", "release"]);
+    changed("the main checkout changed branch");
+    git(main, &["commit", "--allow-empty", "-m", "Release"]);
+    changed("the main checkout's branch moved");
+    // A project with no main branch has none to compare with. Once it has
+    // one, the answer is another.
+    git(main, &["checkout", "-q", "--detach"]);
+    for branch in ["main", "release", "agent/other"] {
+        git(main, &["branch", "-D", branch]);
+    }
+    for name in ["origin/main", "origin/HEAD", "fork/agent/fix"] {
+        git(
+            main,
+            &[
+                "update-ref",
+                "--no-deref",
+                "-d",
+                &format!("refs/remotes/{name}"),
+            ],
+        );
+    }
+    changed("the project has no main branch");
+    let tree = f.tree.refresh().unwrap();
+    assert_eq!(tree.history().unwrap(), None);
+    git(main, &["branch", "main", &head]);
+    changed("the project has a main branch again");
+    assert_eq!(tree.history().unwrap().map(|h| h.ahead), Some(0));
+}
+
+/// Give a file the time of a write that many seconds after `start`.
+fn dated(path: &Path, start: SystemTime, after: u64) {
+    // A folder opens only for reading, which is enough to set its time.
+    let file = fs::File::options()
+        .read(path.is_dir())
+        .write(!path.is_dir())
+        .open(path)
+        .unwrap();
+    file.set_modified(start + Duration::from_secs(after))
+        .unwrap();
+}
+#[test]
+fn a_build_folder_is_trusted_when_one_build_run_wrote_all_of_it() {
+    let mut f = Fixture::new();
+    f.site();
+    f.put("dist/assets/app-1234abcd.css", "body{}");
+    // Pages that the project's own plugin writes, under names no rule knows.
+    let page = f.put("dist/pages/about.txt", "about");
+    let rules = f.put("dist/_redirects", "/old /new");
+    assert_eq!(f.reason("dist"), "unexpected_build_entry");
+
+    // Vite's own list of the build says which run wrote the folder.
+    let list = r#"{"src/main.js":{"file":"assets/app-1234abcd.js"}}"#;
+    let record = f.put("dist/.vite/manifest.json", list);
+    assert_eq!(f.reason("dist"), "ready");
+    // The plugin goes on writing after the list is on disk.
+    let written = fs::metadata(&record).unwrap().modified().unwrap();
+    dated(&page, written, 40);
+    dated(&rules, written, 90);
+    assert_eq!(f.reason("dist"), "ready");
+
+    // A change a minute after the last write is not the build's.
+    dated(&rules, written, 101);
+    assert_eq!(f.reason("dist"), "later_writes");
+    // Removing a file changes only its folder's time. That is no write, so
+    // it doesn't join a file from two minutes later to the run.
+    let folder = f.tree.path.join("dist/pages");
+    dated(&page, written, 40);
+    dated(&folder, written, 90);
+    dated(&rules, written, 140);
+    assert_eq!(f.reason("dist"), "later_writes");
+    // In the minute after the last write it is still part of the run. Later
+    // it is a change like any other.
+    dated(&rules, written, 90);
+    dated(&folder, written, 140);
+    assert_eq!(f.reason("dist"), "ready");
+    dated(&folder, written, 160);
+    assert_eq!(f.reason("dist"), "later_writes");
+    dated(&folder, written, 0);
+    dated(&rules, written, 101);
+    // Neither is a file from before the run that no rule knows.
+    age(&rules);
+    assert_eq!(f.reason("dist"), "unexpected_build_entry");
+    dated(&rules, written, 0);
+    assert_eq!(f.reason("dist"), "ready");
+
+    // A list that names a file the folder lacks is not this build's list.
+    // Nothing then says when the build ended but the record itself, which
+    // here is as old as the build.
+    let gone = list.replace("app-1234abcd", "gone-1234abcd");
+    dated(&f.put("dist/.vite/manifest.json", &gone), written, 0);
+    assert_eq!(f.reason("dist"), "later_writes");
+    dated(&page, written, 0);
+    assert_eq!(f.reason("dist"), "unexpected_build_entry");
+    // The same goes for a style or another file that a chunk loads. Only
+    // the list changes here: a new file would date its folder after the
+    // record.
+    for (key, name) in [
+        ("css", "gone-1234abcd.css"),
+        ("assets", "gone-1234abcd.png"),
+    ] {
+        let with = |name: &str| {
+            format!(
+                r#"{{"src/main.js":{{"file":"assets/app-1234abcd.js","{key}":["assets/{name}"]}}}}"#
+            )
+        };
+        dated(&f.put("dist/.vite/manifest.json", &with(name)), written, 0);
+        assert_eq!(f.reason("dist"), "unexpected_build_entry", "{key}");
+        let named = with("app-1234abcd.css");
+        dated(&f.put("dist/.vite/manifest.json", &named), written, 0);
+        assert_eq!(f.reason("dist"), "ready", "{key}");
+        // A list that isn't one names nothing to check.
+        let odd = named.replace("[", "{\"a\":").replace("]", "}");
+        dated(&f.put("dist/.vite/manifest.json", &odd), written, 0);
+        assert_eq!(f.reason("dist"), "unexpected_build_entry", "{key}");
+    }
+    f.put("dist/.vite/manifest.json", list);
+    assert_eq!(f.reason("dist"), "ready");
+
+    // A script is never the build's by its time alone: a browser could run
+    // a handwritten one as a service worker.
+    for name in ["dist/sw.js", "dist/pages/worker.mjs", "dist/worker.JS"] {
+        let worker = f.put(name, "self.addEventListener('fetch', () => {})");
+        assert_eq!(f.reason("dist"), "unexpected_build_entry", "{name}");
+        fs::remove_file(worker).unwrap();
+    }
+    assert_eq!(f.reason("dist"), "ready");
+
+    // One run doesn't excuse what was never safe to remove.
+    let secret = f.put("dist/.env.production", "KEY=1");
+    assert_eq!(f.reason("dist"), "sensitive_file");
+    fs::remove_file(secret).unwrap();
+    let link = f.tree.path.join("dist/pages/home.txt");
+    symlink("about.txt", &link).unwrap();
+    assert_eq!(f.reason("dist"), "unsafe_entry");
+    fs::remove_file(link).unwrap();
+
+    f.clean("dist");
+    f.tree.check().unwrap();
+}
+#[test]
+fn one_build_run_excuses_neither_an_edited_copy_nor_a_later_run() {
+    let mut f = Fixture::new();
+    f.put("public/notes.txt", "original");
+    f.put("public/logo.png", "picture");
+    git(&f.tree.path, &["add", "public"]);
+    git(&f.tree.path, &["commit", "-m", "Public files"]);
+    f.tree = f.tree.refresh().unwrap();
+    f.site();
+    let list = r#"{"src/main.js":{"file":"assets/app-1234abcd.js"}}"#;
+    let record = f.put("dist/.vite/manifest.json", list);
+    // The build copies the tracked files, and a plugin adds one of its own.
+    let copy = f.put("dist/notes.txt", "original");
+    let logo = f.put("dist/logo.png", "picture");
+    let plugin = f.put("dist/plugin.txt", "plugin");
+    assert_eq!(f.reason("dist"), "ready");
+    // An edit to a copy is no part of the build, even in the same minute.
+    // That holds under a name the layout knows too, and whether or not the
+    // edit changes the file's size.
+    for (file, original) in [(&copy, "original"), (&logo, "picture")] {
+        for edit in ["painted", "edited at more length"] {
+            fs::write(file, edit).unwrap();
+            assert_eq!(f.reason("dist"), "unexpected_build_entry", "{edit}");
+        }
+        fs::write(file, original).unwrap();
+        assert_eq!(f.reason("dist"), "ready");
+    }
+
+    // A second record from a later run doesn't stretch the run that Vite's
+    // list is in, so the plugin's file isn't excused by two runs together.
+    let written = fs::metadata(&record).unwrap().modified().unwrap();
+    let pages = r#"{"urls":{"https://example.com/":"a"}}"#;
+    let pages = f.put("dist/indexnow-manifest.json", pages);
+    dated(&pages, written, 200);
+    assert_eq!(f.reason("dist"), "later_writes");
+    // Written in the same run, the two records agree.
+    dated(&pages, written, 30);
+    assert_eq!(f.reason("dist"), "ready");
+
+    // Without Vite's list no run is known. The other record is then the
+    // build's last write, and a change a second later is a later write.
+    fs::remove_dir_all(f.tree.path.join("dist/.vite")).unwrap();
+    assert_eq!(f.reason("dist"), "unexpected_build_entry");
+    fs::remove_file(plugin).unwrap();
+    assert_eq!(f.reason("dist"), "ready");
+    dated(&copy, written, 31);
+    assert_eq!(f.reason("dist"), "later_writes");
+    dated(&copy, written, 30);
+    assert_eq!(f.reason("dist"), "ready");
+}
+#[test]
+fn a_cache_is_accepted_when_a_package_below_it_lists_the_tool() {
+    let mut f = Fixture::new();
+    let commit = |f: &mut Fixture, member: &str| {
+        // The first package lists no tool.
+        f.put("package.json", r#"{"private":true}"#);
+        f.put("packages/ui/package.json", member);
+        git(&f.tree.path, &["add", "."]);
+        git(&f.tree.path, &["commit", "-m", "Packages"]);
+        f.tree = f.tree.refresh().unwrap();
+    };
+    let caches = ["node_modules/.vitest-cache", "node_modules/.vite"];
+    commit(&mut f, r#"{"devDependencies":{"left-pad":"^1"}}"#);
+    f.caches();
+    // A package file that Git doesn't track proves nothing.
+    f.put(
+        "node_modules/tool/package.json",
+        r#"{"devDependencies":{"vitest":"^3"}}"#,
+    );
+    for cache in caches {
+        assert_eq!(f.reason(cache), "unknown_producer", "{cache}");
+    }
+    // The package file is read. Nothing in it runs.
+    let member = r#"{"scripts":{"prepare":"touch ../../ran","test":"touch ../../ran"},"devDependencies":{"vitest":"^3"}}"#;
+    commit(&mut f, member);
+    for cache in caches {
+        assert_eq!(f.reason(cache), "ready", "{cache}");
+    }
+    assert!(!f.tree.path.join("ran").exists());
+    f.clean("node_modules/.vitest-cache");
+    f.tree.check().unwrap();
+}
+#[test]
+fn an_install_is_offered_and_checked_only_when_someone_asks_for_it() {
+    let mut f = Fixture::new();
+    let lock = r#"{"lockfileVersion":3,"packages":{"node_modules/demo":{"version":"1.0.0","integrity":"sha512-ZGVtbw==","resolved":"https://example.invalid/demo.tgz"}}}"#;
+    f.put("package-lock.json", lock);
+    git(&f.tree.path, &["add", "package-lock.json"]);
+    git(&f.tree.path, &["commit", "-m", "Tracked package lock"]);
+    f.tree = f.tree.refresh().unwrap();
+    f.put("node_modules/demo/package.json", r#"{"version":"1.0.0"}"#);
+    f.put("node_modules/.package-lock.json", lock);
+    f.site();
+    f.caches();
+
+    let row = f.inspect();
+    let output = |row: &inventory::Row, path: &str| {
+        let found = row.outputs.iter().find(|o| o.path == Path::new(path));
+        found.unwrap_or_else(|| panic!("{path}: {row:?}")).clone()
+    };
+    // A scan measures the install and checks nothing in it.
+    let install = output(&row, "node_modules");
+    assert_eq!(install.reason, "downloads_off");
+    assert!(install.target.is_none());
+    let offers = row.offers();
+    assert_eq!(offers.len(), 1);
+    assert_eq!(
+        (offers[0].path.as_path(), offers[0].kind),
+        (Path::new("node_modules"), Kind::Npm)
+    );
+    // The offer counts the caches that go with the install.
+    assert!(offers[0].usage.estimate() > install.usage.estimate());
+    let cache = output(&row, "node_modules/.vite").target.unwrap();
+    let site = output(&row, "dist").target.unwrap();
+    assert!(offers[0].holds(&cache) && !offers[0].holds(&site));
+
+    // Asking for it gives the folder a scan with installs would have found.
+    let asked = output(&f.downloads(), "node_modules").target.unwrap();
+    let accepted = offers[0].accept().unwrap();
+    assert!(accepted.approved() == asked.approved());
+    assert_eq!(accepted.bytes, asked.bytes);
+    assert!(!offers[0].holds(&accepted));
+
+    // The totals keep it apart from what is cleaned without asking.
+    let options = Options {
+        at: f.now,
+        ..Default::default()
+    };
+    let without = inventory::Report::new(vec![row], vec![], &options);
+    let with = inventory::Report::new(vec![f.downloads()], vec![], &options);
+    assert!(without.offered_bytes > 0 && with.offered_bytes == 0);
+    assert_eq!(
+        without.ready_bytes + without.offered_bytes,
+        with.ready_bytes
+    );
+
+    // A worktree that something else holds back offers nothing.
+    let recent = Options {
+        at: botmop::now(),
+        ..Default::default()
+    };
+    let busy = inventory::inspect(&f.tree, &recent, &f.j.data, &Activity::default()).unwrap();
+    assert_eq!(output(&busy, "node_modules").reason, "recent");
+    assert!(busy.offers().is_empty());
+
+    // An install that fails its check stays where it is.
+    f.put(
+        "node_modules/.package-lock.json",
+        &lock.replace("1.0.0", "1.0.1"),
+    );
+    assert!(f.inspect().offers()[0].accept().is_err());
+    f.put("node_modules/.package-lock.json", lock);
+
+    let accepted = f.inspect().offers()[0].accept().unwrap();
+    let method = Method::Permanent;
+    let log = maintenance::clean(&mut f.j, &[accepted], method, 3, &Idle, f.now).unwrap();
+    assert!(log[0].contains("Removed"), "{log:?}");
+    assert!(!f.tree.path.join("node_modules").exists());
+    assert!(f.tree.path.join("dist").is_dir());
+    f.tree.check().unwrap();
+}
+#[test]
+fn an_install_folder_with_no_files_is_not_offered() {
+    let f = Fixture::new();
+    fs::create_dir(f.tree.path.join("node_modules")).unwrap();
+    let row = f.inspect();
+    assert_eq!(row.outputs.len(), 1, "{row:?}");
+    assert_eq!(row.outputs[0].reason, "empty");
+    assert!(row.offers().is_empty());
+}
+#[test]
+fn reports_name_the_commits_a_worktree_has_that_main_lacks() {
+    let f = Fixture::new();
+    f.site();
+    let run = |args: &[&str]| {
+        let state = f.j.dir.join("app-state");
+        let out = Command::new(env!("CARGO_BIN_EXE_botmop"))
+            .env("XDG_STATE_HOME", &state)
+            .args(args)
+            .args(["--repo", f.tree.repo.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        assert!(!state.exists());
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let json = |args: &[&str]| -> serde_json::Value { serde_json::from_str(&run(args)).unwrap() };
+    let id = f.tree.id();
+
+    // Nothing to warn about while main holds every commit.
+    let merged = json(&["scan", "--json"]);
+    assert_eq!(merged["rows"][0]["commits"]["ahead"], 0);
+    assert!(!run(&["scan", "--days", "1"]).contains("not in main"));
+
+    f.put("notes.md", "notes");
+    git(&f.tree.path, &["add", "notes.md"]);
+    git(&f.tree.path, &["commit", "-m", "Add notes"]);
+    let commits = &json(&["scan", "--json"])["rows"][0]["commits"];
+    assert_eq!(commits["ahead"], 1);
+    assert_eq!(commits["landed"], "missing");
+    assert_eq!(commits["held"]["here"], 1);
+    assert_eq!(commits["base"], "main");
+    let one = &json(&["explain", &id, "--json"])["row"]["commits"];
+    assert_eq!(one, commits);
+
+    let list = run(&["scan"]);
+    assert!(list.contains("1 commit not in main"), "{list}");
+    let detail = run(&["explain", &id]);
+    assert!(detail.contains("Not found in main."), "{detail}");
+    assert!(detail.contains("Only this computer has it."), "{detail}");
+    // A preview names it only beside folders it would remove, and nothing
+    // here is old enough to clean.
+    let preview = run(&["clean", "--preview", "--days", "1"]);
+    assert!(
+        !preview.contains("Commits not in the main branch"),
+        "{preview}"
+    );
 }

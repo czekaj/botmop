@@ -27,7 +27,7 @@ use std::{
 #[command(
     version,
     about = "Reclaim space from idle Git worktrees",
-    after_help = "botmop              Inspect worktrees. Press c to review cleanup.\nbotmop clean        Choose outputs and confirm a one-time cleanup.\nbotmop init         Set up automatic cleanup for this repository."
+    after_help = "botmop              Open the list of worktrees. Press c to choose what to clean.\nbotmop clean        Open the same list with options, such as --days 14 or --kind build.\nbotmop init         Set up automatic cleanup for this repository."
 )]
 struct Cli {
     /// Limit discovery to this repository. Repeat for multiple repositories.
@@ -340,8 +340,27 @@ fn show(cli: &Cli) -> Result<()> {
         options.clone(),
         state.clone(),
     );
-    let report = if interactive && cli.cmd.is_none() {
-        match ui::browse(scan, !cli.no_motion, state.default_method)? {
+    // A cleanup starts on the same live list as a look around does, with its
+    // own options applied. Only a preview waits for the whole scan.
+    let start = match &cli.cmd {
+        None => Some(ui::Start {
+            saved: state.default_method,
+            ..Default::default()
+        }),
+        Some(Cmd::Clean {
+            preview: false,
+            when_quiet,
+            removal,
+            ..
+        }) => Some(ui::Start {
+            saved: state.default_method,
+            explicit: removal.explicit(),
+            when_quiet: *when_quiet,
+        }),
+        _ => None,
+    };
+    let mut report = if let Some(start) = start.filter(|_| interactive) {
+        match ui::browse(scan, !cli.no_motion, start)? {
             ui::Outcome::Quit => return Ok(()),
             ui::Outcome::Clean(approved) => {
                 return execute_batch(approved, options.at, scope.days, cli);
@@ -357,15 +376,22 @@ fn show(cli: &Cli) -> Result<()> {
         scan.wait()?
     };
     let plan = matches!(cli.cmd, Some(Cmd::Clean { .. } | Cmd::Plan { .. }));
+    // A report names the worktrees whose commits the main branch lacks. The
+    // commands that only look a worktree up by ID have no use for that.
     match &cli.cmd {
         Some(Cmd::Explain { id }) => {
-            let row = report.find(id)?;
+            let mut row = report.find(id)?.clone();
+            row.history = row.tree.history().ok().flatten();
             if cli.json {
                 return json(&serde_json::json!({"schema":1,"row":row}));
             }
-            console::detail(row, report.scanned_at);
+            console::detail(&row, report.scanned_at);
             return Ok(());
         }
+        Some(Cmd::Keep { .. } | Cmd::Unkeep { .. } | Cmd::ClearSessions { .. }) => {}
+        _ => report.read_commits(),
+    }
+    match &cli.cmd {
         Some(Cmd::Keep { id } | Cmd::Unkeep { id }) => {
             let id = report.find(id)?.id.clone();
             let mut j = Journal::open(journal::location()?)?;
@@ -486,8 +512,8 @@ fn show(cli: &Cli) -> Result<()> {
         ..
     }) = cli.cmd
     {
-        let mut ready = report.targets("ready");
-        let mut waiting = if when_quiet {
+        let ready = report.targets("ready");
+        let waiting = if when_quiet {
             report.targets("app_open")
         } else {
             vec![]
@@ -505,17 +531,9 @@ fn show(cli: &Cli) -> Result<()> {
             println!("\nPreview only. Run in a terminal to approve.");
             return Ok(());
         }
-        let (method, remember) = if interactive {
-            let Some(approved) =
-                ui::batch(&ready, &waiting, removal.explicit(), state.default_method)?
-            else {
-                println!("Cancelled. No changes.");
-                return Ok(());
-            };
-            ready = approved.ready;
-            waiting = approved.waiting;
-            (approved.method, approved.remember)
-        } else {
+        // The screens have their own review. This one is for a terminal
+        // that asked for plain text.
+        let (method, remember) = {
             let Some((method, remember)) = setup::choice(removal, state.default_method, false)?
             else {
                 return Ok(());
@@ -528,6 +546,8 @@ fn show(cli: &Cli) -> Result<()> {
                 println!("After apps quit");
                 console::print_targets(&waiting);
             }
+            let folders: Vec<Target> = ready.iter().chain(&waiting).cloned().collect();
+            console::print_unmerged(&report.unmerged(&folders));
             let count = ready.len() + waiting.len();
             let noun = if count == 1 { "folder" } else { "folders" };
             match method {

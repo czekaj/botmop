@@ -2,7 +2,7 @@ use crate::{
     activity::Activity,
     artifact::{self, Kind},
     disk::{self, Copies, Usage},
-    git::{self, Tree},
+    git::{self, History, Tree},
     journal::{State, Target},
     policy::{self, DAY},
 };
@@ -46,6 +46,10 @@ pub struct Output {
     pub reason: String,
     #[serde(skip)]
     pub target: Option<Target>,
+    /// For an install on offer, the space of the folders inside it that a
+    /// filter left out of this list. Cleaning the install removes them too.
+    #[serde(skip)]
+    pub hidden: Option<Usage>,
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct Row {
@@ -54,7 +58,52 @@ pub struct Row {
     pub usage: Usage,
     pub reasons: Vec<String>,
     pub outputs: Vec<Output>,
+    /// Its commits, compared with the main branch. A scan leaves this out:
+    /// `Report::read_commits` fills it in for a report that names them.
+    #[serde(rename = "commits", skip_serializing_if = "Option::is_none")]
+    pub history: Option<History>,
 }
+/// An install that a scan measured and left out, because nobody asked for
+/// installs. Cleaning it means installing again.
+#[derive(Clone, Debug)]
+pub struct Offer {
+    pub tree: Tree,
+    pub path: PathBuf,
+    pub kind: Kind,
+    /// Its space, with the caches inside it.
+    pub usage: Usage,
+}
+impl Offer {
+    /// Check the install as a scan that was asked for installs would have.
+    pub fn accept(&self) -> Result<Target> {
+        let plan = verify(&self.tree, &self.path, self.kind, self.usage.estimate())?;
+        Ok(Target {
+            copies: self.usage.copies.clone(),
+            ..plan
+        })
+    }
+    /// Whether cleaning this install removes that folder with it.
+    pub fn holds(&self, other: &Target) -> bool {
+        other.tree.path == self.tree.path
+            && other.rel != self.path
+            && other.rel.starts_with(&self.path)
+    }
+    /// Whether cleaning that install removes this one with it, as
+    /// `node_modules` does the Playwright browsers inside it.
+    pub fn inside(&self, outer: &Offer) -> bool {
+        self.tree.path == outer.tree.path
+            && self.path != outer.path
+            && self.path.starts_with(&outer.path)
+    }
+}
+/// The installs that no other install on offer holds. Their space is all the
+/// space on offer: an install's own figure counts the ones inside it.
+pub fn outermost(offers: &[Offer]) -> Vec<&Offer> {
+    let alone = |o: &&Offer| !offers.iter().any(|outer| o.inside(outer));
+    offers.iter().filter(alone).collect()
+}
+/// The reason on a folder that only waits to be asked for.
+pub const OFFERED: &str = "downloads_off";
 /// The reason on a row that stands in for a worktree until its check ends.
 pub const CHECKING: &str = "checking";
 impl Row {
@@ -69,6 +118,43 @@ impl Row {
             usage: Usage::default(),
             reasons: vec![CHECKING.into()],
             outputs: vec![],
+            history: None,
+        }
+    }
+    /// The installs here that only wait to be asked for.
+    pub fn offers(&self) -> Vec<Offer> {
+        let offered = self.outputs.iter().filter(|o| o.reason == OFFERED);
+        offered
+            .filter(|_| self.reasons.is_empty())
+            .map(|o| {
+                // Its own files, the folders inside it that are listed apart
+                // and the ones a filter left out. No file is in two of them,
+                // and all of them count their shared space the way every
+                // other folder of the report does.
+                let mut usage = o.usage.clone();
+                let inside = |i: &&Output| i.path != o.path && i.path.starts_with(&o.path);
+                for inner in self.outputs.iter().filter(inside) {
+                    usage.merge(&inner.usage);
+                }
+                if let Some(hidden) = &o.hidden {
+                    usage.merge(hidden);
+                }
+                Offer {
+                    tree: self.tree.clone(),
+                    path: o.path.clone(),
+                    kind: o.kind,
+                    usage,
+                }
+            })
+            .collect()
+    }
+    /// Why a folder here stays, in a sentence. An install is on offer on the
+    /// cleanup screen only in a worktree that nothing else holds back.
+    pub fn why(&self, o: &Output) -> &'static str {
+        if o.reason == OFFERED && !self.reasons.is_empty() {
+            "An install. Add --downloads to clean it with this worktree’s other folders"
+        } else {
+            policy::describe(&o.reason)
         }
     }
     pub fn is_waiting(&self) -> bool {
@@ -78,6 +164,24 @@ impl Row {
     /// another worktree counts only once the whole report is put together, and
     /// only the report's rows can be cleaned.
     pub fn early(&self) -> Self {
+        // An install on offer is cleaned with the folders inside it. Space
+        // that only they share is freed then, and no figure of theirs counts
+        // it once each stands alone. So the install's own figure takes it.
+        fn inside<'a>(
+            all: &'a [Output],
+            o: &'a Output,
+        ) -> impl Iterator<Item = &'a Output> + Clone {
+            let within = move |i: &&Output| i.path != o.path && i.path.starts_with(&o.path);
+            all.iter().filter(within)
+        }
+        fn between(all: &[Output], o: &Output) -> u64 {
+            let parts = std::iter::once(&o.usage)
+                .chain(inside(all, o).map(|i| &i.usage))
+                .chain(&o.hidden);
+            let apart: u64 = parts.clone().map(Usage::estimate).sum();
+            Usage::together(parts).saturating_sub(apart)
+        }
+        let all = &self.outputs;
         Self {
             id: self.id.clone(),
             tree: self.tree.clone(),
@@ -86,14 +190,25 @@ impl Row {
             outputs: self
                 .outputs
                 .iter()
-                .map(|o| Output {
-                    path: o.path.clone(),
-                    kind: o.kind,
-                    usage: o.usage.alone(),
-                    reason: o.reason.clone(),
-                    target: None,
+                .map(|o| {
+                    let mut usage = o.usage.alone();
+                    if o.reason == OFFERED {
+                        // An install inside it has taken its own share.
+                        let nested = inside(all, o).filter(|i| i.reason == OFFERED);
+                        let theirs: u64 = nested.map(|i| between(all, i)).sum();
+                        usage.exclusive += between(all, o).saturating_sub(theirs);
+                    }
+                    Output {
+                        path: o.path.clone(),
+                        kind: o.kind,
+                        usage,
+                        reason: o.reason.clone(),
+                        target: None,
+                        hidden: o.hidden.as_ref().map(Usage::alone),
+                    }
                 })
                 .collect(),
+            history: self.history.clone(),
         }
     }
 }
@@ -106,6 +221,31 @@ pub fn freed<'a>(rows: impl IntoIterator<Item = &'a Row>, codes: &[&str]) -> u64
             .map(|o| &o.usage),
     )
 }
+/// The space that the installs which only wait to be asked for would add to
+/// a cleanup of everything else that can be cleaned.
+pub fn offered(rows: &[&Row]) -> u64 {
+    let offers: Vec<Offer> = rows.iter().flat_map(|r| r.offers()).collect();
+    if offers.is_empty() {
+        return 0;
+    }
+    let mut without = vec![];
+    let mut with = vec![];
+    for row in rows {
+        let cleanable = |o: &&Output| matches!(o.reason.as_str(), "ready" | "app_open");
+        for o in row.outputs.iter().filter(cleanable) {
+            without.push(&o.usage);
+            // An install takes the caches inside it along.
+            let inside = |f: &Offer| {
+                f.tree.path == row.tree.path && o.path != f.path && o.path.starts_with(&f.path)
+            };
+            if !offers.iter().any(inside) {
+                with.push(&o.usage);
+            }
+        }
+    }
+    with.extend(outermost(&offers).into_iter().map(|o| &o.usage));
+    Usage::together(with).saturating_sub(Usage::together(without))
+}
 #[derive(Debug, Serialize)]
 pub struct Report {
     pub schema: u32,
@@ -115,6 +255,8 @@ pub struct Report {
     pub warnings: Vec<String>,
     pub ready_bytes: u64,
     pub waiting_bytes: u64,
+    /// What the installs that only wait to be asked for would add.
+    pub offered_bytes: u64,
     pub allocated_bytes: u64,
     pub estimated_bytes: u64,
     pub unknown_bytes: u64,
@@ -123,11 +265,15 @@ impl Report {
     pub fn new(mut rows: Vec<Row>, warnings: Vec<String>, options: &Options) -> Self {
         let mut whole: Vec<_> = rows.iter_mut().map(|r| &mut r.usage.copies).collect();
         Copies::compact(&mut whole);
-        let mut folders: Vec<_> = rows
-            .iter_mut()
-            .flat_map(|r| &mut r.outputs)
-            .map(|o| &mut o.usage.copies)
-            .collect();
+        // An install on offer brings the folders inside it that a filter
+        // left out. They are counted with the listed folders, so that space
+        // an install shares with a folder that is ready counts once when
+        // both are cleaned.
+        let mut folders = vec![];
+        for o in rows.iter_mut().flat_map(|r| &mut r.outputs) {
+            folders.push(&mut o.usage.copies);
+            folders.extend(o.hidden.as_mut().map(|hidden| &mut hidden.copies));
+        }
         Copies::compact(&mut folders);
         for o in rows.iter_mut().flat_map(|r| &mut r.outputs) {
             if let Some(target) = &mut o.target {
@@ -136,13 +282,16 @@ impl Report {
         }
         rows.sort_by_key(|r| std::cmp::Reverse(r.usage.estimate()));
         let ready = freed(&rows, &["ready"]);
+        let approved = freed(&rows, &["ready", "app_open"]);
+        let offered = offered(&rows.iter().collect::<Vec<_>>());
         Self {
             schema: 1,
             scanned_at: options.at,
             days: options.days,
             ready_bytes: ready,
             // Includes what those folders share with the ones ready now.
-            waiting_bytes: freed(&rows, &["ready", "app_open"]).saturating_sub(ready),
+            waiting_bytes: approved.saturating_sub(ready),
+            offered_bytes: offered,
             allocated_bytes: rows.iter().map(|r| r.usage.allocated).sum(),
             estimated_bytes: Usage::together(rows.iter().map(|r| &r.usage)),
             unknown_bytes: rows.iter().map(|r| r.usage.unknown).sum(),
@@ -160,6 +309,36 @@ impl Report {
             .collect();
         list.sort_by_key(|t| std::cmp::Reverse(t.bytes));
         list
+    }
+    /// Read every worktree's commits, a few at a time. A scan doesn't, so
+    /// that it stays quick: a report that names unmerged work asks for this.
+    pub fn read_commits(&mut self) {
+        let next = AtomicUsize::new(0);
+        let trees: Vec<&Tree> = self.rows.iter().map(|r| &r.tree).collect();
+        let workers = trees.len().min(8);
+        let (tx, rx) = mpsc::channel();
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                let (tx, next, trees) = (tx.clone(), &next, &trees);
+                scope.spawn(move || {
+                    loop {
+                        let i = next.fetch_add(1, Relaxed);
+                        let Some(tree) = trees.get(i) else { break };
+                        let _ = tx.send((i, tree.history().ok().flatten()));
+                    }
+                });
+            }
+        });
+        drop(tx);
+        for (i, history) in rx {
+            self.rows[i].history = history;
+        }
+    }
+    /// The worktrees among these folders whose commits the main branch lacks.
+    pub fn unmerged<'a>(&'a self, folders: &[Target]) -> Vec<&'a Row> {
+        let holds = |r: &&Row| folders.iter().any(|t| t.tree.path == r.tree.path);
+        let unmerged = |r: &&Row| r.history.as_ref().is_some_and(History::unmerged);
+        self.rows.iter().filter(holds).filter(unmerged).collect()
     }
     pub fn find(&self, query: &str) -> Result<&Row> {
         let mut rows = self.rows.iter().filter(|r| r.id.starts_with(query));
@@ -512,17 +691,27 @@ fn examine(
             continue;
         }
         let mut reason = reasons.first().cloned().unwrap_or("ready".into());
-        if kind.download() && !options.downloads {
-            reason = "downloads_off".into();
-        }
-        let mut target = None;
-        if matches!(reason.as_str(), "ready" | "app_open") {
-            let mut total = u.clone();
+        // The folder with every folder inside it, listed or not.
+        let entire = |own: &Usage| {
+            let mut total = own.clone();
             for (p, (_, nested)) in &all {
                 if p != &path && p.starts_with(&path) {
                     total.merge(nested);
                 }
             }
+            total
+        };
+        // An install is cleaned only when someone asks for it. Whatever else
+        // holds the worktree back comes first.
+        if kind.download() && !options.downloads && matches!(reason.as_str(), "ready" | "app_open")
+        {
+            // One with no files of its own is nothing to offer: its caches
+            // are listed apart from it.
+            reason = if u.files == 0 { "empty" } else { OFFERED }.into();
+        }
+        let mut target = None;
+        if matches!(reason.as_str(), "ready" | "app_open") {
+            let total = entire(&u);
             match verify(t, &path, kind, total.estimate()) {
                 Ok(plan) => {
                     target = Some(Target {
@@ -541,7 +730,20 @@ fn examine(
             usage: u,
             reason,
             target,
+            hidden: None,
         });
+    }
+    // What an install on offer holds besides its own files and the folders
+    // listed above: the folders inside it that a filter left out.
+    let listed: Vec<PathBuf> = outputs.iter().map(|o| o.path.clone()).collect();
+    for o in outputs.iter_mut().filter(|o| o.reason == OFFERED) {
+        let mut hidden = Usage::default();
+        for (path, (_, nested)) in &all {
+            if path != &o.path && path.starts_with(&o.path) && !listed.contains(path) {
+                hidden.merge(nested);
+            }
+        }
+        o.hidden = (hidden.files > 0).then_some(hidden);
     }
     outputs.sort_by_key(|o| std::cmp::Reverse(o.usage.estimate()));
     Ok(Row {
@@ -550,6 +752,7 @@ fn examine(
         usage,
         reasons,
         outputs,
+        history: None,
     })
 }
 pub fn verify(t: &Tree, rel: &Path, kind: Kind, bytes: u64) -> Result<Target> {
@@ -595,6 +798,40 @@ mod tests {
             reasons: vec![],
             ..Row::waiting(t)
         }
+    }
+    #[test]
+    fn an_early_install_counts_the_space_it_shares_with_a_cache_inside_it() {
+        use crate::disk::Copies;
+        let t = tree("a");
+        // Each folder holds one of the two copies of a file of 5 bytes.
+        let folder = |path: &str, kind, reason: &str, bytes, copy| Output {
+            path: path.into(),
+            kind,
+            usage: Usage {
+                exclusive: bytes,
+                files: 2,
+                copies: Copies::one(7, copy, 2, 5),
+                ..Default::default()
+            },
+            reason: reason.into(),
+            target: None,
+            hidden: None,
+        };
+        let mut r = row(&t, 17);
+        r.outputs = vec![
+            folder("node_modules", Kind::Npm, OFFERED, 10, 1),
+            folder("node_modules/.vite", Kind::Vite, "ready", 2, 2),
+        ];
+        // Neither frees the shared file alone. The install takes the cache
+        // along, and both copies go.
+        let sizes: Vec<_> = r.outputs.iter().map(|o| o.usage.estimate()).collect();
+        assert_eq!(sizes, [10, 2]);
+        assert_eq!(r.offers()[0].usage.estimate(), 17);
+        // The row says the same before the whole report is put together.
+        let early = r.early();
+        assert_eq!(early.offers()[0].usage.estimate(), 17);
+        let sizes: Vec<_> = early.outputs.iter().map(|o| o.usage.estimate()).collect();
+        assert_eq!(sizes, [15, 2]);
     }
     #[test]
     fn checks_can_end_in_any_order() {
