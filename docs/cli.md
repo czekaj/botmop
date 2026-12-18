@@ -18,6 +18,8 @@ Run `botmop help <command>` for flags. With no command, Botmop opens the worktre
 | `c` | Review eligible folders in the filtered list, excluding omitted worktrees |
 | Esc / `q` | Go back or quit |
 
+The list opens as soon as Botmop has found your worktrees. Each row shows its size and status when that worktree’s check ends, and `c` becomes available after the last one. Press `q` or Ctrl-C to quit at any time, including while Botmop is still looking.
+
 The browser needs at least 48 columns and 14 rows. Use `--no-motion` for static progress, `NO_COLOR` for monochrome or `--plain` for scrollback.
 
 ## Inventory and one-time cleanup

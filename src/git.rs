@@ -184,8 +184,10 @@ fn records(repo: &Path) -> Result<Vec<String>> {
     );
     Ok(records.map(str::to_owned).collect())
 }
-pub fn list(repo: &Path) -> Result<Vec<Result<Tree>>> {
-    Ok(records(repo)?.iter().map(|r| parse(repo, r)).collect())
+/// Each worktree is read when the caller asks for it, so a scan can count
+/// them as it goes.
+pub fn list(repo: &Path) -> Result<impl Iterator<Item = Result<Tree>> + '_> {
+    Ok(records(repo)?.into_iter().map(move |r| parse(repo, &r)))
 }
 /// Inspect only the worktrees whose path matches.
 fn matching(repo: &Path, test: impl Fn(&Path) -> bool) -> Result<Vec<Tree>> {
@@ -389,7 +391,7 @@ impl Tree {
         }
         for (rel, digest) in generated {
             ensure!(
-                disk::manifest(&self.path.join(rel))?.digest == *digest,
+                disk::manifest(&self.path.join(rel))?.matches(digest),
                 "generated_files_changed"
             );
         }

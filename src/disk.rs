@@ -253,6 +253,20 @@ impl Usage {
             self.unknown += blocks;
         }
     }
+    /// The same numbers with nothing left to combine: the copies it shares
+    /// count only where all of them are inside it.
+    pub fn alone(&self) -> Self {
+        Self {
+            allocated: self.allocated,
+            exclusive: self.exclusive + self.copies.freed(),
+            unknown: self.unknown,
+            files: self.files,
+            shared_links: self.shared_links,
+            shared_copies: self.shared_copies,
+            latest: self.latest,
+            copies: Copies::default(),
+        }
+    }
     pub fn merge(&mut self, other: &Self) {
         self.allocated += other.allocated;
         self.exclusive += other.exclusive;
@@ -348,8 +362,22 @@ pub struct Entry {
 #[derive(Debug)]
 pub struct Manifest {
     pub entries: Vec<Entry>,
+    /// Every name, identity, size and time. Nothing has to be read for it, so
+    /// a scan can record it for every folder.
+    pub outline: String,
+    /// The same record with the contents of every file. Empty until they are
+    /// read, which happens before anything is deleted.
     pub digest: String,
 }
+impl Manifest {
+    /// Whether this is the folder that a scan recorded. Versions up to 0.2.0
+    /// recorded the contents instead.
+    pub fn matches(&self, recorded: &str) -> bool {
+        !recorded.is_empty() && (recorded == self.outline || recorded == self.digest)
+    }
+}
+/// Starts every outline, so it can't be mistaken for a record of contents.
+const OUTLINE: &str = "outline-";
 
 fn file_digest(mut file: File, expected: &Metadata) -> Result<String> {
     let same = |m: &Metadata| {
@@ -368,17 +396,38 @@ fn file_digest(mut file: File, expected: &Metadata) -> Result<String> {
     Ok(hash.finalize().to_hex().to_string())
 }
 
+/// Record a folder without reading its files.
+pub fn outline(root: &Path) -> Result<Manifest> {
+    record(root, None, false)
+}
+/// Record a folder and the contents of every file in it.
 pub fn manifest(root: &Path) -> Result<Manifest> {
-    record(root, None)
+    record(root, None, true)
 }
 /// Record a worktree without its `.git` file and the folders to skip.
 pub fn checkout(root: &Path, skip: &dyn Fn(&Path) -> bool) -> Result<Manifest> {
-    record(root, Some(skip))
+    record(root, Some(skip), true)
 }
-fn record(root: &Path, skip: Option<&dyn Fn(&Path) -> bool>) -> Result<Manifest> {
+/// The contents of one recorded file, read now.
+pub fn contents(root: &Path, e: &Entry) -> Result<String> {
+    if !e.digest.is_empty() {
+        return Ok(e.digest.clone());
+    }
+    let path = root.join(&e.relative);
+    let (dir, name) = parent(&path)?;
+    let file = regular(&dir, name)?;
+    let m = file.metadata()?;
+    ensure!(
+        Identity::from(&m) == e.identity && m.mtime() == e.mtime,
+        "file replaced before hashing"
+    );
+    file_digest(file, &m)
+}
+fn record(root: &Path, skip: Option<&dyn Fn(&Path) -> bool>, contents: bool) -> Result<Manifest> {
     let checkout = skip.is_some();
     let volume = identity(root)?.dev;
     let mut hash = blake3::Hasher::new();
+    let mut outline = blake3::Hasher::new();
     let mut entries = Vec::new();
     let mut shared: BTreeMap<u64, u64> = BTreeMap::new();
     for e in walkdir::WalkDir::new(root)
@@ -405,23 +454,34 @@ fn record(root: &Path, skip: Option<&dyn Fn(&Path) -> bool>) -> Result<Manifest>
                     || (m.is_symlink() && m.nlink() == 1 && !checkout)),
             "unsafe entry in manifest"
         );
+        // Cleanup reads every file once the folder has moved, so refuse one it
+        // couldn't read while everything is still in place.
+        ensure!(
+            contents || !m.is_file() || m.mode() & 0o400 != 0,
+            "a file cannot be read"
+        );
         let mut target = None;
         let digest = if m.is_dir() {
             String::new()
-        } else {
-            let (dir, name) = parent(e.path())?;
-            if m.is_file() {
-                if m.nlink() > 1 {
-                    *shared.entry(m.ino()).or_insert(m.nlink()) -= 1;
-                }
+        } else if m.is_file() {
+            if m.nlink() > 1 {
+                *shared.entry(m.ino()).or_insert(m.nlink()) -= 1;
+            }
+            if contents {
+                let (dir, name) = parent(e.path())?;
                 file_digest(regular(&dir, name)?, &m)?
             } else {
-                let to = link(&dir, name)?;
-                ensure!(resolve(rel, &to).is_some(), "unsafe entry in manifest");
-                let digest = format!("link to {}", to.display());
-                target = Some(to);
-                digest
+                // Opening every folder on the way to each file would cost
+                // more than the rest of the scan.
+                String::new()
             }
+        } else {
+            let (dir, name) = parent(e.path())?;
+            let to = link(&dir, name)?;
+            ensure!(resolve(rel, &to).is_some(), "unsafe entry in manifest");
+            let digest = format!("link to {}", to.display());
+            target = Some(to);
+            digest
         };
         // A Git worktree move may rewrite .git and touch the checkout root.
         let timestamp = if checkout && rel.as_os_str().is_empty() {
@@ -429,13 +489,33 @@ fn record(root: &Path, skip: Option<&dyn Fn(&Path) -> bool>) -> Result<Manifest>
         } else {
             (m.mtime(), m.mtime_nsec())
         };
-        hash.update(&serde_json::to_vec(&(
+        if contents {
+            hash.update(&serde_json::to_vec(&(
+                rel,
+                m.ino(),
+                m.dev(),
+                m.mode(),
+                timestamp,
+                &digest,
+            ))?);
+        }
+        // Writing to a file moves its change time, and no program can set
+        // that time back. A folder's own change time moves when it is renamed,
+        // which staging does, so only its listing time counts.
+        let (size, changed) = if m.is_dir() {
+            (0, (0, 0))
+        } else {
+            (m.len(), (m.ctime(), m.ctime_nsec()))
+        };
+        outline.update(&serde_json::to_vec(&(
             rel,
             m.ino(),
             m.dev(),
             m.mode(),
             timestamp,
-            &digest,
+            size,
+            changed,
+            &target,
         ))?);
         entries.push(Entry {
             relative: rel.into(),
@@ -454,7 +534,12 @@ fn record(root: &Path, skip: Option<&dyn Fn(&Path) -> bool>) -> Result<Manifest>
     );
     Ok(Manifest {
         entries,
-        digest: hash.finalize().to_hex().to_string(),
+        outline: format!("{OUTLINE}{}", outline.finalize().to_hex()),
+        digest: if contents {
+            hash.finalize().to_hex().to_string()
+        } else {
+            String::new()
+        },
     })
 }
 
@@ -485,6 +570,7 @@ pub fn move_unique(
 /// Only the entries in the verified manifest can be unlinked. A newly added
 /// child causes rmdir to fail instead of being swept up by a recursive delete.
 pub(crate) fn discard(root: &Path, manifest: &Manifest) -> Result<()> {
+    ensure!(!manifest.digest.is_empty(), "contents were not recorded");
     for e in manifest.entries.iter().rev() {
         let path = if e.relative.as_os_str().is_empty() {
             root.into()

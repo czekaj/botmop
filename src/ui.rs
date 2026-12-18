@@ -11,10 +11,12 @@ pub mod progress;
 use super::console::{SHARED, bytes, fit, human_path};
 use anyhow::Result;
 use botmop::{removal::Method, safe};
-pub use browser::browse;
+pub use browser::{Outcome, browse};
 pub use cleanup::{Approved, batch};
 use crossterm::event::{self, Event, KeyCode as Key, KeyEventKind, KeyModifiers};
 pub use form::Wizard;
+use std::time::Duration;
+
 use ratatui::{
     Frame,
     layout::{Constraint::*, Layout, Margin, Rect},
@@ -98,40 +100,57 @@ impl Ui {
     /// Keep resize and keyboard handling consistent, even inside a text field.
     fn key(&mut self, mut render: impl FnMut(&mut Frame, Rect, Theme)) -> Result<Key> {
         loop {
-            let mut small = false;
-            self.terminal.draw(|f| {
-                let screen = f.area();
-                small = screen.width < 48 || screen.height < 14;
-                if small {
-                    f.render_widget(
-                        Paragraph::new("Resize to 48 × 14 or larger. Press q to quit.")
-                            .wrap(Wrap { trim: true }),
-                        screen,
-                    );
-                    return;
-                }
-                let width = screen.width.saturating_sub(4).min(112);
-                let x = (screen.width - width) / 2;
-                let y = if screen.height >= 20 { 1 } else { 0 };
-                let area = Rect::new(x, y, width, screen.height - y * 2);
-                render(f, area, self.theme);
-            })?;
-            let Event::Key(key) = event::read()? else {
-                continue;
-            };
-            if key.kind == KeyEventKind::Release {
-                continue;
-            }
-            if key.code == Key::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL)
-                || small && matches!(key.code, Key::Char('q') | Key::Esc)
-            {
-                return Ok(Key::Null);
-            }
-            if !small {
-                return Ok(key.code);
+            if let Some(key) = self.turn(None, &mut render)? {
+                return Ok(key);
             }
         }
     }
+
+    /// Draw once, then wait for a key. With `wait`, give up after that long so
+    /// the caller can show what changed meanwhile.
+    fn turn(
+        &mut self,
+        wait: Option<Duration>,
+        render: &mut impl FnMut(&mut Frame, Rect, Theme),
+    ) -> Result<Option<Key>> {
+        let mut small = false;
+        self.terminal.draw(|f| {
+            let screen = f.area();
+            small = screen.width < 48 || screen.height < 14;
+            if small {
+                f.render_widget(
+                    Paragraph::new("Resize to 48 × 14 or larger. Press q to quit.")
+                        .wrap(Wrap { trim: true }),
+                    screen,
+                );
+                return;
+            }
+            let width = screen.width.saturating_sub(4).min(112);
+            let x = (screen.width - width) / 2;
+            let y = if screen.height >= 20 { 1 } else { 0 };
+            let area = Rect::new(x, y, width, screen.height - y * 2);
+            render(f, area, self.theme);
+        })?;
+        if let Some(wait) = wait
+            && !event::poll(wait)?
+        {
+            return Ok(None);
+        }
+        let Event::Key(key) = event::read()? else {
+            return Ok(None);
+        };
+        if key.kind == KeyEventKind::Release {
+            return Ok(None);
+        }
+        if interrupts(&key) || small && matches!(key.code, Key::Char('q') | Key::Esc) {
+            return Ok(Some(Key::Null));
+        }
+        Ok((!small).then_some(key.code))
+    }
+}
+/// The terminal passes Ctrl-C on as a key while a screen is open.
+fn interrupts(key: &event::KeyEvent) -> bool {
+    key.code == Key::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL)
 }
 
 fn move_by(key: Key, pos: &mut usize, len: usize, page: usize) -> bool {

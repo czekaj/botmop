@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
@@ -153,7 +153,8 @@ pub fn verify(t: &Tree, rel: &Path, kind: Kind) -> Result<Manifest> {
             "missing_install_record"
         );
     }
-    let m = disk::manifest(&root)?;
+    // Cleanup reads every file before it deletes one. A scan doesn't.
+    let m = disk::outline(&root)?;
     ensure!(m.entries.iter().any(|e| !e.directory), "empty");
     ensure!(
         !m.entries.iter().any(|e| suspect(&e.relative)),
@@ -224,33 +225,57 @@ fn build(t: &Tree, pkg: &Path, root: &Path, meta: &Value, m: &Manifest) -> Resul
         .iter()
         .any(|e| e.relative == Path::new("hashmap.json"));
     if indexed && runs(meta, "vitepress build") {
-        let unknown = originals(t, pkg, vitepress_site(root, m)?)?;
+        let unknown = originals(t, pkg, root, vitepress_site(root, m)?)?;
         ensure!(unknown.is_empty(), "unexpected_build_entry");
         Ok(())
     } else {
-        offline(root, meta, m, &originals(t, pkg, vite_site(root, m)?)?)
+        offline(
+            root,
+            meta,
+            m,
+            &originals(t, pkg, root, vite_site(root, m)?)?,
+        )
     }
 }
 
 /// Vite and VitePress copy the `public` folder unchanged. An identical tracked
 /// original stays in the worktree, so removing the copy loses nothing. Return
 /// the files without one.
-fn originals<'a>(t: &Tree, pkg: &Path, mut unknown: Vec<&'a Entry>) -> Result<Vec<&'a Entry>> {
+fn originals<'a>(
+    t: &Tree,
+    pkg: &Path,
+    root: &Path,
+    mut unknown: Vec<&'a Entry>,
+) -> Result<Vec<&'a Entry>> {
     if unknown.is_empty() {
         return Ok(unknown);
     }
+    // Index the tracked files by their path below a `public` folder. A build
+    // can hold a hundred thousand pages, too many to compare with each file.
     let tracked = t.files(pkg)?;
+    let mut files: BTreeMap<PathBuf, Vec<&Path>> = BTreeMap::new();
+    let mut folders = BTreeSet::new();
+    for p in &tracked {
+        let parts: Vec<_> = p.components().collect();
+        for (i, part) in parts.iter().enumerate() {
+            if part.as_os_str() != "public" || i + 1 == parts.len() {
+                continue;
+            }
+            let below: PathBuf = parts[i + 1..].iter().collect();
+            folders.extend(below.ancestors().skip(1).map(Path::to_owned));
+            files.entry(below).or_default().push(p);
+        }
+    }
     unknown.retain(|e| {
-        let copy = Path::new("public").join(&e.relative);
         !if e.directory {
-            tracked
-                .iter()
-                .any(|p| p.ancestors().skip(1).any(|dir| dir.ends_with(&copy)))
+            folders.contains(&e.relative)
         } else {
-            tracked
-                .iter()
-                .filter(|p| p.ends_with(&copy))
-                .any(|p| disk::digest(&t.path.join(p)).is_ok_and(|d| d == e.digest))
+            files.get(&e.relative).is_some_and(|sources| {
+                disk::contents(root, e).is_ok_and(|own| {
+                    let same = |p: &&Path| disk::digest(&t.path.join(p)).is_ok_and(|d| d == own);
+                    sources.iter().any(same)
+                })
+            })
         }
     });
     Ok(unknown)
@@ -698,6 +723,7 @@ fn caches<'a>(
             continue;
         };
         let part = Manifest {
+            outline: String::new(),
             digest: String::new(),
             entries: m
                 .entries

@@ -88,6 +88,10 @@ fn clean_one(
     check_target(j, target, p)?;
     let t = &target.tree;
     let original = target.path();
+    // Read every file while the folder is still in place. One that can't be
+    // read stops the cleanup here, before anything moves.
+    let reviewed = disk::manifest(&original)?;
+    ensure!(reviewed.matches(&target.digest), "target changed");
     let parent = original.parent().unwrap();
     let id = j.new_id();
     let staged = j.stage(&id);
@@ -124,7 +128,7 @@ fn clean_one(
     j.mark(i, Phase::Held, now)?;
     let frozen = disk::manifest(&staged)?;
     ensure!(
-        target.digest == frozen.digest && t.refresh()? == *t,
+        frozen.matches(&target.digest) && frozen.digest == reviewed.digest && t.refresh()? == *t,
         "contents or Git registration changed"
     );
     t.check()?;
@@ -472,7 +476,7 @@ fn purge(j: &mut Journal, i: usize, ctx: &Contexts<'_>) -> Result<()> {
     for (rel, digest) in &retire.generated {
         let folder = staged.join(rel);
         let frozen = disk::manifest(&folder)?;
-        ensure!(frozen.digest == *digest, "generated_files_changed");
+        ensure!(frozen.matches(digest), "generated_files_changed");
         disk::discard(&folder, &frozen)?;
     }
     // Git deletes ignored files without asking, so leave it only tracked ones.

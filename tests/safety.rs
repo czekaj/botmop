@@ -18,11 +18,14 @@ use botmop::{
 };
 use std::{
     cell::Cell,
+    collections::BTreeMap,
     fs,
     io::Write,
-    os::unix::fs::symlink,
+    os::unix::fs::{MetadataExt, PermissionsExt, symlink},
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::atomic::{AtomicBool, Ordering::Relaxed},
+    time::{Duration, SystemTime},
 };
 
 fn git(p: &Path, args: &[&str]) {
@@ -2096,4 +2099,153 @@ fn reports_name_what_changed_without_full_paths() {
         text.contains("`app / fix` · `botmop restore R000001`"),
         "{text}"
     );
+}
+
+#[test]
+fn a_scan_opens_no_file_in_a_folder_it_could_clean() {
+    let f = Fixture::new();
+    f.site();
+    let image = f.put("dist/assets/logo.png", "pixels");
+    let long_ago = SystemTime::UNIX_EPOCH + Duration::from_secs(DAY);
+    let times = fs::FileTimes::new().set_accessed(long_ago);
+    let file = fs::File::options().write(true).open(&image).unwrap();
+    file.set_times(times).unwrap();
+    let opened = || fs::metadata(&image).unwrap().accessed().unwrap();
+    assert_eq!(f.reason("dist"), "ready");
+    assert_eq!(opened(), long_ago);
+    // Cleanup reads every file. A disk that doesn't note reads proves nothing.
+    assert!(
+        !disk::manifest(&f.tree.path.join("dist"))
+            .unwrap()
+            .digest
+            .is_empty()
+    );
+    if opened() == long_ago {
+        eprintln!("skipped: this disk doesn't record when a file is read");
+    }
+}
+#[test]
+fn a_rewrite_that_keeps_its_size_and_time_still_blocks_cleanup() {
+    let mut f = Fixture::new();
+    f.site();
+    let script = f.tree.path.join("dist/assets/app-1234abcd.js");
+    let approved = f.target();
+    let before = fs::metadata(&script).unwrap();
+    let changed = |m: &fs::Metadata| (m.ctime(), m.ctime_nsec());
+    // The disk notes when a file changed, and no program can set that back.
+    // Its clock is coarse, so write until it moves.
+    loop {
+        fs::write(&script, "console.log(2)").unwrap();
+        let file = fs::File::options().write(true).open(&script).unwrap();
+        file.set_modified(before.modified().unwrap()).unwrap();
+        if changed(&fs::metadata(&script).unwrap()) != changed(&before) {
+            break;
+        }
+    }
+    let after = fs::metadata(&script).unwrap();
+    assert_eq!(
+        (after.len(), after.modified().unwrap(), after.ino()),
+        (before.len(), before.modified().unwrap(), before.ino())
+    );
+    let method = Method::Permanent;
+    let log = maintenance::clean(&mut f.j, &[approved], method, 3, &Idle, f.now).unwrap();
+    assert!(log[0].contains("Skipped"), "{log:?}");
+    assert!(script.is_file() && f.j.data.receipts.is_empty());
+    // A new review sees the folder as it is now.
+    f.clean("dist");
+}
+#[test]
+fn a_file_nobody_can_read_blocks_cleanup_before_anything_moves() {
+    let mut f = Fixture::new();
+    f.site();
+    let image = f.put("dist/assets/logo.png", "pixels");
+    fs::set_permissions(&image, fs::Permissions::from_mode(0o200)).unwrap();
+    assert_eq!(f.reason("dist"), "unverified");
+    fs::set_permissions(&image, fs::Permissions::from_mode(0o600)).unwrap();
+    f.clean("dist");
+}
+#[test]
+fn worktrees_are_checked_together_and_a_stop_ends_the_scan() {
+    let f = Fixture::new();
+    f.site();
+    let mut trees = vec![f.tree.clone()];
+    for name in ["two", "three", "four", "five"] {
+        let path = f.tree.path.with_file_name(name);
+        git(
+            &f.tree.repo,
+            &["worktree", "add", "-b", name, path.to_str().unwrap()],
+        );
+        trees.push(git::lookup(&f.tree.repo, &path).unwrap());
+    }
+    let options = Options {
+        at: f.now,
+        ..Default::default()
+    };
+    let idle = Activity::default();
+    let stop = AtomicBool::new(false);
+    let mut together = BTreeMap::new();
+    inventory::check(&trees, &options, &f.j.data, &idle, &stop, |i, row| {
+        together.insert(i, row.unwrap().id);
+    });
+    let alone = |t| {
+        inventory::inspect(t, &options, &f.j.data, &idle)
+            .unwrap()
+            .id
+    };
+    let alone: Vec<_> = trees.iter().map(alone).collect();
+    assert_eq!(together.into_values().collect::<Vec<_>>(), alone);
+
+    // The whole scan tells its listener about each step, in order.
+    let mut steps = vec![];
+    let mut tally = inventory::Tally::default();
+    let repos = [f.tree.repo.clone()].into();
+    let find = |progress: &mut dyn FnMut(usize)| {
+        progress(1);
+        Ok(botmop::projects::Found {
+            repos,
+            ..Default::default()
+        })
+    };
+    let warnings = inventory::stream(find, &options, &f.j.data, &stop, &mut |event| {
+        steps.push(match &event {
+            inventory::Event::Repos(_) => "repos",
+            inventory::Event::Listed(_) => "listed",
+            inventory::Event::Trees(_) => "trees",
+            inventory::Event::Checked(..) => "checked",
+            inventory::Event::Finished(_) => "finished",
+        });
+        tally.accept(event).unwrap();
+    });
+    tally.accept(inventory::Event::Finished(warnings)).unwrap();
+    let mut expected = vec!["repos"];
+    expected.resize(6, "listed");
+    expected.push("trees");
+    expected.resize(12, "checked");
+    assert_eq!(steps, expected);
+    // Whether a folder is ready depends on what else runs on this system.
+    assert_eq!(tally.report(&options).rows.len(), 5);
+
+    stop.store(true, Relaxed);
+    inventory::check(&trees, &options, &f.j.data, &idle, &stop, |_, _| {
+        panic!("checked a worktree after the stop")
+    });
+}
+#[test]
+fn a_removal_staged_by_an_older_version_still_finishes() {
+    let mut f = Fixture::new();
+    f.site();
+    let provider = f.retire();
+    let staged = f.j.stage("R000001");
+    let retirement = f.j.data.receipts[0].retirement.as_mut().unwrap();
+    let recorded = retirement.generated.get_mut(Path::new("dist")).unwrap();
+    assert!(recorded.starts_with("outline-"), "{recorded}");
+    // Versions up to 0.2.0 recorded the contents of every file.
+    *recorded = disk::manifest(&staged.join("dist")).unwrap().digest;
+    assert_eq!(recorded.len(), 64);
+    f.j.save().unwrap();
+    for i in 25..=80 {
+        maintenance::run(&mut f.j, &Idle, &provider, f.now + i * HOUR).unwrap();
+    }
+    assert_eq!(f.j.data.receipts[0].phase, Phase::Removed);
+    assert!(!staged.exists());
 }

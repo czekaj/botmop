@@ -2,10 +2,14 @@ use super::*;
 use crate::console::{label, lines, verdict};
 use botmop::{
     disk::Usage,
-    inventory::{self, Report, Row},
+    inventory::{self, Report, Row, Scan},
 };
+use throbber_widgets_tui::ThrobberState;
 
 fn status(r: &Row, t: Theme, report: &Report) -> Span<'static> {
+    if r.is_waiting() {
+        return span("◌ Checking", t.muted);
+    }
     if r.outputs.iter().any(|o| o.reason == "ready") {
         return span("● Can clean now", t.accent);
     }
@@ -81,6 +85,13 @@ pub(super) struct Browser {
     index: usize,
     offset: usize,
     excluded: std::collections::BTreeSet<String>,
+    /// How many worktrees are checked, and how many there are, until all are.
+    pub(super) checking: Option<(usize, usize)>,
+    /// The rows as last drawn, to keep the same one selected when they move.
+    shown: Vec<String>,
+    /// The person chose a row, so stay on it when the rows move. Until then
+    /// the list stays at the top, where the largest worktrees are.
+    follow: bool,
 }
 
 impl Browser {
@@ -100,7 +111,10 @@ impl Browser {
             t,
             "Worktrees",
             Line::from(span(
-                format!("{} worktrees  ·  Preview", rows.len()),
+                match self.checking {
+                    Some((done, total)) => format!("Checking {done} of {total}  ·  Preview"),
+                    None => format!("{} worktrees  ·  Preview", rows.len()),
+                },
                 t.muted,
             )),
         );
@@ -191,9 +205,18 @@ impl Browser {
                         Style::default()
                     },
                 ),
-                span(format!("{:>10}  ", bytes(r.usage.estimate())), t.title),
+                span(
+                    if r.is_waiting() {
+                        " ".repeat(12)
+                    } else {
+                        format!("{:>10}  ", bytes(r.usage.estimate()))
+                    },
+                    t.title,
+                ),
             ]);
-            if wide {
+            if wide && r.is_waiting() {
+                line.push_span(span(format!("{}   ", "─".repeat(10)), t.edge));
+            } else if wide {
                 let n = ((r.usage.estimate() as f64 / biggest as f64 * 10.).round() as usize)
                     .clamp(1, 10);
                 line.push_span(span("━".repeat(n), if active { t.accent } else { t.muted }));
@@ -229,15 +252,24 @@ impl Browser {
             let age = report.scanned_at.saturating_sub(r.usage.latest) / 86400;
             f.render_widget(
                 span(
-                    format!(
-                        "{} files   ·   Last change {age}d ago   ·   {}",
-                        r.usage.files, r.id
-                    ),
+                    if r.is_waiting() {
+                        format!("Not checked yet   ·   {}", r.id)
+                    } else {
+                        format!(
+                            "{} files   ·   Last change {age}d ago   ·   {}",
+                            r.usage.files, r.id
+                        )
+                    },
                     t.muted,
                 ),
                 row(body, 1),
             );
-            let hint = if let Some(o) = r.outputs.iter().find(|o| o.reason == "ready") {
+            let hint = if r.is_waiting() {
+                span(
+                    "◌ Its size and status appear here when the check ends.",
+                    t.muted,
+                )
+            } else if let Some(o) = r.outputs.iter().find(|o| o.reason == "ready") {
                 span(
                     format!(
                         "✓ {}   ·   {}   ·   Can clean {} now",
@@ -280,9 +312,10 @@ impl Browser {
                     ("↵", "inspect"),
                     (
                         "c",
-                        if included
-                            .iter()
-                            .any(|r| r.outputs.iter().any(|o| o.reason == "ready"))
+                        if self.checking.is_none()
+                            && included
+                                .iter()
+                                .any(|r| r.outputs.iter().any(|o| o.reason == "ready"))
                         {
                             "clean"
                         } else {
@@ -299,10 +332,80 @@ impl Browser {
     }
 }
 
-pub fn browse(report: &Report, saved: Option<Method>) -> Result<Option<cleanup::Approved>> {
+/// How a visit to the list ended.
+pub enum Outcome {
+    Quit,
+    /// The person approved these folders.
+    Clean(cleanup::Approved),
+    /// There was no worktree to list.
+    Empty(Report),
+}
+
+/// Sizes first, with the worktrees still being checked at the end.
+fn arrange(rows: &mut [Row]) {
+    rows.sort_by_key(|r| (r.is_waiting(), std::cmp::Reverse(r.usage.estimate())));
+}
+
+/// Open the list as soon as the worktrees are known, and fill each row in when
+/// its check ends. Folders can be cleaned once every check has ended.
+pub fn browse(scan: Scan, motion: bool, saved: Option<Method>) -> Result<Outcome> {
     let mut ui = Ui::open()?;
     let mut b = Browser::default();
+    let mut spin = ThrobberState::default();
+    let mut frame = 0;
+    let mut view = Report::new(vec![], vec![], &scan.options);
+    let mut listed = false;
+    let mut scan = Some(scan);
     loop {
+        let anchor = b.shown.get(b.index).filter(|_| b.follow).cloned();
+        let mut changed = false;
+        if let Some(live) = &mut scan {
+            let checked = live.poll()?;
+            let tally = &live.tally;
+            if let Some(trees) = tally.trees.as_ref().filter(|_| !listed) {
+                view.rows = trees.iter().map(Row::waiting).collect();
+                listed = true;
+            }
+            for i in checked {
+                let id = tally.trees.as_ref().map(|t| t[i].id());
+                let Some(at) = view.rows.iter().position(|r| Some(&r.id) == id.as_ref()) else {
+                    continue;
+                };
+                match tally.row(i) {
+                    Some(row) => view.rows[at] = row.early(),
+                    None => {
+                        view.rows.remove(at);
+                    }
+                }
+                view.warnings = tally.warnings();
+                changed = true;
+            }
+            if tally.finished() {
+                view = scan.take().unwrap().report();
+                b.checking = None;
+                changed = true;
+                if view.rows.is_empty() {
+                    return Ok(Outcome::Empty(view));
+                }
+            } else {
+                b.checking = tally.trees.as_ref().map(|t| (tally.checked, t.len()));
+                if changed {
+                    arrange(&mut view.rows);
+                }
+            }
+        }
+        let report = &view;
+        if let Some(live) = scan.as_ref().filter(|_| report.rows.is_empty()) {
+            let status = progress::Status::of(&live.tally);
+            ui.terminal
+                .draw(|f| progress::draw(f, ui.theme, &status, &mut spin, frame, motion))?;
+            spin.calc_next();
+            frame += 1;
+            if progress::stopped(progress::tick(motion))? {
+                return Ok(Outcome::Quit);
+            }
+            continue;
+        }
         let needle = b.search.to_lowercase();
         let mut rows = report
             .rows
@@ -321,10 +424,20 @@ pub fn browse(report: &Report, saved: Option<Method>) -> Result<Option<cleanup::
             })
             .collect::<Vec<_>>();
         if b.oldest {
-            rows.sort_by_key(|r| r.usage.latest)
+            rows.sort_by_key(|r| (r.is_waiting(), r.usage.latest))
+        }
+        if changed
+            && let Some(id) = anchor
+            && let Some(at) = rows.iter().position(|r| r.id == id)
+        {
+            b.index = at;
         }
         b.index = b.index.min(rows.len().saturating_sub(1));
-        let key = ui.key(|f, r, t| b.draw(f, r, t, report, &rows))?;
+        b.shown = rows.iter().map(|r| r.id.clone()).collect();
+        let wait = scan.is_some().then(|| progress::tick(motion));
+        let Some(key) = ui.turn(wait, &mut |f, r, t| b.draw(f, r, t, report, &rows))? else {
+            continue;
+        };
         if key == Key::Null {
             break;
         }
@@ -342,6 +455,7 @@ pub fn browse(report: &Report, saved: Option<Method>) -> Result<Option<cleanup::
                 _ => {}
             }
             b.index = 0;
+            b.follow = false;
             continue;
         }
         let moved = if b.details {
@@ -350,17 +464,21 @@ pub fn browse(report: &Report, saved: Option<Method>) -> Result<Option<cleanup::
             move_by(key, &mut b.index, rows.len(), 8)
         };
         if moved {
+            if !b.details {
+                b.follow = b.index != 0;
+            }
             continue;
         }
         match key {
             Key::Char('q') => break,
             Key::Esc if b.details => b.details = false,
             Key::Esc => b.search.clear(),
-            Key::Enter if !rows.is_empty() => {
+            Key::Enter if rows.get(b.index).is_some_and(|r| !r.is_waiting()) => {
                 b.details = !b.details;
+                b.follow = true;
                 b.offset = 0
             }
-            Key::Char('c' | 'C') if !b.details => {
+            Key::Char('c' | 'C') if !b.details && scan.is_none() => {
                 let ready = rows
                     .iter()
                     .filter(|r| !b.excluded.contains(&r.id))
@@ -370,7 +488,7 @@ pub fn browse(report: &Report, saved: Option<Method>) -> Result<Option<cleanup::
                     .collect::<Vec<_>>();
                 if !ready.is_empty() {
                     match cleanup::pick(&mut ui, &ready, &[], None, saved)? {
-                        form::Decision::Next(batch) => return Ok(Some(batch)),
+                        form::Decision::Next(batch) => return Ok(Outcome::Clean(batch)),
                         form::Decision::Cancel => break,
                         form::Decision::Back => {}
                     }
@@ -379,16 +497,18 @@ pub fn browse(report: &Report, saved: Option<Method>) -> Result<Option<cleanup::
             Key::Char('/') if !b.details => b.editing = true,
             Key::Char('s') if !b.details => {
                 b.oldest = !b.oldest;
-                b.index = 0
+                b.index = 0;
+                b.follow = false
             }
             Key::Char(' ') if !b.details && !rows.is_empty() => {
                 let id = &rows[b.index].id;
                 if !b.excluded.remove(id) {
                     b.excluded.insert(id.clone());
                 }
+                b.follow = true;
             }
             _ => {}
         }
     }
-    Ok(None)
+    Ok(Outcome::Quit)
 }

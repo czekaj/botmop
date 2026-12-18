@@ -103,6 +103,8 @@ fn explain(code: &str) -> Option<&'static str> {
         "tracked_content_changed" => "Tracked files changed",
         "generated_files_changed" => "Build or package files changed",
         "missing_files" => "Tracked files are missing",
+        "checking" => "Not checked yet",
+        "stopped" => "The scan was stopped",
         _ => return None,
     })
 }

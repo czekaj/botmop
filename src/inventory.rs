@@ -6,12 +6,17 @@ use crate::{
     journal::{State, Target},
     policy::{self, DAY},
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
+        mpsc,
+    },
 };
 
 #[derive(Clone, Debug)]
@@ -50,9 +55,46 @@ pub struct Row {
     pub reasons: Vec<String>,
     pub outputs: Vec<Output>,
 }
+/// The reason on a row that stands in for a worktree until its check ends.
+pub const CHECKING: &str = "checking";
 impl Row {
     pub fn bytes(&self, code: &str) -> u64 {
         freed([self], &[code])
+    }
+    /// Stands in for a worktree in a list until its check ends.
+    pub fn waiting(tree: &Tree) -> Self {
+        Self {
+            id: tree.id(),
+            tree: tree.clone(),
+            usage: Usage::default(),
+            reasons: vec![CHECKING.into()],
+            outputs: vec![],
+        }
+    }
+    pub fn is_waiting(&self) -> bool {
+        self.reasons.first().is_some_and(|r| r == CHECKING)
+    }
+    /// This row as it looks before the others are known. Space it shares with
+    /// another worktree counts only once the whole report is put together, and
+    /// only the report's rows can be cleaned.
+    pub fn early(&self) -> Self {
+        Self {
+            id: self.id.clone(),
+            tree: self.tree.clone(),
+            usage: self.usage.alone(),
+            reasons: self.reasons.clone(),
+            outputs: self
+                .outputs
+                .iter()
+                .map(|o| Output {
+                    path: o.path.clone(),
+                    kind: o.kind,
+                    usage: o.usage.alone(),
+                    reason: o.reason.clone(),
+                    target: None,
+                })
+                .collect(),
+        }
     }
 }
 /// The space that cleaning every folder with one of these reasons frees.
@@ -131,13 +173,34 @@ impl Report {
         Ok(row)
     }
 }
-pub fn scan(
-    repos: &BTreeSet<PathBuf>,
+/// What a scan reports while it works.
+pub enum Event {
+    /// How many repositories it has found so far.
+    Repos(usize),
+    /// How many worktrees it has found so far.
+    Listed(usize),
+    /// Every worktree, before any of them is checked.
+    Trees(Vec<Tree>),
+    /// One finished check, by the worktree's place in that list.
+    Checked(usize, Box<Result<Row>>),
+    /// The end, with what couldn't be read along the way.
+    Finished(Result<Vec<String>>),
+}
+
+/// Find worktrees and check them, telling the caller about each step. `find`
+/// reports how many repositories it has so far.
+pub fn stream(
+    find: impl FnOnce(&mut dyn FnMut(usize)) -> Result<crate::projects::Found>,
     options: &Options,
     state: &State,
-    mut progress: impl FnMut(usize, usize, &Path),
-) -> Result<Report> {
+    stop: &AtomicBool,
+    tell: &mut dyn FnMut(Event),
+) -> Result<Vec<String>> {
+    // Look at what is running before Botmop starts Git in each worktree, or
+    // it would find its own helpers there and call those worktrees in use.
     let activity = Activity::observe();
+    ensure!(!stop.load(Relaxed), "stopped");
+    let found = find(&mut |n| tell(Event::Repos(n)))?;
     let mut warnings = vec![];
     if activity.unavailable {
         warnings.push(
@@ -150,7 +213,7 @@ pub fn scan(
         );
     }
     let mut trees = vec![];
-    for repo in repos {
+    for repo in &found.repos {
         let listed = match git::list(repo) {
             Ok(listed) => listed,
             Err(e) => {
@@ -159,25 +222,204 @@ pub fn scan(
             }
         };
         for result in listed {
+            ensure!(!stop.load(Relaxed), "stopped");
             match result {
-                Ok(tree) if !tree.path.starts_with(crate::journal::location()?) => trees.push(tree),
+                Ok(tree) if !tree.path.starts_with(crate::journal::location()?) => {
+                    trees.push(tree);
+                    tell(Event::Listed(trees.len()));
+                }
                 Ok(_) => {}
                 Err(e) => warnings.push(e.to_string()),
             }
         }
     }
-    let mut rows = Vec::new();
-    for (i, t) in trees.iter().enumerate() {
-        progress(i + 1, trees.len(), &t.path);
-        match inspect(t, options, state, &activity) {
-            Ok(row) => rows.push(row),
-            Err(e) => warnings.push(format!("{} · {e}", t.path.display())),
+    tell(Event::Trees(trees.clone()));
+    check(&trees, options, state, &activity, stop, |i, row| {
+        tell(Event::Checked(i, Box::new(row)))
+    });
+    // A stop leaves worktrees unchecked, so what was found isn't a report.
+    ensure!(!stop.load(Relaxed), "stopped");
+    warnings.extend(found.warnings);
+    Ok(warnings)
+}
+
+/// Check several worktrees at a time. Each result arrives when it is ready,
+/// with the worktree's place in the list.
+pub fn check(
+    trees: &[Tree],
+    options: &Options,
+    state: &State,
+    activity: &Activity,
+    stop: &AtomicBool,
+    mut each: impl FnMut(usize, Result<Row>),
+) {
+    let next = AtomicUsize::new(0);
+    let workers = std::thread::available_parallelism()
+        .map_or(4, |n| n.get())
+        .min(8)
+        .min(trees.len());
+    let (tx, rx) = mpsc::channel();
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            let (tx, next) = (tx.clone(), &next);
+            scope.spawn(move || {
+                loop {
+                    let i = next.fetch_add(1, Relaxed);
+                    if i >= trees.len() || stop.load(Relaxed) {
+                        break;
+                    }
+                    let row = examine(&trees[i], options, state, activity, stop);
+                    if tx.send((i, row)).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        drop(tx);
+        for (i, row) in rx {
+            each(i, row)
+        }
+    });
+}
+
+/// Puts a scan's events back together, whatever order the checks end in.
+#[derive(Default)]
+pub struct Tally {
+    pub repos: usize,
+    pub listed: usize,
+    /// Empty until every worktree is found.
+    pub trees: Option<Vec<Tree>>,
+    rows: Vec<Option<Row>>,
+    failed: BTreeMap<usize, String>,
+    pub checked: usize,
+    /// The worktree whose check ended last.
+    pub latest: Option<usize>,
+    finished: Option<Vec<String>>,
+}
+impl Tally {
+    /// Returns the place of a worktree whose check just ended.
+    pub fn accept(&mut self, event: Event) -> Result<Option<usize>> {
+        match event {
+            Event::Repos(n) => self.repos = n,
+            Event::Listed(n) => self.listed = n,
+            Event::Trees(trees) => {
+                self.listed = trees.len();
+                self.rows = trees.iter().map(|_| None).collect();
+                self.trees = Some(trees);
+            }
+            Event::Checked(i, row) => {
+                let Some(tree) = self.trees.as_ref().and_then(|t| t.get(i)) else {
+                    return Ok(None);
+                };
+                match *row {
+                    Ok(row) => self.rows[i] = Some(row),
+                    Err(e) => {
+                        self.failed
+                            .insert(i, format!("{} · {e}", tree.path.display()));
+                    }
+                }
+                self.checked += 1;
+                self.latest = Some(i);
+                return Ok(Some(i));
+            }
+            Event::Finished(warnings) => self.finished = Some(warnings?),
+        }
+        Ok(None)
+    }
+    pub fn finished(&self) -> bool {
+        self.finished.is_some()
+    }
+    pub fn row(&self, i: usize) -> Option<&Row> {
+        self.rows.get(i)?.as_ref()
+    }
+    /// What couldn't be read so far.
+    pub fn warnings(&self) -> Vec<String> {
+        let mut all = self.finished.clone().unwrap_or_default();
+        all.extend(self.failed.values().cloned());
+        all
+    }
+    pub fn report(self, options: &Options) -> Report {
+        let warnings = self.warnings();
+        Report::new(self.rows.into_iter().flatten().collect(), warnings, options)
+    }
+}
+
+/// A scan that runs on its own while the caller stays free to draw and to
+/// read keys. Dropping it tells the checks to stop.
+pub struct Scan {
+    events: mpsc::Receiver<Event>,
+    stop: Arc<AtomicBool>,
+    pub tally: Tally,
+    pub options: Options,
+}
+impl Scan {
+    pub fn start(
+        find: impl FnOnce(&mut dyn FnMut(usize)) -> Result<crate::projects::Found> + Send + 'static,
+        options: Options,
+        state: State,
+    ) -> Self {
+        let (tx, events) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let (flag, scope) = (stop.clone(), options.clone());
+        // Nothing here writes, so the program can end while this still runs.
+        std::thread::spawn(move || {
+            let end = stream(find, &scope, &state, &flag, &mut |e| {
+                let _ = tx.send(e);
+            });
+            let _ = tx.send(Event::Finished(end));
+        });
+        Self {
+            events,
+            stop,
+            tally: Tally::default(),
+            options,
         }
     }
-    Ok(Report::new(rows, warnings, options))
+    /// Take in what has arrived. Returns the places of the worktrees whose
+    /// checks ended.
+    pub fn poll(&mut self) -> Result<Vec<usize>> {
+        let mut checked = vec![];
+        loop {
+            match self.events.try_recv() {
+                Ok(event) => checked.extend(self.tally.accept(event)?),
+                Err(mpsc::TryRecvError::Empty) => break,
+                // Nothing more will arrive, so waiting would never end.
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    ensure!(self.tally.finished(), "the scan stopped early");
+                    break;
+                }
+            }
+        }
+        Ok(checked)
+    }
+    /// Wait for the end.
+    pub fn wait(mut self) -> Result<Report> {
+        while !self.tally.finished() {
+            let event = self.events.recv().context("the scan stopped early")?;
+            self.tally.accept(event)?;
+        }
+        Ok(self.report())
+    }
+    pub fn report(mut self) -> Report {
+        std::mem::take(&mut self.tally).report(&self.options)
+    }
+}
+impl Drop for Scan {
+    fn drop(&mut self) {
+        self.stop.store(true, Relaxed)
+    }
 }
 
 pub fn inspect(t: &Tree, options: &Options, state: &State, activity: &Activity) -> Result<Row> {
+    examine(t, options, state, activity, &AtomicBool::new(false))
+}
+fn examine(
+    t: &Tree,
+    options: &Options,
+    state: &State,
+    activity: &Activity,
+    stop: &AtomicBool,
+) -> Result<Row> {
     let mut reasons = vec![];
     if let Some(r) = state.held(t) {
         reasons.push(r.into())
@@ -192,6 +434,7 @@ pub fn inspect(t: &Tree, options: &Options, state: &State, activity: &Activity) 
         .follow_root_links(false)
         .into_iter();
     while let Some(item) = walk.next() {
+        ensure!(!stop.load(Relaxed), "stopped");
         let e = item?;
         let p = e.path();
         let rel = p.strip_prefix(&t.path)?;
@@ -314,10 +557,99 @@ pub fn verify(t: &Tree, rel: &Path, kind: Kind, bytes: u64) -> Result<Target> {
         tree: t.clone(),
         rel: rel.to_owned(),
         kind,
-        digest: m.digest,
+        digest: m.outline,
         parent_id: disk::identity(root.parent().unwrap())?,
         root_id: disk::identity(&root)?,
         bytes,
         copies: Copies::default(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::git::Owner;
+
+    fn tree(name: &str) -> Tree {
+        Tree {
+            repo: "/dev/app".into(),
+            path: format!("/trees/{name}").into(),
+            branch: Some(name.into()),
+            head: "0123456789abcdef".into(),
+            admin: format!("/dev/app/.git/worktrees/{name}").into(),
+            root_id: Default::default(),
+            admin_id: Default::default(),
+            repo_id: Default::default(),
+            locked: false,
+            owner: Owner::Git,
+        }
+    }
+    fn row(t: &Tree, bytes: u64) -> Row {
+        Row {
+            usage: Usage {
+                exclusive: bytes,
+                ..Default::default()
+            },
+            reasons: vec![],
+            ..Row::waiting(t)
+        }
+    }
+    #[test]
+    fn checks_can_end_in_any_order() {
+        let trees = [tree("a"), tree("b"), tree("c")];
+        let mut tally = Tally::default();
+        let mut accept = |event| tally.accept(event).unwrap();
+        // Nothing is listed yet, so this check belongs to no worktree.
+        assert_eq!(
+            accept(Event::Checked(0, Box::new(Ok(row(&trees[0], 1))))),
+            None
+        );
+        assert_eq!(accept(Event::Trees(trees.to_vec())), None);
+        assert_eq!(
+            accept(Event::Checked(2, Box::new(Ok(row(&trees[2], 5))))),
+            Some(2)
+        );
+        let failed = Event::Checked(1, Box::new(Err(anyhow::anyhow!("unreadable"))));
+        assert_eq!(accept(failed), Some(1));
+        assert_eq!(
+            accept(Event::Checked(0, Box::new(Ok(row(&trees[0], 9))))),
+            Some(0)
+        );
+        assert_eq!(
+            accept(Event::Checked(7, Box::new(Ok(row(&trees[0], 9))))),
+            None
+        );
+        assert!(tally.row(1).is_none() && !tally.finished());
+        assert_eq!((tally.checked, tally.latest), (3, Some(0)));
+        tally
+            .accept(Event::Finished(Ok(vec!["first".into()])))
+            .unwrap();
+        assert!(tally.finished());
+        let report = tally.report(&Options::default());
+        assert_eq!(report.warnings, ["first", "/trees/b · unreadable"]);
+        let sizes: Vec<_> = report.rows.iter().map(|r| r.usage.estimate()).collect();
+        assert_eq!(sizes, [9, 5]);
+    }
+    #[test]
+    fn a_scan_that_dies_is_an_error_and_not_an_endless_wait() {
+        let (tx, events) = mpsc::channel();
+        let mut scan = Scan {
+            events,
+            stop: Default::default(),
+            tally: Tally::default(),
+            options: Options::default(),
+        };
+        tx.send(Event::Listed(3)).unwrap();
+        assert!(scan.poll().unwrap().is_empty());
+        assert_eq!(scan.tally.listed, 3);
+        drop(tx);
+        let error = scan.poll().unwrap_err();
+        assert_eq!(error.to_string(), "the scan stopped early");
+    }
+    #[test]
+    fn a_scan_that_fails_says_why() {
+        let failed = Event::Finished(Err(anyhow::anyhow!("no home directory")));
+        let error = Tally::default().accept(failed).unwrap_err();
+        assert_eq!(error.to_string(), "no home directory");
+    }
 }
