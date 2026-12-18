@@ -288,13 +288,15 @@ pub(super) fn lines(
     let wait = inventory::freed([r], &["ready", "app_open"]).saturating_sub(ready);
     let total = r.usage.estimate();
     let kept = total.saturating_sub(ready + wait);
-    let parts = [
-        (ready, t.accent, "●", "Can clean now"),
-        (wait, t.wait, "◷", "After apps quit"),
-        (kept, t.muted, "◇", "Protected"),
-    ];
+    let mut parts = vec![(ready, t.accent, "●", "Can clean now")];
+    // As in the list, the part that waits for an app shows only when there
+    // is one.
+    if wait > 0 {
+        parts.push((wait, t.wait, "◷", "After apps quit"));
+    }
+    parts.push((kept, t.muted, "◇", "Protected"));
     let mut legend = Line::default();
-    for (amount, style, icon, name) in parts {
+    for &(amount, style, icon, name) in &parts {
         if legend.width() > 0 {
             legend.push_span("    ");
         }
@@ -311,7 +313,8 @@ pub(super) fn lines(
         legend.push_span(span(bytes(amount), figure));
     }
     out.push(legend);
-    out.push(meter(&parts.map(|p| (p.0, p.1)), total, w));
+    let bar = parts.iter().map(|p| (p.0, p.1)).collect::<Vec<_>>();
+    out.push(meter(&bar, total, w));
     out.push(Line::default());
 
     let marks = checks(r, report).into_iter().map(|(mark, text)| {

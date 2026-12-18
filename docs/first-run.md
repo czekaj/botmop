@@ -41,7 +41,7 @@ The numbers show [estimated space](safety.md#estimates). Nothing has moved.
 | Status | What to do |
 | --- | --- |
 | Can clean now | Review the eligible folders. Check whether a pending job or another user still needs them. |
-| After apps quit | On Linux, Codex or Claude Code can hide its open files, so Botmop can’t tell which worktrees it is using. Quit the app and its helpers, then scan again or [queue the folders](#finish-once-the-apps-quit). |
+| After apps quit | Appears only when something waits for an app. On Linux, Codex or Claude Code can hide its open files, so Botmop can’t tell which worktrees it is using. Quit the app and its helpers, then scan again or [queue the folders](#finish-once-the-apps-quit). |
 | Protected | Check the reason on the worktree, such as **Local changes** or **Locked in Git**. Botmop skips these files. |
 
 **1 of 3 days idle** means one full day has passed since the last change. Botmop needs three by default. File and directory changes, Git activity and recorded session endings can restart the clock. Botmop’s own cleanup doesn’t. Age alone can’t tell you whether an agent has finished.

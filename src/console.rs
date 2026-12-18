@@ -203,13 +203,14 @@ pub fn detail(row: &Row, now: u64) {
         println!("and {} older", history.ahead - history.commits.len());
     }
 }
-fn summary(r: &Report) -> String {
-    format!(
-        "Can clean now  {}    After apps quit  {}    {} worktrees",
-        bytes(r.ready_bytes),
-        bytes(r.waiting_bytes),
-        r.rows.len()
-    )
+/// The totals that head the plain report. Few scans find anything that waits
+/// for an app, so that total is named only when one does.
+pub(super) fn summary(r: &Report) -> String {
+    let mut out = format!("Can clean now  {}", bytes(r.ready_bytes));
+    if r.waiting_bytes > 0 {
+        out += &format!("    After apps quit  {}", bytes(r.waiting_bytes));
+    }
+    format!("{out}    {} worktrees", r.rows.len())
 }
 pub fn report(r: &Report, plan: bool, width: usize, color: bool) {
     let header = summary(r);

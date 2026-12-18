@@ -130,26 +130,53 @@ fn preview_explains_eligibility_and_names_the_blocker() {
         unknown_bytes: 0,
     };
     let rows = report.rows.iter().collect::<Vec<_>>();
-    for w in [44, 65, 76, 82] {
-        let view = render(w, 21, |f| {
+    let draw = |w, rows: &[&Row]| {
+        render(w, 21, |f| {
             browser::Browser::default().draw(
                 f,
                 f.area(),
                 Theme::palette(true, true, false),
                 &report,
-                &rows,
+                rows,
             )
-        });
+        })
+    };
+    for w in [44, 65, 76, 82] {
+        let view = draw(w, &rows);
+        let waits = if w >= 48 {
+            "After apps quit"
+        } else {
+            "App open"
+        };
         for text in [
             "Can clean now",
             "Claude Code open",
             "1 of 3 days idle",
             "Protected",
+            waits,
         ] {
             assert!(view.contains(text), "width {w} lost {text}");
         }
         assert!(!view.contains("Removed") && !view.contains("Waiting"));
+        // With nothing waiting for an app, that total has no place.
+        let rest = draw(w, &[rows[0], rows[2]]);
+        for text in ["Can clean now", "1 of 3 days idle", "Protected"] {
+            assert!(rest.contains(text), "width {w} lost {text}");
+        }
+        assert!(
+            !rest.contains("apps quit") && !rest.contains("App open"),
+            "width {w} names a total that is empty: {rest}"
+        );
     }
+    let total = |waiting_bytes| {
+        crate::console::summary(&Report {
+            waiting_bytes,
+            rows: vec![],
+            ..Report::new(vec![], vec![], &Options::default())
+        })
+    };
+    assert_eq!(total(0), "Can clean now  0 B    0 worktrees");
+    assert!(total(1_000_000).contains("    After apps quit  1.00 MB    "));
 }
 
 #[test]
@@ -384,7 +411,7 @@ fn the_card_names_what_holds_a_worktree_back() {
     ] {
         assert!(recent.contains(text), "lost {text} in {recent}");
     }
-    assert!(!recent.contains("newer commit"));
+    assert!(!recent.contains("newer commit") && !recent.contains("After apps quit"));
     let open = view("app_open", Owner::Claude);
     for text in [
         " ◷ Claude Code open ",
@@ -392,6 +419,7 @@ fn the_card_names_what_holds_a_worktree_back() {
         "Quit Claude Code and its helpers, then scan again.",
         "◷ dist",
         "After Claude Code quits",
+        "◷ After apps quit  1.00 MB",
     ] {
         assert!(open.contains(text), "lost {text} in {open}");
     }
