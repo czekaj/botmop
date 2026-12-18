@@ -4,11 +4,33 @@ title: "[Bug] "
 body:
   - type: markdown
     attributes:
-      value: "For possible data loss or a security issue, follow SECURITY.md. Replace private paths and names with examples."
+      value: "For possible data loss or a security issue, follow [SECURITY.md](https://github.com/czekaj/botmop/blob/main/SECURITY.md). Replace private paths and names with examples."
   - type: input
     id: version
     attributes:
-      label: Botmop version and operating system
+      label: Botmop version
+      description: Run `botmop --version`.
+      placeholder: botmop 0.2.4
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: Operating system
+      placeholder: macOS 26 on Apple silicon, or Ubuntu 24.04
+    validations:
+      required: true
+  - type: textarea
+    id: happened
+    attributes:
+      label: What happened?
+      description: Include the command you ran and what Botmop printed.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What did you expect?
     validations:
       required: true
   - type: textarea
@@ -18,8 +40,8 @@ body:
     validations:
       required: true
   - type: textarea
-    id: result
+    id: explain
     attributes:
-      label: What did you expect and what happened?
-    validations:
-      required: true
+      label: Output of botmop explain
+      description: "If a worktree is involved, paste what `botmop explain <ID>` prints for it. `botmop scan` lists each worktree’s ID in the first column. Replace private paths, branch names and commit messages with examples."
+      render: text

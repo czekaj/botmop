@@ -1,0 +1,81 @@
+name: Commits
+
+# A pull request's title and commit subjects are conventional commits, as
+# CONTRIBUTING.md describes.
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize]
+
+permissions:
+  contents: read
+
+# A new title or push replaces the run before it.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  conventional-commits:
+    name: Conventional commits
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The check reads every commit of the pull request.
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check the title and each commit subject
+        shell: sh
+        # Anyone can write a title or a subject, so they reach the script as
+        # data and are never pasted into it.
+        env:
+          TITLE: ${{ github.event.pull_request.title }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_BRANCH: ${{ github.event.pull_request.base.ref }}
+        run: |
+          set -eu
+          types='feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert'
+          # type(scope)!: description, where the scope and the ! can be left out.
+          conventional="^($types)(\([^()[:space:]]+\))?!?: [^[:space:]]"
+          # Git and GitHub write these subjects for a revert.
+          reverted='^(Revert|Reapply) ".+"'
+
+          failed=0
+          checked=0
+          check() {
+            checked=$((checked + 1))
+            if ! printf '%s\n' "$2" | LC_ALL=C grep -Eq -e "$conventional" -e "$reverted"; then
+              printf '::error title=Not a conventional commit::%s: %s\n' "$1" "$2"
+              failed=1
+            fi
+          }
+
+          # A title is one line. Keep it that way when it is printed.
+          check 'Pull request title' "$(printf '%s' "$TITLE" | tr '\r\n' '  ')"
+
+          # Leave out merges and the commits the base branch already has.
+          commits=$(git log --no-merges --format='%h %s' "$HEAD_SHA" \
+            --not "$BASE_SHA" "origin/$BASE_BRANCH")
+          while read -r commit subject; do
+            [ -z "$commit" ] || check "Commit $commit" "$subject"
+          done <<EOF
+          $commits
+          EOF
+
+          if [ "$failed" -eq 1 ]; then
+            printf '%s\n' '' \
+              'Write the pull request title and each commit subject like this:' \
+              '' \
+              '  fix(clean): skip a folder that changed after review' \
+              '' \
+              "The type is one of $(printf '%s' "$types" | sed 's/|/, /g')." \
+              'The scope in parentheses can be left out.' \
+              '' \
+              'Rename the pull request to fix its title. To fix a commit subject,' \
+              'reword the commit and push the branch again.' \
+              'https://github.com/czekaj/botmop/blob/main/CONTRIBUTING.md#commit-messages'
+            exit 1
+          fi
+          echo "The title is a conventional commit. Commit subjects checked: $((checked - 1))."

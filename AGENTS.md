@@ -13,6 +13,13 @@
 - Test cleanup rules against the sample projects in `tests/real` when a build tool's real output matters.
 - Use fixtures for GitHub, Trash and agent sessions. Don't use the real ones.
 
+## Commits and pull requests
+
+Pull request titles and commit subjects use [conventional commits](CONTRIBUTING.md#commit-messages), such as `fix(clean): skip a folder that changed after review` or `docs: explain how to verify a download`. A check fails the pull request when one doesn't.
+
+- The type is `feat`, `fix`, `docs`, `style`, `refactor`, `perf`, `test`, `build`, `ci`, `chore` or `revert`. The scope in parentheses can be left out.
+- Check each subject before you commit. The check reads every commit on the branch except merges.
+
 ## Gates
 
 These stop accidents. Don't weaken, bypass or imitate them to make a command work. If a gate blocks something you need, ask the user.
