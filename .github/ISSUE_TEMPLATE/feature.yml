@@ -1,0 +1,26 @@
+name: Feature request
+description: Suggest a command, a setting or another kind of folder to clean.
+title: "[Feature] "
+body:
+  - type: markdown
+    attributes:
+      value: "Replace private paths and names with examples."
+  - type: textarea
+    id: goal
+    attributes:
+      label: What do you want to do?
+      description: Describe the task and where Botmop stops or slows you today.
+    validations:
+      required: true
+  - type: textarea
+    id: change
+    attributes:
+      label: What should Botmop do?
+      description: Name the command, flag, message or default you have in mind.
+    validations:
+      required: true
+  - type: textarea
+    id: folder
+    attributes:
+      label: "New kind of folder: tool, path and how to rebuild it"
+      description: "To have Botmop clean another tool’s output, name the tool, the folder’s usual path, what it contains, the command that rebuilds it and anything in it that can’t be rebuilt."
