@@ -2616,3 +2616,90 @@ fn a_worktree_says_when_main_already_holds_its_changes() {
     let h = read(&f);
     assert_eq!((h.ahead, h.behind, h.landed), (1, 1, Some(Missing)));
 }
+/// Give a file the time of a write that many seconds after `start`.
+fn dated(path: &Path, start: SystemTime, after: u64) {
+    let file = fs::File::options().write(true).open(path).unwrap();
+    file.set_modified(start + Duration::from_secs(after))
+        .unwrap();
+}
+#[test]
+fn a_build_folder_is_trusted_when_one_build_run_wrote_all_of_it() {
+    let mut f = Fixture::new();
+    f.site();
+    // Pages that the project's own plugin writes, under names no rule knows.
+    let page = f.put("dist/pages/about.txt", "about");
+    let rules = f.put("dist/_redirects", "/old /new");
+    assert_eq!(f.reason("dist"), "unexpected_build_entry");
+
+    // Vite's own list of the build says which run wrote the folder.
+    let list = r#"{"src/main.js":{"file":"assets/app-1234abcd.js"}}"#;
+    let record = f.put("dist/.vite/manifest.json", list);
+    assert_eq!(f.reason("dist"), "ready");
+    // The plugin goes on writing after the list is on disk.
+    let written = fs::metadata(&record).unwrap().modified().unwrap();
+    dated(&page, written, 40);
+    dated(&rules, written, 90);
+    assert_eq!(f.reason("dist"), "ready");
+
+    // A change a minute after the last write is not the build's.
+    dated(&rules, written, 101);
+    assert_eq!(f.reason("dist"), "later_writes");
+    // Neither is a file from before the run that no rule knows.
+    age(&rules);
+    assert_eq!(f.reason("dist"), "unexpected_build_entry");
+    dated(&rules, written, 0);
+    assert_eq!(f.reason("dist"), "ready");
+
+    // A list that names a file the folder lacks is not this build's list.
+    f.put(
+        "dist/.vite/manifest.json",
+        &list.replace("app-1234abcd", "gone-1234abcd"),
+    );
+    assert_eq!(f.reason("dist"), "unexpected_build_entry");
+    f.put("dist/.vite/manifest.json", list);
+    assert_eq!(f.reason("dist"), "ready");
+
+    // One run doesn't excuse what was never safe to remove.
+    let secret = f.put("dist/.env.production", "KEY=1");
+    assert_eq!(f.reason("dist"), "sensitive_file");
+    fs::remove_file(secret).unwrap();
+    let link = f.tree.path.join("dist/pages/home.txt");
+    symlink("about.txt", &link).unwrap();
+    assert_eq!(f.reason("dist"), "unsafe_entry");
+    fs::remove_file(link).unwrap();
+
+    f.clean("dist");
+    f.tree.check().unwrap();
+}
+#[test]
+fn a_cache_is_accepted_when_a_package_below_it_lists_the_tool() {
+    let mut f = Fixture::new();
+    let commit = |f: &mut Fixture, member: &str| {
+        // The first package lists no tool.
+        f.put("package.json", r#"{"private":true}"#);
+        f.put("packages/ui/package.json", member);
+        git(&f.tree.path, &["add", "."]);
+        git(&f.tree.path, &["commit", "-m", "Packages"]);
+        f.tree = f.tree.refresh().unwrap();
+    };
+    let caches = ["node_modules/.vitest-cache", "node_modules/.vite"];
+    commit(&mut f, r#"{"devDependencies":{"left-pad":"^1"}}"#);
+    f.caches();
+    // A package file that Git doesn't track proves nothing.
+    f.put(
+        "node_modules/tool/package.json",
+        r#"{"devDependencies":{"vitest":"^3"}}"#,
+    );
+    for cache in caches {
+        assert_eq!(f.reason(cache), "unknown_producer", "{cache}");
+    }
+    // The package file is read. Nothing in it runs.
+    let member = r#"{"scripts":{"prepare":"touch ../../ran","test":"touch ../../ran"},"devDependencies":{"vitest":"^3"}}"#;
+    commit(&mut f, member);
+    for cache in caches {
+        assert_eq!(f.reason(cache), "ready", "{cache}");
+    }
+    assert!(!f.tree.path.join("ran").exists());
+    f.clean("node_modules/.vitest-cache");
+    f.tree.check().unwrap();
+}

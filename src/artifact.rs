@@ -179,11 +179,11 @@ fn contents(
         Kind::Build => build(t, pkg, root, meta, m),
         Kind::Vite => {
             // Vitest and VitePress bring their own Vite.
-            producer(meta, &["vite", "vitest", "vitepress"])?;
+            declared(t, pkg, meta, &["vite", "vitest", "vitepress"])?;
             vite(root, m)
         }
         Kind::Vitest => {
-            producer(meta, &["vitest"])?;
+            declared(t, pkg, meta, &["vitest"])?;
             vitest(root, m)
         }
         Kind::Npm => npm(t, pkg, root, meta, m),
@@ -195,6 +195,28 @@ fn producer(meta: &Value, names: &[&str]) -> Result<()> {
         ["dependencies", "devDependencies"]
             .iter()
             .any(|k| names.iter().any(|name| meta[k][name].is_string())),
+        "unknown_producer"
+    );
+    Ok(())
+}
+/// The most package files read to find the one that lists a tool.
+const MEMBERS: usize = 512;
+/// A cache in a project of several packages sits beside the first of them,
+/// while any of them can list the tool that fills it. Accept the cache when
+/// its own package or one below it does. Only package files that Git tracks
+/// count, and they are read, never run.
+fn declared(t: &Tree, pkg: &Path, meta: &Value, names: &[&str]) -> Result<()> {
+    if producer(meta, names).is_ok() {
+        return Ok(());
+    }
+    let tracked = t.files(pkg)?;
+    let member = |p: &&PathBuf| {
+        p.file_name().is_some_and(|name| name == "package.json")
+            && !p.components().any(|c| c.as_os_str() == "node_modules")
+    };
+    let lists = |p: &PathBuf| json(&t.path.join(p)).is_ok_and(|v| producer(&v, names).is_ok());
+    ensure!(
+        tracked.iter().filter(member).take(MEMBERS).any(lists),
         "unknown_producer"
     );
     Ok(())
@@ -424,6 +446,52 @@ fn vite_hash(stem: &str) -> Option<bool> {
     (name.len() > 1 && name.ends_with(b"-") && hash(tail)).then_some(true)
 }
 
+/// The longest pause between two writes of one build run, in seconds.
+const PAUSE: i64 = 60;
+/// When the build run that wrote `record` began and ended: the stretch of
+/// writes around it with no pause longer than a minute. A build's own plugins
+/// and the steps after it keep writing once its record is on disk, so the
+/// record's time alone is not when the build ended.
+fn run(m: &Manifest, record: i64) -> (i64, i64) {
+    let mut times: Vec<i64> = m.entries.iter().map(|e| e.mtime).collect();
+    times.sort_unstable();
+    let (mut start, mut end) = (record, record);
+    for &time in times.iter().filter(|&&time| time > record) {
+        if time - end > PAUSE {
+            break;
+        }
+        end = time;
+    }
+    for &time in times.iter().rev().filter(|&&time| time < record) {
+        if start - time > PAUSE {
+            break;
+        }
+        start = time;
+    }
+    (start, end)
+}
+/// Vite's own list of what a build wrote, kept when `build.manifest` is on.
+/// Returns when it was written, if every file it names is in the folder.
+fn vite_record(root: &Path, m: &Manifest) -> Option<i64> {
+    let at = Path::new(".vite/manifest.json");
+    let file = |e: &&Entry| !e.directory && e.link.is_none();
+    let entry = m.entries.iter().filter(file).find(|e| e.relative == at)?;
+    let record = json(&root.join(at)).ok()?;
+    let chunks = record.as_object().filter(|o| !o.is_empty())?;
+    let files: BTreeSet<&Path> = m
+        .entries
+        .iter()
+        .filter(file)
+        .map(|e| &*e.relative)
+        .collect();
+    let written = |chunk: &Value| {
+        chunk["file"]
+            .as_str()
+            .is_some_and(|f| files.contains(Path::new(f)))
+    };
+    chunks.values().all(written).then_some(entry.mtime)
+}
+
 /// Return the files that need another explanation.
 fn vite_site<'a>(root: &Path, m: &'a Manifest) -> Result<Vec<&'a Entry>> {
     let index = String::from_utf8(disk::read(&root.join("index.html"), 16 * 1024 * 1024)?)?;
@@ -499,8 +567,15 @@ fn vite_site<'a>(root: &Path, m: &'a Manifest) -> Result<Vec<&'a Entry>> {
     ensure!(bundle, "missing_bundle");
     loaded(root, m, &mut unclear)?;
     ensure!(unclear.is_empty(), "unexpected_build_entry");
-    if let Some(end) = completed {
+    if let Some(record) = completed {
+        let (_, end) = run(m, record);
         ensure!(m.entries.iter().all(|e| e.mtime <= end), "later_writes");
+    }
+    // A file that the build run itself wrote needs no other explanation,
+    // whatever its name. Without Vite's list there is no run to place it in.
+    if let Some(record) = vite_record(root, m) {
+        let (start, end) = run(m, record);
+        unknown.retain(|e| e.mtime < start || e.mtime > end);
     }
     Ok(unknown)
 }
