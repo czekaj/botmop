@@ -36,8 +36,9 @@ impl Commits {
 /// project can't hold up keys, and only a few run at a time.
 pub(super) struct Reader {
     known: BTreeMap<String, Commits>,
-    /// What each answer rests on: the project's branches as [`git::basis`]
-    /// numbers them. Nothing when they couldn't be listed.
+    /// What each answer rests on: the project's branches and the worktree's
+    /// own, as [`Tree::basis`] numbers them. Nothing when they couldn't be
+    /// listed, or when they changed while the answer was read.
     basis: BTreeMap<String, Option<u64>>,
     /// The worktrees a cleanup review asked about, each with the round of
     /// that review and the project's branches at that moment.
@@ -159,8 +160,18 @@ impl Reader {
                 // The answer comes from one listing of the branches, and so
                 // does the number that says which listing it was.
                 let listed = git::tips(&tree.repo);
-                let basis = listed.as_ref().ok().map(|listed| git::basis(listed));
+                let mut basis = listed.as_ref().ok().map(|listed| tree.basis(listed));
                 let answer = listed.and_then(|listed| tree.history_from(&listed));
+                // Where missing commits are held is read from the remote's
+                // branches as they are by then. Had a fetch changed them since
+                // the listing, the answer would rest on two listings. It then
+                // counts for no later review, which reads it again.
+                let missing = |h: &History| h.landed == Some(git::Landed::Missing);
+                if matches!(&answer, Ok(Some(h)) if missing(h)) {
+                    let after = git::tips(&tree.repo).ok();
+                    let after = after.map(|listed| tree.basis(&listed));
+                    basis = basis.filter(|_| basis == after);
+                }
                 let _ = tx.send((tree, round, basis, answer));
             });
         }
@@ -512,7 +523,7 @@ pub(super) fn lines(
             "ready" if size > 0 => None,
             "ready" => Some(policy::describe("shared_space")),
             "app_open" | "recent" => None,
-            code => Some(policy::describe(code)),
+            _ => Some(r.why(o)),
         };
         let reason = reason.filter(|full| *full != status);
         let path = safe(&o.path.display().to_string());

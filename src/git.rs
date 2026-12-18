@@ -510,7 +510,8 @@ pub enum Held {
     /// A branch on a remote holds all of them, as of the last fetch.
     Remote(String),
     /// No branch on a remote holds all of them. This computer has the only
-    /// copy of this many, the newest among them. A remote may hold the rest.
+    /// copy of this many: the ones that neither the base nor a branch on a
+    /// remote holds. A remote may hold the rest, older or newer.
     Here(usize),
 }
 impl History {
@@ -562,8 +563,18 @@ impl Tree {
     pub fn history(&self) -> Result<Option<History>> {
         self.history_from(&tips(&self.repo)?)
     }
+    /// A number that changes when this worktree's comparison, read from what
+    /// [`tips`] printed, could come out differently: what [`basis`] numbers,
+    /// and the commit the worktree's own branch names.
+    pub fn basis(&self, listed: &str) -> u64 {
+        let own = self.branch.as_ref().map(|b| format!("refs/heads/{b} "));
+        let own = own.and_then(|own| listed.lines().find(|line| line.starts_with(&own)));
+        let mut hash = DefaultHasher::new();
+        (basis(listed), own).hash(&mut hash);
+        hash.finish()
+    }
     /// The same, from what [`tips`] printed. Whoever keeps the answer can
-    /// then tell with [`basis`] whether it still holds.
+    /// then tell with [`Tree::basis`] whether it still holds.
     pub fn history_from(&self, listed: &str) -> Result<Option<History>> {
         // Each branch with the commit it names now. Everything below compares
         // with that commit, so a branch that moves meanwhile changes nothing.
@@ -577,6 +588,16 @@ impl Tree {
         }
         let names = mains(listed);
         let own = self.branch.as_ref().map(|b| format!("refs/heads/{b}"));
+        // The worktree's own branch may have a commit that was made after
+        // the worktree was listed. Its commits are the branch's as it is now.
+        let now = own.as_deref().and_then(|own| known.get(own));
+        if let Some(&tip) = now.filter(|tip| **tip != self.head && !tip.is_empty()) {
+            let moved = Self {
+                head: tip.into(),
+                ..self.clone()
+            };
+            return moved.history_from(listed);
+        }
         let mut best: Option<(usize, usize, String, &str)> = None;
         for name in names {
             for base in [
@@ -783,12 +804,7 @@ impl Tree {
         let fork = within(git(&["merge-base", base, &self.head]), until)?;
         let fork = String::from_utf8_lossy(&fork);
         let fork = fork.lines().next().context("no commit in common")?;
-        let places = |from: &str, to: &str| -> Result<Places> {
-            let mut patch = git(&["diff"]);
-            patch.args(plain).args(["--unified=0", from, to, "--"]);
-            patch.args(&paths);
-            places(&within(patch, until)?).context("unexpected patch")
-        };
+        let places = |from: &str, to: &str| self.patch(&plain, from, to, &paths, until);
         let ours = places(fork, &self.head)?;
         // Whether a commit makes the same edits where nothing says at which
         // lines: the base moved or rewrote those very lines first.
@@ -813,11 +829,30 @@ impl Tree {
         // which, so there is no answer.
         Ok((!unplaced).then_some(Landed::Missing))
     }
+    /// What changes in these files from one commit to another, and where.
+    fn patch(
+        &self,
+        plain: &[&str],
+        from: &str,
+        to: &str,
+        paths: &[&OsStr],
+        until: Instant,
+    ) -> Result<Places> {
+        // Without a file to name, Git would print every change.
+        if paths.is_empty() {
+            return Ok(Places::new());
+        }
+        let mut patch = command(&self.repo);
+        patch.args(["--literal-pathspecs", "diff"]).args(plain);
+        patch.args(["--unified=0", from, to, "--"]).args(paths);
+        places(&within(patch, until)?).context("unexpected patch")
+    }
     /// Whether each of the worktree's commits has a twin on the base that makes
     /// the same change, as after a rebase or a cherry-pick. `ours` names the
-    /// two sides. Git pairs commits by a name that leaves spaces out, so the
-    /// pairs are then compared to the letter. Nothing when there are more
-    /// commits than Botmop compares.
+    /// two sides. Git pairs commits by a name that leaves out the spaces and
+    /// the lines an edit is at. So the pairs are then compared to the letter
+    /// and by their place, as a squash is. Nothing when there are more commits
+    /// than Botmop compares, or when nothing says where a twin's edits are.
     fn twins(&self, ours: &str, plain: &[&str], until: Instant) -> Result<Option<bool>> {
         // Git marks a commit that has a twin on the other side with `=`.
         let marked = |side: &str| -> Result<Vec<String>> {
@@ -869,12 +904,7 @@ impl Tree {
             };
             changes.insert(*commit, change);
         }
-        let lettered = |ours: &String, theirs: &String| {
-            let (Some(ours), Some(theirs)) =
-                (changes.get(ours.as_str()), changes.get(theirs.as_str()))
-            else {
-                return false;
-            };
+        let lettered = |ours: &Places, theirs: &Places| {
             ours.len() == theirs.len()
                 && ours.iter().all(|(file, change)| {
                     theirs
@@ -882,9 +912,55 @@ impl Tree {
                         .is_some_and(|other| other.text == change.text)
                 })
         };
-        Ok(Some(own.iter().all(|ours| {
-            theirs.iter().any(|theirs| lettered(ours, theirs))
-        })))
+        let mut all = Some(true);
+        for mine in &own {
+            let Some(change) = changes.get(mine.as_str()) else {
+                return Ok(Some(false));
+            };
+            let alike = |other: &&String| {
+                let other = changes.get(other.as_str());
+                other.is_some_and(|other| lettered(change, other))
+            };
+            let alike: Vec<&String> = theirs.iter().filter(alike).collect();
+            if alike.is_empty() {
+                return Ok(Some(false));
+            }
+            // The files this commit changes. A twin's parent differs from
+            // this commit's parent in those files by what the base did to
+            // them, and that says where the twin's edits have to be.
+            let mut names = command(&self.repo);
+            names
+                .args(["diff-tree", "-r", "--no-commit-id", "--name-only", "-z"])
+                .args(["--no-renames", "--ignore-submodules=none", mine, "--"]);
+            let names = within(names, until)?;
+            let paths: Vec<_> = names
+                .split(|b| *b == 0)
+                .filter(|p| !p.is_empty())
+                .map(OsStr::from_bytes)
+                .collect();
+            let before = format!("{mine}^");
+            let mut place = Place::Elsewhere;
+            for twin in alike {
+                let read = self.patch(plain, &before, &format!("{twin}^"), &paths, until);
+                match read.map(|between| placed(change, &changes[twin.as_str()], &between)) {
+                    Ok(Place::Same) => {
+                        place = Place::Same;
+                        break;
+                    }
+                    Ok(Place::Unknown) => place = Place::Unknown,
+                    Ok(Place::Elsewhere) => {}
+                    // A commit that can't be read this way is no twin.
+                    // Running out of time is no answer.
+                    Err(_) => ensure!(Instant::now() < until, "Git took too long"),
+                }
+            }
+            match place {
+                Place::Same => {}
+                Place::Elsewhere => return Ok(Some(false)),
+                Place::Unknown => all = None,
+            }
+        }
+        Ok(all)
     }
     /// The name `git patch-id` gives each change that `patch` prints, with
     /// the commit that makes it when `patch` names one. A change keeps its

@@ -240,11 +240,7 @@ pub(super) fn lines(r: &Row, now: u64) -> Vec<String> {
             bytes(o.usage.estimate()),
             o.path.display()
         ));
-        out.push(format!(
-            "            {} · {}",
-            o.kind.label(),
-            policy::describe(&o.reason)
-        ));
+        out.push(format!("            {} · {}", o.kind.label(), r.why(o)));
     }
     out
 }

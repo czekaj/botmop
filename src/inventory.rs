@@ -148,6 +148,15 @@ impl Row {
             })
             .collect()
     }
+    /// Why a folder here stays, in a sentence. An install is on offer on the
+    /// cleanup screen only in a worktree that nothing else holds back.
+    pub fn why(&self, o: &Output) -> &'static str {
+        if o.reason == OFFERED && !self.reasons.is_empty() {
+            "An install. Add --downloads to clean it with this worktree’s other folders"
+        } else {
+            policy::describe(&o.reason)
+        }
+    }
     pub fn is_waiting(&self) -> bool {
         self.reasons.first().is_some_and(|r| r == CHECKING)
     }
@@ -155,6 +164,24 @@ impl Row {
     /// another worktree counts only once the whole report is put together, and
     /// only the report's rows can be cleaned.
     pub fn early(&self) -> Self {
+        // An install on offer is cleaned with the folders inside it. Space
+        // that only they share is freed then, and no figure of theirs counts
+        // it once each stands alone. So the install's own figure takes it.
+        fn inside<'a>(
+            all: &'a [Output],
+            o: &'a Output,
+        ) -> impl Iterator<Item = &'a Output> + Clone {
+            let within = move |i: &&Output| i.path != o.path && i.path.starts_with(&o.path);
+            all.iter().filter(within)
+        }
+        fn between(all: &[Output], o: &Output) -> u64 {
+            let parts = std::iter::once(&o.usage)
+                .chain(inside(all, o).map(|i| &i.usage))
+                .chain(&o.hidden);
+            let apart: u64 = parts.clone().map(Usage::estimate).sum();
+            Usage::together(parts).saturating_sub(apart)
+        }
+        let all = &self.outputs;
         Self {
             id: self.id.clone(),
             tree: self.tree.clone(),
@@ -163,13 +190,22 @@ impl Row {
             outputs: self
                 .outputs
                 .iter()
-                .map(|o| Output {
-                    path: o.path.clone(),
-                    kind: o.kind,
-                    usage: o.usage.alone(),
-                    reason: o.reason.clone(),
-                    target: None,
-                    hidden: o.hidden.as_ref().map(Usage::alone),
+                .map(|o| {
+                    let mut usage = o.usage.alone();
+                    if o.reason == OFFERED {
+                        // An install inside it has taken its own share.
+                        let nested = inside(all, o).filter(|i| i.reason == OFFERED);
+                        let theirs: u64 = nested.map(|i| between(all, i)).sum();
+                        usage.exclusive += between(all, o).saturating_sub(theirs);
+                    }
+                    Output {
+                        path: o.path.clone(),
+                        kind: o.kind,
+                        usage,
+                        reason: o.reason.clone(),
+                        target: None,
+                        hidden: o.hidden.as_ref().map(Usage::alone),
+                    }
                 })
                 .collect(),
             history: self.history.clone(),
@@ -762,6 +798,40 @@ mod tests {
             reasons: vec![],
             ..Row::waiting(t)
         }
+    }
+    #[test]
+    fn an_early_install_counts_the_space_it_shares_with_a_cache_inside_it() {
+        use crate::disk::Copies;
+        let t = tree("a");
+        // Each folder holds one of the two copies of a file of 5 bytes.
+        let folder = |path: &str, kind, reason: &str, bytes, copy| Output {
+            path: path.into(),
+            kind,
+            usage: Usage {
+                exclusive: bytes,
+                files: 2,
+                copies: Copies::one(7, copy, 2, 5),
+                ..Default::default()
+            },
+            reason: reason.into(),
+            target: None,
+            hidden: None,
+        };
+        let mut r = row(&t, 17);
+        r.outputs = vec![
+            folder("node_modules", Kind::Npm, OFFERED, 10, 1),
+            folder("node_modules/.vite", Kind::Vite, "ready", 2, 2),
+        ];
+        // Neither frees the shared file alone. The install takes the cache
+        // along, and both copies go.
+        let sizes: Vec<_> = r.outputs.iter().map(|o| o.usage.estimate()).collect();
+        assert_eq!(sizes, [10, 2]);
+        assert_eq!(r.offers()[0].usage.estimate(), 17);
+        // The row says the same before the whole report is put together.
+        let early = r.early();
+        assert_eq!(early.offers()[0].usage.estimate(), 17);
+        let sizes: Vec<_> = early.outputs.iter().map(|o| o.usage.estimate()).collect();
+        assert_eq!(sizes, [15, 2]);
     }
     #[test]
     fn checks_can_end_in_any_order() {

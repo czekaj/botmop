@@ -488,8 +488,13 @@ const PAUSE: i64 = 60;
 /// writes around it with no pause longer than a minute. A build's own plugins
 /// and the steps after it keep writing once its record is on disk, so the
 /// record's time alone is not when the build ended.
+///
+/// Only a file that was written is such a write. A folder's time also changes
+/// when a file in it is removed or renamed, which says nothing of a build
+/// still writing, so it can't join a later file to the run.
 fn run(m: &Manifest, record: i64) -> (i64, i64) {
-    let mut times: Vec<i64> = m.entries.iter().map(|e| e.mtime).collect();
+    let written = m.entries.iter().filter(|e| !e.directory);
+    let mut times: Vec<i64> = written.map(|e| e.mtime).collect();
     times.sort_unstable();
     let (mut start, mut end) = (record, record);
     for &time in times.iter().filter(|&&time| time > record) {
@@ -612,9 +617,15 @@ fn vite_site<'a>(root: &Path, m: &'a Manifest) -> Result<Unexplained<'a>> {
     // the end of the run around it, and every other record has to fall inside
     // the same run. Without the list there is no run to go by, so the record
     // itself is the last write.
+    //
+    // A run ends when a minute passes without a write. A step that removes or
+    // renames a file in that minute changes its folder's time and is still
+    // part of the run, though it doesn't keep the run going.
     let run = vite_record(root, m).map(|record| run(m, record));
     if let Some(end) = run.map(|(_, end)| end).or(completed) {
-        ensure!(m.entries.iter().all(|e| e.mtime <= end), "later_writes");
+        let tidied = |e: &Entry| e.directory && run.is_some() && e.mtime - end <= PAUSE;
+        let later = |e: &Entry| e.mtime > end && !tidied(e);
+        ensure!(!m.entries.iter().any(later), "later_writes");
     }
     Ok((unknown, run))
 }

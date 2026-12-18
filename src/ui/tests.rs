@@ -933,6 +933,19 @@ fn installs_are_offered_on_the_cleanup_screen_and_join_it_when_asked_for() {
         assert!(opened.contains(text), "lost {text} in {opened}");
     }
 
+    // While an app holds the worktree, the cleanup screen doesn't offer its
+    // install, and the card doesn't say it does.
+    let mut busy = row.clone();
+    busy.reasons = vec!["app_open".into()];
+    assert!(busy.offers().is_empty());
+    let opened = card((100, 30), busy, card::Commits::NoBase, true);
+    let asked = "An install. Add --downloads to clean it with this worktree’s other folders";
+    assert!(opened.contains(asked), "{opened}");
+    assert!(
+        !opened.contains("Choose it on the cleanup screen"),
+        "{opened}"
+    );
+
     // A worktree with nothing but an install still opens the cleanup screen.
     let mut only = row.clone();
     only.outputs.truncate(1);
@@ -1005,6 +1018,9 @@ fn installs_are_offered_on_the_cleanup_screen_and_join_it_when_asked_for() {
         ("node_modules", false),
     ]);
     assert_eq!(state(&kept), beside);
+    // The install's figure counts the cache, so all there is to select is
+    // the build and the install.
+    assert_eq!(kept.listed(), 85_000_000);
     kept.index = 2;
     let held = draw(&kept, 100);
     for text in [
@@ -1151,6 +1167,74 @@ fn an_install_inside_another_is_counted_and_chosen_once() {
         "{view}"
     );
     assert!(!view.contains("Browsers"), "{view}");
+
+    // The person unselected a cache inside the packages, so the packages join
+    // unselected beside it. The browsers inside them are still theirs to
+    // choose, in a row of their own.
+    let mut nested = row.clone();
+    nested.outputs[0].hidden = None;
+    let vite = folder(
+        &nested,
+        "node_modules/.vite",
+        Kind::Vite,
+        2_000_000,
+        "ready",
+    );
+    nested.outputs.push(vite);
+    let report = Report::new(vec![nested.clone()], vec![], &Options::default());
+    let targets = report.targets("ready");
+    let kept = || {
+        let mut kept = cleanup::Folders::new(&targets, &[], nested.offers(), true);
+        let cache = |item: &&mut cleanup::Item| item.target.rel.ends_with(".vite");
+        kept.items.iter_mut().find(cache).unwrap().selected = false;
+        kept
+    };
+    let state = |kept: &cleanup::Folders| -> Vec<_> {
+        let row = |item: &cleanup::Item| (item.target.rel.clone(), item.selected);
+        kept.items.iter().map(row).collect()
+    };
+    let rows = |rows: &[(&str, bool)]| -> Vec<_> {
+        let row = |(rel, selected): &(&str, bool)| (std::path::PathBuf::from(rel), *selected);
+        rows.iter().map(row).collect()
+    };
+    let mut apart = kept();
+    apart.add(vec![packages(), inner()]);
+    assert_eq!(
+        state(&apart),
+        rows(&[
+            ("dist", true),
+            ("node_modules/.vite", false),
+            ("node_modules", false),
+            (browsers, true),
+        ])
+    );
+    let view = draw(&apart);
+    assert!(
+        view.contains("53.0 MB selected   ·   2 of 4 folders"),
+        "{view}"
+    );
+    // The packages' figure counts the cache and the browsers.
+    assert_eq!(apart.listed(), 135_000_000);
+    // Selecting the packages takes both along.
+    apart.index = 2;
+    apart.toggle();
+    assert_eq!(
+        state(&apart),
+        rows(&[("dist", true), ("node_modules", true)])
+    );
+    // Browsers whose check was stopped stay on offer beside unselected
+    // packages, and go with the packages once those are selected.
+    let mut stopped = kept();
+    stopped.add(vec![packages(), None]);
+    let view = draw(&stopped);
+    assert!(view.contains("↻ 1 install  ·  up to 50.0 MB"), "{view}");
+    stopped.index = 2;
+    stopped.toggle();
+    let view = draw(&stopped);
+    assert!(
+        !view.contains(" i installs") && view.contains("2 of 2 folders"),
+        "{view}"
+    );
 }
 
 #[test]

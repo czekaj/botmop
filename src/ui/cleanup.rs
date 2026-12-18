@@ -99,6 +99,9 @@ impl Folders {
         let focus = self.items.get(self.index).map(|item| item.target.path());
         self.items
             .retain(|item| !taken.iter().any(|install| install.holds(&item.target)));
+        // An install inside it that is still on offer goes with it too.
+        self.installs
+            .retain(|offer| !taken.iter().any(|install| offer.inside(install)));
         let same = |item: &Item| Some(item.target.path()) == focus;
         let last = self.items.len().saturating_sub(1);
         self.index = self
@@ -107,6 +110,14 @@ impl Folders {
             .position(same)
             .unwrap_or(self.index)
             .min(last);
+    }
+    /// The space of everything in the list. An unselected install stands
+    /// beside the folders inside it, and its own figure counts them, so they
+    /// count once.
+    pub(super) fn listed(&self) -> u64 {
+        let installs = || self.items.iter().filter_map(|item| item.beside.as_ref());
+        let outer = |item: &&Item| !installs().any(|install| install.holds(&item.target));
+        Target::together(self.items.iter().filter(outer).map(|item| &item.target))
     }
     fn chosen(&self) -> impl Iterator<Item = &Item> + Clone {
         self.items.iter().filter(|item| item.selected)
@@ -134,26 +145,33 @@ impl Folders {
     pub(super) fn add(&mut self, answers: Vec<Option<Result<Target>>>) {
         let offers = std::mem::take(&mut self.installs);
         let (mut added, mut failed) = self.added.unwrap_or_default();
-        // An install that passed takes the installs inside it along, so those
-        // neither join the list nor stay on offer. One inside an install that
-        // failed still stands by itself.
-        let passed: Vec<Offer> = offers
+        // Whether every folder inside an install is selected, as the list is
+        // before any install joins it.
+        let whole = |offer: &Offer| {
+            let inside = |item: &&Item| offer.holds(&item.target);
+            self.items.iter().filter(inside).all(|item| item.selected)
+        };
+        // An install that passed and joins selected takes the installs inside
+        // it along, so those neither join the list nor stay on offer. One
+        // inside an install that failed, or that joins unselected, still
+        // stands by itself.
+        let taking: Vec<Offer> = offers
             .iter()
             .zip(&answers)
-            .filter(|(_, answer)| matches!(answer, Some(Ok(_))))
+            .filter(|(offer, answer)| matches!(answer, Some(Ok(_))) && whole(offer))
             .map(|(offer, _)| offer.clone())
             .collect();
         let mut new = vec![];
         for (offer, answer) in offers.into_iter().zip(answers) {
-            if passed.iter().any(|outer| offer.inside(outer)) {
+            if taking.iter().any(|outer| offer.inside(outer)) {
                 continue;
             }
             match answer {
                 None => self.installs.push(offer),
                 Some(Err(_)) => failed += 1,
                 Some(Ok(target)) => {
-                    let inside = |item: &&Item| offer.holds(&item.target);
-                    let selected = self.items.iter().filter(inside).all(|item| item.selected);
+                    let same = |o: &Offer| o.tree.path == offer.tree.path && o.path == offer.path;
+                    let selected = taking.iter().any(same);
                     if selected {
                         self.items.retain(|item| !offer.holds(&item.target));
                     }
@@ -219,7 +237,7 @@ impl Folders {
     }
     pub(super) fn draw(&self, f: &mut Frame, r: Rect, t: Theme, method: Option<Method>) {
         let (count, total) = self.total();
-        let all = Target::together(self.items.iter().map(|item| &item.target));
+        let all = self.listed();
         let large = r.height >= 18;
         let wide = r.width >= 66;
         header(f, r, t, "Clean once", tabs(t, self.steps(), 0));

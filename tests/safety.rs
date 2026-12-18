@@ -2642,6 +2642,44 @@ fn a_worktree_says_when_main_already_holds_its_changes() {
     let h = read(&f);
     assert_eq!((h.ahead, h.landed), (2, Some(Missing)));
 
+    // Git pairs commits without looking at where an edit is, so it also
+    // pairs the same edit to two blocks that read alike. A twin makes the
+    // edit at the same lines.
+    let block = |wait: u8| {
+        format!("retries: 3\nmode: fast\nsize: 9\nwait: {wait}\ndepth: 2\nwidth: 4\ncolor: red\n")
+    };
+    let limits = |first: u8, second: u8| format!("a:\n{}b:\n{}", block(first), block(second));
+    for (first, second, landed) in [(2, 1, Merged), (1, 2, Missing)] {
+        let f = Fixture::new();
+        let main = &f.tree.repo;
+        commit(main, "limits", &limits(1, 1));
+        git(&f.tree.path, &["merge", "-q", "--ff-only", "main"]);
+        commit(&f.tree.path, "one", "Fix the login redirect");
+        // The worktree raises the first block's limit.
+        commit(&f.tree.path, "limits", &limits(2, 1));
+        commit(main, "three", "Write the release notes");
+        git(main, &["cherry-pick", "agent/fix~1"]);
+        commit(main, "limits", &limits(first, second));
+        let mut paired = Command::new("git");
+        paired.args(["rev-list", "--count", "--cherry-pick", "--right-only"]);
+        paired.arg("main...agent/fix").current_dir(main);
+        assert_eq!(paired.output().unwrap().stdout, b"0\n", "{first}");
+        let h = read(&f);
+        assert_eq!((h.ahead, h.landed), (2, Some(landed)), "{first}");
+    }
+    // Lines that main added above the edit move it down, and the twin is
+    // still found.
+    let f = Fixture::new();
+    let main = &f.tree.repo;
+    commit(main, "limits", &limits(1, 1));
+    git(&f.tree.path, &["merge", "-q", "--ff-only", "main"]);
+    commit(&f.tree.path, "one", "Fix the login redirect");
+    commit(&f.tree.path, "limits", &limits(1, 2));
+    commit(main, "limits", &format!("# Limits\n\n{}", limits(1, 1)));
+    git(main, &["cherry-pick", "agent/fix~1", "agent/fix"]);
+    let h = read(&f);
+    assert_eq!((h.ahead, h.landed), (2, Some(Merged)));
+
     // Commits that undo each other leave nothing to merge.
     let f = Fixture::new();
     commit(&f.tree.path, "one", "Try a redirect");
@@ -2916,13 +2954,16 @@ fn a_worktree_says_where_else_its_unmerged_commits_are() {
     git(main, &["update-ref", pushed, &tree.head]);
 
     // Once main has the commits, nothing is said about copies.
-    git(main, &["merge", "--ff-only", &tree.head]);
+    git(main, &["merge", "--ff-only", &newer.head]);
     git(
         main,
-        &["update-ref", "refs/remotes/origin/main", &tree.head],
+        &["update-ref", "refs/remotes/origin/main", &newer.head],
     );
-    let h = tree.history().unwrap().unwrap();
-    assert_eq!((h.ahead, h.unmerged(), h.held), (0, false, None));
+    let h = newer.history().unwrap().unwrap();
+    assert_eq!((h.ahead, h.unmerged(), h.held.clone()), (0, false, None));
+    // A listing of the worktree from before its second commit reads the
+    // same: the branch counts as it is now.
+    assert_eq!(tree.history().unwrap(), Some(h));
 }
 
 #[test]
@@ -2941,6 +2982,25 @@ fn an_answer_about_commits_is_dated_by_the_branches_it_rests_on() {
     assert_eq!(first, basis());
     git(main, &["branch", "agent/other"]);
     assert_eq!(first, basis());
+    // A worktree's own branch is another matter for that worktree. A commit
+    // made in it after the scan changes what its answer rests on, and the
+    // answer counts the commit though the scan's listing of the worktree
+    // doesn't know it.
+    let own = |tree: &git::Tree| tree.basis(&git::tips(main).unwrap());
+    let scanned = own(&f.tree);
+    assert_eq!(f.tree.history().unwrap().map(|h| h.ahead), Some(0));
+    fs::write(f.tree.path.join("late"), "late").unwrap();
+    git(&f.tree.path, &["add", "."]);
+    git(&f.tree.path, &["commit", "-m", "Add a late fix"]);
+    assert_ne!(scanned, own(&f.tree));
+    assert_eq!(first, basis());
+    let h = f.tree.history().unwrap().unwrap();
+    assert_eq!(
+        (h.ahead, h.commits[0].subject.as_str()),
+        (1, "Add a late fix")
+    );
+    git(&f.tree.path, &["reset", "-q", "--hard", "HEAD~1"]);
+    assert_eq!(scanned, own(&f.tree));
 
     // A fetch brings the remote's main branch. The local one didn't move,
     // and a comparison could still come out differently.
@@ -2990,7 +3050,12 @@ fn an_answer_about_commits_is_dated_by_the_branches_it_rests_on() {
 
 /// Give a file the time of a write that many seconds after `start`.
 fn dated(path: &Path, start: SystemTime, after: u64) {
-    let file = fs::File::options().write(true).open(path).unwrap();
+    // A folder opens only for reading, which is enough to set its time.
+    let file = fs::File::options()
+        .read(path.is_dir())
+        .write(!path.is_dir())
+        .open(path)
+        .unwrap();
     file.set_modified(start + Duration::from_secs(after))
         .unwrap();
 }
@@ -3017,6 +3082,22 @@ fn a_build_folder_is_trusted_when_one_build_run_wrote_all_of_it() {
     // A change a minute after the last write is not the build's.
     dated(&rules, written, 101);
     assert_eq!(f.reason("dist"), "later_writes");
+    // Removing a file changes only its folder's time. That is no write, so
+    // it doesn't join a file from two minutes later to the run.
+    let folder = f.tree.path.join("dist/pages");
+    dated(&page, written, 40);
+    dated(&folder, written, 90);
+    dated(&rules, written, 140);
+    assert_eq!(f.reason("dist"), "later_writes");
+    // In the minute after the last write it is still part of the run. Later
+    // it is a change like any other.
+    dated(&rules, written, 90);
+    dated(&folder, written, 140);
+    assert_eq!(f.reason("dist"), "ready");
+    dated(&folder, written, 160);
+    assert_eq!(f.reason("dist"), "later_writes");
+    dated(&folder, written, 0);
+    dated(&rules, written, 101);
     // Neither is a file from before the run that no rule knows.
     age(&rules);
     assert_eq!(f.reason("dist"), "unexpected_build_entry");
