@@ -22,7 +22,7 @@ botmop --repo .
 
 Press Enter on a worktree to open its status card. The card says whether the worktree can be cleaned and why, lists its build and package folders, and shows its own commit messages with a line that says whether the same changes were merged into the main branch. For a read-only report, run `botmop clean --preview --repo .`.
 
-![Sample worktrees with size estimates and reasons for skipping an open app, local changes and a Git lock](media/worktrees.png)
+![Sample worktrees with size estimates and reasons for skipping a recent change, local changes and a Git lock](media/worktrees.png)
 
 ## Include your other projects
 
@@ -78,7 +78,7 @@ Read the full paths, then type `TRASH` or `CLEAN` as shown. The review expires a
 
 Press `q` or Ctrl-C to stop a cleanup. Botmop finishes a folder it has already moved and leaves the others as they were.
 
-![A cleanup receipt lists two removed folders and the observed change in free space](media/cleanup.png)
+![A cleanup receipt says two folders were removed, how much space that freed and where each one was](media/cleanup.png)
 
 Use the receipt ID from `botmop history` to [restore a folder from Trash](safety.md#recovery).
 

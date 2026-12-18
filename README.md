@@ -31,7 +31,7 @@ brew install czekaj/tap/botmop
 
 <picture>
   <source media="(prefers-reduced-motion: reduce)" srcset="docs/media/worktrees.png">
-  <img src="docs/media/botmop.gif" width="100%" alt="In a sample project, a developer reviews the worktrees Botmop skipped, selects two generated folders and confirms permanent deletion.">
+  <img src="docs/media/botmop.gif" width="100%" alt="In a sample project, a developer opens a worktree’s status card, reads why Botmop skipped another, selects two generated folders and confirms permanent deletion.">
 </picture>
 
 [Play the sample session (MP4)](https://github.com/czekaj/botmop/raw/refs/heads/main/docs/media/botmop.mp4)
