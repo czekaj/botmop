@@ -4,7 +4,7 @@
 botmop [--repo DIR] [--plain] [--no-motion] [--json] [COMMAND]
 ```
 
-Run `botmop help <command>` for flags. With no command, Botmop opens the worktree browser in a terminal and prints a scan when redirected.
+Run `botmop help <command>` for flags. With no command, Botmop opens the worktree browser in a terminal and prints a scan when redirected. `botmop clean` opens the same browser with the [filters](#inventory-and-one-time-cleanup) you give it.
 
 ## Worktree browser
 
@@ -19,9 +19,11 @@ Run `botmop help <command>` for flags. With no command, Botmop opens the worktre
 | `c` | Review eligible folders in the filtered list, excluding omitted worktrees |
 | Esc / `q` | Go back or quit |
 
-The status card says whether the worktree can be cleaned now, has to wait or is protected, and shows each check behind that answer. It lists the build and package folders with their sizes, and the messages of the worktree’s own commits. When Botmop can tell, a line above the commits says whether the same changes were merged into the project’s main branch, for example as a squash, or that it didn’t find them there. Botmop compares with the main branch as you last fetched it and looks for at most five seconds.
+**↑2** after a worktree’s name means two of its commits aren’t in the main branch. The mark appears whatever the cleanup status is. The card and the panel under the list say whether only this computer has those commits or a branch on the remote has them, as of your last fetch.
 
-The list opens as soon as Botmop has found your worktrees. Each row shows its size and status when that worktree’s check ends, and `c` becomes available after the last one. Press `q` or Ctrl-C to quit at any time, including while Botmop is still looking.
+The status card says whether the worktree can be cleaned now, has to wait or is protected, and shows each check behind that answer. It lists the build and package folders with their sizes and the reason for each one Botmop protects, and the messages of the worktree’s own commits. When Botmop can tell, a line above the commits says whether the same changes were merged into the project’s main branch, for example as a squash, or that it didn’t find them there. Botmop compares with the main branch as you last fetched it and looks for at most five seconds.
+
+The list opens as soon as Botmop has found your worktrees. Each row shows its size and status when that worktree’s check ends, and `c` becomes available after the last one. On the cleanup screen, `i` checks the npm packages and Playwright browsers Botmop found and adds the ones that pass. Press `q` or Ctrl-C to quit at any time, including while Botmop is still looking.
 
 While Botmop cleans, the screen names the folder it is on and counts them. Press `q` or Ctrl-C to stop. Botmop finishes a folder it has already moved and leaves the others as they were. The summary says how many it left.
 
@@ -36,7 +38,7 @@ The browser needs at least 48 columns and 14 rows. Use `--no-motion` for static 
 | `plan --free 500MB` | A forecast for one volume and any shortfall |
 | `explain <ID>` | Path, branch, activity, sizes, reasons for skipping a worktree, its own commits and whether their changes were merged into the main branch |
 | `clean --preview` | Read-only report with the selected cleanup method |
-| `clean` | [Select folders and confirm once](first-run.md#choose-folders) |
+| `clean` | Open the worktree browser with the filters below, then [select folders and confirm once](first-run.md#choose-folders) |
 | `clean --trash` | Move the selected folders to macOS Trash. Unavailable on Linux. |
 | `clean --delete` | Delete the selected folders permanently |
 | `clean --when-quiet` | On Linux, also [queue folders](first-run.md#finish-once-the-apps-quit) held by an app that hides its open files, for up to 24 hours |
@@ -50,9 +52,11 @@ These filters apply to `scan`, `plan` and `clean`.
 | Flag | Meaning |
 | --- | --- |
 | `--days N` | Minimum idle time in 24-hour periods, from 1 to 3650. Default 3. |
-| `--kind build,vite,vitest` | Filter by output type. `npm` and `browsers` also require `--downloads`. |
+| `--kind build,vite,vitest` | Filter by output type. Also `npm` and `browsers`. |
 | `--path apps/web/dist` | Match an exact path relative to each checkout. Repeat for more paths. |
-| `--downloads` | Include supported npm installations and Playwright browsers. An eligible `node_modules` folder replaces the caches inside it in the list. |
+| `--downloads` | Check supported npm installations and Playwright browsers during the scan and select them from the start. Without it, they wait on the cleanup screen until you press `i`. An eligible `node_modules` folder replaces the caches inside it in the list. |
+
+With `--json`, each worktree that has a main branch to compare with carries a `commits` object: `ahead` and `behind` count commits, `landed` is `same`, `merged` or `missing`, and `held` says where commits that are missing from the main branch are, `here` or the remote branch that has them.
 
 ## Preferences and recovery
 

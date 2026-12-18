@@ -23,8 +23,8 @@ Install with Homebrew or [use Cargo](docs/first-run.md#install-with-cargo).
 brew install czekaj/tap/botmop
 ```
 
-- `botmop` shows where the space went. Press `c` to review what you can clean.
-- `botmop clean` lets you pick folders and confirm a [one-time cleanup](docs/first-run.md#choose-folders).
+- `botmop` shows where the space went. Press `c` to pick folders and confirm a [one-time cleanup](docs/first-run.md#choose-folders).
+- `botmop clean` opens the same list with options, such as `--days 14` or `--kind build`.
 - `botmop init` sets up a rule for this repo without cleaning it. Schedule checks on [macOS](docs/automation.md#schedule-on-macos) or [Linux](docs/automation.md#schedule-on-linux) separately.
 
 ## Demo
@@ -38,7 +38,9 @@ brew install czekaj/tap/botmop
 
 ## What can I clean?
 
-By default, Botmop checks [Vite and VitePress builds, Vite caches and Vitest caches](docs/safety.md#supported-outputs). Use `botmop clean --downloads` to include npm packages and Playwright browsers you can reinstall.
+Botmop checks [Vite and VitePress builds, Vite caches and Vitest caches](docs/safety.md#supported-outputs). npm packages and Playwright browsers you can reinstall start unselected: press `i` on the cleanup screen to add them, or start with `botmop clean --downloads`.
+
+A worktree with commits that aren’t in the main branch is marked in the list, whatever its cleanup status. Botmop removes only the folders you choose. The worktree, its branch and its commits stay.
 
 Two copies of a file can share space on APFS. Botmop accounts for shared data in its [cleanup estimate](docs/safety.md#estimates) when macOS reports it.
 

@@ -22,6 +22,8 @@ botmop --repo .
 
 Press Enter on a worktree to open its status card. The card says whether the worktree can be cleaned and why, lists its build and package folders, and shows its own commit messages with a line that says whether the same changes were merged into the main branch. For a read-only report, run `botmop clean --preview --repo .`.
 
+**↑2 beside a worktree means two of its commits aren’t in the main branch.** The mark has nothing to do with the cleanup status: a build folder can be safe to clean in a worktree whose work was never merged. The card says whether only this computer has those commits or a branch on the remote has them too.
+
 ![Sample worktrees with size estimates and reasons for skipping a recent change, local changes and a Git lock](media/worktrees.png)
 
 ## Include your other projects
@@ -42,7 +44,10 @@ The numbers show [estimated space](safety.md#estimates). Nothing has moved.
 | --- | --- |
 | Can clean now | Review the eligible folders. Check whether a pending job or another user still needs them. |
 | After apps quit | Appears only when something waits for an app. On Linux, Codex or Claude Code can hide its open files, so Botmop can’t tell which worktrees it is using. Quit the app and its helpers, then scan again or [queue the folders](#finish-once-the-apps-quit). |
+| Installs | npm packages and Playwright browsers you can install again. They stay out of a cleanup until you [add them](#installs). |
 | Protected | Check the reason on the worktree, such as **Local changes** or **Locked in Git**. Botmop skips these files. |
+
+A worktree whose space is almost all protected shows the reason for its largest protected folder instead of **Can clean now**. Open its card to read the reason for every folder.
 
 **1 of 3 days idle** means one full day has passed since the last change. Botmop needs three by default. File and directory changes, Git activity and recorded session endings can restart the clock. Botmop’s own cleanup doesn’t. Age alone can’t tell you whether an agent has finished.
 
@@ -50,11 +55,11 @@ The numbers show [estimated space](safety.md#estimates). Nothing has moved.
 
 ## Choose folders
 
-Press `/` to filter worktrees and Space to omit any you want to keep. Press `c` to review eligible folders in the remaining worktrees. To go straight to this step next time, run `botmop clean --repo .`.
+Press `/` to filter worktrees and Space to omit any you want to keep. Press `c` to review eligible folders in the remaining worktrees.
 
 All eligible folders start selected. Press Space to toggle a folder or `a` to select or clear all. Press Enter to continue, Esc to go back or `q` to quit.
 
-To narrow the list before scanning, specify the age and type of output or an exact path.
+`botmop clean` opens the same list. Use it to set the age, the type of output or an exact path before the scan.
 
 ```sh
 botmop clean --repo . --days 7 --kind vite,vitest
@@ -75,6 +80,8 @@ On first use, press Space to clear **Save as my default** if you want to choose 
 ## Confirm the paths
 
 Read the full paths, then type `TRASH` or `CLEAN` as shown. The review expires after 15 minutes. Botmop rechecks each folder before moving it. The screen names the folder it is on and counts them.
+
+When a selected folder is in a worktree with commits that aren’t in the main branch, the review names that worktree first and says where the commits are. The cleanup removes only the listed folders.
 
 Press `q` or Ctrl-C to stop a cleanup. Botmop finishes a folder it has already moved and leaves the others as they were.
 
@@ -100,10 +107,14 @@ botmop plan --free 2GB --repo .
 
 The plan lists the largest eligible folders on one volume until the estimate reaches your goal. If it falls short, you’ll see the difference. A later `clean` starts a fresh selection.
 
-## Downloads
+## Installs
+
+The cleanup screen says how many [npm packages and Playwright browsers](safety.md#supported-outputs) it found and how much space they hold. Press `i` to check them. The ones that pass join the list, selected, and replace the caches inside them.
+
+To check and select them from the start, add `--downloads`.
 
 ```sh
 botmop clean --preview --repo . --downloads
 ```
 
-Review [npm packages and Playwright browsers](safety.md#supported-outputs) before removing `--preview`. Reinstalling can require network access and install scripts. Botmop doesn’t check registry availability. Keep private, unpublished or locally patched packages you can’t replace.
+Reinstalling can require network access and install scripts. Botmop doesn’t check registry availability. Keep private, unpublished or locally patched packages you can’t replace.
