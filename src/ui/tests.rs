@@ -2,7 +2,7 @@ use super::*;
 use botmop::{
     artifact::Kind,
     disk::{Space, Usage},
-    git::{Commit, History, Owner, Tree},
+    git::{Commit, History, Landed, Owner, Tree},
     inventory::{Event, Options, Output, Report, Row, Tally},
     journal::Target,
     policy::DAY,
@@ -303,6 +303,8 @@ fn history(ahead: usize, behind: usize) -> History {
         ahead,
         behind,
         commits: commits.into_iter().take(ahead).collect(),
+        remote: false,
+        landed: (ahead > 0).then_some(Landed::Missing),
     }
 }
 /// The card as Enter opens it on the only row of a list.
@@ -343,11 +345,11 @@ fn the_card_shows_what_a_worktree_holds_and_whether_it_can_be_cleaned() {
         "✓ Idle 1 day",
         "✓ No local changes",
         "✓ Not in use",
-        "✓ Claude Code closed",
         "Folders  ·  1",
         "● dist",
         "Site build",
-        "Commits not in main  ·  2",
+        "Commits on this branch  ·  2",
+        "Not found in main.",
         "a1b2c3d  Fix the login redirect",
         "12h ago",
         "9f8e7d6  Add a test for the redirect",
@@ -359,6 +361,8 @@ fn the_card_shows_what_a_worktree_holds_and_whether_it_can_be_cleaned() {
         assert!(view.contains(text), "lost {text} in {view}");
     }
     assert!(!view.contains("↑↓ scroll"));
+    // A scan can't tell that an app is closed, so the card never says so.
+    assert!(!view.contains("closed"));
     // The list's own keys and its rows are gone while the card is open.
     assert!(!view.contains("inspect") && !view.contains("Estimate"));
 }
@@ -374,7 +378,6 @@ fn the_card_names_what_holds_a_worktree_back() {
         " ◷ 1 of 3 days idle ",
         "◷ 1 of 3 days idle ●○○",
         "Needs 3 full days without changes before cleanup.",
-        "✓ Codex closed",
         "◇ dist",
         "━  1 of 3 days idle",
         "Every commit here is already in main.",
@@ -394,8 +397,7 @@ fn the_card_names_what_holds_a_worktree_back() {
     }
     let changed = view("local_changes", Owner::Git);
     assert!(changed.contains(" ◇ Local changes ") && changed.contains("✕ Local changes"));
-    // Git worktrees belong to no app, so there is none to call closed.
-    assert!(!changed.contains("closed") && !changed.contains("No local changes"));
+    assert!(!changed.contains("No local changes"));
     // A worktree in use hides whether its app is open, so the card says
     // nothing about the app.
     let used = view("in_use", Owner::Claude);
@@ -447,11 +449,44 @@ fn the_card_says_where_its_commits_stand() {
     assert!(!read.poll());
     let long = view(read);
     for text in [
-        "Commits not in main  ·  62",
+        "Commits on this branch  ·  62",
         "and 60 older",
         "main has 1 newer commit.",
     ] {
         assert!(long.contains(text), "lost {text} in {long}");
     }
     drop(tx);
+
+    // The heading never says the commits are missing. The line under it says
+    // what was found, and nothing when nothing was looked for.
+    let stands = |landed, remote, size| {
+        let base = if remote { "origin/main" } else { "main" }.into();
+        let commits = card::Commits::Read(History {
+            base,
+            remote,
+            landed,
+            ..history(2, 3)
+        });
+        card(size, sample("ready", Owner::Git), commits, true)
+    };
+    let wide = (100, 30);
+    let merged = stands(Some(Landed::Merged), true, wide);
+    assert!(merged.contains("The same changes were merged into origin/main."));
+    assert!(!merged.contains("Not found") && !merged.contains("Commits not in"));
+    let same = stands(Some(Landed::Same), true, wide);
+    assert!(same.contains("Nothing here is missing from origin/main."));
+    let fetched = stands(Some(Landed::Missing), true, wide);
+    assert!(fetched.contains("Not found in origin/main as of your last fetch."));
+    assert!(stands(Some(Landed::Missing), false, wide).contains("Not found in main."));
+    let unknown = stands(None, true, wide);
+    assert!(unknown.contains("Commits on this branch  ·  2"));
+    assert!(!unknown.contains("Not found") && !unknown.contains("same changes"));
+    // A narrow card wraps the sentence instead of cutting it.
+    let narrow = stands(Some(Landed::Missing), true, (46, 40));
+    assert!(narrow.contains("Not found in origin/main") && narrow.contains("fetch."));
+
+    let mut detached = sample("ready", Owner::Git);
+    detached.tree.branch = None;
+    let commits = card::Commits::Read(history(2, 0));
+    assert!(card(wide, detached, commits, true).contains("Commits here  ·  2"));
 }

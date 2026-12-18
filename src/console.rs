@@ -176,6 +176,15 @@ pub(super) fn lines(r: &Row, now: u64) -> Vec<String> {
     }
     out
 }
+/// What to call a worktree's own commits. It doesn't say where else they
+/// are: the line under the heading does.
+pub(super) fn commits_title(row: &Row) -> &'static str {
+    if row.tree.branch.is_some() {
+        "Commits on this branch"
+    } else {
+        "Commits here"
+    }
+}
 pub fn detail(row: &Row, now: u64) {
     for l in lines(row, now) {
         println!("{l}");
@@ -183,7 +192,10 @@ pub fn detail(row: &Row, now: u64) {
     let Ok(Some(history)) = row.tree.history() else {
         return;
     };
-    println!("\nCommits not in {}  ·  {}", history.base, history.ahead);
+    println!("\n{}  ·  {}", commits_title(row), history.ahead);
+    if let Some(standing) = history.standing() {
+        println!("{standing}");
+    }
     for commit in &history.commits {
         println!("{}  {}", commit.id, commit.subject);
     }

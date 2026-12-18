@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.4
+
+- Clean worktrees while Codex or Claude Code is open. A one-time cleanup no longer holds every worktree of a running app. It still skips a worktree that a program is using, one with a recorded open session and one that hasn’t been idle long enough.
+- Say whether a worktree’s changes were merged into the main branch, for example as a squash. The status card and `botmop explain` no longer list those commits as missing from main.
+
 ## 0.2.3
 
 - Open a status card with Enter. It says whether a worktree can be cleaned now, has to wait or is protected, and marks each check behind that answer.

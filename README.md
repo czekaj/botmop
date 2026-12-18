@@ -42,7 +42,7 @@ By default, Botmop checks [Vite and VitePress builds, Vite caches and Vitest cac
 
 Two copies of a file can share space on APFS. Botmop accounts for shared data in its [cleanup estimate](docs/safety.md#estimates) when macOS reports it.
 
-You can clean existing worktrees on the first run. Botmop skips worktrees with local changes, Git locks or open files. If an agent is still running, you can [queue cleanup for later](docs/first-run.md#finish-once-the-apps-quit).
+You can clean existing worktrees on the first run, with Codex or Claude Code still open. Botmop skips worktrees with local changes, Git locks or open files.
 
 Choose [macOS Trash or permanent deletion](docs/first-run.md#choose-how-to-clean) when you confirm. Files in Trash still use space until you empty it. On Linux, cleaning generated files is always permanent.
 

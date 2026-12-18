@@ -1,9 +1,9 @@
 //! One worktree at a glance: what it is, whether it can be cleaned, and the
 //! commits it adds to the main branch.
 use super::*;
-use crate::console::{app_name, brief, date, idle_label, label, verdict};
+use crate::console::{app_name, brief, commits_title, date, idle_label, label, verdict};
 use botmop::{
-    git::{History, Owner, Tree},
+    git::{History, Landed, Tree},
     inventory::{self, Report, Row},
     policy::{self, DAY, HOUR},
 };
@@ -172,11 +172,10 @@ fn checks(r: &Row, report: &Report) -> Vec<(Mark, String)> {
     } else {
         (Mark::Pass, "Not in use".into())
     });
-    let app = app_name(r.tree.owner);
+    // An app that is only open holds nothing back, and a scan doesn't note
+    // it. This check is for an app that holds the worktree.
     if has("app_open") {
-        out.push((Mark::Wait, format!("{app} open")));
-    } else if !unseen && !has("in_use") && matches!(r.tree.owner, Owner::Codex | Owner::Claude) {
-        out.push((Mark::Pass, format!("{app} closed")));
+        out.push((Mark::Wait, format!("{} open", app_name(r.tree.owner))));
     }
     for code in &r.reasons {
         let code = code.as_str();
@@ -383,17 +382,16 @@ pub(super) fn lines(
     out.push(Line::default());
     match commits {
         Some(Commits::Read(h)) => {
-            out.push(heading(
-                format!("Commits not in {}", h.base),
-                Some(h.ahead),
-                w,
-                t,
-            ));
-            if h.ahead == 0 {
-                out.push(muted(format!(
-                    "Every commit here is already in {}.",
-                    h.base
-                )));
+            out.push(heading(commits_title(r).into(), Some(h.ahead), w, t));
+            if let Some(standing) = h.standing() {
+                let style = match h.landed {
+                    Some(Landed::Same | Landed::Merged) => Tone::Go.style(t),
+                    _ => t.muted,
+                };
+                let words = standing
+                    .split(' ')
+                    .map(|word| vec![span(word.to_owned(), style)]);
+                out.extend(flow(words.collect(), &Span::raw(" "), w));
             }
             let id_w = h.commits.iter().map(|c| c.id.width()).max().unwrap_or(0);
             for c in &h.commits {

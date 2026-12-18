@@ -20,7 +20,7 @@ Botmop uses Git, plus the `ps` and `lsof` that come with macOS. On Linux, it nee
 botmop --repo .
 ```
 
-Press Enter on a worktree to open its status card. The card says whether the worktree can be cleaned and why, lists its build and package folders, and shows the commit messages that the main branch doesn’t have. For a read-only report, run `botmop clean --preview --repo .`.
+Press Enter on a worktree to open its status card. The card says whether the worktree can be cleaned and why, lists its build and package folders, and shows its own commit messages with a line that says whether the same changes were merged into the main branch. For a read-only report, run `botmop clean --preview --repo .`.
 
 ![Sample worktrees with size estimates and reasons for skipping an open app, local changes and a Git lock](media/worktrees.png)
 
@@ -41,10 +41,12 @@ The numbers show [estimated space](safety.md#estimates). Nothing has moved.
 | Status | What to do |
 | --- | --- |
 | Can clean now | Review the eligible folders. Check whether a pending job or another user still needs them. |
-| After apps quit | Quit the named app and its helpers, then scan again or [queue the folders](#finish-once-the-apps-quit). |
+| After apps quit | On Linux, Codex or Claude Code can hide its open files, so Botmop can’t tell which worktrees it is using. Quit the app and its helpers, then scan again or [queue the folders](#finish-once-the-apps-quit). |
 | Protected | Check the reason on the worktree, such as **Local changes** or **Locked in Git**. Botmop skips these files. |
 
 **1 of 3 days idle** means one full day has passed since the last change. Botmop needs three by default. File and directory changes, Git activity and recorded session endings can restart the clock. Botmop’s own cleanup doesn’t. Age alone can’t tell you whether an agent has finished.
+
+**Codex and Claude Code can stay open.** Botmop holds a worktree while a program is using it or a session recorded there is still open. A running app alone doesn’t hold it.
 
 ## Choose folders
 
@@ -86,7 +88,7 @@ Use the receipt ID from `botmop history` to [restore a folder from Trash](safety
 botmop clean --repo . --when-quiet
 ```
 
-After confirmation, Botmop cleans eligible folders immediately and queues those blocked by an open app for up to 24 hours. It cancels an entry if the checkout or files change, a check fails or approval expires.
+On Linux, an agent app can hide its open files, and Botmop then holds every worktree until the app quits. With `--when-quiet`, Botmop cleans eligible folders right after you confirm and queues the held ones for up to 24 hours. It cancels an entry if the checkout or files change, a check fails or approval expires.
 
 Check the queue with `botmop status`. After quitting the app, run `botmop run` or wait for your next scheduled check on [macOS](automation.md#schedule-on-macos) or [Linux](automation.md#schedule-on-linux). **This processes all queued folders and enabled rules.** The queue doesn’t start a timer. Use `botmop pause` to cancel the whole queue and pause automation.
 

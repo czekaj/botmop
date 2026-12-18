@@ -89,7 +89,7 @@ enum Cmd {
         /// Show the report only.
         #[arg(long)]
         preview: bool,
-        /// Also queue folders blocked by open apps for up to 24 hours.
+        /// Also queue folders that wait for an app to quit, for up to 24 hours.
         #[arg(long)]
         when_quiet: bool,
     },
@@ -497,7 +497,7 @@ fn show(cli: &Cli) -> Result<()> {
                 console::report(&report, true, width, color);
             }
             if report.waiting_bytes > 0 {
-                println!("\nUse --when-quiet to queue folders blocked by open apps.")
+                println!("\nUse --when-quiet to queue folders that wait for an app to quit.")
             }
             return Ok(());
         }
@@ -543,7 +543,7 @@ fn show(cli: &Cli) -> Result<()> {
             }
             if !waiting.is_empty() {
                 println!(
-                    "Queue {} folders blocked by open apps for up to 24 hours. Run botmop run after quitting the apps.",
+                    "Queue {} folders that wait for an app to quit, for up to 24 hours. Run botmop run after quitting the apps.",
                     waiting.len()
                 )
             }
@@ -606,7 +606,8 @@ fn execute_batch(approved: ui::Approved, scanned_at: u64, days: u64, cli: &Cli) 
                 stop,
                 each: &mut |i, target| place(i, &target.path()),
             };
-            maintenance::clean_with(&mut j, &ready, method, days, &System, now, control)
+            let host = maintenance::WithoutApps(&System);
+            maintenance::clean_with(&mut j, &ready, method, days, &host, now, control)
         },
     )?;
     if ui::enabled(cli) {
