@@ -60,4 +60,5 @@ Choose [macOS Trash or permanent deletion](docs/first-run.md#choose-how-to-clean
 - [Safety and recovery](docs/safety.md)
 - [Architecture](docs/architecture.md)
 - [Contributing](CONTRIBUTING.md)
+- [Security and checking a download](SECURITY.md)
 - [MIT license](LICENSE)
