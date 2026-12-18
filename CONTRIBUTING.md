@@ -46,7 +46,7 @@ Merging a new version into `main` publishes it, so leave that merge to the maint
 
 1. In `CHANGELOG.md`, rename **Unreleased** to the new version.
 2. Set the same version in `Cargo.toml`, then run `cargo check` to update `Cargo.lock`.
-3. Open a pull request. It builds each download and tries it on an Intel Mac and on Linux.
+3. Open a pull request with a title such as `chore: release 0.2.5`. It builds each download and tries it on an Intel Mac and on Linux.
 
 After the merge, GitHub repeats the checks, tags the commit and publishes the downloads with their checksums. It then updates the formula in [czekaj/homebrew-tap](https://github.com/czekaj/homebrew-tap) and installs the new version from there. To change the formula, edit `scripts/formula.sh`, because each release replaces the published copy. If only that last step fails, run the **Release** workflow by hand on `main`.
 
@@ -62,3 +62,23 @@ The Apple silicon download isn't run before a release for now. GitHub has few Ap
 ## Pull requests
 
 Keep the change focused on one user outcome. Include the before and after behavior, a minimal reproduction and the checks you ran. For changes to deletion or recovery, explain what an interruption at each new step leaves on disk.
+
+## Commit messages
+
+Write the pull request title and each commit subject as a [conventional commit](https://www.conventionalcommits.org/en/v1.0.0/): a type, a colon and a space, then what changes.
+
+```text
+feat(ui): open a status card with Enter
+fix(clean): skip a folder that changed after review
+docs: explain how to verify a download
+```
+
+- **Type:** `feat` for something new, `fix` for a bug, or one of `docs`, `style`, `refactor`, `perf`, `test`, `build`, `ci`, `chore` and `revert`. Write it in lowercase.
+- **Scope:** the part of Botmop the change touches, in parentheses, such as `(ui)` or `(clean)`. Leave it out when it adds nothing.
+- **Breaking change:** put `!` before the colon when a command, flag, report field or saved rule stops working as before, as in `feat(report)!: rename ready_bytes`.
+
+A check on every pull request reads the title and each commit subject. It skips merge commits. It accepts the `Revert "…"` and `Reapply "…"` subjects that Git and GitHub write for a revert.
+
+GitHub proposes subjects such as `Update README.md` when you commit in the browser or accept a review suggestion. Replace them before you commit.
+
+To fix a title, rename the pull request. To fix a commit subject, reword the commit and push the branch again.
