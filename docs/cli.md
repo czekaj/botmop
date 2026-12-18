@@ -11,12 +11,15 @@ Run `botmop help <command>` for flags. With no command, Botmop opens the worktre
 | Key | Action |
 | --- | --- |
 | ↑ / ↓ | Move between worktrees |
-| Enter | Inspect the selected worktree |
+| Enter | Open the selected worktree’s status card |
+| ← / → | Move to another worktree’s card |
 | `/` | Filter the list |
 | `s` | Sort by size or age |
 | Space | Omit a worktree from this selection or include it again |
 | `c` | Review eligible folders in the filtered list, excluding omitted worktrees |
 | Esc / `q` | Go back or quit |
+
+The status card says whether the worktree can be cleaned now, has to wait or is protected, and shows each check behind that answer. It lists the build and package folders with their sizes, and the messages of the commits that the project’s main branch doesn’t have.
 
 The list opens as soon as Botmop has found your worktrees. Each row shows its size and status when that worktree’s check ends, and `c` becomes available after the last one. Press `q` or Ctrl-C to quit at any time, including while Botmop is still looking.
 
@@ -31,7 +34,7 @@ The browser needs at least 48 columns and 14 rows. Use `--no-motion` for static 
 | `scan` | Linked worktrees by estimated size |
 | `plan` | Eligible folders, open apps and protected files |
 | `plan --free 500MB` | A forecast for one volume and any shortfall |
-| `explain <ID>` | Path, branch, activity, sizes and reasons for skipping a worktree |
+| `explain <ID>` | Path, branch, activity, sizes, reasons for skipping a worktree and its commits that the main branch doesn’t have |
 | `clean --preview` | Read-only report with the selected cleanup method |
 | `clean` | [Select folders and confirm once](first-run.md#choose-folders) |
 | `clean --trash` | Move the selected folders to macOS Trash. Unavailable on Linux. |

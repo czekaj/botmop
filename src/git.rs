@@ -412,6 +412,124 @@ impl Tree {
         Ok(manifest.digest)
     }
 }
+/// A commit a worktree has that its base branch doesn't.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Commit {
+    pub id: String,
+    pub time: u64,
+    pub subject: String,
+}
+/// What a worktree holds, compared with the branch its project starts from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct History {
+    /// The branch it is compared with, such as `main` or `origin/main`.
+    pub base: String,
+    /// How many commits it has that the base doesn't.
+    pub ahead: usize,
+    /// How many commits the base has that it doesn't.
+    pub behind: usize,
+    /// The newest of its own commits, at most `History::LISTED`.
+    pub commits: Vec<Commit>,
+}
+impl History {
+    pub const LISTED: usize = 50;
+}
+impl Tree {
+    /// Compare this worktree with the project's main branch: the one its
+    /// remote names, or `main`, `master` or the branch of the main checkout.
+    /// Where a branch exists both here and on the remote, the closer one
+    /// counts. Returns nothing when there is no such branch.
+    ///
+    /// Git runs in the main checkout and never in the worktree, where a
+    /// running program would make the worktree look in use.
+    pub fn history(&self) -> Result<Option<History>> {
+        let listed = run(
+            &self.repo,
+            &[
+                "for-each-ref",
+                "--format=%(refname) %(symref)",
+                "refs/heads",
+                "refs/remotes/origin",
+            ],
+        )?;
+        let mut known = BTreeSet::new();
+        let mut names = vec![];
+        for line in listed.lines() {
+            let (name, target) = line.split_once(' ').unwrap_or((line, ""));
+            if name == "refs/remotes/origin/HEAD" {
+                names.extend(target.strip_prefix("refs/remotes/origin/"));
+            } else {
+                known.insert(name);
+            }
+        }
+        names.extend(["main", "master"]);
+        let checked_out = run(&self.repo, &["symbolic-ref", "--short", "-q", "HEAD"]);
+        names.extend(checked_out.as_deref().map(str::trim));
+        let own = self.branch.as_ref().map(|b| format!("refs/heads/{b}"));
+        let mut best: Option<(usize, usize, String)> = None;
+        for name in names {
+            for base in [
+                format!("refs/remotes/origin/{name}"),
+                format!("refs/heads/{name}"),
+            ] {
+                if !known.contains(base.as_str()) || own.as_ref() == Some(&base) {
+                    continue;
+                }
+                let range = format!("{base}...{}", self.head);
+                let counts = run(
+                    &self.repo,
+                    &["rev-list", "--left-right", "--count", &range, "--"],
+                )?;
+                let (behind, ahead) = counts
+                    .trim()
+                    .split_once('\t')
+                    .context("unexpected commit count")?;
+                let (behind, ahead) = (behind.parse()?, ahead.parse()?);
+                if best.as_ref().is_none_or(|(least, ..)| ahead < *least) {
+                    best = Some((ahead, behind, base));
+                }
+            }
+            if best.is_some() {
+                break;
+            }
+        }
+        let Some((ahead, behind, base)) = best else {
+            return Ok(None);
+        };
+        // A project's own settings could make Git start a signature checker.
+        let log = command(&self.repo)
+            .args(["--literal-pathspecs", "log", "-z", "--no-show-signature"])
+            .arg(format!("--max-count={}", History::LISTED))
+            .arg("--format=%h%x1f%ct%x1f%s")
+            .arg(format!("{base}..{}", self.head))
+            .arg("--")
+            .output()
+            .context("could not start Git")?;
+        ensure!(log.status.success(), "git log failed");
+        let log = String::from_utf8_lossy(&log.stdout);
+        let commits = log
+            .split_terminator('\0')
+            .filter_map(|record| {
+                let mut parts = record.splitn(3, '\x1f');
+                Some(Commit {
+                    id: parts.next()?.into(),
+                    time: parts.next()?.parse().ok()?,
+                    subject: crate::safe(parts.next()?),
+                })
+            })
+            .collect();
+        let base = base
+            .strip_prefix("refs/heads/")
+            .or_else(|| base.strip_prefix("refs/remotes/"))
+            .unwrap_or(&base);
+        Ok(Some(History {
+            base: crate::safe(base),
+            ahead,
+            behind,
+            commits,
+        }))
+    }
+}
 pub fn lookup(repo: &Path, path: &Path) -> Result<Tree> {
     matching(repo, |p| p == path)?
         .pop()

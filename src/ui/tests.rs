@@ -2,7 +2,7 @@ use super::*;
 use botmop::{
     artifact::Kind,
     disk::{Space, Usage},
-    git::{Owner, Tree},
+    git::{Commit, History, Owner, Tree},
     inventory::{Event, Options, Output, Report, Row, Tally},
     journal::Target,
     policy::DAY,
@@ -286,4 +286,172 @@ fn progress_counts_what_is_found_and_then_what_is_checked() {
     let (_, count, gauge) = step(Event::Checked(1, Box::new(Ok(row))));
     assert_eq!(count.as_deref(), Some("1 of 2"));
     assert_eq!(gauge, Some((0.5, "/trees/site".into())));
+}
+
+fn history(ahead: usize, behind: usize) -> History {
+    let commit = |id: &str, time, subject: &str| Commit {
+        id: id.into(),
+        time,
+        subject: subject.into(),
+    };
+    let commits = [
+        commit("a1b2c3d", DAY + DAY / 2, "Fix the login redirect"),
+        commit("9f8e7d6", DAY, "Add a test for the redirect"),
+    ];
+    History {
+        base: "main".into(),
+        ahead,
+        behind,
+        commits: commits.into_iter().take(ahead).collect(),
+    }
+}
+/// The card as Enter opens it on the only row of a list.
+fn card(size: (u16, u16), row: Row, commits: card::Commits, color: bool) -> String {
+    let report = Report {
+        schema: 1,
+        scanned_at: 2 * DAY,
+        days: 3,
+        rows: vec![row],
+        warnings: vec![],
+        ready_bytes: 0,
+        waiting_bytes: 0,
+        allocated_bytes: 0,
+        estimated_bytes: 0,
+        unknown_bytes: 0,
+    };
+    let rows = report.rows.iter().collect::<Vec<_>>();
+    let mut list = browser::Browser::default();
+    list.details = true;
+    list.commits.insert(rows[0].id.clone(), commits);
+    let theme = Theme::palette(color, true, false);
+    for line in card::lines(rows[0], &report, list.commits.get("W101"), 60, theme) {
+        assert!(line.width() <= 60 || line.to_string().contains("allocated"));
+    }
+    render(size.0, size.1, |f| {
+        list.draw(f, f.area(), theme, &report, &rows)
+    })
+}
+
+#[test]
+fn the_card_shows_what_a_worktree_holds_and_whether_it_can_be_cleaned() {
+    let commits = card::Commits::Read(history(2, 14));
+    let view = card((100, 30), sample("ready", Owner::Claude), commits, true);
+    for text in [
+        "app / feature",
+        " ● Can clean now ",
+        "/trees/site",
+        "✓ Idle 1 day",
+        "✓ No local changes",
+        "✓ Not in use",
+        "✓ Claude Code closed",
+        "Folders  ·  1",
+        "● dist",
+        "Site build",
+        "Commits not in main  ·  2",
+        "a1b2c3d  Fix the login redirect",
+        "12h ago",
+        "9f8e7d6  Add a test for the redirect",
+        "1d ago",
+        "main has 14 newer commits.",
+        "Claude worktree  ·  W101  ·  commit 0123456789ab",
+        " esc back",
+    ] {
+        assert!(view.contains(text), "lost {text} in {view}");
+    }
+    assert!(!view.contains("↑↓ scroll"));
+    // The list's own keys and its rows are gone while the card is open.
+    assert!(!view.contains("inspect") && !view.contains("Estimate"));
+}
+
+#[test]
+fn the_card_names_what_holds_a_worktree_back() {
+    let view = |reason, owner| {
+        let commits = card::Commits::Read(history(0, 0));
+        card((100, 30), sample(reason, owner), commits, true)
+    };
+    let recent = view("recent", Owner::Codex);
+    for text in [
+        " ◷ 1 of 3 days idle ",
+        "◷ 1 of 3 days idle ●○○",
+        "Needs 3 full days without changes before cleanup.",
+        "✓ Codex closed",
+        "◇ dist",
+        "━  1 of 3 days idle",
+        "Every commit here is already in main.",
+    ] {
+        assert!(recent.contains(text), "lost {text} in {recent}");
+    }
+    assert!(!recent.contains("newer commit"));
+    let open = view("app_open", Owner::Claude);
+    for text in [
+        " ◷ Claude Code open ",
+        "◷ Claude Code open",
+        "Quit Claude Code and its helpers, then scan again.",
+        "◷ dist",
+        "After Claude Code quits",
+    ] {
+        assert!(open.contains(text), "lost {text} in {open}");
+    }
+    let changed = view("local_changes", Owner::Git);
+    assert!(changed.contains(" ◇ Local changes ") && changed.contains("✕ Local changes"));
+    // Git worktrees belong to no app, so there is none to call closed.
+    assert!(!changed.contains("closed") && !changed.contains("No local changes"));
+    // A worktree in use hides whether its app is open, so the card says
+    // nothing about the app.
+    let used = view("in_use", Owner::Claude);
+    assert!(used.contains("✕ In use") && !used.contains("Claude Code"));
+    let paused = view("paused", Owner::Git);
+    assert!(paused.contains("✕ Cleanup is paused") && paused.contains("✓ No local changes"));
+
+    use card::Tone::*;
+    let report = Report::new(vec![], vec![], &Options::default());
+    let tone = |reason| card::state(&sample(reason, Owner::Claude), &report).0;
+    let tones = ["ready", "app_open", "recent", "local_changes"].map(tone);
+    assert_eq!(tones, [Go, Wait, Wait, Hold]);
+}
+
+#[test]
+fn the_card_fits_small_and_plain_terminals() {
+    for (size, color) in [((44, 14), false), ((60, 19), true), ((76, 21), false)] {
+        let commits = card::Commits::Read(history(2, 1));
+        let view = card(size, sample("ready", Owner::Claude), commits, color);
+        for text in [
+            "app / feature",
+            "● Can clean now",
+            "/trees/site",
+            " esc back",
+        ] {
+            assert!(view.contains(text), "{size:?} lost {text} in {view}");
+        }
+        // What doesn't fit is a scroll away.
+        assert!(view.contains("↑↓ scroll"), "{size:?} {view}");
+    }
+}
+
+#[test]
+fn the_card_says_where_its_commits_stand() {
+    let view = |commits| card((100, 30), sample("ready", Owner::Git), commits, true);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut reading = card::Commits::Reading(rx);
+    assert!(reading.poll());
+    assert!(view(reading).contains("◌ Reading the commits"));
+    let (_, gone) = std::sync::mpsc::channel();
+    let mut failed = card::Commits::Reading(gone);
+    assert!(!failed.poll());
+    assert!(view(failed).contains("Could not read the commits."));
+    assert!(view(card::Commits::NoBase).contains("No main branch to compare with."));
+
+    let (tx2, rx2) = std::sync::mpsc::channel();
+    tx2.send(Ok(Some(history(62, 1)))).unwrap();
+    let mut read = card::Commits::Reading(rx2);
+    assert!(!read.poll());
+    let long = view(read);
+    for text in [
+        "Commits not in main  ·  62",
+        "and 60 older",
+        "main has 1 newer commit.",
+    ] {
+        assert!(long.contains(text), "lost {text} in {long}");
+    }
+    drop(tx);
 }

@@ -103,7 +103,7 @@ pub(super) fn app_name(owner: botmop::git::Owner) -> &'static str {
         _ => "Agent",
     }
 }
-fn idle_label(latest: u64, now: u64, days: u64) -> String {
+pub(super) fn idle_label(latest: u64, now: u64, days: u64) -> String {
     if latest == 0 || latest > now {
         return "Unknown activity".into();
     }
@@ -120,6 +120,10 @@ pub(super) fn verdict(row: &Row, report: &Report) -> String {
         .map(String::as_str)
         .or_else(|| row.outputs.first().map(|o| o.reason.as_str()))
         .unwrap_or("no_outputs");
+    brief(code, row, report)
+}
+/// A reason in a few words, short enough for a column.
+pub(super) fn brief(code: &str, row: &Row, report: &Report) -> String {
     match code {
         "recent" => return idle_label(row.usage.latest, report.scanned_at, report.days),
         "local_changes" => "Local changes",
@@ -175,6 +179,16 @@ pub(super) fn lines(r: &Row, now: u64) -> Vec<String> {
 pub fn detail(row: &Row, now: u64) {
     for l in lines(row, now) {
         println!("{l}");
+    }
+    let Ok(Some(history)) = row.tree.history() else {
+        return;
+    };
+    println!("\nCommits not in {}  ·  {}", history.base, history.ahead);
+    for commit in &history.commits {
+        println!("{}  {}", commit.id, commit.subject);
+    }
+    if history.ahead > history.commits.len() {
+        println!("and {} older", history.ahead - history.commits.len());
     }
 }
 fn summary(r: &Report) -> String {
