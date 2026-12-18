@@ -46,11 +46,11 @@ Merging a new version into `main` publishes it, so leave that merge to the maint
 
 1. In `CHANGELOG.md`, rename **Unreleased** to the new version.
 2. Set the same version in `Cargo.toml`, then run `cargo check` to update `Cargo.lock`.
-3. Open a pull request. It builds each download and tries it on macOS and Linux.
+3. Open a pull request. It builds each download and tries it on an Intel Mac and on Linux.
 
 After the merge, GitHub repeats the checks, tags the commit and publishes the downloads with their checksums. It then updates the formula in [czekaj/homebrew-tap](https://github.com/czekaj/homebrew-tap) and installs the new version from there. To change the formula, edit `scripts/formula.sh`, because each release replaces the published copy. If only that last step fails, run the **Release** workflow by hand on `main`.
 
-GitHub has few Apple silicon Macs and cancels a job that waits 15 minutes for one. Nothing is published then. Open the Release run and choose **Re-run failed jobs** to continue.
+The Apple silicon download isn't run before a release for now. GitHub has few Apple silicon Macs and cancels a job that waits 15 minutes for one, which stopped a release until someone ran the job again. An Intel Mac checks that download's signature and that it is built for Apple silicon.
 
 ## Adding an output format
 

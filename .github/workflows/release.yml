@@ -105,14 +105,19 @@ jobs:
 
   # Nothing is published until each download has run on the system it's for and
   # Homebrew has installed it on macOS and Linux. Each system does both in one
-  # job, because GitHub cancels a job that waits 15 minutes for a Mac.
+  # job.
+  #
+  # The Apple silicon download is the exception for now. GitHub is short of
+  # Apple silicon Macs and cancels a job that waits 15 minutes for one, which
+  # held up a release. An Intel Mac checks that download without running it.
+  # Add { target: aarch64-apple-darwin, os: macos-15 } again once those jobs
+  # start promptly.
   try:
     needs: [version, build]
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { target: aarch64-apple-darwin, os: macos-15 }
           - { target: x86_64-apple-darwin, os: macos-15-intel }
           - { target: aarch64-unknown-linux-musl, os: ubuntu-24.04-arm }
           - { target: x86_64-unknown-linux-musl, os: ubuntu-latest }
@@ -143,6 +148,14 @@ jobs:
             commit --quiet --allow-empty --message Sample
           git -C app worktree add --quiet -b fix "$PWD/fix"
           "$botmop" scan --repo app --json | jq --exit-status '.rows | length == 1'
+      - name: Check the Apple silicon download without running it
+        if: matrix.target == 'x86_64-apple-darwin'
+        run: |
+          mkdir arm
+          tar -xzf "downloads/botmop-$VERSION-aarch64-apple-darwin.tar.gz" -C arm
+          botmop="arm/botmop-$VERSION-aarch64-apple-darwin/botmop"
+          codesign --verify --strict "$botmop"
+          test "$(lipo -archs "$botmop")" = arm64
       # GitHub's ARM Linux machines don't come with Homebrew.
       - name: Install the new version with the documented command
         if: matrix.target != 'aarch64-unknown-linux-musl'
