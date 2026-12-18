@@ -325,7 +325,7 @@ fn originals<'a>(
     let built = |e: &Entry| run.is_some_and(|(start, end)| (start..=end).contains(&e.mtime));
     let script = |e: &Entry| {
         let ext = e.relative.extension().and_then(|s| s.to_str());
-        matches!(ext, Some("js" | "mjs"))
+        ext.is_some_and(|ext| ["js", "mjs"].iter().any(|s| ext.eq_ignore_ascii_case(s)))
     };
     unknown.retain(|e| {
         !if e.directory {

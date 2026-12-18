@@ -519,6 +519,8 @@ impl History {
     const PATIENCE: Duration = Duration::from_secs(5);
     /// The most file names, in bytes, that the search is narrowed to.
     const NAMED: usize = 64 * 1024;
+    /// The most commits that are compared with their twins on the base.
+    const TWINS: usize = 512;
     /// The worktree has commits that Botmop didn't find on the base.
     pub fn unmerged(&self) -> bool {
         self.ahead > 0 && self.landed == Some(Landed::Missing)
@@ -707,16 +709,26 @@ impl Tree {
             return Ok(Some(Landed::Missing));
         }
         let ours = format!("{base}...{}", self.head);
+        // A project's own settings must not start a program or change what
+        // the two sides print.
+        let plain = [
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-renames",
+            "--full-index",
+            "--ignore-submodules=none",
+            "--submodule=short",
+            "--inter-hunk-context=0",
+        ];
         // After a rebase or a cherry-pick each commit has a twin on the base.
-        // Git finds twins by its own rule, which leaves spaces out. A single
-        // commit is its own whole change, so the search below finds its twin
-        // too and compares it to the letter.
+        // A single commit is its own whole change, so the search below finds
+        // its twin too.
         if own.len() > 1 {
-            let twins = ["rev-list", "--count", "--right-only", "--cherry-pick"];
-            let mut alone = git(&twins);
-            alone.args([&ours, "--"]);
-            if within(alone, until)?.trim_ascii() == b"0" {
-                return Ok(Some(Landed::Merged));
+            match self.twins(&ours, &plain, until)? {
+                Some(true) => return Ok(Some(Landed::Merged)),
+                Some(false) => {}
+                None => return Ok(None),
             }
         }
         // A squash puts all of them in one commit. Compare what they change
@@ -736,18 +748,6 @@ impl Tree {
         if paths.is_empty() {
             return Ok(Some(Landed::Same));
         }
-        // A project's own settings must not start a program or change what
-        // the two sides print.
-        let plain = [
-            "--no-color",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--no-renames",
-            "--full-index",
-            "--ignore-submodules=none",
-            "--submodule=short",
-            "--inter-hunk-context=0",
-        ];
         // The base can change the lines around an edit before it takes the
         // squash. Git names a change by its edits alone, without the lines
         // around them and without their spaces, so the search goes by that.
@@ -812,6 +812,79 @@ impl Tree {
         // read alike. Neither its title nor the lines around it can say
         // which, so there is no answer.
         Ok((!unplaced).then_some(Landed::Missing))
+    }
+    /// Whether each of the worktree's commits has a twin on the base that makes
+    /// the same change, as after a rebase or a cherry-pick. `ours` names the
+    /// two sides. Git pairs commits by a name that leaves spaces out, so the
+    /// pairs are then compared to the letter. Nothing when there are more
+    /// commits than Botmop compares.
+    fn twins(&self, ours: &str, plain: &[&str], until: Instant) -> Result<Option<bool>> {
+        // Git marks a commit that has a twin on the other side with `=`.
+        let marked = |side: &str| -> Result<Vec<String>> {
+            let mut list = command(&self.repo);
+            list.args(["rev-list", "--cherry-mark", side, ours, "--"]);
+            let listed = within(list, until)?;
+            let listed = String::from_utf8_lossy(&listed);
+            Ok(listed.lines().map(str::to_owned).collect())
+        };
+        let own = marked("--right-only")?;
+        if own.is_empty() || own.iter().any(|line| !line.starts_with('=')) {
+            return Ok(Some(false));
+        }
+        let theirs = marked("--left-only")?;
+        let twin = |line: &String| line.strip_prefix('=').map(str::to_owned);
+        let own: Vec<String> = own.iter().filter_map(twin).collect();
+        let theirs: Vec<String> = theirs.iter().filter_map(twin).collect();
+        // One command names them all.
+        if own.len() + theirs.len() > History::TWINS {
+            return Ok(None);
+        }
+        let mut log = command(&self.repo);
+        log.args(["log", "-p", "--no-walk=unsorted", "--no-show-signature"])
+            .arg("--format=%H")
+            .args(plain)
+            .arg("--unified=0")
+            .args(own.iter().chain(&theirs))
+            .arg("--");
+        let printed = within(log, until)?;
+        // A commit's name is on a line of its own, before what it changes. No
+        // line of a patch is a bare name.
+        let mut patches: BTreeMap<&str, Vec<u8>> = BTreeMap::new();
+        let mut commit = None;
+        for line in printed.split(|b| *b == b'\n') {
+            let named = std::str::from_utf8(line).ok();
+            let named = named.and_then(|name| own.iter().chain(&theirs).find(|c| *c == name));
+            if let Some(name) = named {
+                patches.entry(name.as_str()).or_default();
+                commit = Some(name.as_str());
+            } else if let Some(patch) = commit.and_then(|name| patches.get_mut(name)) {
+                patch.extend_from_slice(line);
+                patch.push(b'\n');
+            }
+        }
+        let mut changes = BTreeMap::new();
+        for (commit, patch) in &patches {
+            let Some(change) = places(patch) else {
+                return Ok(None);
+            };
+            changes.insert(*commit, change);
+        }
+        let lettered = |ours: &String, theirs: &String| {
+            let (Some(ours), Some(theirs)) =
+                (changes.get(ours.as_str()), changes.get(theirs.as_str()))
+            else {
+                return false;
+            };
+            ours.len() == theirs.len()
+                && ours.iter().all(|(file, change)| {
+                    theirs
+                        .get(file)
+                        .is_some_and(|other| other.text == change.text)
+                })
+        };
+        Ok(Some(own.iter().all(|ours| {
+            theirs.iter().any(|theirs| lettered(ours, theirs))
+        })))
     }
     /// The name `git patch-id` gives each change that `patch` prints, with
     /// the commit that makes it when `patch` names one. A change keeps its
@@ -1002,8 +1075,13 @@ fn aligned(ours: &[Edit], theirs: &[Edit], moved: &[Edit]) -> Place {
         if (mine.1, mine.2) != (other.1, other.2) {
             return Place::Elsewhere;
         }
+        let theirs = other.0 as i64;
         match place(mine) {
-            Some((first, last)) if (first..=last).contains(&(other.0 as i64)) => {}
+            // Before or after the lines the base added at that very point.
+            Some((first, last)) if theirs == first || theirs == last => {}
+            // Among them. A squash doesn't put lines there by itself, and
+            // lines that read alike can be other lines.
+            Some((first, last)) if (first..last).contains(&theirs) => all = Place::Unknown,
             Some(_) => return Place::Elsewhere,
             None => all = Place::Unknown,
         }
@@ -1093,6 +1171,19 @@ mod tests {
         // before or after that line, and nowhere else.
         for (at, place) in [(3, Elsewhere), (4, Same), (5, Same), (6, Elsewhere)] {
             assert_eq!(aligned(&added, &[(at, 0, 2)], &[(4, 0, 1)]), place, "{at}");
+        }
+        // Among several lines the other side added there, nothing says
+        // whether they are the same lines.
+        for (at, place) in [
+            (3, Elsewhere),
+            (4, Same),
+            (5, Unknown),
+            (13, Unknown),
+            (14, Same),
+            (15, Elsewhere),
+        ] {
+            let found = aligned(&added, &[(at, 0, 2)], &[(4, 0, 10)]);
+            assert_eq!(found, place, "{at}");
         }
         // Lines removed around that point leave no place to compare.
         assert_eq!(aligned(&added, &[(3, 0, 2)], &[(4, 2, 0)]), Unknown);

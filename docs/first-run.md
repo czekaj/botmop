@@ -109,7 +109,7 @@ The plan lists the largest eligible folders on one volume until the estimate rea
 
 ## Installs
 
-The cleanup screen says how many [npm packages and Playwright browsers](safety.md#supported-outputs) it found and how much space they hold. Press `i` to check them. The ones that pass join the list, selected, and replace the caches inside them. If you had unselected one of those caches, the install joins unselected, because cleaning it removes the cache too.
+The cleanup screen says how many [npm packages and Playwright browsers](safety.md#supported-outputs) it found and how much space they hold. Press `i` to check them. The ones that pass join the list, selected, and replace the caches inside them. If you had unselected one of those caches, your choices stay as they are: the install joins unselected beside them, because cleaning it removes the cache too. Selecting it takes them along.
 
 To check and select them from the start, add `--downloads`.
 

@@ -36,16 +36,17 @@ pub(super) struct Item {
     /// Waits for an app to quit.
     pub(super) later: bool,
     pub(super) selected: bool,
-    /// An install that holds a folder the person had unselected.
-    pub(super) overrides: bool,
+    /// An install that joined beside the folders inside it, because the
+    /// person had unselected one of them. Selecting it takes them along.
+    pub(super) beside: Option<Offer>,
 }
 pub(super) struct Folders {
     pub(super) items: Vec<Item>,
     /// Installs that aren't in the list yet.
     installs: Vec<Offer>,
-    /// How many installs joined the list, how many Botmop couldn't verify,
-    /// and how many joined unselected, once the person asked for them.
-    added: Option<(usize, usize, usize)>,
+    /// How many installs joined the list and how many Botmop couldn't
+    /// verify, once the person asked for them.
+    added: Option<(usize, usize)>,
     method_locked: bool,
     pub(super) index: usize,
 }
@@ -61,7 +62,7 @@ impl Folders {
                 target: target.clone(),
                 later,
                 selected: true,
-                overrides: false,
+                beside: None,
             }
         };
         let items = ready.iter().map(item(false));
@@ -72,6 +73,40 @@ impl Folders {
             method_locked,
             index: 0,
         }
+    }
+    /// Select the row in focus, or take it out of the selection.
+    pub(super) fn toggle(&mut self) {
+        if let Some(item) = self.items.get_mut(self.index) {
+            item.selected ^= true;
+        }
+        self.absorb();
+    }
+    /// Select every row, or none.
+    pub(super) fn all(&mut self, selected: bool) {
+        for item in &mut self.items {
+            item.selected = selected;
+        }
+        self.absorb();
+    }
+    /// A selected install takes the folders inside it along: cleaning it
+    /// removes them, so they leave the list. The row in focus stays in focus.
+    fn absorb(&mut self) {
+        let chosen = self.items.iter_mut().filter(|item| item.selected);
+        let taken: Vec<Offer> = chosen.filter_map(|item| item.beside.take()).collect();
+        if taken.is_empty() {
+            return;
+        }
+        let focus = self.items.get(self.index).map(|item| item.target.path());
+        self.items
+            .retain(|item| !taken.iter().any(|install| install.holds(&item.target)));
+        let same = |item: &Item| Some(item.target.path()) == focus;
+        let last = self.items.len().saturating_sub(1);
+        self.index = self
+            .items
+            .iter()
+            .position(same)
+            .unwrap_or(self.index)
+            .min(last);
     }
     fn chosen(&self) -> impl Iterator<Item = &Item> + Clone {
         self.items.iter().filter(|item| item.selected)
@@ -93,11 +128,12 @@ impl Folders {
     /// checked stay on offer.
     ///
     /// An install joins selected, unless the person had unselected a folder
-    /// inside it. Cleaning the install would remove that folder after all, so
-    /// it joins unselected and the screen says why.
+    /// inside it. Cleaning the install would remove that folder after all. So
+    /// their choices stay as they are: the install joins unselected, beside
+    /// the folders inside it, and the screen says why.
     pub(super) fn add(&mut self, answers: Vec<Option<Result<Target>>>) {
         let offers = std::mem::take(&mut self.installs);
-        let (mut added, mut failed, mut left) = self.added.unwrap_or_default();
+        let (mut added, mut failed) = self.added.unwrap_or_default();
         // An install that passed takes the installs inside it along, so those
         // neither join the list nor stay on offer. One inside an install that
         // failed still stands by itself.
@@ -118,22 +154,23 @@ impl Folders {
                 Some(Ok(target)) => {
                     let inside = |item: &&Item| offer.holds(&item.target);
                     let selected = self.items.iter().filter(inside).all(|item| item.selected);
-                    self.items.retain(|item| !offer.holds(&item.target));
+                    if selected {
+                        self.items.retain(|item| !offer.holds(&item.target));
+                    }
                     new.push(Item {
                         target,
                         later: false,
                         selected,
-                        overrides: !selected,
+                        beside: (!selected).then_some(offer),
                     });
                     added += 1;
-                    left += usize::from(!selected);
                 }
             }
         }
         let at = self.items.iter().position(|item| item.later);
         let at = at.unwrap_or(self.items.len());
         self.items.splice(at..at, new);
-        self.added = Some((added, failed, left));
+        self.added = Some((added, failed));
         self.index = self.index.min(self.items.len().saturating_sub(1));
     }
     /// What the screen says about installs, when there is something to say.
@@ -156,7 +193,7 @@ impl Folders {
             }
             return Some(Line::from(note));
         }
-        let (added, failed, left) = self.added?;
+        let (added, failed) = self.added?;
         let stay = if failed == 1 { "stays" } else { "stay" };
         let mut note = match (added, failed) {
             (0, 0) => return None,
@@ -169,10 +206,11 @@ impl Folders {
         };
         // An install takes the folders inside it along, also one the person
         // had unselected. The install is then theirs to select.
-        match left {
+        let left = self.items.iter().filter(|item| item.beside.is_some());
+        match left.count() {
             0 => {}
             1 => note += "  ·  1 not selected: it holds a folder you unselected",
-            _ => note += &format!("  ·  {left} not selected: they hold folders you unselected"),
+            left => note += &format!("  ·  {left} not selected: they hold folders you unselected"),
         }
         Some(Line::from(span(
             fit(&note, width).trim_end().to_owned(),
@@ -297,7 +335,7 @@ impl Folders {
         if large {
             let hint = if item.later {
                 "◷ After the app quits  ·  Approval expires in 24 hours."
-            } else if item.overrides && !item.selected {
+            } else if item.beside.is_some() {
                 "□ Holds a folder you unselected. Selecting this removes that folder too."
             } else if target.kind.download() {
                 "↻ Reinstalling may require downloads and scripts."
@@ -534,18 +572,8 @@ pub(super) fn pick(ui: &mut Ui, batch: Batch, motion: bool) -> Result<form::Deci
                 match key {
                     Key::Null | Key::Char('q') => return Ok(Cancel),
                     Key::Esc => return Ok(Back),
-                    Key::Char(' ') => {
-                        if let Some(item) = folders.items.get_mut(folders.index) {
-                            item.selected ^= true
-                        }
-                    }
-                    Key::Char('a') => {
-                        let all = count != folders.items.len();
-                        folders
-                            .items
-                            .iter_mut()
-                            .for_each(|item| item.selected = all)
-                    }
+                    Key::Char(' ') => folders.toggle(),
+                    Key::Char('a') => folders.all(count != folders.items.len()),
                     Key::Char('i' | 'I') if !folders.installs.is_empty() => {
                         let answers = check(ui, &folders.installs, motion)?;
                         folders.add(answers)

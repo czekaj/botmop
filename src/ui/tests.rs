@@ -985,23 +985,49 @@ fn installs_are_offered_on_the_cleanup_screen_and_join_it_when_asked_for() {
     );
 
     // The person unselected the cache, and the install would remove it after
-    // all. So the install joins unselected, and its row says why.
+    // all. So their choices stay as they are: the install joins unselected,
+    // beside the folders inside it, and its row says why.
     let mut kept = cleanup::Folders::new(&targets, &[], row.offers(), true);
     let cache = |item: &&mut cleanup::Item| item.target.rel.ends_with(".vite");
     kept.items.iter_mut().find(cache).unwrap().selected = false;
     kept.add(vec![passed.target.clone().map(Ok)]);
-    kept.index = 1;
+    let state = |kept: &cleanup::Folders| -> Vec<_> {
+        let row = |item: &cleanup::Item| (item.target.rel.clone(), item.selected);
+        kept.items.iter().map(row).collect()
+    };
+    let rows = |rows: &[(&str, bool)]| -> Vec<_> {
+        let row = |(rel, selected): &(&str, bool)| (std::path::PathBuf::from(rel), *selected);
+        rows.iter().map(row).collect()
+    };
+    let beside = rows(&[
+        ("dist", true),
+        ("node_modules/.vite", false),
+        ("node_modules", false),
+    ]);
+    assert_eq!(state(&kept), beside);
+    kept.index = 2;
     let held = draw(&kept, 100);
     for text in [
-        "3.00 MB selected   ·   1 of 2 folders",
+        "3.00 MB selected   ·   1 of 3 folders",
         "↻ 1 install added  ·  1 not selected: it holds a folder you unselected",
         "□ Holds a folder you unselected. Selecting this removes that folder too.",
     ] {
         assert!(held.contains(text), "lost {text} in {held}");
     }
-    assert!(!held.contains("Vite cache"), "{held}");
-    // Selecting it is then the person's own choice.
-    kept.items[1].selected = true;
+    // Selecting another row changes nothing about the install.
+    kept.index = 1;
+    kept.toggle();
+    kept.toggle();
+    assert_eq!(state(&kept), beside);
+    // Selecting the install is the person's own choice. It takes the folders
+    // inside it along, the note about it goes, and it stays in focus.
+    kept.index = 2;
+    kept.toggle();
+    assert_eq!(
+        state(&kept),
+        rows(&[("dist", true), ("node_modules", true)])
+    );
+    assert_eq!(kept.index, 1);
     let chosen = draw(&kept, 100);
     for text in [
         "85.0 MB selected   ·   2 of 2 folders",
@@ -1009,6 +1035,23 @@ fn installs_are_offered_on_the_cleanup_screen_and_join_it_when_asked_for() {
     ] {
         assert!(chosen.contains(text), "lost {text} in {chosen}");
     }
+    assert!(
+        !chosen.contains("not selected") && !chosen.contains("Vite cache"),
+        "{chosen}"
+    );
+    // Selecting every row does the same.
+    let mut every = cleanup::Folders::new(&targets, &[], row.offers(), true);
+    every.items.iter_mut().find(cache).unwrap().selected = false;
+    every.add(vec![passed.target.clone().map(Ok)]);
+    every.index = 1;
+    every.all(false);
+    assert_eq!(every.items.len(), 3);
+    every.all(true);
+    assert_eq!(
+        state(&every),
+        rows(&[("dist", true), ("node_modules", true)])
+    );
+    assert_eq!(every.index, 1);
 
     // A check that was stopped leaves the install on offer.
     folders.add(vec![None]);

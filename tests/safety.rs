@@ -2627,6 +2627,21 @@ fn a_worktree_says_when_main_already_holds_its_changes() {
     git(&f.tree.repo, &["cherry-pick", "agent/fix~1"]);
     assert_eq!(read(&f).landed, Some(Missing));
 
+    // A twin makes the same change to the letter. Git also pairs two commits
+    // whose lines differ only in their spaces, and those are two changes.
+    let f = Fixture::new();
+    commit(&f.tree.path, "one", "Fix the login redirect");
+    commit(&f.tree.path, "two", "  indent: kept");
+    commit(&f.tree.repo, "three", "Write the release notes");
+    git(&f.tree.repo, &["cherry-pick", "agent/fix~1"]);
+    commit(&f.tree.repo, "two", "indent: kept");
+    let mut paired = Command::new("git");
+    paired.args(["rev-list", "--count", "--cherry-pick", "--right-only"]);
+    paired.arg("main...agent/fix").current_dir(&f.tree.repo);
+    assert_eq!(paired.output().unwrap().stdout, b"0\n");
+    let h = read(&f);
+    assert_eq!((h.ahead, h.landed), (2, Some(Missing)));
+
     // Commits that undo each other leave nothing to merge.
     let f = Fixture::new();
     commit(&f.tree.path, "one", "Try a redirect");
@@ -3043,7 +3058,7 @@ fn a_build_folder_is_trusted_when_one_build_run_wrote_all_of_it() {
 
     // A script is never the build's by its time alone: a browser could run
     // a handwritten one as a service worker.
-    for name in ["dist/sw.js", "dist/pages/worker.mjs"] {
+    for name in ["dist/sw.js", "dist/pages/worker.mjs", "dist/worker.JS"] {
         let worker = f.put(name, "self.addEventListener('fetch', () => {})");
         assert_eq!(f.reason("dist"), "unexpected_build_entry", "{name}");
         fs::remove_file(worker).unwrap();
