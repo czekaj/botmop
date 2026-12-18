@@ -731,12 +731,12 @@ fn unmerged_commits_are_marked_apart_from_the_cleanup_status() {
     assert!(first.contains(said), "{first}");
     list.index = 1;
     let second = view(&mut list, 120);
-    let said = "↑ 120 commits not in main, also on origin/task-1";
+    let said = "↑ 120 commits not in main, also on origin/task-1 as of last fetch";
     assert!(second.contains(said), "{second}");
     // A narrow window keeps where they are and drops what it has no room for.
     for (w, said) in [
-        (60, "↑ 120 commits not in main, also on origin/task-1"),
-        (48, "↑ 120 commits, also on origin/task-1"),
+        (60, "↑ 120 commits, also on origin/task-1 as of last fetch"),
+        (48, "↑ 120 commits, also on origin/task-1 as of"),
     ] {
         let narrow = view(&mut list, w);
         assert!(narrow.contains(said), "width {w}: {narrow}");

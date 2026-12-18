@@ -2695,22 +2695,54 @@ fn a_squash_is_found_after_main_changed_the_lines_around_it() {
     let f = merged(0, "Raise the limit", "Raise the limit");
     assert_eq!(read(&f).landed, Some(Merged));
 
-    // Two changed lines under another title could be another edit that only
-    // looks the same, so they stay unproven.
+    // Under another title the squash is found by where it is: it edits the
+    // very lines the worktree does, however few.
     for theirs in ["Tune the timeouts (#8)", "Raise the limit (again)"] {
         let f = merged(0, "Raise the limit", theirs);
         let h = read(&f);
-        assert_eq!((h.landed, h.unmerged()), (Some(Missing), true), "{theirs}");
+        assert_eq!((h.landed, h.unmerged()), (Some(Merged), false), "{theirs}");
     }
-
-    // Ten changed lines are recognized whatever the squash is called.
     let f = merged(8, "Retry more often", "Tune the timeouts (#8)");
     assert_eq!(read(&f).landed, Some(Merged));
-    // One line short of that, the title decides.
-    let f = merged(7, "Retry more often", "Tune the timeouts (#8)");
-    assert_eq!(read(&f).landed, Some(Missing));
-    let f = merged(7, "Retry more often", "Retry more often (#9)");
+    // Lines that main added above the edit move it down. It is still found.
+    let f = Fixture::new();
+    let main = &f.tree.repo;
+    save(main, &limits("b", 1, 0), "Add the limits");
+    git(&f.tree.path, &["merge", "--ff-only", "main"]);
+    save(&f.tree.path, &limits("b", 2, 0), "Raise the limit");
+    let above = format!("new\nlines\n{}", limits("B", 1, 0));
+    save(main, &above, "Add settings");
+    git(main, &["merge", "--squash", "agent/fix"]);
+    git(main, &["commit", "-m", "Tune the timeouts (#8)"]);
     assert_eq!(read(&f).landed, Some(Merged));
+
+    // The same edit to other lines is another change, such as the same
+    // number raised in a second place.
+    let twice =
+        |first: u8, second: u8| format!("a\nwait: {first}\nb\nc\nd\ne\nwait: {second}\nf\n");
+    let f = Fixture::new();
+    let main = &f.tree.repo;
+    save(main, &twice(1, 1), "Add two limits");
+    git(&f.tree.path, &["merge", "--ff-only", "main"]);
+    save(&f.tree.path, &twice(2, 1), "Raise the first limit");
+    save(main, &twice(1, 2), "Raise the second limit");
+    let h = read(&f);
+    assert_eq!((h.landed, h.unmerged()), (Some(Missing), true));
+
+    // When main moved the lines first, there is no place to compare, and
+    // only the title says it is the same change.
+    let moved = |theirs: &str| {
+        let f = Fixture::new();
+        let main = &f.tree.repo;
+        save(main, &limits("b", 1, 0), "Add the limits");
+        git(&f.tree.path, &["merge", "--ff-only", "main"]);
+        save(&f.tree.path, &limits("b", 2, 0), "Raise the limit");
+        save(main, "a\nb\nc\nd\ne\nf\nwait: 1\n", "Move the limit");
+        save(main, "a\nb\nc\nd\ne\nf\nwait: 2\n", theirs);
+        read(&f).landed
+    };
+    assert_eq!(moved("Raise the limit (#7)"), Some(Merged));
+    assert_eq!(moved("Tune the timeouts (#8)"), Some(Missing));
 
     // The squash's title counts however many later commits make the same
     // edit under other titles.
@@ -2730,12 +2762,13 @@ fn a_squash_is_found_after_main_changed_the_lines_around_it() {
     }
     assert_eq!(read(&f).landed, Some(Merged));
 
-    // Ten changed lines somewhere else are another change. The worktree
-    // edits the first of two equal blocks, and main the second one.
+    // Ten changed lines somewhere else are another change, also between the
+    // same two lines. The worktree edits the first of two equal blocks, and
+    // main the second one.
     let block = |speed: u8| -> String { (0..5).map(|i| format!("step {i}: {speed}\n")).collect() };
     let steps = |first: u8, second: u8| {
         format!(
-            "first\n{}between\nmore\n{}last\n",
+            "first\nedge\n{}edge\nbetween\nmore\nedge\n{}edge\nlast\n",
             block(first),
             block(second)
         )

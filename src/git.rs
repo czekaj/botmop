@@ -480,9 +480,6 @@ impl History {
     const PATIENCE: Duration = Duration::from_secs(5);
     /// The most file names, in bytes, that the search is narrowed to.
     const NAMED: usize = 64 * 1024;
-    /// How many changed lines make a change large enough to recognize by
-    /// those lines and the ones next to them, whatever its commit is called.
-    const SURE: u64 = 10;
     /// Whether the branch this was compared with has moved since. `tips` is
     /// what [`tips`] prints for the repository now.
     pub fn moved(&self, tips: &str) -> bool {
@@ -764,31 +761,47 @@ impl Tree {
                 return Ok(Some(Landed::Merged));
             }
         }
-        // Under another title, a large change counts when the line before and
-        // after each edit is the same as well. Git merges an edit cleanly only
-        // when those lines are untouched, so a squash keeps them, and the same
-        // edit made somewhere else has other lines next to it.
-        let mut count = git(&["diff", "--numstat", "-z"]);
-        count
-            .args(["--no-ext-diff", "--no-textconv", "--no-renames"])
-            .args(["--ignore-submodules=none", &ours, "--"]);
-        let count = within(count, until)?;
-        let changed: u64 = count
-            .split(|b| *b == 0)
-            .flat_map(|file| file.splitn(3, |b| *b == b'\t').take(2))
-            .filter_map(|lines| std::str::from_utf8(lines).ok()?.parse::<u64>().ok())
-            .sum();
-        if changed < History::SURE {
-            return Ok(Some(Landed::Missing));
-        }
-        let Some(beside) = same("--unified=1")? else {
-            return Ok(None);
+        // Under another title, where the edit is says which it is. A squash
+        // edits the very lines the worktree does: the same line numbers, once
+        // the lines the base added and removed above them are counted.
+        let fork = within(git(&["merge-base", base, &self.head]), until)?;
+        let fork = String::from_utf8_lossy(&fork);
+        let fork = fork.lines().next().context("no commit in common")?;
+        let places = |from: &str, to: &str| -> Result<Option<Places>> {
+            let mut patch = git(&["diff"]);
+            patch.args(plain).args(["--unified=0", from, to, "--"]);
+            patch.args(&paths);
+            Ok(places(&within(patch, until)?))
         };
-        Ok(Some(if beside.is_empty() {
-            Landed::Missing
-        } else {
-            Landed::Merged
-        }))
+        let Some(ours) = places(fork, &self.head)? else {
+            return Ok(Some(Landed::Missing));
+        };
+        for commit in &found {
+            let before = format!("{commit}^");
+            // A commit that can't be read this way, such as a project's
+            // first one, is no match. Running out of time is no answer.
+            let read = places(fork, &before).and_then(|between| {
+                let theirs = places(&before, commit)?;
+                Ok(between.zip(theirs))
+            });
+            let Ok(read) = read else {
+                ensure!(Instant::now() < until, "Git took too long");
+                continue;
+            };
+            let same_lines = read.is_some_and(|(between, theirs)| {
+                ours.len() == theirs.len()
+                    && ours.iter().all(|(file, edits)| {
+                        let moved = between.get(file).map_or(&[][..], Vec::as_slice);
+                        theirs
+                            .get(file)
+                            .is_some_and(|theirs| aligned(edits, theirs, moved))
+                    })
+            });
+            if same_lines {
+                return Ok(Some(Landed::Merged));
+            }
+        }
+        Ok(Some(Landed::Missing))
     }
     /// The name `git patch-id` gives each change that `patch` prints, with
     /// the commit that makes it when `patch` names one. A change keeps its
@@ -822,6 +835,80 @@ impl Tree {
             .map(|(id, commit)| (id.into(), commit.trim().into()))
             .collect())
     }
+}
+/// An edit in a patch without context: the old line it starts at, or follows
+/// when it removes none, then how many lines it removes and adds.
+type Edit = (u64, u64, u64);
+/// The edits a patch makes to each file, under the line that names the file.
+type Places = BTreeMap<Vec<u8>, Vec<Edit>>;
+/// Read where a patch printed without context changes each file. Nothing
+/// when a change has no lines to place, as for a binary file or a new mode.
+fn places(patch: &[u8]) -> Option<Places> {
+    let mut files = Places::new();
+    let mut file = None;
+    for line in patch.split(|b| *b == b'\n') {
+        if line.starts_with(b"diff --git ") {
+            files.insert(line.to_vec(), vec![]);
+            file = Some(line);
+        } else if let Some(edit) = line.strip_prefix(b"@@ -") {
+            // `@@ -12,3 +14,2 @@`, where a count of one is left out.
+            let edit = std::str::from_utf8(edit).ok()?;
+            let (old, rest) = edit.split_once(" +")?;
+            let (new, _) = rest.split_once(" @@")?;
+            let span = |range: &str| -> Option<(u64, u64)> {
+                let (at, count) = range.split_once(',').unwrap_or((range, "1"));
+                Some((at.parse().ok()?, count.parse().ok()?))
+            };
+            let ((at, removed), (_, added)) = (span(old)?, span(new)?);
+            files.get_mut(file?)?.push((at, removed, added));
+        }
+    }
+    files
+        .values()
+        .all(|edits| !edits.is_empty())
+        .then_some(files)
+}
+/// Whether `theirs` edits the lines of one file that `ours` edits. The two
+/// start from different versions of the file, and `moved` is what changed
+/// from ours to theirs: its edits above a line shift that line. An edit of
+/// `moved` that touches the same lines leaves no place to compare.
+fn aligned(ours: &[Edit], theirs: &[Edit], moved: &[Edit]) -> bool {
+    let place = |&(at, removed, _): &Edit| -> Option<i64> {
+        // The lines the edit removes, or the two lines it adds between.
+        let last = at + removed.saturating_sub(1);
+        let mut shift = 0;
+        for &(start, gone, came) in moved {
+            let above = if gone > 0 {
+                let end = start + gone - 1;
+                let reach = if removed > 0 {
+                    at.saturating_sub(1)
+                } else {
+                    at
+                };
+                if end <= reach {
+                    true
+                } else if start > last {
+                    false
+                } else {
+                    return None;
+                }
+            } else if start < at {
+                true
+            } else if start >= last && (removed > 0 || start > at) {
+                false
+            } else {
+                return None;
+            };
+            if above {
+                shift += came as i64 - gone as i64;
+            }
+        }
+        Some(at as i64 + shift)
+    };
+    ours.len() == theirs.len()
+        && ours.iter().zip(theirs).all(|(mine, other)| {
+            (mine.1, mine.2) == (other.1, other.2) && place(mine) == Some(other.0 as i64)
+        })
 }
 /// Whether a commit on the base carries the title of one of the worktree's
 /// commits: the same words, or those words and the pull request's number that
@@ -870,4 +957,39 @@ pub fn containing(repo: &Path, folder: &Path) -> Result<Tree> {
         .into_iter()
         .max_by_key(|t| t.path.as_os_str().len())
         .context("worktree registration unavailable")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_edit_is_placed_by_the_lines_changed_above_it() {
+        let patch =
+            b"diff --git a/limits b/limits\nindex 1..2 100644\n--- a/limits\n+++ b/limits\n\
+            @@ -4 +4 @@\n-wait: 1\n+wait: 2\n@@ -9,0 +10,2 @@ tail\n+x\n+y\n";
+        let read = places(patch).unwrap();
+        let edits = &read[&b"diff --git a/limits b/limits"[..]];
+        assert_eq!(edits, &[(4, 1, 1), (9, 0, 2)]);
+        // A file whose change has no lines can't be placed.
+        assert!(places(b"diff --git a/logo b/logo\nBinary files differ\n").is_none());
+
+        let ours = [(4, 1, 1)];
+        // Two lines added above and one changed there move the edit by two.
+        assert!(aligned(&ours, &[(6, 1, 1)], &[(0, 0, 2), (2, 1, 1)]));
+        assert!(!aligned(&ours, &[(4, 1, 1)], &[(0, 0, 2)]));
+        // Changes below it don't move it.
+        assert!(aligned(&ours, &[(4, 1, 1)], &[(4, 0, 3), (9, 2, 0)]));
+        // A change to the same line leaves no place to compare.
+        assert!(!aligned(&ours, &[(4, 1, 1)], &[(4, 1, 1)]));
+        assert!(!aligned(&ours, &[(4, 1, 1)], &[(3, 2, 0)]));
+        // Added lines follow a line. Lines added at the same point leave no
+        // order to compare.
+        let added = [(4, 0, 2)];
+        assert!(aligned(&added, &[(3, 0, 2)], &[(4, 1, 0)]));
+        assert!(aligned(&added, &[(5, 0, 2)], &[(2, 0, 1)]));
+        assert!(!aligned(&added, &[(4, 0, 2)], &[(4, 0, 1)]));
+        // The same place with another size is another edit.
+        assert!(!aligned(&ours, &[(4, 1, 2)], &[]));
+    }
 }

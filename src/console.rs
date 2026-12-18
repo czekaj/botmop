@@ -161,7 +161,8 @@ pub(super) fn unmerged(h: &History) -> String {
 /// Where else a worktree's unmerged commits are, in a few words.
 fn place(h: &History) -> String {
     match &h.held {
-        Some(Held::Remote(name)) => format!(", also on {name}"),
+        // A remote's branch is known only as it was at the last fetch.
+        Some(Held::Remote(name)) => format!(", also on {name} as of last fetch"),
         Some(Held::Here) => ", only on this computer".into(),
         None => String::new(),
     }
