@@ -547,7 +547,7 @@ fn show(cli: &Cli) -> Result<()> {
                     waiting.len()
                 )
             }
-            println!("Check for pending jobs, pins and other users before continuing.");
+            println!("{}", console::UNSEEN);
             if scope.downloads {
                 println!("Reinstallation may require downloads and install scripts.")
             }
@@ -630,15 +630,19 @@ fn execute_batch(approved: ui::Approved, scanned_at: u64, days: u64, cli: &Cli) 
         }
         return Ok(());
     }
-    let delta: i64 = j.data.receipts[start..]
-        .iter()
-        .filter_map(|r| r.observed_delta)
-        .sum();
-    println!(
-        "\nObserved free space  {}{}",
-        if delta < 0 { "−" } else { "+" },
-        console::bytes(delta.unsigned_abs())
-    );
+    let new = &j.data.receipts[start..];
+    let removed = || {
+        new.iter()
+            .filter(|r| r.phase == journal::Phase::Removed)
+            .filter_map(|r| r.output.as_ref())
+    };
+    let seen = new.iter().filter_map(|r| r.observed_delta);
+    let observed = (seen.clone().count() > 0).then(|| seen.sum());
+    let (summary, note) = console::freed(removed().count(), Target::together(removed()), observed);
+    println!("\n{summary}");
+    if let Some(note) = note {
+        println!("{note}")
+    }
     Ok(())
 }
 fn auto(cli: &Cli, auto: &Auto, mut form: Option<ui::Wizard>) -> Result<()> {
@@ -1279,7 +1283,7 @@ fn execute(cli: Cli) -> Result<()> {
                 }
                 if let Some(n) = r.observed_delta {
                     println!(
-                        "         Free space {}{}",
+                        "         Free space changed by {}{} at the time",
                         if n < 0 { "−" } else { "+" },
                         console::bytes(n.unsigned_abs())
                     );

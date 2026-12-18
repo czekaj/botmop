@@ -3,7 +3,6 @@ use super::{
     *,
 };
 use botmop::journal::Target;
-use ratatui::widgets::LineGauge;
 
 pub struct Approved {
     pub ready: Vec<Target>,
@@ -34,12 +33,20 @@ impl<'a> Folders<'a> {
         let selected = selected.filter(|(_, yes)| **yes).map(|(item, _)| *item);
         (selected.clone().count(), Target::together(selected))
     }
+    /// Where one method is all there is, no step asks for it.
+    fn steps(&self) -> &'static [&'static str] {
+        if self.method_locked {
+            &FIXED_STEPS
+        } else {
+            &STEPS
+        }
+    }
     pub(super) fn draw(&self, f: &mut Frame, r: Rect, t: Theme, method: Option<Method>) {
         let (count, total) = self.total();
         let all = Target::together(self.items.iter().copied());
         let large = r.height >= 18;
         let wide = r.width >= 66;
-        header(f, r, t, "Clean once", tabs(t, 0));
+        header(f, r, t, "Clean once", tabs(t, self.steps(), 0));
         let y = if large { 3 } else { 2 };
         let [_, heading, bar, _, list, info, _] = Layout::vertical([
             Length(y),
@@ -71,16 +78,7 @@ impl<'a> Folders<'a> {
         } else {
             total as f64 / all as f64
         };
-        f.render_widget(
-            LineGauge::default()
-                .label("")
-                .ratio(ratio)
-                .filled_symbol("━")
-                .unfilled_symbol("─")
-                .filled_style(t.accent)
-                .unfilled_style(t.edge),
-            bar,
-        );
+        f.render_widget(gauge(ratio, bar.width, t), bar);
         let entries = self.items.iter().enumerate().map(|(i, item)| {
             let selected = self.selected[i];
             let repo = item
@@ -346,14 +344,15 @@ pub(super) fn pick(
                 if ready.iter().chain(&waiting).any(|v| v.kind.download()) {
                     lines.push("Reinstallation may require downloads and scripts.".into());
                 }
-                lines.push("Check for pending jobs, pins and other users.".into());
+                lines.push(crate::console::UNSEEN.into());
                 let summary = format!(
                     "{}  ·  {}  ·  {count} {}",
                     method.label(),
                     bytes(total),
                     if count == 1 { "folder" } else { "folders" }
                 );
-                match review(ui, "Clean once", phrase, &summary, &lines, true)? {
+                let steps = Some(folders.steps());
+                match review(ui, "Clean once", phrase, &summary, &lines, steps)? {
                     Back => {
                         stage = if picked {
                             Stage::Method

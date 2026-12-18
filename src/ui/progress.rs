@@ -2,7 +2,6 @@
 //! once Git has enumerated the worktrees. The UI never delays real work.
 use super::*;
 use botmop::inventory::{Report, Scan, Tally};
-use ratatui::widgets::LineGauge;
 use std::{
     path::Path,
     sync::{
@@ -236,14 +235,7 @@ pub(super) fn draw(
         );
     }
     if let Some((ratio, latest)) = &status.gauge {
-        let gauge = LineGauge::default()
-            .ratio(ratio.clamp(0., 1.))
-            .label("")
-            .filled_symbol("━")
-            .unfilled_symbol("─")
-            .filled_style(t.accent)
-            .unfilled_style(t.edge);
-        f.render_widget(gauge, row(r, y + 2));
+        f.render_widget(gauge(*ratio, r.width, t), row(r, y + 2));
         f.render_widget(span(latest.clone(), t.muted), row(r, y + 3));
     }
     if let Some(note) = status.note {

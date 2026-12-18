@@ -183,9 +183,13 @@ fn pair(f: &mut Frame, area: Rect, left: Line, right: Line) {
         f.render_widget(left, area)
     }
 }
-fn tabs(t: Theme, active: usize) -> Line<'static> {
+/// The steps of a one-time cleanup where a method can be chosen.
+const STEPS: [&str; 3] = ["Folders", "Method", "Review"];
+/// The steps where only one method exists, so nothing is left to choose.
+const FIXED_STEPS: [&str; 2] = ["Folders", "Review"];
+fn tabs(t: Theme, steps: &[&str], active: usize) -> Line<'static> {
     let mut parts = vec![];
-    for (i, name) in ["Folders", "Method", "Review"].iter().enumerate() {
+    for (i, name) in steps.iter().enumerate() {
         if i != 0 {
             parts.push(span(" ── ", if i <= active { t.accent } else { t.edge }))
         }
@@ -202,6 +206,16 @@ fn tabs(t: Theme, active: usize) -> Line<'static> {
         ));
     }
     Line::from(parts)
+}
+/// A bar that fills from the left and starts in the same column as the text
+/// above it.
+fn gauge(ratio: f64, width: u16, t: Theme) -> Line<'static> {
+    let width = usize::from(width);
+    let filled = ((ratio.clamp(0., 1.) * width as f64).round() as usize).min(width);
+    Line::from(vec![
+        span("━".repeat(filled), t.accent),
+        span("─".repeat(width - filled), t.edge),
+    ])
 }
 fn header(f: &mut Frame, area: Rect, t: Theme, title: &str, right: Line) {
     let left = Line::from(vec![

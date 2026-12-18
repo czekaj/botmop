@@ -89,9 +89,9 @@ impl Browser {
             "Worktrees",
             Line::from(span(
                 match self.checking {
-                    Some((done, total)) => format!("Checking {done} of {total}  ·  Preview"),
-                    None if rows.len() == 1 => "1 worktree  ·  Preview".into(),
-                    None => format!("{} worktrees  ·  Preview", rows.len()),
+                    Some((done, total)) => format!("Checking {done} of {total}"),
+                    None if rows.len() == 1 => "1 worktree".into(),
+                    None => format!("{} worktrees", rows.len()),
                 },
                 t.muted,
             )),
@@ -225,12 +225,11 @@ impl Browser {
             f.render_widget(
                 span(
                     if r.is_waiting() {
-                        format!("Not checked yet   ·   {}", r.id)
+                        "Not checked yet".into()
+                    } else if r.usage.latest == 0 {
+                        "Last change unknown".into()
                     } else {
-                        format!(
-                            "{} files   ·   Last change {age}d ago   ·   {}",
-                            r.usage.files, r.id
-                        )
+                        format!("Last change {age}d ago")
                     },
                     t.muted,
                 ),
@@ -252,9 +251,11 @@ impl Browser {
                     t.accent,
                 )
             } else {
+                // The same mark and color as this row's status in the list.
+                let (tone, icon, _) = card::state(r, report);
                 let tip = card::advice(r, report)
                     .unwrap_or_else(|| botmop::policy::describe(card::blocker(r)).into());
-                span(format!("◇ {tip}"), t.wait)
+                span(format!("{icon} {tip}"), tone.style(t))
             };
             f.render_widget(hint, row(body, 2));
         }

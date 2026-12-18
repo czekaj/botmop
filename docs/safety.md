@@ -37,7 +37,7 @@ A file can share disk space with another copy on APFS. Botmop uses the file’s 
 
 Shared space returns when the last copy is deleted. Totals include it once, and only when every full copy is part of the same cleanup. A copy that Botmop can’t clean keeps it out of the total. Each folder’s own size leaves it out, so a total can be larger than the sizes above it. macOS doesn’t report copies kept in a snapshot or copies edited later, so the total can still overstate the savings for those.
 
-After permanent deletion, the receipt shows the observed change in free space. Snapshots, open files and other disk activity can affect it. Moving files to staging or Trash counts as zero reclaimed bytes.
+After permanent deletion, the receipt says how much it removed. It says “freed” when the disk’s free space grew by about that much. Otherwise it shows the change the disk reported. Snapshots, shared copies, open files and other disk activity can affect it. Moving files to staging or Trash counts as zero reclaimed bytes.
 
 ## Recovery
 

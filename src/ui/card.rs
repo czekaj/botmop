@@ -443,8 +443,6 @@ pub(super) fn lines(
         format!("{} worktree", r.tree.owner.label()),
         r.id.get(..9).unwrap_or(&r.id).to_owned(),
         format!("commit {}", r.tree.head.get(..12).unwrap_or(&r.tree.head)),
-        format!("{} files", r.usage.files),
-        format!("{} allocated", bytes(r.usage.allocated)),
         format!("Last change {changed}"),
     ];
     let facts = facts.map(|fact| vec![span(clip(&fact, w), t.muted)]);

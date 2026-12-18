@@ -72,6 +72,80 @@ fn motion_is_optional_and_independent_of_the_gauge() {
         assert!(view(0, false).contains(part), "lost {part}");
     }
     assert_eq!(include_str!("mop.txt").lines().count(), 24 * 32);
+    // The bar starts in the same column as the title above it.
+    let still = lines(&view(0, false), 86);
+    let at = still
+        .iter()
+        .position(|l| l.contains("Checking worktrees"))
+        .unwrap();
+    let indent = |l: &String| l.chars().take_while(|c| *c == ' ').count();
+    assert_eq!(indent(&still[at]), indent(&still[at + 1]), "{still:#?}");
+    let bar = gauge(0.375, 8, Theme::palette(true, true, false));
+    assert_eq!(bar.to_string(), "━━━─────");
+}
+
+/// A rendered screen, one string per row.
+fn lines(view: &str, width: usize) -> Vec<String> {
+    let cells = view.chars().collect::<Vec<_>>();
+    cells.chunks(width).map(|l| l.iter().collect()).collect()
+}
+
+#[test]
+fn the_steps_name_only_the_screens_a_cleanup_has() {
+    let theme = Theme::palette(true, true, false);
+    let steps = |names: &[&str], at| tabs(theme, names, at).to_string();
+    assert_eq!(steps(&STEPS, 0), "◉ Folders ── ○ Method ── ○ Review");
+    assert_eq!(steps(&STEPS, 2), "✓ Folders ── ✓ Method ── ◉ Review");
+    // Linux has one method, so no step asks for it or marks it done.
+    assert_eq!(steps(&FIXED_STEPS, 0), "◉ Folders ── ○ Review");
+    assert_eq!(steps(&FIXED_STEPS, 1), "✓ Folders ── ◉ Review");
+}
+
+#[test]
+fn a_receipt_says_freed_only_when_the_disk_agrees() {
+    use crate::console::freed;
+    let gb = 1_000_000_000;
+    let plain = |text: &str| (text.to_owned(), None);
+    assert_eq!(
+        freed(2, gb, Some(1_000_000_000)),
+        plain("2 folders removed  ·  1.00 GB freed")
+    );
+    // Sizes are estimates, so a disk within a tenth agrees.
+    assert_eq!(
+        freed(1, gb, Some(950_000_000)),
+        plain("1 folder removed  ·  1.00 GB freed")
+    );
+    // A disk that reports late must not read as nothing freed.
+    let (summary, note) = freed(2, gb, Some(0));
+    assert_eq!(summary, "2 folders removed  ·  1.00 GB");
+    let note = note.unwrap();
+    assert!(
+        note.starts_with("Free space changed by +0 B so far."),
+        "{note}"
+    );
+    assert!(note.lines().count() == 2 && note.lines().all(|l| l.chars().count() <= 76));
+    let (_, shrank) = freed(2, gb, Some(-5_000_000));
+    assert!(shrank.unwrap().contains("by −5.00 MB so far"));
+    // No reading from the disk, or nothing removed: nothing to compare.
+    assert_eq!(freed(2, gb, None), plain("2 folders removed  ·  1.00 GB"));
+    assert_eq!(freed(0, 0, Some(0)), plain("No folders removed"));
+}
+
+#[test]
+fn statuses_and_warnings_use_plain_words() {
+    let row = sample("downloads_off", Owner::Git);
+    let report = Report::new(vec![], vec![], &Options::default());
+    let brief = |code| crate::console::brief(code, &row, &report);
+    assert_eq!(brief("downloads_off"), "Needs --downloads");
+    assert_eq!(brief("no_outputs"), "Nothing to clean");
+    let explained = crate::console::lines(&row, 2 * DAY).join("\n");
+    // The words stand alone, without the program's own name for the reason.
+    assert!(explained.contains("Requires --downloads"), "{explained}");
+    assert!(!explained.contains("downloads_off"), "{explained}");
+    assert_eq!(
+        crate::console::UNSEEN,
+        "Botmop can't see scheduled or remote jobs, or other people using these folders."
+    );
 }
 
 fn sample(reason: &str, owner: Owner) -> Row {
@@ -158,6 +232,11 @@ fn preview_explains_eligibility_and_names_the_blocker() {
             assert!(view.contains(text), "width {w} lost {text}");
         }
         assert!(!view.contains("Removed") && !view.contains("Waiting"));
+        // The header and the preview panel carry what helps a person decide.
+        assert!(view.contains("Last change 1d ago"), "width {w}: {view}");
+        for clutter in ["Preview", "files", "W101"] {
+            assert!(!view.contains(clutter), "width {w} shows {clutter}: {view}");
+        }
         // With nothing waiting for an app, that total has no place.
         let rest = draw(w, &[rows[0], rows[2]]);
         for text in ["Can clean now", "1 of 3 days idle", "Protected"] {
@@ -222,6 +301,19 @@ fn shared_space_counts_only_when_every_copy_is_selected() {
     };
     let size = bytes(shared);
     let all = view(&folders);
+    // This cleanup has one method, so the steps don't name one.
+    assert!(all.contains("◉ Folders ── ○ Review"), "{all}");
+    assert!(!all.contains("Method"), "{all}");
+    let choice = view(&cleanup::Folders::new(&targets, &[], false));
+    assert!(
+        choice.contains("◉ Folders ── ○ Method ── ○ Review"),
+        "{choice}"
+    );
+    // The bar starts under the first letter of the heading above it.
+    let rows = lines(&all, 82);
+    let at = rows.iter().position(|l| l.contains("selected")).unwrap();
+    assert!(!rows[at].starts_with(' '), "{}", rows[at]);
+    assert!(rows[at + 1].starts_with(['━', '─']), "{}", rows[at + 1]);
     assert!(all.contains(&format!("{size} selected")), "{all}");
     assert!(all.contains(&format!("Shares {size} with copies")), "{all}");
     folders.selected[1] = false;
@@ -354,7 +446,7 @@ fn card(size: (u16, u16), row: Row, commits: card::Commits, color: bool) -> Stri
     list.commits.insert(rows[0].id.clone(), commits);
     let theme = Theme::palette(color, true, false);
     for line in card::lines(rows[0], &report, list.commits.get("W101"), 60, theme) {
-        assert!(line.width() <= 60 || line.to_string().contains("allocated"));
+        assert!(line.width() <= 60, "{line}");
     }
     render(size.0, size.1, |f| {
         list.draw(f, f.area(), theme, &report, &rows)
@@ -390,6 +482,8 @@ fn the_card_shows_what_a_worktree_holds_and_whether_it_can_be_cleaned() {
     assert!(!view.contains("↑↓ scroll"));
     // A scan can't tell that an app is closed, so the card never says so.
     assert!(!view.contains("closed"));
+    // Counts no decision needs stay off the card.
+    assert!(!view.contains("allocated") && !view.contains("0 files"));
     // The list's own keys and its rows are gone while the card is open.
     assert!(!view.contains("inspect") && !view.contains("Estimate"));
 }

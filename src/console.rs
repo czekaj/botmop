@@ -131,7 +131,7 @@ pub(super) fn brief(code: &str, row: &Row, report: &Report) -> String {
         "activity_unavailable" => "Activity unknown",
         "in_use" => "In use",
         "session_open" => "Open session",
-        "downloads_off" => "Downloads excluded",
+        "downloads_off" => "Needs --downloads",
         "unverified" => "Unverified files",
         "unsupported_git_config" => "Custom Git settings",
         _ => policy::describe(code),
@@ -156,10 +156,10 @@ pub(super) fn lines(r: &Row, now: u64) -> Vec<String> {
         ),
     ];
     for code in &r.reasons {
-        out.push(format!("{}  ({code})", policy::describe(code)))
+        out.push(policy::describe(code).into())
     }
     if r.outputs.is_empty() {
-        out.push("No supported outputs found.".into())
+        out.push("No build or cache folders that Botmop can clean.".into())
     }
     for o in &r.outputs {
         out.push(format!(
@@ -168,10 +168,9 @@ pub(super) fn lines(r: &Row, now: u64) -> Vec<String> {
             o.path.display()
         ));
         out.push(format!(
-            "            {} · {} ({})",
+            "            {} · {}",
             o.kind.label(),
-            policy::describe(&o.reason),
-            o.reason
+            policy::describe(&o.reason)
         ));
     }
     out
@@ -220,14 +219,14 @@ pub fn report(r: &Report, plan: bool, width: usize, color: bool) {
         println!("{header}")
     }
     println!(
-        "{} estimated in all files  ·  {} allocated  ·  {}d minimum age",
+        "{} in all worktrees  ·  {} idle {} before cleanup",
         bytes(r.estimated_bytes),
-        bytes(r.allocated_bytes),
-        r.days
+        r.days,
+        if r.days == 1 { "day" } else { "days" }
     );
     if r.unknown_bytes > 0 {
         println!(
-            "{} of the estimate uses allocated size. Shared blocks may reduce savings.",
+            "{} of the estimate may share disk space with other copies, so the savings can be lower.",
             bytes(r.unknown_bytes)
         );
     }
@@ -279,7 +278,7 @@ pub fn report(r: &Report, plan: bool, width: usize, color: bool) {
             println!("\nProtected paths");
         }
         for (reason, n) in counts {
-            println!("{n:>5}  {} ({reason})", policy::describe(reason))
+            println!("{n:>5}  {}", policy::describe(reason))
         }
     }
     for warning in &r.warnings {
@@ -287,6 +286,36 @@ pub fn report(r: &Report, plan: bool, width: usize, color: bool) {
     }
 }
 pub const SHARED: &str = "Shared by these folders, freed once all copies are gone";
+/// What no check on this computer can find, said before a cleanup.
+pub const UNSEEN: &str =
+    "Botmop can't see scheduled or remote jobs, or other people using these folders.";
+/// What a permanent cleanup removed, and a note when the disk reports less.
+/// Sizes are estimates and a disk can report freed space late, so "freed" is
+/// said only when the disk's own figure is within a tenth of the estimate.
+pub fn freed(folders: usize, removed: u64, observed: Option<i64>) -> (String, Option<String>) {
+    if folders == 0 {
+        return ("No folders removed".into(), None);
+    }
+    let count = format!(
+        "{folders} {} removed",
+        if folders == 1 { "folder" } else { "folders" }
+    );
+    let size = bytes(removed);
+    match observed {
+        Some(n) if n >= 0 && n.unsigned_abs() >= removed - removed / 10 => {
+            (format!("{count}  ·  {size} freed"), None)
+        }
+        Some(n) => (
+            format!("{count}  ·  {size}"),
+            Some(format!(
+                "Free space changed by {}{} so far. The disk can report freed space later,\nand snapshots or shared copies can keep it in use.",
+                if n < 0 { "−" } else { "+" },
+                bytes(n.unsigned_abs())
+            )),
+        ),
+        None => (format!("{count}  ·  {size}"), None),
+    }
+}
 pub fn print_targets(items: &[Target]) {
     for item in items {
         println!(

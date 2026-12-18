@@ -67,7 +67,7 @@ These filters apply to `scan`, `plan` and `clean`.
 | `keep <ID>` | Protect a worktree and cancel its queued cleanup |
 | `unkeep <ID>` | Remove a Botmop pin |
 | `clear-sessions <ID>` | Clear [sessions that crashed](automation.md#agent-sessions) without reporting their end |
-| `history` | List receipts and observed changes in free space |
+| `history` | List receipts and the change in free space the disk reported |
 | `restore <RECEIPT>` | [Recover files or a worktree](safety.md#recovery) and pin the checkout |
 | `discard <RECEIPT>` | Permanently delete the folder an [interrupted cleanup](safety.md#finish-an-interrupted-cleanup) left behind |
 

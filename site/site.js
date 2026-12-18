@@ -3,7 +3,7 @@ const folders = [
   { branch: 'codex/search', path: 'dist', mb: 1040 },
   { branch: 'codex/sidebar', path: 'node_modules/.vite', mb: 220 },
   { branch: 'codex/docs', path: 'dist', mb: 164 },
-  { branch: 'claude/mobile', path: 'dist', mb: 386, reason: 'Claude Code open', open: true },
+  { branch: 'claude/mobile', path: 'dist', mb: 386, reason: '2 of 3 days idle', waiting: true },
   { branch: 'codex/profile', path: 'dist', mb: 131, reason: 'Local changes' },
   { branch: 'codex/onboarding', path: 'dist', mb: 85, reason: 'Locked in Git' }
 ]
@@ -34,10 +34,10 @@ for (const [index, folder] of folders.entries()) {
   if (folder.reason) {
     row.classList.add('locked')
     const reason = node('span', folder.reason, 'reason')
-    if (folder.open) reason.classList.add('pending')
+    if (folder.waiting) reason.classList.add('pending')
     const icon = document.createElementNS('http://www.w3.org/2000/svg', 'svg')
     const symbol = document.createElementNS(icon.namespaceURI, 'use')
-    symbol.setAttribute('href', folder.open ? '#clock' : '#lock')
+    symbol.setAttribute('href', folder.waiting ? '#clock' : '#lock')
     icon.setAttribute('aria-hidden', 'true')
     icon.append(symbol)
     row.append(icon)
@@ -60,8 +60,7 @@ function selected() {
 function estimate() {
   const items = selected()
   const mb = sum(items)
-  const open = sum(folders.filter(folder => folder.open))
-  const amounts = [mb, open, sum(folders) - open - mb]
+  const amounts = [mb, sum(folders) - mb]
   document.querySelectorAll('.meter span').forEach((segment, i) => {
     segment.style.flexGrow = amounts[i]
     segment.hidden = !amounts[i]

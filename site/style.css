@@ -259,8 +259,7 @@
     margin-block: .75rem 1.2rem;
   }
   .meter span { background: var(--mint); }
-  .meter span:nth-child(2) { background: var(--amber); }
-  .meter span:nth-child(3) { background: var(--subtle); }
+  .meter span:nth-child(2) { background: var(--subtle); }
   fieldset { border: 0; padding: 0; min-inline-size: 0; }
   .screen label, .file, .controls, .screen li { display: flex; align-items: center; gap: .85rem; min-block-size: 2.75rem; }
   .file, .screen li { justify-content: space-between; }
