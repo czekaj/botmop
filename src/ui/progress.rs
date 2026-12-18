@@ -3,7 +3,15 @@
 use super::*;
 use botmop::inventory::{Report, Scan, Tally};
 use ratatui::widgets::LineGauge;
-use std::sync::mpsc;
+use std::{
+    path::Path,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering::Relaxed},
+        mpsc,
+    },
+    time::Instant,
+};
 use throbber_widgets_tui::{BRAILLE_EIGHT, Throbber, ThrobberState, WhichUse};
 
 /// What the screen says about the work so far.
@@ -14,8 +22,10 @@ pub(super) struct Status {
     pub count: Option<String>,
     /// The share that is done, and what was done last.
     pub gauge: Option<(f64, String)>,
-    /// Whether a key stops the work.
-    pub stoppable: bool,
+    /// What `q` does, when a key ends the work.
+    pub key: Option<&'static str>,
+    /// What the screen says in place of the key once it was pressed.
+    pub note: Option<&'static str>,
 }
 impl Status {
     pub fn of(tally: &Tally) -> Self {
@@ -28,7 +38,8 @@ impl Status {
                 count: some(tally.listed, "worktree", "worktrees")
                     .or_else(|| some(tally.repos, "repository", "repositories")),
                 gauge: None,
-                stoppable: true,
+                key: Some("quit"),
+                note: None,
             };
         };
         let latest = tally.latest.and_then(|i| trees.get(i));
@@ -39,7 +50,19 @@ impl Status {
                 tally.checked as f64 / trees.len().max(1) as f64,
                 latest.map_or_else(String::new, |t| human_path(&t.path)),
             )),
-            stoppable: true,
+            key: Some("quit"),
+            note: None,
+        }
+    }
+    /// A cleanup of `total` folders. `place` is the folder it is on, counted
+    /// from 0, and that folder's path.
+    pub fn cleaning(place: Option<(usize, String)>, total: usize, stopping: bool) -> Self {
+        Self {
+            title: "Rechecking and cleaning folders".into(),
+            count: place.as_ref().map(|(i, _)| format!("{} of {total}", i + 1)),
+            gauge: place.map(|(i, path)| (i as f64 / total.max(1) as f64, path)),
+            key: (!stopping).then_some("stop"),
+            note: stopping.then_some("Stopping after this folder"),
         }
     }
 }
@@ -223,8 +246,15 @@ pub(super) fn draw(
         f.render_widget(gauge, row(r, y + 2));
         f.render_widget(span(latest.clone(), t.muted), row(r, y + 3));
     }
-    if status.stoppable {
-        let hint = Line::from(vec![span("q ", t.accent), span("quit", t.muted)]);
+    if let Some(note) = status.note {
+        pair(
+            f,
+            row(r, y + 4),
+            Line::default(),
+            Line::from(span(note, t.wait)),
+        );
+    } else if let Some(word) = status.key {
+        let hint = Line::from(vec![span("q ", t.accent), span(word, t.muted)]);
         pair(f, row(r, y + 4), Line::default(), hint);
     }
 }
@@ -264,38 +294,58 @@ pub(super) fn stopped(wait: Duration) -> Result<bool> {
         && (interrupts(&key) || matches!(key.code, Key::Char('q') | Key::Esc)))
 }
 
-/// Show a title while `work` runs. No key stops it: the work may be deleting
-/// folders, and it ends each one properly.
-pub fn run<T>(enabled: bool, motion: bool, title: &str, work: impl FnOnce() -> T) -> T {
+/// Show a cleanup while `work` runs. `q`, Esc or Ctrl-C sets the flag that
+/// `work` is given, and `work` decides where it is safe to end. `work` reports
+/// the folder it is on, counted from 0, with the folder's path.
+pub fn clean<T>(
+    enabled: bool,
+    motion: bool,
+    total: usize,
+    work: impl FnOnce(&AtomicBool, &mut dyn FnMut(usize, &Path)) -> T,
+) -> T {
+    let stop = AtomicBool::new(false);
     if !enabled {
-        return work();
+        return work(&stop, &mut |_, _| {});
     }
+    let place = Mutex::new(None);
+    // Closes when the work ends, even if it panics.
     let (tx, rx) = mpsc::channel::<()>();
     std::thread::scope(|scope| {
+        // The screen's thread owns the receiving end and borrows the rest.
+        let (shown, asked) = (&place, &stop);
         scope.spawn(move || {
             let Ok(mut ui) = Ui::open() else { return };
-            let mut state = ThrobberState::default();
-            let status = Status {
-                title: title.into(),
-                ..Default::default()
-            };
+            let mut spin = ThrobberState::default();
             let mut frame = 0;
-            loop {
+            let working = || rx.try_recv() == Err(mpsc::TryRecvError::Empty);
+            while working() {
+                let at = shown.lock().ok().and_then(|at| at.clone());
+                let status = Status::cleaning(at, total, asked.load(Relaxed));
                 if ui
                     .terminal
-                    .draw(|f| draw(f, ui.theme, &status, &mut state, frame, motion))
+                    .draw(|f| draw(f, ui.theme, &status, &mut spin, frame, motion))
                     .is_err()
                 {
                     return;
                 }
-                state.calc_next();
+                spin.calc_next();
                 frame += 1;
-                if rx.recv_timeout(tick(motion)) != Err(mpsc::RecvTimeoutError::Timeout) {
-                    break;
+                // Look for a key often, so the end of the work isn't kept
+                // waiting for a frame.
+                let next = Instant::now() + tick(motion);
+                while working() && Instant::now() < next {
+                    if stopped(Duration::from_millis(25)).unwrap_or(false) {
+                        asked.store(true, Relaxed);
+                        break;
+                    }
                 }
             }
         });
-        let done = work();
+        let done = work(&stop, &mut |i, path| {
+            if let Ok(mut at) = place.lock() {
+                *at = Some((i, human_path(path)));
+            }
+        });
         drop(tx);
         done
     })

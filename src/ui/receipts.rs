@@ -53,6 +53,8 @@ pub fn receipts(
         .any(|s| s.starts_with("Held") || s.starts_with("Skipped"));
     let (title, style) = if issues {
         ("!  Review needed", t.wait)
+    } else if log.iter().any(|s| s.starts_with("Stopped")) {
+        ("■  Stopped", t.wait)
     } else if done == 0 && queued > 0 {
         ("◷  Queued", t.wait)
     } else {

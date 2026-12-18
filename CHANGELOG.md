@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.2
+
+- Stop a cleanup with `q` or Ctrl-C. Botmop finishes a folder it has already moved and leaves the others as they were.
+- Show which folder a cleanup is on and how many there are.
+
 ## 0.2.1
 
 - Scan hundreds of worktrees in a fraction of the time. A scan no longer reads every file in the folders it could clean, and it checks several worktrees at once. Cleanup still reads every file before it deletes one.

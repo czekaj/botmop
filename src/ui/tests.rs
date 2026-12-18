@@ -57,7 +57,8 @@ fn motion_is_optional_and_independent_of_the_gauge() {
                     title: "Checking worktrees".into(),
                     count: Some("3 of 8".into()),
                     gauge: Some((0.375, "/worktrees/demo".into())),
-                    stoppable: true,
+                    key: Some("quit"),
+                    note: None,
                 },
                 &mut Default::default(),
                 frame,
@@ -242,12 +243,32 @@ fn the_list_opens_before_every_worktree_is_checked() {
     assert!(done.contains(" c clean") && done.contains("2 worktrees"));
 }
 #[test]
+fn the_cleaning_screen_counts_folders_and_says_when_it_is_stopping() {
+    let view = |place: Option<(usize, &str)>, stopping| {
+        let place = place.map(|(i, path)| (i, path.to_owned()));
+        let status = progress::Status::cleaning(place, 200, stopping);
+        render(86, 23, |f| {
+            let theme = Theme::palette(true, true, false);
+            progress::draw(f, theme, &status, &mut Default::default(), 0, false);
+        })
+    };
+    let start = view(None, false);
+    assert!(start.contains("Rechecking and cleaning folders") && start.contains("q stop"));
+    let middle = view(Some((11, "~/dev/app/dist")), false);
+    for part in ["12 of 200", "~/dev/app/dist", "q stop"] {
+        assert!(middle.contains(part), "lost {part}");
+    }
+    let stopping = view(Some((11, "~/dev/app/dist")), true);
+    assert!(stopping.contains("Stopping after this folder"));
+    assert!(stopping.contains("12 of 200") && !stopping.contains("q stop"));
+}
+#[test]
 fn progress_counts_what_is_found_and_then_what_is_checked() {
     let mut tally = Tally::default();
     let mut step = |event| {
         tally.accept(event).unwrap();
         let status = progress::Status::of(&tally);
-        assert!(status.stoppable);
+        assert_eq!(status.key, Some("quit"));
         (status.title, status.count, status.gauge)
     };
     let finding = |count: &str| ("Finding worktrees".into(), Some(count.to_owned()), None);
