@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.3
+
+- Open a status card with Enter. It says whether a worktree can be cleaned now, has to wait or is protected, and marks each check behind that answer.
+- List the messages of a worktree’s commits that the main branch doesn’t have, on the card and in `botmop explain`.
+- Move between cards with ← and →.
+
 ## 0.2.2
 
 - Stop a cleanup with `q` or Ctrl-C. Botmop finishes a folder it has already moved and leaves the others as they were.

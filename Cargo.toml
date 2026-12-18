@@ -1,6 +1,6 @@
 [package]
 name = "botmop"
-version = "0.2.2"
+version = "0.2.3"
 edition = "2024"
 rust-version = "1.89"
 description = "Find and clean generated files in idle Git worktrees used by coding agents"

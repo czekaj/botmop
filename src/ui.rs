@@ -1,5 +1,6 @@
 //! Full-screen UI. Only confirmed choices cross the boundary into the CLI.
 mod browser;
+mod card;
 mod receipts;
 #[cfg(test)]
 mod tests;

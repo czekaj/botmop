@@ -1,5 +1,5 @@
 use super::*;
-use crate::console::{label, lines, verdict};
+use crate::console::label;
 use botmop::{
     disk::Usage,
     inventory::{self, Report, Row, Scan},
@@ -7,23 +7,8 @@ use botmop::{
 use throbber_widgets_tui::ThrobberState;
 
 fn status(r: &Row, t: Theme, report: &Report) -> Span<'static> {
-    if r.is_waiting() {
-        return span("◌ Checking", t.muted);
-    }
-    if r.outputs.iter().any(|o| o.reason == "ready") {
-        return span("● Can clean now", t.accent);
-    }
-    let name = verdict(r, report);
-    let app_open = r.outputs.iter().any(|o| o.reason == "app_open");
-    if app_open || r.reasons.first().is_some_and(|s| s == "recent") {
-        return span(format!("◷ {name}"), t.wait);
-    }
-    let icon = if name == "Locked in Git" {
-        "⊘"
-    } else {
-        "◇"
-    };
-    span(format!("{icon} {name}"), t.muted)
+    let (tone, icon, text) = card::state(r, report);
+    span(format!("{icon} {text}"), tone.style(t))
 }
 
 fn totals(f: &mut Frame, r: Rect, t: Theme, rows: &[&Row]) {
@@ -42,23 +27,9 @@ fn totals(f: &mut Frame, r: Rect, t: Theme, rows: &[&Row]) {
         "Protected",
     ];
     let inline = r.width >= 76;
-    let mut bar = Line::default();
     let areas = Layout::horizontal([Fill(1); 3]).split(r);
-    let mut end = 0;
-    let mut used = 0;
-    for (i, (amount, color)) in [(ready, t.accent), (wait, t.wait), (kept, t.muted)]
-        .into_iter()
-        .enumerate()
-    {
-        used += amount;
-        let frac = (used as f64 / total.max(1) as f64).min(1.0);
-        let boundary = (frac * r.width as f64).round() as usize;
-        if boundary > end {
-            let gap = usize::from(end > 0 && boundary > end + 1);
-            bar.push_span(" ".repeat(gap));
-            bar.push_span(span("━".repeat(boundary - end - gap), color));
-            end = boundary;
-        }
+    let parts = [(ready, t.accent), (wait, t.wait), (kept, t.muted)];
+    for (i, (amount, color)) in parts.into_iter().enumerate() {
         let line = if inline {
             Line::from(vec![
                 span(["● ", "◷ ", "◇ "][i], color),
@@ -72,7 +43,7 @@ fn totals(f: &mut Frame, r: Rect, t: Theme, rows: &[&Row]) {
         f.render_widget(line, row(areas[i], 0));
     }
     if inline {
-        f.render_widget(bar, row(r, 1));
+        f.render_widget(card::meter(&parts, total, r.width as usize), row(r, 1));
     }
 }
 
@@ -80,7 +51,10 @@ fn totals(f: &mut Frame, r: Rect, t: Theme, rows: &[&Row]) {
 pub(super) struct Browser {
     search: String,
     editing: bool,
-    details: bool,
+    /// The selected worktree's card is open.
+    pub(super) details: bool,
+    /// What each card that was opened knows about its worktree's commits.
+    pub(super) commits: std::collections::BTreeMap<String, card::Commits>,
     oldest: bool,
     index: usize,
     offset: usize,
@@ -113,6 +87,7 @@ impl Browser {
             Line::from(span(
                 match self.checking {
                     Some((done, total)) => format!("Checking {done} of {total}  ·  Preview"),
+                    None if rows.len() == 1 => "1 worktree  ·  Preview".into(),
                     None => format!("{} worktrees  ·  Preview", rows.len()),
                 },
                 t.muted,
@@ -121,19 +96,13 @@ impl Browser {
         if self.details
             && let Some(r) = rows.get(self.index)
         {
-            let [_, body, _] = Layout::vertical([Length(2), Min(1), Length(2)]).areas(area);
-            let mut info = lines(r, report.scanned_at)
-                .into_iter()
-                .map(|s| Line::from(s.trim_start_matches('\n').to_owned()))
-                .collect::<Vec<_>>();
-            info[0] = Line::from(span(label(r), t.accent));
-            scroll(f, body, t, info, &mut self.offset);
-            keys(
-                f,
-                area,
-                t,
-                &[("↑↓", "scroll"), ("esc", "back"), ("q", "quit")],
-            );
+            let card = card::Card {
+                report,
+                row: r,
+                place: (self.index, rows.len()),
+                commits: self.commits.get(&r.id),
+            };
+            card.draw(f, area, t, &mut self.offset);
             return;
         }
         let top = if room { 3 } else { 2 };
@@ -280,22 +249,8 @@ impl Browser {
                     t.accent,
                 )
             } else {
-                let reason = r
-                    .reasons
-                    .first()
-                    .or_else(|| r.outputs.first().map(|o| &o.reason))
-                    .map_or("no_outputs", String::as_str);
-                let tip = match reason {
-                    "app_open" => format!(
-                        "Quit {} and its helpers, then scan again.",
-                        crate::console::app_name(r.tree.owner)
-                    ),
-                    "recent" => format!(
-                        "Needs {} full days without changes before cleanup.",
-                        report.days
-                    ),
-                    _ => botmop::policy::describe(reason).to_string(),
-                };
+                let tip = card::advice(r, report)
+                    .unwrap_or_else(|| botmop::policy::describe(card::blocker(r)).into());
                 span(format!("◇ {tip}"), t.wait)
             };
             f.render_widget(hint, row(body, 2));
@@ -434,7 +389,18 @@ pub fn browse(scan: Scan, motion: bool, saved: Option<Method>) -> Result<Outcome
         }
         b.index = b.index.min(rows.len().saturating_sub(1));
         b.shown = rows.iter().map(|r| r.id.clone()).collect();
-        let wait = scan.is_some().then(|| progress::tick(motion));
+        if b.details
+            && let Some(r) = rows.get(b.index)
+        {
+            b.commits
+                .entry(r.id.clone())
+                .or_insert_with(|| card::Commits::read(&r.tree));
+        }
+        let mut reading = false;
+        for commits in b.commits.values_mut() {
+            reading |= commits.poll();
+        }
+        let wait = (scan.is_some() || reading).then(|| progress::tick(motion));
         let Some(key) = ui.turn(wait, &mut |f, r, t| b.draw(f, r, t, report, &rows))? else {
             continue;
         };
@@ -456,6 +422,21 @@ pub fn browse(scan: Scan, motion: bool, saved: Option<Method>) -> Result<Outcome
             }
             b.index = 0;
             b.follow = false;
+            continue;
+        }
+        if b.details && matches!(key, Key::Left | Key::Right | Key::Char('h' | 'l')) {
+            // Step over the worktrees that have no card yet.
+            let back = matches!(key, Key::Left | Key::Char('h'));
+            let checked = |i: &usize| !rows[*i].is_waiting();
+            let next = if back {
+                (0..b.index).rev().find(checked)
+            } else {
+                (b.index + 1..rows.len()).find(checked)
+            };
+            if let Some(next) = next {
+                b.index = next;
+                b.offset = 0;
+            }
             continue;
         }
         let moved = if b.details {

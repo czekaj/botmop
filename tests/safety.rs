@@ -2335,3 +2335,68 @@ fn a_removal_staged_by_an_older_version_still_finishes() {
     assert_eq!(f.j.data.receipts[0].phase, Phase::Removed);
     assert!(!staged.exists());
 }
+
+#[test]
+fn a_worktree_lists_the_commits_its_main_branch_lacks() {
+    let f = Fixture::new();
+    let main = &f.tree.repo;
+    let fresh = f.tree.history().unwrap().unwrap();
+    assert_eq!(
+        (fresh.base.as_str(), fresh.ahead, fresh.behind),
+        ("main", 0, 0)
+    );
+    assert!(fresh.commits.is_empty());
+
+    let commit = |dir: &Path, file: &str, message: &str| {
+        fs::write(dir.join(file), message).unwrap();
+        git(dir, &["add", "."]);
+        git(dir, &["commit", "-m", message]);
+    };
+    commit(&f.tree.path, "one", "Fix the login redirect");
+    // A commit message can hold codes that would redraw a terminal.
+    let second = "Add a test \u{1b}[2J\n\nThe rest of the message stays out of the list.";
+    commit(&f.tree.path, "two", second);
+    commit(main, "three", "Write the release notes");
+    let tree = f.tree.refresh().unwrap();
+    let subjects =
+        |h: &git::History| -> Vec<String> { h.commits.iter().map(|c| c.subject.clone()).collect() };
+    let h = tree.history().unwrap().unwrap();
+    assert_eq!(
+        subjects(&h),
+        ["Add a test \u{fffd}[2J", "Fix the login redirect"]
+    );
+    assert_eq!((h.base.as_str(), h.ahead, h.behind), ("main", 2, 1));
+    assert!(tree.head.starts_with(&h.commits[0].id) && h.commits[0].time > 0);
+
+    // The remote's copy of main is the closer one here: it already holds the
+    // first commit.
+    let first = format!("{}~1", tree.head);
+    git(main, &["update-ref", "refs/remotes/origin/main", &first]);
+    let h = tree.history().unwrap().unwrap();
+    assert_eq!((h.base.as_str(), h.ahead, h.behind), ("origin/main", 1, 0));
+    assert_eq!(subjects(&h), ["Add a test \u{fffd}[2J"]);
+
+    // A remote can name another branch as the project's main one.
+    git(
+        main,
+        &["update-ref", "refs/remotes/origin/trunk", &tree.head],
+    );
+    let head = ["symbolic-ref", "refs/remotes/origin/HEAD"];
+    git(main, &[head[0], head[1], "refs/remotes/origin/trunk"]);
+    let h = tree.history().unwrap().unwrap();
+    assert_eq!((h.base.as_str(), h.ahead, h.behind), ("origin/trunk", 0, 0));
+
+    // Git never runs inside the worktree, where it would make the worktree
+    // look in use: the answer is the same once the folder is gone.
+    fs::rename(&tree.path, tree.path.with_extension("moved")).unwrap();
+    assert_eq!(tree.history().unwrap(), Some(h));
+
+    // With no main branch anywhere, there is nothing to compare with.
+    git(main, &[head[0], "--delete", head[1]]);
+    for name in ["refs/remotes/origin/trunk", "refs/remotes/origin/main"] {
+        git(main, &["update-ref", "-d", name]);
+    }
+    git(main, &["checkout", "--detach"]);
+    git(main, &["branch", "-D", "main"]);
+    assert_eq!(tree.history().unwrap(), None);
+}

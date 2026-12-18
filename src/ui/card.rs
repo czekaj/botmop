@@ -1,0 +1,507 @@
+//! One worktree at a glance: what it is, whether it can be cleaned, and the
+//! commits it adds to the main branch.
+use super::*;
+use crate::console::{app_name, brief, date, idle_label, label, verdict};
+use botmop::{
+    git::{History, Owner, Tree},
+    inventory::{self, Report, Row},
+    policy::{self, DAY, HOUR},
+};
+use std::sync::mpsc;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+/// A worktree's commits. Reading them starts when its card first opens.
+pub(super) enum Commits {
+    Reading(mpsc::Receiver<Result<Option<History>>>),
+    Read(History),
+    /// The project has no main branch to compare with.
+    NoBase,
+    Failed,
+}
+impl Commits {
+    /// Git answers on its own thread, so a large project can't hold up keys.
+    pub(super) fn read(tree: &Tree) -> Self {
+        let (tx, rx) = mpsc::channel();
+        let tree = tree.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(tree.history());
+        });
+        Self::Reading(rx)
+    }
+    /// Take the answer if it has arrived. Returns whether it is still on its
+    /// way.
+    pub(super) fn poll(&mut self) -> bool {
+        let Self::Reading(rx) = self else {
+            return false;
+        };
+        *self = match rx.try_recv() {
+            Err(mpsc::TryRecvError::Empty) => return true,
+            Ok(Ok(Some(history))) => Self::Read(history),
+            Ok(Ok(None)) => Self::NoBase,
+            _ => Self::Failed,
+        };
+        false
+    }
+}
+
+/// Whether a worktree can be cleaned: now, later, or not as it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Tone {
+    Go,
+    Wait,
+    Hold,
+}
+impl Tone {
+    pub(super) fn style(self, t: Theme) -> Style {
+        match self {
+            Self::Go => t.accent,
+            Self::Wait => t.wait,
+            Self::Hold => t.muted,
+        }
+    }
+}
+/// How a worktree stands, as an icon and a few words.
+pub(super) fn state(r: &Row, report: &Report) -> (Tone, &'static str, String) {
+    if r.is_waiting() {
+        return (Tone::Hold, "◌", "Checking".into());
+    }
+    if r.outputs.iter().any(|o| o.reason == "ready") {
+        return (Tone::Go, "●", "Can clean now".into());
+    }
+    let name = verdict(r, report);
+    let app_open = r.outputs.iter().any(|o| o.reason == "app_open");
+    if app_open || r.reasons.first().is_some_and(|s| s == "recent") {
+        return (Tone::Wait, "◷", name);
+    }
+    let icon = if name == "Locked in Git" {
+        "⊘"
+    } else {
+        "◇"
+    };
+    (Tone::Hold, icon, name)
+}
+/// The first thing that holds a worktree back.
+pub(super) fn blocker(r: &Row) -> &str {
+    r.reasons
+        .first()
+        .or_else(|| r.outputs.first().map(|o| &o.reason))
+        .map_or("no_outputs", String::as_str)
+}
+/// What to do about it, when there is something to do.
+pub(super) fn advice(r: &Row, report: &Report) -> Option<String> {
+    match blocker(r) {
+        "app_open" => Some(format!(
+            "Quit {} and its helpers, then scan again.",
+            app_name(r.tree.owner)
+        )),
+        "recent" => Some(format!(
+            "Needs {} full days without changes before cleanup.",
+            report.days
+        )),
+        _ => None,
+    }
+}
+
+/// One bar split by share, with a gap between its parts.
+pub(super) fn meter(parts: &[(u64, Style)], total: u64, width: usize) -> Line<'static> {
+    let mut bar = Line::default();
+    let (mut end, mut used) = (0, 0);
+    for &(amount, style) in parts {
+        used += amount;
+        let frac = (used as f64 / total.max(1) as f64).min(1.0);
+        let boundary = (frac * width as f64).round() as usize;
+        if boundary > end {
+            let gap = usize::from(end > 0 && boundary > end + 1);
+            bar.push_span(" ".repeat(gap));
+            bar.push_span(span("━".repeat(boundary - end - gap), style));
+            end = boundary;
+        }
+    }
+    bar
+}
+
+enum Mark {
+    Pass,
+    Wait,
+    Stop,
+}
+/// Each thing Botmop looked at before it called this worktree safe to clean.
+/// A check that another one hides is left out instead of guessed.
+fn checks(r: &Row, report: &Report) -> Vec<(Mark, String)> {
+    const GIT: [&str; 8] = [
+        "locked",
+        "git_operation",
+        "unsupported_git_config",
+        "submodule",
+        "hidden_index",
+        "local_changes",
+        "head_changed",
+        "unverified",
+    ];
+    let has = |code: &str| r.reasons.iter().any(|c| c == code);
+    let mut out = vec![];
+    if has("recent") {
+        let mut text = idle_label(r.usage.latest, report.scanned_at, report.days);
+        let idle = report.scanned_at.saturating_sub(r.usage.latest) / DAY;
+        if text != "Unknown activity" && report.days <= 10 {
+            let done = idle.min(report.days) as usize;
+            let left = report.days as usize - done;
+            text = format!("{text} {}{}", "●".repeat(done), "○".repeat(left));
+        }
+        out.push((Mark::Wait, text));
+    } else {
+        let idle = report.scanned_at.saturating_sub(r.usage.latest) / DAY;
+        let unit = if idle == 1 { "day" } else { "days" };
+        out.push((Mark::Pass, format!("Idle {idle} {unit}")));
+    }
+    out.push(match r.reasons.iter().find(|c| GIT.contains(&c.as_str())) {
+        None => (Mark::Pass, "No local changes".into()),
+        Some(code) => (
+            Mark::Stop,
+            match code.as_str() {
+                "unverified" => "Could not check Git".into(),
+                code => brief(code, r, report),
+            },
+        ),
+    });
+    let unseen = has("activity_unavailable");
+    out.push(if unseen {
+        (Mark::Stop, "Activity unknown".into())
+    } else if has("in_use") {
+        (Mark::Stop, "In use".into())
+    } else {
+        (Mark::Pass, "Not in use".into())
+    });
+    let app = app_name(r.tree.owner);
+    if has("app_open") {
+        out.push((Mark::Wait, format!("{app} open")));
+    } else if !unseen && !has("in_use") && matches!(r.tree.owner, Owner::Codex | Owner::Claude) {
+        out.push((Mark::Pass, format!("{app} closed")));
+    }
+    for code in &r.reasons {
+        let code = code.as_str();
+        let shown = GIT.contains(&code)
+            || matches!(
+                code,
+                "recent" | "activity_unavailable" | "in_use" | "app_open"
+            );
+        if code == "session_open" {
+            out.push((Mark::Wait, "Open session".into()));
+        } else if !shown {
+            out.push((Mark::Stop, policy::describe(code).into()));
+        }
+    }
+    out
+}
+
+fn clip(s: &str, n: usize) -> String {
+    fit(s, n).trim_end().to_owned()
+}
+/// Like `fit`, but keeps the end, where a path says the most.
+fn tail(s: &str, n: usize) -> String {
+    if s.width() <= n {
+        return format!("{s}{}", " ".repeat(n - s.width()));
+    }
+    let mut left = n.saturating_sub(1);
+    let mut kept = vec![];
+    for c in s.chars().rev() {
+        let width = c.width().unwrap_or(0);
+        if width > left {
+            break;
+        }
+        kept.push(c);
+        left -= width;
+    }
+    let end: String = kept.into_iter().rev().collect();
+    format!("{}{end}{}", if n > 0 { "…" } else { "" }, " ".repeat(left))
+}
+/// Put one part at each end of a line. The right part goes when both don't
+/// fit.
+fn ends(mut left: Vec<Span<'static>>, right: Vec<Span<'static>>, w: usize) -> Line<'static> {
+    let used: usize = left.iter().chain(&right).map(Span::width).sum();
+    if used < w {
+        left.push(Span::raw(" ".repeat(w - used)));
+        left.extend(right);
+    }
+    Line::from(left)
+}
+/// Lay items out left to right, and start a new line when one doesn't fit.
+fn flow(items: Vec<Vec<Span<'static>>>, gap: &Span<'static>, w: usize) -> Vec<Line<'static>> {
+    let mut out = vec![Line::default()];
+    for item in items {
+        let size: usize = item.iter().map(Span::width).sum();
+        let used = out.last().map_or(0, Line::width);
+        if used > 0 && used + gap.width() + size > w {
+            out.push(Line::default());
+        } else if used > 0 {
+            out.last_mut().unwrap().push_span(gap.clone());
+        }
+        out.last_mut().unwrap().spans.extend(item);
+    }
+    out
+}
+fn ago(seconds: u64) -> String {
+    match seconds {
+        s if s >= DAY => format!("{}d ago", s / DAY),
+        s if s >= HOUR => format!("{}h ago", s / HOUR),
+        s => format!("{}m ago", s / 60),
+    }
+}
+/// A section's title, with a rule that runs to the card's edge.
+fn heading(title: String, count: Option<usize>, w: usize, t: Theme) -> Line<'static> {
+    let mut line = Line::from(span(clip(&title, w.saturating_sub(8)), t.title));
+    if let Some(count) = count {
+        line.push_span(span(format!("  ·  {count}"), t.muted));
+    }
+    let rule = w.saturating_sub(line.width() + 2);
+    line.push_span(span(format!("  {}", "─".repeat(rule)), t.edge));
+    line
+}
+
+/// The folders listed before the rest are only counted.
+const FOLDERS: usize = 8;
+
+pub(super) fn lines(
+    r: &Row,
+    report: &Report,
+    commits: Option<&Commits>,
+    w: usize,
+    t: Theme,
+) -> Vec<Line<'static>> {
+    let muted = |text: String| Line::from(span(text, t.muted));
+    let (tone, icon, text) = state(r, report);
+    let badge = span(
+        format!(" {icon} {text} "),
+        tone.style(t).add_modifier(Modifier::REVERSED),
+    );
+    let name = label(r);
+    let room = w.saturating_sub(badge.width() + 2);
+    // A narrow card gives the name a line of its own instead of cutting it.
+    let mut out = if name.width() <= room || w >= 70 {
+        vec![ends(vec![span(clip(&name, room), t.title)], vec![badge], w)]
+    } else {
+        vec![Line::from(span(clip(&name, w), t.title)), Line::from(badge)]
+    };
+    out.push(muted(tail(&human_path(&r.tree.path), w).trim_end().into()));
+    out.push(Line::default());
+
+    let ready = r.bytes("ready");
+    let wait = inventory::freed([r], &["ready", "app_open"]).saturating_sub(ready);
+    let total = r.usage.estimate();
+    let kept = total.saturating_sub(ready + wait);
+    let parts = [
+        (ready, t.accent, "●", "Can clean now"),
+        (wait, t.wait, "◷", "After apps quit"),
+        (kept, t.muted, "◇", "Protected"),
+    ];
+    let mut legend = Line::default();
+    for (amount, style, icon, name) in parts {
+        if legend.width() > 0 {
+            legend.push_span("    ");
+        }
+        // A part with nothing in it steps back.
+        let (style, figure) = if amount == 0 {
+            (t.edge, t.muted)
+        } else {
+            (style, t.title)
+        };
+        legend.push_span(span(format!("{icon} "), style));
+        if w >= 76 {
+            legend.push_span(span(format!("{name}  "), t.muted));
+        }
+        legend.push_span(span(bytes(amount), figure));
+    }
+    out.push(legend);
+    out.push(meter(&parts.map(|p| (p.0, p.1)), total, w));
+    out.push(Line::default());
+
+    let marks = checks(r, report).into_iter().map(|(mark, text)| {
+        let (icon, style, words) = match mark {
+            Mark::Pass => ("✓", t.accent, t.muted),
+            Mark::Wait => ("◷", t.wait, t.title),
+            Mark::Stop => ("✕", t.wait, t.title),
+        };
+        vec![
+            span(format!("{icon} "), style),
+            span(clip(&text, w.saturating_sub(2)), words),
+        ]
+    });
+    out.extend(flow(marks.collect(), &Span::raw("    "), w));
+    out.extend(advice(r, report).map(muted));
+
+    out.push(Line::default());
+    out.push(heading("Folders".into(), Some(r.outputs.len()), w, t));
+    if r.outputs.is_empty() {
+        out.push(muted("No build or package folders found.".into()));
+    }
+    let biggest = r.outputs.iter().map(|o| o.usage.estimate()).max();
+    for o in r.outputs.iter().take(FOLDERS) {
+        let (icon, style, status) = match o.reason.as_str() {
+            "ready" => ("●", t.accent, "Can clean now".to_owned()),
+            "app_open" => (
+                "◷",
+                t.wait,
+                format!("After {} quits", app_name(r.tree.owner)),
+            ),
+            code => ("◇", t.muted, brief(code, r, report)),
+        };
+        let path = safe(&o.path.display().to_string());
+        let size = o.usage.estimate();
+        let mut line = Line::from(span(format!("{icon} "), style));
+        if w >= 84 {
+            line.push_span(tail(&path, 28));
+            line.push_span(span(format!("  {}", fit(o.kind.label(), 13)), t.muted));
+            line.push_span(span(format!("{:>9}  ", bytes(size)), t.title));
+            let share = size as f64 / biggest.unwrap_or(1).max(1) as f64;
+            let n = ((share * 10.).round() as usize).clamp(1, 10);
+            line.push_span(span("━".repeat(n), style));
+            line.push_span(span(format!("{}  ", "─".repeat(10 - n)), t.edge));
+            line.push_span(span(clip(&status, w - 68), style));
+        } else if w >= 56 {
+            let name_w = (w - 15) * 2 / 5;
+            line.push_span(tail(&path, name_w));
+            line.push_span(span(format!("{:>9}  ", bytes(size)), t.title));
+            line.push_span(span(clip(&status, w - 15 - name_w), style));
+        } else {
+            line.push_span(tail(&path, w.saturating_sub(12)));
+            line.push_span(span(format!("{:>10}", bytes(size)), t.title));
+            if o.reason != "ready" {
+                out.push(line);
+                line = Line::from(span(format!("  {}", clip(&status, w - 2)), style));
+            }
+        }
+        out.push(line);
+    }
+    if r.outputs.len() > FOLDERS {
+        out.push(muted(format!(
+            "and {} more, listed by botmop explain {}",
+            r.outputs.len() - FOLDERS,
+            r.id.get(..9).unwrap_or(&r.id)
+        )));
+    }
+
+    out.push(Line::default());
+    match commits {
+        Some(Commits::Read(h)) => {
+            out.push(heading(
+                format!("Commits not in {}", h.base),
+                Some(h.ahead),
+                w,
+                t,
+            ));
+            if h.ahead == 0 {
+                out.push(muted(format!(
+                    "Every commit here is already in {}.",
+                    h.base
+                )));
+            }
+            let id_w = h.commits.iter().map(|c| c.id.width()).max().unwrap_or(0);
+            for c in &h.commits {
+                let mut line = Line::from(span(format!("{}  ", fit(&c.id, id_w)), t.muted));
+                let room = w.saturating_sub(id_w + 2);
+                if w >= 50 {
+                    let age = ago(report.scanned_at.saturating_sub(c.time));
+                    line.push_span(fit(&c.subject, room - 10));
+                    line.push_span(span(format!("{age:>10}"), t.muted));
+                } else {
+                    line.push_span(clip(&c.subject, room));
+                }
+                out.push(line);
+            }
+            if h.ahead > h.commits.len() {
+                out.push(muted(format!("and {} older", h.ahead - h.commits.len())));
+            }
+            if h.behind > 0 {
+                let plural = if h.behind == 1 { "" } else { "s" };
+                out.push(muted(format!(
+                    "{} has {} newer commit{plural}.",
+                    h.base, h.behind
+                )));
+            }
+        }
+        other => {
+            out.push(heading("Commits".into(), None, w, t));
+            out.push(muted(
+                match other {
+                    Some(Commits::NoBase) => "No main branch to compare with.",
+                    Some(Commits::Failed) => "Could not read the commits.",
+                    _ => "◌ Reading the commits",
+                }
+                .into(),
+            ));
+        }
+    }
+
+    out.push(Line::default());
+    let changed = if r.usage.latest == 0 {
+        "unknown".into()
+    } else {
+        date(r.usage.latest)
+    };
+    let facts = [
+        format!("{} worktree", r.tree.owner.label()),
+        r.id.get(..9).unwrap_or(&r.id).to_owned(),
+        format!("commit {}", r.tree.head.get(..12).unwrap_or(&r.tree.head)),
+        format!("{} files", r.usage.files),
+        format!("{} allocated", bytes(r.usage.allocated)),
+        format!("Last change {changed}"),
+    ];
+    let facts = facts.map(|fact| vec![span(clip(&fact, w), t.muted)]);
+    out.extend(flow(facts.into(), &span("  ·  ", t.edge), w));
+    out
+}
+
+/// One worktree's card, drawn under the header.
+pub(super) struct Card<'a> {
+    pub(super) report: &'a Report,
+    pub(super) row: &'a Row,
+    /// This worktree's position in the list, and how many the list holds.
+    pub(super) place: (usize, usize),
+    pub(super) commits: Option<&'a Commits>,
+}
+impl Card<'_> {
+    pub(super) fn draw(&self, f: &mut Frame, area: Rect, t: Theme, offset: &mut usize) {
+        let (r, report, place) = (self.row, self.report, self.place);
+        let framed = area.height >= 19 && area.width >= 60;
+        let [_, mut body, _] =
+            Layout::vertical([Length(2), Min(1), Length(if framed { 2 } else { 1 })]).areas(area);
+        // Text keeps two columns clear of the frame, or of the scrollbar.
+        let w = (body.width as usize).saturating_sub(if framed { 6 } else { 2 });
+        let text = lines(r, report, self.commits, w, t);
+        let mut page = body;
+        if framed {
+            // The frame is as tall as what it holds.
+            let needed = u16::try_from(text.len() + 2).unwrap_or(u16::MAX);
+            body.height = body.height.min(needed);
+            let (tone, ..) = state(r, report);
+            let edge = if tone == Tone::Hold {
+                t.edge
+            } else {
+                tone.style(t)
+            };
+            let frame = Block::bordered()
+                .border_type(BorderType::Rounded)
+                .border_style(edge)
+                .title(span(format!(" {} ", r.tree.owner.label()), t.accent))
+                .title(
+                    Line::from(span(format!(" {} of {} ", place.0 + 1, place.1), t.muted))
+                        .right_aligned(),
+                );
+            f.render_widget(frame, body);
+            // The scrollbar rides on the frame's right edge.
+            page = Rect::new(body.x + 3, body.y + 1, body.width - 3, body.height - 2);
+        }
+        let max = scroll(f, page, t, text, offset);
+        keys(
+            f,
+            area,
+            t,
+            &[
+                ("↑↓", if max > 0 { "scroll" } else { "" }),
+                ("←→", if place.1 > 1 { "worktrees" } else { "" }),
+                ("esc", "back"),
+                ("q", "quit"),
+            ],
+        );
+    }
+}

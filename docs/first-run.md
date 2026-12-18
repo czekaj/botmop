@@ -20,7 +20,7 @@ Botmop uses Git, plus the `ps` and `lsof` that come with macOS. On Linux, it nee
 botmop --repo .
 ```
 
-Press Enter on a worktree to see its paths and the checks that passed or failed. For a read-only report, run `botmop clean --preview --repo .`.
+Press Enter on a worktree to open its status card. The card says whether the worktree can be cleaned and why, lists its build and package folders, and shows the commit messages that the main branch doesn’t have. For a read-only report, run `botmop clean --preview --repo .`.
 
 ![Sample worktrees with size estimates and reasons for skipping an open app, local changes and a Git lock](media/worktrees.png)
 
