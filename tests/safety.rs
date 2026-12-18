@@ -799,6 +799,28 @@ fn npm_accepts_its_own_links_and_caches_but_nothing_else() {
     assert_eq!(row.outputs.len(), 1, "{row:?}");
     assert_eq!(row.outputs[0].reason, "ready");
     assert_eq!(f.inspect().outputs.len(), 2);
+    // Offered without --downloads, the install counts the cache inside it,
+    // also when a filter keeps the cache out of the list.
+    let offered = |kinds: Vec<Kind>| {
+        let options = Options {
+            at: f.now,
+            kinds,
+            ..Default::default()
+        };
+        let activity = Activity::default();
+        let row = inventory::inspect(&f.tree, &options, &f.j.data, &activity).unwrap();
+        let own = row.outputs.iter().find(|o| o.kind == Kind::Npm).unwrap();
+        (
+            row.outputs.len(),
+            row.offers()[0].usage.estimate(),
+            own.usage.estimate(),
+        )
+    };
+    let whole = row.outputs[0].usage.estimate();
+    let (listed, offer, own) = offered(vec![Kind::Npm]);
+    assert_eq!((listed, offer), (1, whole));
+    assert!(own < whole, "{own} {whole}");
+    assert_eq!(offered(vec![]), (2, whole, own));
     let cache = |file: &str| {
         let path = f.put(file, "mine");
         age(&path);
@@ -2689,6 +2711,46 @@ fn a_squash_is_found_after_main_changed_the_lines_around_it() {
     assert_eq!(read(&f).landed, Some(Missing));
     let f = merged(7, "Retry more often", "Retry more often (#9)");
     assert_eq!(read(&f).landed, Some(Merged));
+
+    // The squash's title counts however many later commits make the same
+    // edit under other titles.
+    let f = merged(0, "Raise the limit", "Raise the limit (#7)");
+    for round in 0..17 {
+        let main = &f.tree.repo;
+        save(
+            main,
+            &limits("B", 1, 0),
+            &format!("Lower it, round {round}"),
+        );
+        save(
+            main,
+            &limits("B", 2, 0),
+            &format!("Raise it, round {round}"),
+        );
+    }
+    assert_eq!(read(&f).landed, Some(Merged));
+
+    // Ten changed lines somewhere else are another change. The worktree
+    // edits the first of two equal blocks, and main the second one.
+    let block = |speed: u8| -> String { (0..5).map(|i| format!("step {i}: {speed}\n")).collect() };
+    let steps = |first: u8, second: u8| {
+        format!(
+            "first\n{}between\nmore\n{}last\n",
+            block(first),
+            block(second)
+        )
+    };
+    let f = Fixture::new();
+    let main = &f.tree.repo;
+    save(main, &steps(1, 1), "Add the steps");
+    git(&f.tree.path, &["merge", "--ff-only", "main"]);
+    save(&f.tree.path, &steps(2, 1), "Speed up the first steps");
+    save(main, &steps(1, 2), "Speed up the second steps");
+    let h = read(&f);
+    assert_eq!((h.landed, h.unmerged()), (Some(Missing), true));
+    // The same edit to the same block is the squash, whatever it is called.
+    save(main, &steps(2, 2), "Speed up every step");
+    assert_eq!(read(&f).landed, Some(Merged));
 }
 
 #[test]
@@ -2704,6 +2766,9 @@ fn a_worktree_says_where_else_its_unmerged_commits_are() {
     assert_eq!(h.held, Some(git::Held::Here));
     let only = "Only this computer has it.";
     assert_eq!(h.elsewhere().as_deref(), Some(only));
+    // The answer says which commit of main it was compared with.
+    let first = h.clone();
+    assert!(!first.moved(&git::tips(main).unwrap()));
 
     // The remote's main branch is no copy of this branch's work.
     let base = format!("{}~1", tree.head);
@@ -2711,6 +2776,14 @@ fn a_worktree_says_where_else_its_unmerged_commits_are() {
     let head = ["symbolic-ref", "refs/remotes/origin/HEAD"];
     git(main, &[head[0], head[1], "refs/remotes/origin/main"]);
     assert_eq!(tree.history().unwrap().unwrap().held, Some(git::Held::Here));
+
+    // A branch may be called HEAD. Only the remote's own HEAD is another
+    // name for a branch.
+    let odd = "refs/remotes/origin/feature/HEAD";
+    git(main, &["update-ref", odd, &tree.head]);
+    let remote = git::Held::Remote("origin/feature/HEAD".into());
+    assert_eq!(tree.history().unwrap().unwrap().held, Some(remote));
+    git(main, &["update-ref", "-d", odd]);
 
     // A pushed branch is, and its name can't redraw the terminal.
     let pushed = "refs/remotes/origin/agent/fix";
@@ -2729,6 +2802,8 @@ fn a_worktree_says_where_else_its_unmerged_commits_are() {
     );
     let h = tree.history().unwrap().unwrap();
     assert_eq!((h.ahead, h.unmerged(), h.held), (0, false, None));
+    // Main has moved since the first answer, so that one is out of date.
+    assert!(first.moved(&git::tips(main).unwrap()));
 }
 
 /// Give a file the time of a write that many seconds after `start`.
@@ -2766,6 +2841,13 @@ fn a_build_folder_is_trusted_when_one_build_run_wrote_all_of_it() {
     assert_eq!(f.reason("dist"), "ready");
 
     // A list that names a file the folder lacks is not this build's list.
+    // Nothing then says when the build ended but the record itself.
+    f.put(
+        "dist/.vite/manifest.json",
+        &list.replace("app-1234abcd", "gone-1234abcd"),
+    );
+    assert_eq!(f.reason("dist"), "later_writes");
+    dated(&page, written, 0);
     f.put(
         "dist/.vite/manifest.json",
         &list.replace("app-1234abcd", "gone-1234abcd"),
@@ -2785,6 +2867,48 @@ fn a_build_folder_is_trusted_when_one_build_run_wrote_all_of_it() {
 
     f.clean("dist");
     f.tree.check().unwrap();
+}
+#[test]
+fn one_build_run_excuses_neither_an_edited_copy_nor_a_later_run() {
+    let mut f = Fixture::new();
+    f.put("public/notes.txt", "original");
+    git(&f.tree.path, &["add", "public"]);
+    git(&f.tree.path, &["commit", "-m", "Public files"]);
+    f.tree = f.tree.refresh().unwrap();
+    f.site();
+    let list = r#"{"src/main.js":{"file":"assets/app-1234abcd.js"}}"#;
+    let record = f.put("dist/.vite/manifest.json", list);
+    // The build copies the tracked file, and a plugin adds one of its own.
+    let copy = f.put("dist/notes.txt", "original");
+    let plugin = f.put("dist/plugin.txt", "plugin");
+    assert_eq!(f.reason("dist"), "ready");
+    // An edit to the copy is no part of the build, even in the same minute.
+    fs::write(&copy, "edited").unwrap();
+    assert_eq!(f.reason("dist"), "unexpected_build_entry");
+    fs::write(&copy, "original").unwrap();
+    assert_eq!(f.reason("dist"), "ready");
+
+    // A second record from a later run doesn't stretch the run that Vite's
+    // list is in, so the plugin's file isn't excused by two runs together.
+    let written = fs::metadata(&record).unwrap().modified().unwrap();
+    let pages = r#"{"urls":{"https://example.com/":"a"}}"#;
+    let pages = f.put("dist/indexnow-manifest.json", pages);
+    dated(&pages, written, 200);
+    assert_eq!(f.reason("dist"), "later_writes");
+    // Written in the same run, the two records agree.
+    dated(&pages, written, 30);
+    assert_eq!(f.reason("dist"), "ready");
+
+    // Without Vite's list no run is known. The other record is then the
+    // build's last write, and a change a second later is a later write.
+    fs::remove_dir_all(f.tree.path.join("dist/.vite")).unwrap();
+    assert_eq!(f.reason("dist"), "unexpected_build_entry");
+    fs::remove_file(plugin).unwrap();
+    assert_eq!(f.reason("dist"), "ready");
+    dated(&copy, written, 31);
+    assert_eq!(f.reason("dist"), "later_writes");
+    dated(&copy, written, 30);
+    assert_eq!(f.reason("dist"), "ready");
 }
 #[test]
 fn a_cache_is_accepted_when_a_package_below_it_lists_the_tool() {

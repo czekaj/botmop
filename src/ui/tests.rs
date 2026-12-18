@@ -182,6 +182,7 @@ fn sample(reason: &str, owner: Owner) -> Row {
             usage,
             reason: reason.into(),
             target: None,
+            whole: None,
         }],
         history: None,
     }
@@ -428,6 +429,7 @@ fn history(ahead: usize, behind: usize) -> History {
         remote: false,
         landed: (ahead > 0).then_some(Landed::Missing),
         held: None,
+        tip: Default::default(),
     }
 }
 /// The card as Enter opens it on the only row of a list.
@@ -649,6 +651,7 @@ fn folder(row: &Row, path: &str, kind: Kind, bytes: u64, reason: &str) -> Output
         usage,
         reason: reason.into(),
         target: matches!(reason, "ready" | "app_open").then_some(target),
+        whole: None,
     }
 }
 /// A worktree whose main branch lacks `ahead` of its commits.
@@ -730,6 +733,18 @@ fn unmerged_commits_are_marked_apart_from_the_cleanup_status() {
     let second = view(&mut list, 120);
     let said = "↑ 120 commits not in main, also on origin/task-1";
     assert!(second.contains(said), "{second}");
+    // A narrow window keeps where they are and drops what it has no room for.
+    for (w, said) in [
+        (60, "↑ 120 commits not in main, also on origin/task-1"),
+        (48, "↑ 120 commits, also on origin/task-1"),
+    ] {
+        let narrow = view(&mut list, w);
+        assert!(narrow.contains(said), "width {w}: {narrow}");
+    }
+    list.index = 0;
+    let narrow = view(&mut list, 48);
+    let said = "↑ 2 commits, only on this computer";
+    assert!(narrow.contains(said), "{narrow}");
 
     // The card says it under the path, in full, at any width.
     let read = |held| card::Commits::Read(unmerged(1, held));
@@ -908,7 +923,7 @@ fn installs_are_offered_on_the_cleanup_screen_and_join_it_when_asked_for() {
     let before = draw(&folders, 100);
     for text in [
         "5.00 MB selected   ·   2 of 2 folders",
-        "↻ 1 install  ·  up to 82.0 MB  ·  i adds them  ·  each needs npm install again",
+        "↻ 1 install  ·  up to 82.0 MB  ·  i adds them  ·  each needs installing again",
         " i installs",
     ] {
         assert!(before.contains(text), "lost {text} in {before}");
@@ -930,7 +945,7 @@ fn installs_are_offered_on_the_cleanup_screen_and_join_it_when_asked_for() {
     let after = draw(&both, 100);
     for text in [
         "85.0 MB selected   ·   2 of 2 folders",
-        "↻ 1 install added  ·  1 stay protected",
+        "↻ 1 install added  ·  1 stays protected",
         "npm install",
     ] {
         assert!(after.contains(text), "lost {text} in {after}");
@@ -948,6 +963,94 @@ fn installs_are_offered_on_the_cleanup_screen_and_join_it_when_asked_for() {
         "{stopped}"
     );
     assert!(stopped.contains("2 of 2 folders") && stopped.contains(" i installs"));
+
+    // When none of the installs pass, the screen stops asking for them.
+    let mut none = cleanup::Folders::new(&[], &[], row.offers(), true);
+    assert!(draw(&none, 100).contains("Press i to add the installs."));
+    none.add(vec![Some(Err(anyhow::anyhow!("lock_mismatch")))]);
+    let failed = draw(&none, 100);
+    for text in [
+        "No install passed the check. Esc goes back.",
+        "↻ 1 install stays protected",
+    ] {
+        assert!(failed.contains(text), "lost {text} in {failed}");
+    }
+    assert!(!failed.contains("Press i") && !failed.contains(" i installs"));
+}
+
+#[test]
+fn an_install_inside_another_is_counted_and_chosen_once() {
+    let mut row = sample("ready", Owner::Git);
+    let browsers = "node_modules/.cache/ms-playwright";
+    row.outputs = vec![
+        folder(&row, "node_modules", Kind::Npm, 80_000_000, "downloads_off"),
+        folder(&row, browsers, Kind::Browsers, 50_000_000, "downloads_off"),
+        folder(&row, "dist", Kind::Build, 3_000_000, "ready"),
+    ];
+    row.usage.exclusive = 133_000_000;
+    // The scan measured the packages with everything inside them, also the
+    // cache that a filter left out of the list.
+    let mut all = row.outputs[0].usage.clone();
+    all.exclusive += 52_000_000;
+    row.outputs[0].whole = Some(all);
+    let offers = row.offers();
+    let sizes: Vec<_> = offers.iter().map(|o| o.usage.estimate()).collect();
+    assert_eq!(sizes, [132_000_000, 50_000_000]);
+    let report = Report::new(vec![row.clone()], vec![], &Options::default());
+    assert_eq!(report.offered_bytes, 132_000_000);
+
+    let theme = Theme::palette(true, true, false);
+    let targets = report.targets("ready");
+    let draw =
+        |folders: &cleanup::Folders| render(100, 21, |f| folders.draw(f, f.area(), theme, None));
+    let new = || cleanup::Folders::new(&targets, &[], row.offers(), true);
+    assert!(draw(&new()).contains("↻ 1 install  ·  up to 132 MB  ·  i adds them"));
+    let passed = |path: &str, kind, bytes| {
+        let target = folder(&row, path, kind, bytes, "ready").target;
+        target.map(Ok)
+    };
+    let packages = || passed("node_modules", Kind::Npm, 132_000_000);
+    let inner = || passed(browsers, Kind::Browsers, 50_000_000);
+
+    // Both pass: the packages take the browsers along.
+    let mut both = new();
+    both.add(vec![packages(), inner()]);
+    let view = draw(&both);
+    for text in ["135 MB selected   ·   2 of 2 folders", "↻ 1 install added"] {
+        assert!(view.contains(text), "lost {text} in {view}");
+    }
+    assert!(!view.contains("Browsers"), "{view}");
+
+    // The packages fail: the browsers still stand by themselves.
+    let mut child = new();
+    child.add(vec![Some(Err(anyhow::anyhow!("lock_mismatch"))), inner()]);
+    let view = draw(&child);
+    for text in [
+        "53.0 MB selected   ·   2 of 2 folders",
+        "↻ 1 install added  ·  1 stays protected",
+    ] {
+        assert!(view.contains(text), "lost {text} in {view}");
+    }
+
+    // A check stopped after the packages passed offers the browsers no more,
+    // and one stopped before them replaces the browsers once they pass.
+    let mut early = new();
+    early.add(vec![packages(), None]);
+    let view = draw(&early);
+    assert!(
+        view.contains("↻ 1 install added") && !view.contains(" i installs"),
+        "{view}"
+    );
+    let mut late = new();
+    late.add(vec![None, inner()]);
+    assert!(draw(&late).contains("↻ 1 install  ·  up to 132 MB"));
+    late.add(vec![packages()]);
+    let view = draw(&late);
+    assert!(
+        view.contains("135 MB selected   ·   2 of 2 folders"),
+        "{view}"
+    );
+    assert!(!view.contains("Browsers"), "{view}");
 }
 
 #[test]

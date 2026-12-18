@@ -56,7 +56,13 @@ These filters apply to `scan`, `plan` and `clean`.
 | `--path apps/web/dist` | Match an exact path relative to each checkout. Repeat for more paths. |
 | `--downloads` | Check supported npm installations and Playwright browsers during the scan and select them from the start. Without it, they wait on the cleanup screen until you press `i`. An eligible `node_modules` folder replaces the caches inside it in the list. |
 
-With `--json`, each worktree that has a main branch to compare with carries a `commits` object: `ahead` and `behind` count commits, `landed` is `same`, `merged` or `missing`, and `held` says where commits that are missing from the main branch are, `here` or the remote branch that has them.
+With `--json`, a worktree carries a `commits` object when its project has a main branch to compare with and Botmop could read the history. A worktree without the object has an unknown status, which is not the same as nothing missing.
+
+| Field | Value |
+| --- | --- |
+| `ahead`, `behind` | How many commits the worktree has that the main branch lacks, and the reverse |
+| `landed` | `"same"`, `"merged"` or `"missing"`. `null` when the worktree has no commits of its own, or when Botmop couldn’t tell. |
+| `held` | Where commits that are missing from the main branch are: `"here"` when only this computer has them, or `{"remote": "origin/feature"}` for a branch on the remote as of your last fetch. `null` when nothing is missing, or when Botmop couldn’t tell. |
 
 ## Preferences and recovery
 

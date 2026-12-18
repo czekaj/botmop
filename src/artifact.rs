@@ -247,27 +247,28 @@ fn build(t: &Tree, pkg: &Path, root: &Path, meta: &Value, m: &Manifest) -> Resul
         .iter()
         .any(|e| e.relative == Path::new("hashmap.json"));
     if indexed && runs(meta, "vitepress build") {
-        let unknown = originals(t, pkg, root, vitepress_site(root, m)?)?;
+        let unknown = originals(t, pkg, root, vitepress_site(root, m)?, None)?;
         ensure!(unknown.is_empty(), "unexpected_build_entry");
         Ok(())
     } else {
-        offline(
-            root,
-            meta,
-            m,
-            &originals(t, pkg, root, vite_site(root, m)?)?,
-        )
+        let (unknown, run) = vite_site(root, m)?;
+        offline(root, meta, m, &originals(t, pkg, root, unknown, run)?)
     }
 }
 
 /// Vite and VitePress copy the `public` folder unchanged. An identical tracked
 /// original stays in the worktree, so removing the copy loses nothing. Return
 /// the files without one.
+///
+/// A copy that differs from its tracked original was edited after the build
+/// made it, so it stays unexplained whenever it was written. Any other file
+/// from the build's own `run`, from its start to its end, needs no original.
 fn originals<'a>(
     t: &Tree,
     pkg: &Path,
     root: &Path,
     mut unknown: Vec<&'a Entry>,
+    run: Option<(i64, i64)>,
 ) -> Result<Vec<&'a Entry>> {
     if unknown.is_empty() {
         return Ok(unknown);
@@ -288,16 +289,17 @@ fn originals<'a>(
             files.entry(below).or_default().push(p);
         }
     }
+    let built = |e: &Entry| run.is_some_and(|(start, end)| (start..=end).contains(&e.mtime));
     unknown.retain(|e| {
         !if e.directory {
-            folders.contains(&e.relative)
-        } else {
-            files.get(&e.relative).is_some_and(|sources| {
-                disk::contents(root, e).is_ok_and(|own| {
-                    let same = |p: &&Path| disk::digest(&t.path.join(p)).is_ok_and(|d| d == own);
-                    sources.iter().any(same)
-                })
+            folders.contains(&e.relative) || built(e)
+        } else if let Some(sources) = files.get(&e.relative) {
+            disk::contents(root, e).is_ok_and(|own| {
+                let same = |p: &&Path| disk::digest(&t.path.join(p)).is_ok_and(|d| d == own);
+                sources.iter().any(same)
             })
+        } else {
+            built(e)
         }
     });
     Ok(unknown)
@@ -492,8 +494,11 @@ fn vite_record(root: &Path, m: &Manifest) -> Option<i64> {
     chunks.values().all(written).then_some(entry.mtime)
 }
 
-/// Return the files that need another explanation.
-fn vite_site<'a>(root: &Path, m: &'a Manifest) -> Result<Vec<&'a Entry>> {
+/// The files that need another explanation, and the build run that Vite's own
+/// list places them in, when the folder holds that list.
+type Unexplained<'a> = (Vec<&'a Entry>, Option<(i64, i64)>);
+/// Sort a Vite build's files into the ones its layout explains and the rest.
+fn vite_site<'a>(root: &Path, m: &'a Manifest) -> Result<Unexplained<'a>> {
     let index = String::from_utf8(disk::read(&root.join("index.html"), 16 * 1024 * 1024)?)?;
     let mut bundle = false;
     let mut completed = None;
@@ -567,17 +572,15 @@ fn vite_site<'a>(root: &Path, m: &'a Manifest) -> Result<Vec<&'a Entry>> {
     ensure!(bundle, "missing_bundle");
     loaded(root, m, &mut unclear)?;
     ensure!(unclear.is_empty(), "unexpected_build_entry");
-    if let Some(record) = completed {
-        let (_, end) = run(m, record);
+    // Nothing is written once the build has ended. With Vite's list that is
+    // the end of the run around it, and every other record has to fall inside
+    // the same run. Without the list there is no run to go by, so the record
+    // itself is the last write.
+    let run = vite_record(root, m).map(|record| run(m, record));
+    if let Some(end) = run.map(|(_, end)| end).or(completed) {
         ensure!(m.entries.iter().all(|e| e.mtime <= end), "later_writes");
     }
-    // A file that the build run itself wrote needs no other explanation,
-    // whatever its name. Without Vite's list there is no run to place it in.
-    if let Some(record) = vite_record(root, m) {
-        let (start, end) = run(m, record);
-        unknown.retain(|e| e.mtime < start || e.mtime > end);
-    }
-    Ok(unknown)
+    Ok((unknown, run))
 }
 
 /// VitePress names files `name.hash` and records every page in hashmap.json,

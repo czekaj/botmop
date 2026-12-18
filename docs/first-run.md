@@ -114,7 +114,9 @@ The cleanup screen says how many [npm packages and Playwright browsers](safety.m
 To check and select them from the start, add `--downloads`.
 
 ```sh
-botmop clean --preview --repo . --downloads
+botmop clean --repo . --downloads
 ```
+
+Add `--preview` to print the same selection as a read-only report.
 
 Reinstalling can require network access and install scripts. Botmop doesn’t check registry availability. Keep private, unpublished or locally patched packages you can’t replace.

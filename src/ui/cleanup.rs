@@ -2,13 +2,13 @@ use super::{
     form::{Decision::*, MethodPrompt, review},
     *,
 };
-use botmop::{inventory::Offer, journal::Target};
+use botmop::{
+    inventory::{Offer, outermost},
+    journal::Target,
+};
 use std::{
     collections::BTreeMap,
-    sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
-        mpsc,
-    },
+    sync::{Mutex, mpsc},
 };
 use throbber_widgets_tui::ThrobberState;
 
@@ -91,8 +91,20 @@ impl Folders {
     pub(super) fn add(&mut self, answers: Vec<Option<Result<Target>>>) {
         let offers = std::mem::take(&mut self.installs);
         let (mut added, mut failed) = self.added.unwrap_or_default();
+        // An install that passed takes the installs inside it along, so those
+        // neither join the list nor stay on offer. One inside an install that
+        // failed still stands by itself.
+        let passed: Vec<Offer> = offers
+            .iter()
+            .zip(&answers)
+            .filter(|(_, answer)| matches!(answer, Some(Ok(_))))
+            .map(|(offer, _)| offer.clone())
+            .collect();
         let mut new = vec![];
         for (offer, answer) in offers.into_iter().zip(answers) {
+            if passed.iter().any(|outer| offer.inside(outer)) {
+                continue;
+            }
             match answer {
                 None => self.installs.push(offer),
                 Some(Err(_)) => failed += 1,
@@ -116,9 +128,12 @@ impl Folders {
     /// What the screen says about installs, when there is something to say.
     fn installs_note(&self, t: Theme, width: usize) -> Option<Line<'static>> {
         let plural = |n: usize| if n == 1 { "install" } else { "installs" };
-        let n = self.installs.len();
+        // An install inside another one is neither a second install to count
+        // nor more space.
+        let outer = outermost(&self.installs);
+        let n = outer.len();
         if n > 0 {
-            let more = botmop::disk::Usage::together(self.installs.iter().map(|o| &o.usage));
+            let more = botmop::disk::Usage::together(outer.iter().map(|o| &o.usage));
             let mut note = vec![
                 span(format!("↻ {n} {}", plural(n)), t.offer),
                 span(format!("  ·  up to {}  ·  ", bytes(more)), t.muted),
@@ -126,15 +141,21 @@ impl Folders {
                 span(" adds them", t.muted),
             ];
             if width >= 76 {
-                note.push(span("  ·  each needs npm install again", t.muted));
+                note.push(span("  ·  each needs installing again", t.muted));
             }
             return Some(Line::from(note));
         }
         let (added, failed) = self.added?;
-        let mut note = format!("↻ {added} {} added", plural(added));
-        if failed > 0 {
-            note += &format!("  ·  {failed} stay protected");
-        }
+        let stay = if failed == 1 { "stays" } else { "stay" };
+        let note = match (added, failed) {
+            (0, 0) => return None,
+            (0, _) => format!("↻ {failed} {} {stay} protected", plural(failed)),
+            (_, 0) => format!("↻ {added} {} added", plural(added)),
+            _ => format!(
+                "↻ {added} {} added  ·  {failed} {stay} protected",
+                plural(added)
+            ),
+        };
         Some(Line::from(span(note, t.offer)))
     }
     pub(super) fn draw(&self, f: &mut Frame, r: Rect, t: Theme, method: Option<Method>) {
@@ -235,8 +256,12 @@ impl Folders {
             &mut state,
         );
         let Some(item) = self.items.get(self.index) else {
-            // Nothing but installs, and none of them chosen yet.
-            let empty = "Nothing is in the list yet. Press i to add the installs.";
+            // Nothing but installs: none chosen yet, or none that passed.
+            let empty = if self.installs.is_empty() {
+                "No install passed the check. Esc goes back."
+            } else {
+                "Nothing is in the list yet. Press i to add the installs."
+            };
             f.render_widget(span(empty, t.muted), row(list, 0));
             self.keys(f, r, t, count, method);
             return;
@@ -312,17 +337,24 @@ impl Folders {
 /// Check the installs someone asked for, a few at a time, and show how far
 /// the check is. One it didn't reach has no answer and stays on offer.
 fn check(ui: &mut Ui, installs: &[Offer], motion: bool) -> Result<Vec<Option<Result<Target>>>> {
-    let next = AtomicUsize::new(0);
-    let stop = AtomicBool::new(false);
+    // The next install to check, or nothing once the person stopped. Taking
+    // one and stopping go through the same lock, so no check starts after
+    // the screen says it is stopping.
+    let next = Mutex::new(Some(0));
+    let take = || {
+        let mut next = next.lock().unwrap();
+        let i = (*next)?;
+        *next = Some(i + 1);
+        Some((i, installs.get(i)?))
+    };
+    let stop = || *next.lock().unwrap() = None;
     let mut answers: Vec<Option<Result<Target>>> = installs.iter().map(|_| None).collect();
     let (tx, rx) = mpsc::channel();
     std::thread::scope(|scope| {
         for _ in 0..installs.len().min(4) {
-            let (tx, next, stop) = (tx.clone(), &next, &stop);
+            let (tx, take) = (tx.clone(), &take);
             scope.spawn(move || {
-                while !stop.load(Relaxed) {
-                    let i = next.fetch_add(1, Relaxed);
-                    let Some(offer) = installs.get(i) else { break };
+                while let Some((i, offer)) = take() {
                     let _ = tx.send((i, offer.accept()));
                 }
             });
@@ -330,6 +362,7 @@ fn check(ui: &mut Ui, installs: &[Offer], motion: bool) -> Result<Vec<Option<Res
         drop(tx);
         let mut spin = ThrobberState::default();
         let (mut frame, mut done) = (0, 0);
+        let mut stopping = false;
         let mut latest = String::new();
         let mut watch = || -> Result<()> {
             loop {
@@ -345,7 +378,6 @@ fn check(ui: &mut Ui, installs: &[Offer], motion: bool) -> Result<Vec<Option<Res
                         Err(mpsc::TryRecvError::Disconnected) => return Ok(()),
                     }
                 }
-                let stopping = stop.load(Relaxed);
                 let status = progress::Status {
                     title: "Checking installs".into(),
                     count: Some(format!("{done} of {}", installs.len())),
@@ -358,13 +390,14 @@ fn check(ui: &mut Ui, installs: &[Offer], motion: bool) -> Result<Vec<Option<Res
                 spin.calc_next();
                 frame += 1;
                 if progress::stopped(progress::tick(motion))? {
-                    stop.store(true, Relaxed);
+                    stop();
+                    stopping = true;
                 }
             }
         };
         let end = watch();
         // Whatever ended the screen, the checks end with it.
-        stop.store(true, Relaxed);
+        stop();
         end
     })?;
     Ok(answers)

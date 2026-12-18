@@ -74,7 +74,7 @@ fn explain(code: &str) -> Option<&'static str> {
         "unknown_build" => "Cannot verify the build command",
         "unknown_producer" => "Required build tool not declared",
         "missing_bundle" => "No matching compiled bundle",
-        "unexpected_build_entry" => "Holds files the build didn't write",
+        "unexpected_build_entry" => "Holds files Botmop doesn't recognize",
         "unknown_cache_folder" => "Unexpected cache directory",
         "cache_locked" => "Vite may still be using this cache",
         "browser_consumers" => "Browser installation has shared consumers",

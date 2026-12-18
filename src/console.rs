@@ -174,7 +174,11 @@ pub(super) fn unmerged_brief(h: &History) -> String {
 /// A worktree and its unmerged commits, for a list under a heading that
 /// already says what the commits lack.
 pub(super) fn unmerged_entry(row: &Row, h: &History) -> String {
-    format!("{}  ·  {}{}", label(row), commits(h.ahead), place(h))
+    format!("{}  ·  {}", label(row), unmerged_short(h))
+}
+/// The same without the worktree's name, for where that is already shown.
+pub(super) fn unmerged_short(h: &History) -> String {
+    format!("{}{}", commits(h.ahead), place(h))
 }
 /// A reason in a few words, short enough for a column.
 pub(super) fn brief(code: &str, row: &Row, report: &Report) -> String {
@@ -311,7 +315,7 @@ pub fn report(r: &Report, plan: bool, width: usize, color: bool) {
         for row in &r.rows {
             let mut status = verdict(row, r);
             if let Some(h) = row.history.as_ref().filter(|h| h.unmerged()) {
-                status = format!("{status}  ·  {} not in {}", commits(h.ahead), h.base);
+                status = format!("{status}  ·  {}", unmerged_brief(h));
             }
             if width < 70 {
                 println!(

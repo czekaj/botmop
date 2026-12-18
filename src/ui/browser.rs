@@ -1,5 +1,5 @@
 use super::*;
-use crate::console::{cleanable, label, unmerged_brief, unmerged_entry};
+use crate::console::{cleanable, label, unmerged_brief, unmerged_entry, unmerged_short};
 use botmop::{
     disk::Usage,
     inventory::{self, Report, Row, Scan},
@@ -261,8 +261,23 @@ impl Browser {
                 t.muted,
             ));
             if let Some(h) = self.commits.get(&r.id).and_then(card::Commits::unmerged) {
-                changed.push_span(span("   ·   ", t.edge));
-                changed.push_span(span(format!("↑ {}", unmerged_brief(h)), t.wait));
+                let room = body.width as usize;
+                let brief = format!("↑ {}", unmerged_brief(h));
+                if changed.width() + 7 + brief.chars().count() <= room {
+                    changed.push_span(span("   ·   ", t.edge));
+                    changed.push_span(span(brief, t.wait));
+                } else {
+                    // A narrow window has room for one of the two. Where the
+                    // commits are matters more than the last change, which
+                    // the card shows. The column's heading names the branch.
+                    let short = format!("↑ {}", unmerged_short(h));
+                    let text = if brief.chars().count() <= room {
+                        brief
+                    } else {
+                        short
+                    };
+                    changed = Line::from(span(fit(&text, room), t.wait));
+                }
             }
             f.render_widget(changed, row(body, 1));
             let ready = r.outputs.iter().find(|o| o.reason == "ready");
@@ -551,7 +566,21 @@ pub fn browse(scan: Scan, motion: bool, start: Start) -> Result<Outcome> {
                 // The review names the worktrees whose commits the main
                 // branch lacks, so those commits are read first.
                 let ids: BTreeSet<String> = included.iter().map(|r| r.id.clone()).collect();
+                // A comparison read earlier may be with a main branch that
+                // has moved since, so those are read again.
+                let mut tips = BTreeMap::new();
                 for r in &included {
+                    let now = tips
+                        .entry(&r.tree.repo)
+                        .or_insert_with(|| botmop::git::tips(&r.tree.repo).ok());
+                    let stale = match b.commits.get(&r.id) {
+                        Some(card::Commits::Read(h)) => now.as_ref().is_none_or(|now| h.moved(now)),
+                        Some(card::Commits::Failed) => true,
+                        _ => false,
+                    };
+                    if stale {
+                        b.commits.again(&r.tree);
+                    }
                     b.commits.want(&r.tree, false);
                 }
                 let mut frame = 0;

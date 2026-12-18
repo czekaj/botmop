@@ -70,6 +70,15 @@ impl Reader {
             self.queue.push_front(tree);
         }
     }
+    /// Read this worktree's commits once more, when what it was compared
+    /// with has changed since.
+    pub(super) fn again(&mut self, tree: &Tree) {
+        if matches!(self.known.get(&tree.id()), Some(Commits::Reading)) {
+            return;
+        }
+        self.known.insert(tree.id(), Commits::Reading);
+        self.queue.push_back(tree.clone());
+    }
     /// Take the answers that have arrived and start the next reads. Returns
     /// whether any are still on their way.
     pub(super) fn poll(&mut self) -> bool {

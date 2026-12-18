@@ -6,7 +6,7 @@
 - Recognize a squash merge when the main branch changed the lines around it. Such a worktree read “Not found in main” before.
 - Open `botmop clean` on the live list, as `botmop` does, with its options applied. It no longer waits for every worktree to be checked before it shows anything.
 - Offer npm packages and Playwright browsers on the cleanup screen. They start unselected, and `i` checks them and adds the ones that pass. `--downloads` still selects them from the start.
-- Clean a Vite build that holds files under names Botmop doesn’t know, when Vite’s own list of the build is in the folder and the same build run wrote every file. Turn on `build.manifest` for that.
+- Clean a Vite build that holds files under names Botmop doesn’t know, when Vite’s own list of the build is in the folder and those files were written in the same stretch of writes as the list. Botmop goes by when each file was written, not by which program wrote it. Turn on `build.manifest` for that.
 - Accept a Vite or Vitest cache when a package below the cache’s own lists the tool, as in a project of several packages.
 - Name what is protected when almost nothing in a worktree can be cleaned. Such a worktree no longer reads “Can clean now”, and the card shows each folder’s whole reason.
 - Stop showing a folder that shares all of its space with copies as something to clean by itself.

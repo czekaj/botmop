@@ -92,6 +92,14 @@ fn personal_ignores() -> &'static OsStr {
         }
     })
 }
+/// A project's branches, here and on its remote, one to a line: the full
+/// name, the commit it names now and, for a name that stands for another
+/// branch, that branch.
+pub fn tips(repo: &Path) -> Result<String> {
+    let format = "--format=%(refname) %(objectname) %(symref)";
+    let places = ["refs/heads", "refs/remotes/origin"];
+    run(repo, &["for-each-ref", format, places[0], places[1]])
+}
 pub(crate) fn run(dir: &Path, args: &[&str]) -> Result<String> {
     finish(command(dir), dir, args)
 }
@@ -440,6 +448,10 @@ pub struct History {
     /// Where else its commits are when the base lacks them. Nothing when
     /// Botmop didn't look or couldn't tell.
     pub held: Option<Held>,
+    /// The base branch's full name and the commit it named when this was
+    /// read. Everything above compares with that commit.
+    #[serde(skip)]
+    pub tip: (String, String),
 }
 /// Where a worktree's own commits stand on its base branch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -469,8 +481,18 @@ impl History {
     /// The most file names, in bytes, that the search is narrowed to.
     const NAMED: usize = 64 * 1024;
     /// How many changed lines make a change large enough to recognize by
-    /// those lines alone, whatever its commit is called.
+    /// those lines and the ones next to them, whatever its commit is called.
     const SURE: u64 = 10;
+    /// Whether the branch this was compared with has moved since. `tips` is
+    /// what [`tips`] prints for the repository now.
+    pub fn moved(&self, tips: &str) -> bool {
+        let (name, commit) = &self.tip;
+        let now = tips.lines().find_map(|line| {
+            let mut parts = line.splitn(3, ' ');
+            (parts.next() == Some(name)).then(|| parts.next().unwrap_or(""))
+        });
+        now != Some(commit)
+    }
     /// The worktree has commits that Botmop didn't find on the base.
     pub fn unmerged(&self) -> bool {
         self.ahead > 0 && self.landed == Some(Landed::Missing)
@@ -507,39 +529,38 @@ impl Tree {
     /// Git runs in the main checkout and never in the worktree, where a
     /// running program would make the worktree look in use.
     pub fn history(&self) -> Result<Option<History>> {
-        let listed = run(
-            &self.repo,
-            &[
-                "for-each-ref",
-                "--format=%(refname) %(symref)",
-                "refs/heads",
-                "refs/remotes/origin",
-            ],
-        )?;
-        let mut known = BTreeSet::new();
+        let listed = tips(&self.repo)?;
+        // Each branch with the commit it names now. Everything below compares
+        // with that commit, so a branch that moves meanwhile changes nothing.
+        let mut known = BTreeMap::new();
         let mut names = vec![];
         for line in listed.lines() {
-            let (name, target) = line.split_once(' ').unwrap_or((line, ""));
+            let mut parts = line.splitn(3, ' ');
+            let (name, commit) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+            let target = parts.next().unwrap_or("");
             if name == "refs/remotes/origin/HEAD" {
                 names.extend(target.strip_prefix("refs/remotes/origin/"));
             } else {
-                known.insert(name);
+                known.insert(name, commit);
             }
         }
         names.extend(["main", "master"]);
         let checked_out = run(&self.repo, &["symbolic-ref", "--short", "-q", "HEAD"]);
         names.extend(checked_out.as_deref().map(str::trim));
         let own = self.branch.as_ref().map(|b| format!("refs/heads/{b}"));
-        let mut best: Option<(usize, usize, String)> = None;
+        let mut best: Option<(usize, usize, String, &str)> = None;
         for name in names {
             for base in [
                 format!("refs/remotes/origin/{name}"),
                 format!("refs/heads/{name}"),
             ] {
-                if !known.contains(base.as_str()) || own.as_ref() == Some(&base) {
+                let Some(&tip) = known
+                    .get(base.as_str())
+                    .filter(|_| own.as_ref() != Some(&base))
+                else {
                     continue;
-                }
-                let range = format!("{base}...{}", self.head);
+                };
+                let range = format!("{tip}...{}", self.head);
                 let counts = run(
                     &self.repo,
                     &["rev-list", "--left-right", "--count", &range, "--"],
@@ -550,14 +571,14 @@ impl Tree {
                     .context("unexpected commit count")?;
                 let (behind, ahead) = (behind.parse()?, ahead.parse()?);
                 if best.as_ref().is_none_or(|(least, ..)| ahead < *least) {
-                    best = Some((ahead, behind, base));
+                    best = Some((ahead, behind, base, tip));
                 }
             }
             if best.is_some() {
                 break;
             }
         }
-        let Some((ahead, behind, base)) = best else {
+        let Some((ahead, behind, base, tip)) = best else {
             return Ok(None);
         };
         // A project's own settings could make Git start a signature checker.
@@ -565,7 +586,7 @@ impl Tree {
             .args(["--literal-pathspecs", "log", "-z", "--no-show-signature"])
             .arg(format!("--max-count={}", History::LISTED))
             .arg("--format=%h%x1f%ct%x1f%s")
-            .arg(format!("{base}..{}", self.head))
+            .arg(format!("{tip}..{}", self.head))
             .arg("--")
             .output()
             .context("could not start Git")?;
@@ -585,39 +606,42 @@ impl Tree {
         let landed = match ahead {
             0 => None,
             // What the commits are is known either way.
-            _ => self.landed(&base, behind, &commits).unwrap_or(None),
+            _ => self.landed(tip, behind, &commits).unwrap_or(None),
         };
         let held = match landed {
             Some(Landed::Missing) => self.held(),
             _ => None,
         };
         let remote = base.starts_with("refs/remotes/");
-        let base = base
+        let short = base
             .strip_prefix("refs/heads/")
             .or_else(|| base.strip_prefix("refs/remotes/"))
             .unwrap_or(&base);
         Ok(Some(History {
-            base: crate::safe(base),
+            base: crate::safe(short),
             ahead,
             behind,
             commits,
             remote,
             landed,
             held,
+            tip: (base.clone(), tip.to_owned()),
         }))
     }
     /// Look for a branch on a remote that holds every commit here.
     fn held(&self) -> Option<Held> {
         let mut refs = command(&self.repo);
-        refs.args(["for-each-ref", "--format=%(refname)"])
+        refs.args(["for-each-ref", "--format=%(refname) %(symref)"])
             .arg(format!("--contains={}", self.head))
             .arg("refs/remotes");
         let listed = within(refs, Instant::now() + History::PATIENCE).ok()?;
         let listed = String::from_utf8_lossy(&listed);
+        // A remote's `HEAD` is another name for one of its branches, and the
+        // only name here that points at a name. A branch can end in `/HEAD`.
         let branch = listed
             .lines()
-            .filter_map(|name| name.strip_prefix("refs/remotes/"))
-            .find(|name| !name.ends_with("/HEAD"));
+            .filter_map(|line| line.strip_suffix(' '))
+            .find_map(|name| name.strip_prefix("refs/remotes/"));
         Some(branch.map_or(Held::Here, |name| Held::Remote(crate::safe(name))))
     }
     /// Where this worktree's own commits stand on `base`. Like `history`,
@@ -723,10 +747,27 @@ impl Tree {
         if found.is_empty() {
             return Ok(Some(Landed::Missing));
         }
-        // Without the lines around it a small edit could be another one that
-        // looks the same, such as the same number raised in a second place.
-        // A large change is its own evidence. A small one also needs the
-        // commit's title, which a squash takes from the commit it replaces.
+        // Without the lines around it an edit could be another one that looks
+        // the same, such as the same number raised in a second place. The
+        // title says which it is: a squash takes it from the commit it
+        // replaces. Every candidate is read, however many, in the time left.
+        for some in found.chunks(64) {
+            let mut titles = git(&["log", "--no-walk", "--no-show-signature", "--format=%s"]);
+            titles.args(some).arg("--");
+            let titles = within(titles, until)?;
+            let titles = String::from_utf8_lossy(&titles);
+            let merged = titles.lines().map(crate::safe).any(|theirs| {
+                own.iter()
+                    .any(|ours| !ours.subject.is_empty() && retitled(&ours.subject, &theirs))
+            });
+            if merged {
+                return Ok(Some(Landed::Merged));
+            }
+        }
+        // Under another title, a large change counts when the line before and
+        // after each edit is the same as well. Git merges an edit cleanly only
+        // when those lines are untouched, so a squash keeps them, and the same
+        // edit made somewhere else has other lines next to it.
         let mut count = git(&["diff", "--numstat", "-z"]);
         count
             .args(["--no-ext-diff", "--no-textconv", "--no-renames"])
@@ -737,21 +778,16 @@ impl Tree {
             .flat_map(|file| file.splitn(3, |b| *b == b'\t').take(2))
             .filter_map(|lines| std::str::from_utf8(lines).ok()?.parse::<u64>().ok())
             .sum();
-        if changed >= History::SURE {
-            return Ok(Some(Landed::Merged));
+        if changed < History::SURE {
+            return Ok(Some(Landed::Missing));
         }
-        let mut titles = git(&["log", "--no-walk", "--no-show-signature", "--format=%s"]);
-        titles.args(found.iter().take(16)).arg("--");
-        let titles = within(titles, until)?;
-        let titles = String::from_utf8_lossy(&titles);
-        let merged = titles.lines().map(crate::safe).any(|theirs| {
-            own.iter()
-                .any(|ours| !ours.subject.is_empty() && retitled(&ours.subject, &theirs))
-        });
-        Ok(Some(if merged {
-            Landed::Merged
-        } else {
+        let Some(beside) = same("--unified=1")? else {
+            return Ok(None);
+        };
+        Ok(Some(if beside.is_empty() {
             Landed::Missing
+        } else {
+            Landed::Merged
         }))
     }
     /// The name `git patch-id` gives each change that `patch` prints, with

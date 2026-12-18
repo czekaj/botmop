@@ -46,6 +46,10 @@ pub struct Output {
     pub reason: String,
     #[serde(skip)]
     pub target: Option<Target>,
+    /// For an install on offer, its space with every folder inside it,
+    /// whether or not a filter lists those folders.
+    #[serde(skip)]
+    pub whole: Option<Usage>,
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct Row {
@@ -84,6 +88,19 @@ impl Offer {
             && other.rel != self.path
             && other.rel.starts_with(&self.path)
     }
+    /// Whether cleaning that install removes this one with it, as
+    /// `node_modules` does the Playwright browsers inside it.
+    pub fn inside(&self, outer: &Offer) -> bool {
+        self.tree.path == outer.tree.path
+            && self.path != outer.path
+            && self.path.starts_with(&outer.path)
+    }
+}
+/// The installs that no other install on offer holds. Their space is all the
+/// space on offer: an install's own figure counts the ones inside it.
+pub fn outermost(offers: &[Offer]) -> Vec<&Offer> {
+    let alone = |o: &&Offer| !offers.iter().any(|outer| o.inside(outer));
+    offers.iter().filter(alone).collect()
 }
 /// The reason on a folder that only waits to be asked for.
 pub const OFFERED: &str = "downloads_off";
@@ -110,11 +127,16 @@ impl Row {
         offered
             .filter(|_| self.reasons.is_empty())
             .map(|o| {
-                let mut usage = o.usage.clone();
-                let inside = |i: &&Output| i.path != o.path && i.path.starts_with(&o.path);
-                for inner in self.outputs.iter().filter(inside) {
-                    usage.merge(&inner.usage);
-                }
+                let listed = || {
+                    let mut usage = o.usage.clone();
+                    let inside = |i: &&Output| i.path != o.path && i.path.starts_with(&o.path);
+                    for inner in self.outputs.iter().filter(inside) {
+                        usage.merge(&inner.usage);
+                    }
+                    usage
+                };
+                // The scan measured all of it, also what a filter left out.
+                let usage = o.whole.clone().unwrap_or_else(listed);
                 Offer {
                     tree: self.tree.clone(),
                     path: o.path.clone(),
@@ -145,6 +167,7 @@ impl Row {
                     usage: o.usage.alone(),
                     reason: o.reason.clone(),
                     target: None,
+                    whole: o.whole.as_ref().map(Usage::alone),
                 })
                 .collect(),
             history: self.history.clone(),
@@ -182,7 +205,7 @@ pub fn offered(rows: &[&Row]) -> u64 {
             }
         }
     }
-    with.extend(offers.iter().map(|o| &o.usage));
+    with.extend(outermost(&offers).into_iter().map(|o| &o.usage));
     Usage::together(with).saturating_sub(Usage::together(without))
 }
 #[derive(Debug, Serialize)]
@@ -626,6 +649,17 @@ fn examine(
             continue;
         }
         let mut reason = reasons.first().cloned().unwrap_or("ready".into());
+        // The folder with every folder inside it, listed or not.
+        let entire = |own: &Usage| {
+            let mut total = own.clone();
+            for (p, (_, nested)) in &all {
+                if p != &path && p.starts_with(&path) {
+                    total.merge(nested);
+                }
+            }
+            total
+        };
+        let mut offer = None;
         // An install is cleaned only when someone asks for it. Whatever else
         // holds the worktree back comes first.
         if kind.download() && !options.downloads && matches!(reason.as_str(), "ready" | "app_open")
@@ -633,15 +667,11 @@ fn examine(
             // One with no files of its own is nothing to offer: its caches
             // are listed apart from it.
             reason = if u.files == 0 { "empty" } else { OFFERED }.into();
+            offer = (reason == OFFERED).then(|| entire(&u));
         }
         let mut target = None;
         if matches!(reason.as_str(), "ready" | "app_open") {
-            let mut total = u.clone();
-            for (p, (_, nested)) in &all {
-                if p != &path && p.starts_with(&path) {
-                    total.merge(nested);
-                }
-            }
+            let total = entire(&u);
             match verify(t, &path, kind, total.estimate()) {
                 Ok(plan) => {
                     target = Some(Target {
@@ -660,6 +690,7 @@ fn examine(
             usage: u,
             reason,
             target,
+            whole: offer,
         });
     }
     outputs.sort_by_key(|o| std::cmp::Reverse(o.usage.estimate()));
