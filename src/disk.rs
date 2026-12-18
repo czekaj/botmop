@@ -346,6 +346,17 @@ pub fn available(path: &Path) -> Result<u64> {
     let stat = at::statvfs(path)?;
     Ok(stat.f_bavail.saturating_mul(stat.f_frsize))
 }
+/// Free space once the disk has counted the latest changes. ext4 and other
+/// Linux file systems leave a delete out of the figure until they write it
+/// down, so a reading taken right after one would say nothing was freed.
+pub fn settled(path: &Path) -> Result<u64> {
+    #[cfg(target_os = "linux")]
+    if let Ok(dir) = File::open(path) {
+        // A failed flush only leaves the reading as early as it was.
+        let _ = at::syncfs(&dir);
+    }
+    available(path)
+}
 
 #[derive(Clone, Debug)]
 pub struct Entry {

@@ -41,10 +41,12 @@ impl Host for System {
     }
 }
 
-/// Every session recorded in a worktree has ended, so its agent's app may stay
-/// open. Each check still looks for programs using the worktree.
-struct Finished<'a>(&'a dyn Host);
-impl Host for Finished<'_> {
+/// Looks past agent apps that are merely open: a person just reviewed these
+/// folders, or every session recorded in the worktree has ended. Each check
+/// still looks for programs using the worktree. The queue doesn't use this:
+/// its folders were approved to wait until the apps quit.
+pub struct WithoutApps<'a>(pub &'a dyn Host);
+impl Host for WithoutApps<'_> {
     fn trash(&self, path: &Path) -> Result<std::path::PathBuf> {
         self.0.trash(path)
     }
@@ -68,7 +70,7 @@ fn check_idle(j: &mut Journal, p: &dyn Host, t: &Tree, additional: &Path) -> Res
     Ok(())
 }
 fn commit_delta(j: &mut Journal, i: usize, before: u64, now: u64) -> Result<()> {
-    j.data.receipts[i].observed_delta = disk::available(&j.dir)
+    j.data.receipts[i].observed_delta = disk::settled(&j.dir)
         .ok()
         .map(|after| after as i64 - before as i64);
     j.mark(i, Phase::Removed, now)
@@ -162,7 +164,7 @@ fn clean_one(
         j.mark(i, Phase::Trashed, now)?;
         return Ok(Some(id));
     }
-    let before = disk::available(&j.dir)?;
+    let before = disk::settled(&j.dir)?;
     j.mark(i, Phase::Removing, now)?;
     disk::discard(&staged, &frozen)?;
     commit_delta(j, i, before, now)?;
@@ -525,7 +527,7 @@ fn purge(j: &mut Journal, i: usize, ctx: &Contexts<'_>) -> Result<()> {
         j.data.receipts[i].phase == Phase::Staged && disk::vacant(&t.path),
         "original path reused"
     );
-    let before = disk::available(&j.dir)?;
+    let before = disk::settled(&j.dir)?;
     j.mark(i, Phase::Removing, ctx.now)?;
     for (rel, digest) in &retire.generated {
         let folder = staged.join(rel);
@@ -577,7 +579,7 @@ fn run_rule(
         bail!("{code}")
     }
     let recorded = j.data.release_time(t).is_some_and(|s| s >= rule.created);
-    let finished = Finished(ctx.processes);
+    let finished = WithoutApps(ctx.processes);
     let (host, activity): (&dyn Host, _) = if recorded {
         (&finished, ctx.initial.clone().without_apps())
     } else {
@@ -830,7 +832,7 @@ pub fn discard(j: &mut Journal, id: &str, p: &dyn Host, now: u64) -> Result<()> 
             staged.display()
         )
     })?;
-    let before = disk::available(&j.dir)?;
+    let before = disk::settled(&j.dir)?;
     j.mark(i, Phase::Removing, now)?;
     disk::discard(&staged, &rest)?;
     commit_delta(j, i, before, now)

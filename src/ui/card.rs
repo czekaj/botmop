@@ -1,9 +1,9 @@
 //! One worktree at a glance: what it is, whether it can be cleaned, and the
 //! commits it adds to the main branch.
 use super::*;
-use crate::console::{app_name, brief, date, idle_label, label, verdict};
+use crate::console::{app_name, brief, commits_title, date, idle_label, label, verdict};
 use botmop::{
-    git::{History, Owner, Tree},
+    git::{History, Landed, Tree},
     inventory::{self, Report, Row},
     policy::{self, DAY, HOUR},
 };
@@ -172,11 +172,10 @@ fn checks(r: &Row, report: &Report) -> Vec<(Mark, String)> {
     } else {
         (Mark::Pass, "Not in use".into())
     });
-    let app = app_name(r.tree.owner);
+    // An app that is only open holds nothing back, and a scan doesn't note
+    // it. This check is for an app that holds the worktree.
     if has("app_open") {
-        out.push((Mark::Wait, format!("{app} open")));
-    } else if !unseen && !has("in_use") && matches!(r.tree.owner, Owner::Codex | Owner::Claude) {
-        out.push((Mark::Pass, format!("{app} closed")));
+        out.push((Mark::Wait, format!("{} open", app_name(r.tree.owner))));
     }
     for code in &r.reasons {
         let code = code.as_str();
@@ -289,13 +288,15 @@ pub(super) fn lines(
     let wait = inventory::freed([r], &["ready", "app_open"]).saturating_sub(ready);
     let total = r.usage.estimate();
     let kept = total.saturating_sub(ready + wait);
-    let parts = [
-        (ready, t.accent, "●", "Can clean now"),
-        (wait, t.wait, "◷", "After apps quit"),
-        (kept, t.muted, "◇", "Protected"),
-    ];
+    let mut parts = vec![(ready, t.accent, "●", "Can clean now")];
+    // As in the list, the part that waits for an app shows only when there
+    // is one.
+    if wait > 0 {
+        parts.push((wait, t.wait, "◷", "After apps quit"));
+    }
+    parts.push((kept, t.muted, "◇", "Protected"));
     let mut legend = Line::default();
-    for (amount, style, icon, name) in parts {
+    for &(amount, style, icon, name) in &parts {
         if legend.width() > 0 {
             legend.push_span("    ");
         }
@@ -312,7 +313,8 @@ pub(super) fn lines(
         legend.push_span(span(bytes(amount), figure));
     }
     out.push(legend);
-    out.push(meter(&parts.map(|p| (p.0, p.1)), total, w));
+    let bar = parts.iter().map(|p| (p.0, p.1)).collect::<Vec<_>>();
+    out.push(meter(&bar, total, w));
     out.push(Line::default());
 
     let marks = checks(r, report).into_iter().map(|(mark, text)| {
@@ -383,17 +385,16 @@ pub(super) fn lines(
     out.push(Line::default());
     match commits {
         Some(Commits::Read(h)) => {
-            out.push(heading(
-                format!("Commits not in {}", h.base),
-                Some(h.ahead),
-                w,
-                t,
-            ));
-            if h.ahead == 0 {
-                out.push(muted(format!(
-                    "Every commit here is already in {}.",
-                    h.base
-                )));
+            out.push(heading(commits_title(r).into(), Some(h.ahead), w, t));
+            if let Some(standing) = h.standing() {
+                let style = match h.landed {
+                    Some(Landed::Same | Landed::Merged) => Tone::Go.style(t),
+                    _ => t.muted,
+                };
+                let words = standing
+                    .split(' ')
+                    .map(|word| vec![span(word.to_owned(), style)]);
+                out.extend(flow(words.collect(), &Span::raw(" "), w));
             }
             let id_w = h.commits.iter().map(|c| c.id.width()).max().unwrap_or(0);
             for c in &h.commits {
@@ -442,8 +443,6 @@ pub(super) fn lines(
         format!("{} worktree", r.tree.owner.label()),
         r.id.get(..9).unwrap_or(&r.id).to_owned(),
         format!("commit {}", r.tree.head.get(..12).unwrap_or(&r.tree.head)),
-        format!("{} files", r.usage.files),
-        format!("{} allocated", bytes(r.usage.allocated)),
         format!("Last change {changed}"),
     ];
     let facts = facts.map(|fact| vec![span(clip(&fact, w), t.muted)]);

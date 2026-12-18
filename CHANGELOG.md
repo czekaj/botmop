@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.2.4
+
+- Clean worktrees while Codex or Claude Code is open. A one-time cleanup no longer holds every worktree of a running app. It still skips a worktree that a program is using, one with a recorded open session and one that hasn’t been idle long enough.
+- Say whether a worktree’s changes were merged into the main branch, for example as a squash. The status card and `botmop explain` no longer list those commits as missing from main.
+- Lead a receipt with what was removed, such as “2 folders removed · 1.26 GB freed”. When the disk reports less free space than that, the receipt says so and why. On Linux, Botmop now waits for the disk to count the deleted files before it reads the free space.
+- Show the steps a cleanup has. On Linux, where permanent deletion is the only method, they are Folders and Review.
+- Show the “After apps quit” total only when something waits for an app.
+- Show less on each screen. The list’s preview keeps the path, the last change and what can be cleaned. A worktree with nothing to clean reads “Nothing to clean”.
+- Print reasons in words in `botmop explain` and `botmop plan`. Use `--json` for the codes.
+
 ## 0.2.3
 
 - Open a status card with Enter. It says whether a worktree can be cleaned now, has to wait or is protected, and marks each check behind that answer.

@@ -30,22 +30,24 @@ pub fn receipts(
         .iter()
         .filter_map(|r| r.observed_delta)
         .collect::<Vec<_>>();
-    let delta: i64 = tracked.iter().sum();
-    let summary = match method {
-        Method::Trash => {
-            let moved = Target::together(
-                items
-                    .iter()
-                    .filter(|r| r.phase == Phase::Trashed)
-                    .filter_map(|r| r.output.as_ref()),
-            );
-            format!("{} in Trash  ·  0 B reclaimed", bytes(moved))
-        }
-        Method::Permanent if tracked.is_empty() => format!("{done} folders removed"),
-        Method::Permanent => format!(
-            "Observed free space  {}{}",
-            if delta < 0 { "−" } else { "+" },
-            bytes(delta.unsigned_abs())
+    let gone = |phase| {
+        items
+            .iter()
+            .filter(move |r| r.phase == phase)
+            .filter_map(|r| r.output.as_ref())
+    };
+    let (summary, note) = match method {
+        Method::Trash => (
+            format!(
+                "{} in Trash  ·  0 B reclaimed",
+                bytes(Target::together(gone(Phase::Trashed)))
+            ),
+            None,
+        ),
+        Method::Permanent => crate::console::freed(
+            gone(Phase::Removed).count(),
+            Target::together(gone(Phase::Removed)),
+            (!tracked.is_empty()).then(|| tracked.iter().sum()),
         ),
     };
     let issues = log
@@ -62,7 +64,7 @@ pub fn receipts(
             if method == Method::Trash {
                 "✓  Moved to Trash"
             } else {
-                "✓  Removed selected folders"
+                "✓  Cleaned"
             },
             t.accent,
         )
@@ -84,17 +86,25 @@ pub fn receipts(
             human_path(&item.source())
         );
     }
+    if let Some(note) = note {
+        println!();
+        for line in note.lines() {
+            println!("  {}", paint(line, t.muted))
+        }
+    }
     let warnings = log
         .iter()
         .filter(|s| !items.iter().any(|r| s.starts_with(&r.id)))
         .cloned()
         .collect::<Vec<_>>();
     crate::write_log(&warnings, false)?;
+    // What to do next stands apart from what was done.
+    println!();
     if queued > 0 {
-        println!("\n  ◷ {queued} queued for up to 24h  ·  Run botmop run after apps quit.")
+        println!("  ◷ {queued} queued for up to 24h  ·  Run botmop run after apps quit.")
     }
     if remember {
-        println!("\n  Default saved  ·  {}", method.label())
+        println!("  Default saved  ·  {}", method.label())
     }
     if method == Method::Trash && done > 0 {
         println!("  Restore before emptying Trash with botmop restore <ID>.")

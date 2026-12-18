@@ -24,12 +24,12 @@ Botmop checks ignored, untracked directories in registered Git worktrees. Each p
 ## What blocks cleanup
 
 - **Git** reports local changes, untracked work, a lock, an operation in progress, hidden index flags, submodules or unsupported settings. Files on your [global ignore list](https://git-scm.com/docs/gitignore), such as `.DS_Store`, don’t count as untracked work. They still keep the [merged PR rule](automation.md#merged-pull-requests) from removing the worktree, and only the project’s own rules can mark a folder as generated.
-- **Activity** includes an open session, a running agent or a process using the worktree. Botmop also skips pinned worktrees and those it can’t inspect.
+- **Activity** includes a recorded open session and a program using the worktree, such as a running agent. Botmop also skips pinned worktrees and those it can’t inspect.
 - **Files** include unexpected symlinks and hard links, special files, potentially sensitive data, another owner or a different volume.
 - **Something changed** after review, such as the checkout, folder, parent directory, permissions, contents or PR.
 - **Staging failed.** Botmop needs private storage on the same volume. It won’t copy files across devices and delete the originals.
 
-In a one-time cleanup, an open app protects all of its worktrees. [Scheduled cleanup](automation.md#agent-sessions) skips only those without a record that every session ended. Botmop checks local processes, open files, working directories and recorded session events. It can miss custom app locations, other users and remote jobs. On Linux, it also finds your own programs in a container that shares the worktree. If Codex or Claude Code hides its open files, Botmop holds every worktree until it quits. Other programs that hide their files can go unnoticed. Avoid automation on shared machines, network mounts and untrusted repositories.
+**Codex and Claude Code can stay open during a one-time cleanup.** A worktree that has been idle long enough is eligible unless a program is using it or a session recorded there is still open. [Scheduled cleanup](automation.md#agent-sessions) of an agent’s worktree also needs a record that every session there ended. Botmop checks local processes, open files, working directories and recorded session events. It can’t see an agent that waits in a worktree without an open file there, so read the list before you confirm. It can also miss custom app locations, other users and remote jobs. On Linux, it also finds your own programs in a container that shares the worktree. If Codex or Claude Code hides its open files on Linux, Botmop holds every worktree until it quits. Other programs that hide their files can go unnoticed. Avoid automation on shared machines, network mounts and untrusted repositories.
 
 ## Estimates
 
@@ -37,7 +37,7 @@ A file can share disk space with another copy on APFS. Botmop uses the file’s 
 
 Shared space returns when the last copy is deleted. Totals include it once, and only when every full copy is part of the same cleanup. A copy that Botmop can’t clean keeps it out of the total. Each folder’s own size leaves it out, so a total can be larger than the sizes above it. macOS doesn’t report copies kept in a snapshot or copies edited later, so the total can still overstate the savings for those.
 
-After permanent deletion, the receipt shows the observed change in free space. Snapshots, open files and other disk activity can affect it. Moving files to staging or Trash counts as zero reclaimed bytes.
+After permanent deletion, the receipt says how much it removed. It says “freed” when the disk’s free space grew by about that much. Otherwise it shows the change the disk reported. Snapshots, shared copies, open files and other disk activity can affect it. Moving files to staging or Trash counts as zero reclaimed bytes.
 
 ## Recovery
 

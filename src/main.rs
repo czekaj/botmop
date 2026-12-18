@@ -89,7 +89,7 @@ enum Cmd {
         /// Show the report only.
         #[arg(long)]
         preview: bool,
-        /// Also queue folders blocked by open apps for up to 24 hours.
+        /// Also queue folders that wait for an app to quit, for up to 24 hours.
         #[arg(long)]
         when_quiet: bool,
     },
@@ -497,7 +497,7 @@ fn show(cli: &Cli) -> Result<()> {
                 console::report(&report, true, width, color);
             }
             if report.waiting_bytes > 0 {
-                println!("\nUse --when-quiet to queue folders blocked by open apps.")
+                println!("\nUse --when-quiet to queue folders that wait for an app to quit.")
             }
             return Ok(());
         }
@@ -543,11 +543,11 @@ fn show(cli: &Cli) -> Result<()> {
             }
             if !waiting.is_empty() {
                 println!(
-                    "Queue {} folders blocked by open apps for up to 24 hours. Run botmop run after quitting the apps.",
+                    "Queue {} folders that wait for an app to quit, for up to 24 hours. Run botmop run after quitting the apps.",
                     waiting.len()
                 )
             }
-            println!("Check for pending jobs, pins and other users before continuing.");
+            println!("{}", console::UNSEEN);
             if scope.downloads {
                 println!("Reinstallation may require downloads and install scripts.")
             }
@@ -606,7 +606,8 @@ fn execute_batch(approved: ui::Approved, scanned_at: u64, days: u64, cli: &Cli) 
                 stop,
                 each: &mut |i, target| place(i, &target.path()),
             };
-            maintenance::clean_with(&mut j, &ready, method, days, &System, now, control)
+            let host = maintenance::WithoutApps(&System);
+            maintenance::clean_with(&mut j, &ready, method, days, &host, now, control)
         },
     )?;
     if ui::enabled(cli) {
@@ -629,15 +630,19 @@ fn execute_batch(approved: ui::Approved, scanned_at: u64, days: u64, cli: &Cli) 
         }
         return Ok(());
     }
-    let delta: i64 = j.data.receipts[start..]
-        .iter()
-        .filter_map(|r| r.observed_delta)
-        .sum();
-    println!(
-        "\nObserved free space  {}{}",
-        if delta < 0 { "−" } else { "+" },
-        console::bytes(delta.unsigned_abs())
-    );
+    let new = &j.data.receipts[start..];
+    let removed = || {
+        new.iter()
+            .filter(|r| r.phase == journal::Phase::Removed)
+            .filter_map(|r| r.output.as_ref())
+    };
+    let seen = new.iter().filter_map(|r| r.observed_delta);
+    let observed = (seen.clone().count() > 0).then(|| seen.sum());
+    let (summary, note) = console::freed(removed().count(), Target::together(removed()), observed);
+    println!("\n{summary}");
+    if let Some(note) = note {
+        println!("{note}")
+    }
     Ok(())
 }
 fn auto(cli: &Cli, auto: &Auto, mut form: Option<ui::Wizard>) -> Result<()> {
@@ -1278,7 +1283,7 @@ fn execute(cli: Cli) -> Result<()> {
                 }
                 if let Some(n) = r.observed_delta {
                     println!(
-                        "         Free space {}{}",
+                        "         Free space changed by {}{} at the time",
                         if n < 0 { "−" } else { "+" },
                         console::bytes(n.unsigned_abs())
                     );

@@ -1256,6 +1256,8 @@ fn real_linux_processes_hold_only_the_worktree_they_use() {
     let busy = f.tree.path.clone();
     let idle = home.join("workers/fi");
     let reason = |path: &Path, owner| Activity::observe().reason(path, owner);
+    // What a scan and a cleanup that a person approved go by.
+    let relaxed = |path: &Path, owner| Activity::observe().without_apps().reason(path, owner);
     let accented = home.join("café 工作");
     fs::create_dir(&accented).unwrap();
 
@@ -1270,6 +1272,7 @@ fn real_linux_processes_hold_only_the_worktree_they_use() {
     let child = start(cat, &home, log.into());
     fs::remove_file(f.tree.path.join("dist/assets/open.css")).unwrap();
     assert_eq!(reason(&busy, Owner::Git), Some("in_use"));
+    assert_eq!(relaxed(&busy, Owner::Claude), Some("in_use"));
     assert_eq!(reason(&idle, Owner::Git), None);
     stop(child);
 
@@ -1280,6 +1283,7 @@ fn real_linux_processes_hold_only_the_worktree_they_use() {
     assert!(copied.success());
     let child = start(&agent, &home, Stdio::null());
     assert_eq!(reason(&busy, Owner::Claude), Some("app_open"));
+    assert_eq!(relaxed(&busy, Owner::Claude), None);
     assert_eq!(reason(&busy, Owner::Git), None);
     stop(child);
 
@@ -1287,6 +1291,7 @@ fn real_linux_processes_hold_only_the_worktree_they_use() {
     fs::set_permissions(&agent, fs::Permissions::from_mode(0o111)).unwrap();
     let child = start(&agent, &busy, Stdio::null());
     assert_eq!(reason(&busy, Owner::Git), Some("app_open"));
+    assert_eq!(relaxed(&idle, Owner::Claude), Some("app_open"));
     stop(child);
 
     let target = Target {
@@ -1302,6 +1307,49 @@ fn real_linux_processes_hold_only_the_worktree_they_use() {
     maintenance::clean(&mut f.j, &batch, Method::Permanent, 3, &Real, f.now).unwrap();
     assert!(!f.tree.path.join("dist").exists());
     assert_eq!(f.j.data.receipts[0].phase, Phase::Removed);
+
+    // Claude Code runs, but not in its worktree. A scan calls the worktree
+    // ready, and the cleanup a person approves from that scan goes ahead.
+    let path = f.tree.repo.join(".claude/worktrees/fix");
+    let add = ["worktree", "add", "-b", "claude", path.to_str().unwrap()];
+    git(&f.tree.repo, &add);
+    f.tree = git::lookup(&f.tree.repo, &path).unwrap();
+    f.site();
+    fs::set_permissions(&agent, fs::Permissions::from_mode(0o755)).unwrap();
+    let child = start(&agent, &home, Stdio::null());
+    assert_eq!(reason(&path, f.tree.owner), Some("app_open"));
+    let options = Options {
+        at: f.now,
+        ..Default::default()
+    };
+    let repos = [f.tree.repo.clone()].into();
+    let find = |_: &mut dyn FnMut(usize)| {
+        Ok(botmop::projects::Found {
+            repos,
+            ..Default::default()
+        })
+    };
+    let quit = AtomicBool::new(false);
+    let mut tally = inventory::Tally::default();
+    let warnings = inventory::stream(find, &options, &f.j.data, &quit, &mut |event| {
+        tally.accept(event).unwrap();
+    });
+    tally.accept(inventory::Event::Finished(warnings)).unwrap();
+    let report = tally.report(&options);
+    let row = report.rows.iter().find(|r| r.tree.path == path).unwrap();
+    assert_eq!(row.outputs[0].reason, "ready", "{:?}", row.reasons);
+    let batch = [row.outputs[0].target.clone().unwrap()];
+    let look_past = maintenance::WithoutApps(&Real);
+    let method = Method::Permanent;
+    // A program that works in the worktree still holds it.
+    let worker = start(cat, &path.join("dist"), Stdio::null());
+    maintenance::clean(&mut f.j, &batch, method, 3, &look_past, f.now).unwrap();
+    assert!(path.join("dist/index.html").is_file());
+    stop(worker);
+    maintenance::clean(&mut f.j, &batch, method, 3, &look_past, f.now).unwrap();
+    assert!(!path.join("dist").exists());
+    assert_eq!(f.j.data.receipts[1].phase, Phase::Removed);
+    stop(child);
 }
 #[cfg(target_os = "linux")]
 #[test]
@@ -1318,15 +1366,16 @@ fn linux_schedule_runs_this_executable_every_hour() {
     assert!(ok && timer.contains("OnCalendar=hourly\n"));
     assert!(!print(&["launchd"]).0);
 }
+/// Sees the same running programs at every look.
+struct At(Activity);
+impl Host for At {
+    fn snapshot(&self) -> Activity {
+        self.0.clone()
+    }
+}
 /// Run the hourly check for up to ten days and return the hour that cleaned
 /// `dist`. `host` returns None while the computer is asleep.
 fn cleaned_after(f: &mut Fixture, host: impl Fn(u64) -> Option<Activity>) -> Option<u64> {
-    struct At(Activity);
-    impl Host for At {
-        fn snapshot(&self) -> Activity {
-            self.0.clone()
-        }
-    }
     let provider = Local {
         merged: 0,
         failed: Cell::new(true),
@@ -1404,6 +1453,63 @@ fn an_open_app_protects_worktrees_until_their_sessions_end() {
     f.j.data.session(&f.tree, "one".into(), true, f.now - 1);
     f.j.data.session(&f.tree, "one".into(), false, f.now - 1);
     assert_eq!(cleaned_after(&mut f, claude_open), None);
+}
+#[test]
+fn an_approved_cleanup_looks_past_an_agent_app_that_is_only_open() {
+    use maintenance::WithoutApps;
+    let open = At(claude_open(0).unwrap());
+    let method = Method::Permanent;
+
+    let mut f = claude_worktree();
+    let dist = f.tree.path.join("dist");
+    let batch = [f.target()];
+    let options = Options {
+        at: f.now,
+        ..Default::default()
+    };
+    let seen = |activity: &Activity| {
+        let row = inventory::inspect(&f.tree, &options, &f.j.data, activity).unwrap();
+        row.outputs[0].reason.clone()
+    };
+    // A scheduled rule sees the app. A scan a person reviews looks past it.
+    assert_eq!(seen(&open.snapshot()), "app_open");
+    assert_eq!(seen(&open.snapshot().without_apps()), "ready");
+
+    maintenance::clean(&mut f.j, &batch, method, 3, &open, f.now).unwrap();
+    assert!(dist.exists() && f.j.data.receipts.is_empty());
+    maintenance::clean(&mut f.j, &batch, method, 3, &WithoutApps(&open), f.now).unwrap();
+    assert!(!dist.exists());
+    assert_eq!(f.j.data.receipts[0].phase, Phase::Removed);
+
+    // A session recorded as open still holds its worktree.
+    let mut f = claude_worktree();
+    let batch = [f.target()];
+    f.j.data.session(&f.tree, "one".into(), true, f.now);
+    maintenance::clean(&mut f.j, &batch, method, 3, &WithoutApps(&open), f.now).unwrap();
+    assert!(f.tree.path.join("dist").exists() && f.j.data.receipts.is_empty());
+
+    // So does not knowing what runs.
+    let mut f = claude_worktree();
+    let batch = [f.target()];
+    let mut blind = Activity::default();
+    blind.unavailable = true;
+    let blind = At(blind);
+    maintenance::clean(&mut f.j, &batch, method, 3, &WithoutApps(&blind), f.now).unwrap();
+    assert!(f.tree.path.join("dist").exists() && f.j.data.receipts.is_empty());
+
+    // Folders queued to wait for an app still wait for it to quit.
+    let mut f = claude_worktree();
+    let target = f.target();
+    maintenance::queue(&mut f.j, vec![target], method, 3, f.now).unwrap();
+    let provider = Local {
+        merged: 0,
+        failed: Cell::new(true),
+    };
+    maintenance::run(&mut f.j, &open, &provider, f.now + 1).unwrap();
+    assert!(f.tree.path.join("dist").exists());
+    assert_eq!(f.j.data.queue.len(), 1);
+    let log = maintenance::run(&mut f.j, &Idle, &provider, f.now + 2).unwrap();
+    assert!(!f.tree.path.join("dist").exists(), "{log:?}");
 }
 #[test]
 fn unreadable_processes_only_delay_cleanup() {
@@ -2367,6 +2473,8 @@ fn a_worktree_lists_the_commits_its_main_branch_lacks() {
     );
     assert_eq!((h.base.as_str(), h.ahead, h.behind), ("main", 2, 1));
     assert!(tree.head.starts_with(&h.commits[0].id) && h.commits[0].time > 0);
+    assert_eq!((h.remote, h.landed), (false, Some(git::Landed::Missing)));
+    assert_eq!(h.standing().as_deref(), Some("Not found in main."));
 
     // The remote's copy of main is the closer one here: it already holds the
     // first commit.
@@ -2375,6 +2483,9 @@ fn a_worktree_lists_the_commits_its_main_branch_lacks() {
     let h = tree.history().unwrap().unwrap();
     assert_eq!((h.base.as_str(), h.ahead, h.behind), ("origin/main", 1, 0));
     assert_eq!(subjects(&h), ["Add a test \u{fffd}[2J"]);
+    assert_eq!((h.remote, h.landed), (true, Some(git::Landed::Missing)));
+    let standing = "Not found in origin/main as of your last fetch.";
+    assert_eq!(h.standing().as_deref(), Some(standing));
 
     // A remote can name another branch as the project's main one.
     git(
@@ -2385,6 +2496,8 @@ fn a_worktree_lists_the_commits_its_main_branch_lacks() {
     git(main, &[head[0], head[1], "refs/remotes/origin/trunk"]);
     let h = tree.history().unwrap().unwrap();
     assert_eq!((h.base.as_str(), h.ahead, h.behind), ("origin/trunk", 0, 0));
+    let standing = "Every commit here is already in origin/trunk.";
+    assert_eq!((h.landed, h.standing().as_deref()), (None, Some(standing)));
 
     // Git never runs inside the worktree, where it would make the worktree
     // look in use: the answer is the same once the folder is gone.
@@ -2399,4 +2512,107 @@ fn a_worktree_lists_the_commits_its_main_branch_lacks() {
     git(main, &["checkout", "--detach"]);
     git(main, &["branch", "-D", "main"]);
     assert_eq!(tree.history().unwrap(), None);
+}
+
+#[test]
+fn a_worktree_says_when_main_already_holds_its_changes() {
+    use git::Landed::{Merged, Missing, Same};
+    let commit = |dir: &Path, file: &str, text: &str| {
+        fs::write(dir.join(file), text).unwrap();
+        git(dir, &["add", "."]);
+        git(dir, &["commit", "-m", text]);
+    };
+    let read = |f: &Fixture| f.tree.refresh().unwrap().history().unwrap().unwrap();
+    // Two commits in the worktree, and one on main since it branched off.
+    let worked = || {
+        let f = Fixture::new();
+        commit(&f.tree.path, "one", "Fix the login redirect");
+        commit(&f.tree.path, "two", "Add a test for the redirect");
+        commit(&f.tree.repo, "three", "Write the release notes");
+        f
+    };
+    let squash = |f: &Fixture| {
+        git(&f.tree.repo, &["merge", "--squash", "agent/fix"]);
+        git(
+            &f.tree.repo,
+            &["commit", "-m", "Fix the login redirect (#12)"],
+        );
+    };
+
+    // A squash merge puts both commits on main as one new commit.
+    let f = worked();
+    let main = &f.tree.repo;
+    assert_eq!(read(&f).landed, Some(Missing));
+    squash(&f);
+    let objects = || {
+        let mut count = Command::new("git");
+        count.args(["count-objects", "-v"]).current_dir(main);
+        String::from_utf8(count.output().unwrap().stdout).unwrap()
+    };
+    let before = objects();
+    let h = read(&f);
+    assert_eq!((h.ahead, h.behind, h.landed), (2, 2, Some(Merged)));
+    let standing = "The same changes were merged into main.";
+    assert_eq!(h.standing().as_deref(), Some(standing));
+    // Looking added nothing to the repository.
+    assert_eq!(objects(), before);
+    // Later work on the same file doesn't hide the merge.
+    commit(main, "one", "Reword the redirect");
+    assert_eq!(read(&f).landed, Some(Merged));
+    // A commit made after the merge isn't on main.
+    commit(&f.tree.path, "four", "Handle a missing session");
+    let h = read(&f);
+    assert_eq!((h.ahead, h.landed), (3, Some(Missing)));
+    // Git stays out of the worktree: the answer holds once its folder is gone.
+    let tree = f.tree.refresh().unwrap();
+    fs::rename(&tree.path, tree.path.with_extension("moved")).unwrap();
+    assert_eq!(tree.history().unwrap(), Some(h));
+
+    // Merging main back after the squash leaves the same files on both
+    // sides, before main has moved again.
+    let f = worked();
+    squash(&f);
+    git(&f.tree.path, &["merge", "--no-edit", "main"]);
+    let h = read(&f);
+    assert_eq!((h.ahead, h.behind, h.landed), (3, 0, Some(Same)));
+    let standing = "Nothing here is missing from main.";
+    assert_eq!(h.standing().as_deref(), Some(standing));
+
+    // A rebase or a cherry-pick gives each commit a twin on main.
+    let f = worked();
+    git(&f.tree.repo, &["cherry-pick", "agent/fix~1", "agent/fix"]);
+    let h = read(&f);
+    assert_eq!((h.ahead, h.behind, h.landed), (2, 3, Some(Merged)));
+
+    // One commit of two isn't all of the work.
+    let f = worked();
+    git(&f.tree.repo, &["cherry-pick", "agent/fix~1"]);
+    assert_eq!(read(&f).landed, Some(Missing));
+
+    // Commits that undo each other leave nothing to merge.
+    let f = Fixture::new();
+    commit(&f.tree.path, "one", "Try a redirect");
+    git(&f.tree.path, &["revert", "--no-edit", "HEAD"]);
+    assert_eq!(read(&f).landed, Some(Same));
+    commit(&f.tree.repo, "three", "Write the release notes");
+    let h = read(&f);
+    assert_eq!((h.ahead, h.behind, h.landed), (2, 1, Some(Same)));
+
+    // The same edit in another place is other work, whatever the project's
+    // settings say about how much of a file a change shows.
+    let f = Fixture::new();
+    let main = &f.tree.repo;
+    let save = |dir: &Path, first: u8, second: u8, message: &str| {
+        let text = format!("a\nb\nc\nwait: {first}\nd\ne\nf\nwait: {second}\ng\nh\n");
+        fs::write(dir.join("limits"), text).unwrap();
+        git(dir, &["add", "."]);
+        git(dir, &["commit", "-m", message]);
+    };
+    save(main, 1, 1, "Add the limits");
+    git(&f.tree.path, &["merge", "--ff-only", "main"]);
+    git(main, &["config", "diff.context", "0"]);
+    save(&f.tree.path, 2, 1, "Raise the first limit");
+    save(main, 1, 2, "Raise the second limit");
+    let h = read(&f);
+    assert_eq!((h.ahead, h.behind, h.landed), (1, 1, Some(Missing)));
 }

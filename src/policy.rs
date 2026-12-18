@@ -79,7 +79,7 @@ fn explain(code: &str) -> Option<&'static str> {
         "browser_consumers" => "Browser installation has shared consumers",
         "lock_mismatch" => "Installed packages differ from the lockfile",
         "unknown_package" => "Unexpected package data",
-        "no_outputs" => "No supported outputs",
+        "no_outputs" => "Nothing to clean",
         "expired" => "Approval expired after 24 hours",
         "empty" => "No files inside",
         "submodule" => "Contains a Git submodule",

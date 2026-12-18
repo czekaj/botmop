@@ -17,33 +17,36 @@ fn totals(f: &mut Frame, r: Rect, t: Theme, rows: &[&Row]) {
     let wait = freed(&["ready", "app_open"]).saturating_sub(ready);
     let total = Usage::together(rows.iter().map(|v| &v.usage));
     let kept = total.saturating_sub(ready + wait);
-    let labels = [
-        "Can clean now",
-        if r.width >= 48 {
+    let mut parts = vec![("● ", "Can clean now", ready, t.accent)];
+    // Few scans find anything that waits for an app, so that total has a
+    // place only when one does.
+    if wait > 0 {
+        let label = if r.width >= 48 {
             "After apps quit"
         } else {
             "App open"
-        },
-        "Protected",
-    ];
+        };
+        parts.push(("◷ ", label, wait, t.wait));
+    }
+    parts.push(("◇ ", "Protected", kept, t.muted));
     let inline = r.width >= 76;
-    let areas = Layout::horizontal([Fill(1); 3]).split(r);
-    let parts = [(ready, t.accent), (wait, t.wait), (kept, t.muted)];
-    for (i, (amount, color)) in parts.into_iter().enumerate() {
+    let areas = Layout::horizontal(vec![Fill(1); parts.len()]).split(r);
+    for (i, &(icon, label, amount, color)) in parts.iter().enumerate() {
         let line = if inline {
             Line::from(vec![
-                span(["● ", "◷ ", "◇ "][i], color),
-                span(format!("{}  ", labels[i]), t.muted),
+                span(icon, color),
+                span(format!("{label}  "), t.muted),
                 span(bytes(amount), t.title),
             ])
         } else {
             f.render_widget(span(bytes(amount), color), row(areas[i], 1));
-            Line::from(span(labels[i], t.muted))
+            Line::from(span(label, t.muted))
         };
         f.render_widget(line, row(areas[i], 0));
     }
     if inline {
-        f.render_widget(card::meter(&parts, total, r.width as usize), row(r, 1));
+        let bar = parts.iter().map(|p| (p.2, p.3)).collect::<Vec<_>>();
+        f.render_widget(card::meter(&bar, total, r.width as usize), row(r, 1));
     }
 }
 
@@ -86,9 +89,9 @@ impl Browser {
             "Worktrees",
             Line::from(span(
                 match self.checking {
-                    Some((done, total)) => format!("Checking {done} of {total}  ·  Preview"),
-                    None if rows.len() == 1 => "1 worktree  ·  Preview".into(),
-                    None => format!("{} worktrees  ·  Preview", rows.len()),
+                    Some((done, total)) => format!("Checking {done} of {total}"),
+                    None if rows.len() == 1 => "1 worktree".into(),
+                    None => format!("{} worktrees", rows.len()),
                 },
                 t.muted,
             )),
@@ -222,12 +225,11 @@ impl Browser {
             f.render_widget(
                 span(
                     if r.is_waiting() {
-                        format!("Not checked yet   ·   {}", r.id)
+                        "Not checked yet".into()
+                    } else if r.usage.latest == 0 {
+                        "Last change unknown".into()
                     } else {
-                        format!(
-                            "{} files   ·   Last change {age}d ago   ·   {}",
-                            r.usage.files, r.id
-                        )
+                        format!("Last change {age}d ago")
                     },
                     t.muted,
                 ),
@@ -249,9 +251,11 @@ impl Browser {
                     t.accent,
                 )
             } else {
+                // The same mark and color as this row's status in the list.
+                let (tone, icon, _) = card::state(r, report);
                 let tip = card::advice(r, report)
                     .unwrap_or_else(|| botmop::policy::describe(card::blocker(r)).into());
-                span(format!("◇ {tip}"), t.wait)
+                span(format!("{icon} {tip}"), tone.style(t))
             };
             f.render_widget(hint, row(body, 2));
         }

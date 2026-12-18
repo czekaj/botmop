@@ -2,7 +2,7 @@ use super::*;
 use botmop::{
     artifact::Kind,
     disk::{Space, Usage},
-    git::{Commit, History, Owner, Tree},
+    git::{Commit, History, Landed, Owner, Tree},
     inventory::{Event, Options, Output, Report, Row, Tally},
     journal::Target,
     policy::DAY,
@@ -72,6 +72,80 @@ fn motion_is_optional_and_independent_of_the_gauge() {
         assert!(view(0, false).contains(part), "lost {part}");
     }
     assert_eq!(include_str!("mop.txt").lines().count(), 24 * 32);
+    // The bar starts in the same column as the title above it.
+    let still = lines(&view(0, false), 86);
+    let at = still
+        .iter()
+        .position(|l| l.contains("Checking worktrees"))
+        .unwrap();
+    let indent = |l: &String| l.chars().take_while(|c| *c == ' ').count();
+    assert_eq!(indent(&still[at]), indent(&still[at + 1]), "{still:#?}");
+    let bar = gauge(0.375, 8, Theme::palette(true, true, false));
+    assert_eq!(bar.to_string(), "━━━─────");
+}
+
+/// A rendered screen, one string per row.
+fn lines(view: &str, width: usize) -> Vec<String> {
+    let cells = view.chars().collect::<Vec<_>>();
+    cells.chunks(width).map(|l| l.iter().collect()).collect()
+}
+
+#[test]
+fn the_steps_name_only_the_screens_a_cleanup_has() {
+    let theme = Theme::palette(true, true, false);
+    let steps = |names: &[&str], at| tabs(theme, names, at).to_string();
+    assert_eq!(steps(&STEPS, 0), "◉ Folders ── ○ Method ── ○ Review");
+    assert_eq!(steps(&STEPS, 2), "✓ Folders ── ✓ Method ── ◉ Review");
+    // Linux has one method, so no step asks for it or marks it done.
+    assert_eq!(steps(&FIXED_STEPS, 0), "◉ Folders ── ○ Review");
+    assert_eq!(steps(&FIXED_STEPS, 1), "✓ Folders ── ◉ Review");
+}
+
+#[test]
+fn a_receipt_says_freed_only_when_the_disk_agrees() {
+    use crate::console::freed;
+    let gb = 1_000_000_000;
+    let plain = |text: &str| (text.to_owned(), None);
+    assert_eq!(
+        freed(2, gb, Some(1_000_000_000)),
+        plain("2 folders removed  ·  1.00 GB freed")
+    );
+    // Sizes are estimates, so a disk within a tenth agrees.
+    assert_eq!(
+        freed(1, gb, Some(950_000_000)),
+        plain("1 folder removed  ·  1.00 GB freed")
+    );
+    // A disk that reports late must not read as nothing freed.
+    let (summary, note) = freed(2, gb, Some(0));
+    assert_eq!(summary, "2 folders removed  ·  1.00 GB");
+    let note = note.unwrap();
+    assert!(
+        note.starts_with("Free space changed by +0 B so far."),
+        "{note}"
+    );
+    assert!(note.lines().count() == 2 && note.lines().all(|l| l.chars().count() <= 76));
+    let (_, shrank) = freed(2, gb, Some(-5_000_000));
+    assert!(shrank.unwrap().contains("by −5.00 MB so far"));
+    // No reading from the disk, or nothing removed: nothing to compare.
+    assert_eq!(freed(2, gb, None), plain("2 folders removed  ·  1.00 GB"));
+    assert_eq!(freed(0, 0, Some(0)), plain("No folders removed"));
+}
+
+#[test]
+fn statuses_and_warnings_use_plain_words() {
+    let row = sample("downloads_off", Owner::Git);
+    let report = Report::new(vec![], vec![], &Options::default());
+    let brief = |code| crate::console::brief(code, &row, &report);
+    assert_eq!(brief("downloads_off"), "Needs --downloads");
+    assert_eq!(brief("no_outputs"), "Nothing to clean");
+    let explained = crate::console::lines(&row, 2 * DAY).join("\n");
+    // The words stand alone, without the program's own name for the reason.
+    assert!(explained.contains("Requires --downloads"), "{explained}");
+    assert!(!explained.contains("downloads_off"), "{explained}");
+    assert_eq!(
+        crate::console::UNSEEN,
+        "Botmop can't see scheduled or remote jobs, or other people using these folders."
+    );
 }
 
 fn sample(reason: &str, owner: Owner) -> Row {
@@ -130,26 +204,58 @@ fn preview_explains_eligibility_and_names_the_blocker() {
         unknown_bytes: 0,
     };
     let rows = report.rows.iter().collect::<Vec<_>>();
-    for w in [44, 65, 76, 82] {
-        let view = render(w, 21, |f| {
+    let draw = |w, rows: &[&Row]| {
+        render(w, 21, |f| {
             browser::Browser::default().draw(
                 f,
                 f.area(),
                 Theme::palette(true, true, false),
                 &report,
-                &rows,
+                rows,
             )
-        });
+        })
+    };
+    for w in [44, 65, 76, 82] {
+        let view = draw(w, &rows);
+        let waits = if w >= 48 {
+            "After apps quit"
+        } else {
+            "App open"
+        };
         for text in [
             "Can clean now",
             "Claude Code open",
             "1 of 3 days idle",
             "Protected",
+            waits,
         ] {
             assert!(view.contains(text), "width {w} lost {text}");
         }
         assert!(!view.contains("Removed") && !view.contains("Waiting"));
+        // The header and the preview panel carry what helps a person decide.
+        assert!(view.contains("Last change 1d ago"), "width {w}: {view}");
+        for clutter in ["Preview", "files", "W101"] {
+            assert!(!view.contains(clutter), "width {w} shows {clutter}: {view}");
+        }
+        // With nothing waiting for an app, that total has no place.
+        let rest = draw(w, &[rows[0], rows[2]]);
+        for text in ["Can clean now", "1 of 3 days idle", "Protected"] {
+            assert!(rest.contains(text), "width {w} lost {text}");
+        }
+        assert!(
+            !rest.contains("apps quit") && !rest.contains("App open"),
+            "width {w} names a total that is empty: {rest}"
+        );
     }
+    let total = |waiting_bytes| {
+        crate::console::summary(&Report {
+            waiting_bytes,
+            rows: vec![],
+            ..Report::new(vec![], vec![], &Options::default())
+        })
+    };
+    assert_eq!(total(0), "Can clean now  0 B    0 worktrees");
+    assert!(total(1_000_000).contains("    After apps quit  1.00 MB    "));
 }
 
 #[test]
@@ -195,6 +301,19 @@ fn shared_space_counts_only_when_every_copy_is_selected() {
     };
     let size = bytes(shared);
     let all = view(&folders);
+    // This cleanup has one method, so the steps don't name one.
+    assert!(all.contains("◉ Folders ── ○ Review"), "{all}");
+    assert!(!all.contains("Method"), "{all}");
+    let choice = view(&cleanup::Folders::new(&targets, &[], false));
+    assert!(
+        choice.contains("◉ Folders ── ○ Method ── ○ Review"),
+        "{choice}"
+    );
+    // The bar starts under the first letter of the heading above it.
+    let rows = lines(&all, 82);
+    let at = rows.iter().position(|l| l.contains("selected")).unwrap();
+    assert!(!rows[at].starts_with(' '), "{}", rows[at]);
+    assert!(rows[at + 1].starts_with(['━', '─']), "{}", rows[at + 1]);
     assert!(all.contains(&format!("{size} selected")), "{all}");
     assert!(all.contains(&format!("Shares {size} with copies")), "{all}");
     folders.selected[1] = false;
@@ -303,6 +422,8 @@ fn history(ahead: usize, behind: usize) -> History {
         ahead,
         behind,
         commits: commits.into_iter().take(ahead).collect(),
+        remote: false,
+        landed: (ahead > 0).then_some(Landed::Missing),
     }
 }
 /// The card as Enter opens it on the only row of a list.
@@ -325,7 +446,7 @@ fn card(size: (u16, u16), row: Row, commits: card::Commits, color: bool) -> Stri
     list.commits.insert(rows[0].id.clone(), commits);
     let theme = Theme::palette(color, true, false);
     for line in card::lines(rows[0], &report, list.commits.get("W101"), 60, theme) {
-        assert!(line.width() <= 60 || line.to_string().contains("allocated"));
+        assert!(line.width() <= 60, "{line}");
     }
     render(size.0, size.1, |f| {
         list.draw(f, f.area(), theme, &report, &rows)
@@ -343,11 +464,11 @@ fn the_card_shows_what_a_worktree_holds_and_whether_it_can_be_cleaned() {
         "✓ Idle 1 day",
         "✓ No local changes",
         "✓ Not in use",
-        "✓ Claude Code closed",
         "Folders  ·  1",
         "● dist",
         "Site build",
-        "Commits not in main  ·  2",
+        "Commits on this branch  ·  2",
+        "Not found in main.",
         "a1b2c3d  Fix the login redirect",
         "12h ago",
         "9f8e7d6  Add a test for the redirect",
@@ -359,6 +480,10 @@ fn the_card_shows_what_a_worktree_holds_and_whether_it_can_be_cleaned() {
         assert!(view.contains(text), "lost {text} in {view}");
     }
     assert!(!view.contains("↑↓ scroll"));
+    // A scan can't tell that an app is closed, so the card never says so.
+    assert!(!view.contains("closed"));
+    // Counts no decision needs stay off the card.
+    assert!(!view.contains("allocated") && !view.contains("0 files"));
     // The list's own keys and its rows are gone while the card is open.
     assert!(!view.contains("inspect") && !view.contains("Estimate"));
 }
@@ -374,14 +499,13 @@ fn the_card_names_what_holds_a_worktree_back() {
         " ◷ 1 of 3 days idle ",
         "◷ 1 of 3 days idle ●○○",
         "Needs 3 full days without changes before cleanup.",
-        "✓ Codex closed",
         "◇ dist",
         "━  1 of 3 days idle",
         "Every commit here is already in main.",
     ] {
         assert!(recent.contains(text), "lost {text} in {recent}");
     }
-    assert!(!recent.contains("newer commit"));
+    assert!(!recent.contains("newer commit") && !recent.contains("After apps quit"));
     let open = view("app_open", Owner::Claude);
     for text in [
         " ◷ Claude Code open ",
@@ -389,13 +513,13 @@ fn the_card_names_what_holds_a_worktree_back() {
         "Quit Claude Code and its helpers, then scan again.",
         "◷ dist",
         "After Claude Code quits",
+        "◷ After apps quit  1.00 MB",
     ] {
         assert!(open.contains(text), "lost {text} in {open}");
     }
     let changed = view("local_changes", Owner::Git);
     assert!(changed.contains(" ◇ Local changes ") && changed.contains("✕ Local changes"));
-    // Git worktrees belong to no app, so there is none to call closed.
-    assert!(!changed.contains("closed") && !changed.contains("No local changes"));
+    assert!(!changed.contains("No local changes"));
     // A worktree in use hides whether its app is open, so the card says
     // nothing about the app.
     let used = view("in_use", Owner::Claude);
@@ -447,11 +571,44 @@ fn the_card_says_where_its_commits_stand() {
     assert!(!read.poll());
     let long = view(read);
     for text in [
-        "Commits not in main  ·  62",
+        "Commits on this branch  ·  62",
         "and 60 older",
         "main has 1 newer commit.",
     ] {
         assert!(long.contains(text), "lost {text} in {long}");
     }
     drop(tx);
+
+    // The heading never says the commits are missing. The line under it says
+    // what was found, and nothing when nothing was looked for.
+    let stands = |landed, remote, size| {
+        let base = if remote { "origin/main" } else { "main" }.into();
+        let commits = card::Commits::Read(History {
+            base,
+            remote,
+            landed,
+            ..history(2, 3)
+        });
+        card(size, sample("ready", Owner::Git), commits, true)
+    };
+    let wide = (100, 30);
+    let merged = stands(Some(Landed::Merged), true, wide);
+    assert!(merged.contains("The same changes were merged into origin/main."));
+    assert!(!merged.contains("Not found") && !merged.contains("Commits not in"));
+    let same = stands(Some(Landed::Same), true, wide);
+    assert!(same.contains("Nothing here is missing from origin/main."));
+    let fetched = stands(Some(Landed::Missing), true, wide);
+    assert!(fetched.contains("Not found in origin/main as of your last fetch."));
+    assert!(stands(Some(Landed::Missing), false, wide).contains("Not found in main."));
+    let unknown = stands(None, true, wide);
+    assert!(unknown.contains("Commits on this branch  ·  2"));
+    assert!(!unknown.contains("Not found") && !unknown.contains("same changes"));
+    // A narrow card wraps the sentence instead of cutting it.
+    let narrow = stands(Some(Landed::Missing), true, (46, 40));
+    assert!(narrow.contains("Not found in origin/main") && narrow.contains("fetch."));
+
+    let mut detached = sample("ready", Owner::Git);
+    detached.tree.branch = None;
+    let commits = card::Commits::Read(history(2, 0));
+    assert!(card(wide, detached, commits, true).contains("Commits here  ·  2"));
 }

@@ -7,10 +7,12 @@ use std::{
     env,
     ffi::{OsStr, OsString},
     fs,
+    io::Read,
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::OnceLock,
+    sync::{OnceLock, mpsc},
+    time::{Duration, Instant},
 };
 
 fn command(dir: &Path) -> Command {
@@ -430,9 +432,43 @@ pub struct History {
     pub behind: usize,
     /// The newest of its own commits, at most `History::LISTED`.
     pub commits: Vec<Commit>,
+    /// The base is the remote's branch as it was at the last fetch.
+    pub remote: bool,
+    /// Where the worktree's own commits stand on the base. Nothing when it
+    /// has none, or when Botmop couldn't tell.
+    pub landed: Option<Landed>,
+}
+/// Where a worktree's own commits stand on its base branch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Landed {
+    /// The base holds the same files, so nothing here is missing from it.
+    Same,
+    /// The base has commits of its own that make the same changes, as after
+    /// a squash, a rebase or a cherry-pick. A later commit may undo them.
+    Merged,
+    /// The base has neither.
+    Missing,
 }
 impl History {
     pub const LISTED: usize = 50;
+    /// How long the search for the same changes on the base may take.
+    const PATIENCE: Duration = Duration::from_secs(5);
+    /// The most file names, in bytes, that the search is narrowed to.
+    const NAMED: usize = 64 * 1024;
+    /// Where the worktree's own commits stand, in a sentence.
+    pub fn standing(&self) -> Option<String> {
+        let base = &self.base;
+        Some(match self.landed {
+            _ if self.ahead == 0 => format!("Every commit here is already in {base}."),
+            Some(Landed::Same) => format!("Nothing here is missing from {base}."),
+            Some(Landed::Merged) => format!("The same changes were merged into {base}."),
+            Some(Landed::Missing) if self.remote => {
+                format!("Not found in {base} as of your last fetch.")
+            }
+            Some(Landed::Missing) => format!("Not found in {base}."),
+            None => return None,
+        })
+    }
 }
 impl Tree {
     /// Compare this worktree with the project's main branch: the one its
@@ -518,6 +554,12 @@ impl Tree {
                 })
             })
             .collect();
+        let landed = match ahead {
+            0 => None,
+            // What the commits are is known either way.
+            _ => self.landed(&base, behind).unwrap_or(None),
+        };
+        let remote = base.starts_with("refs/remotes/");
         let base = base
             .strip_prefix("refs/heads/")
             .or_else(|| base.strip_prefix("refs/remotes/"))
@@ -527,8 +569,145 @@ impl Tree {
             ahead,
             behind,
             commits,
+            remote,
+            landed,
         }))
     }
+    /// Where this worktree's own commits stand on `base`. Like `history`,
+    /// this only reads and stays out of the worktree. Nothing when it can't
+    /// tell in the time it has.
+    fn landed(&self, base: &str, behind: usize) -> Result<Option<Landed>> {
+        let until = Instant::now() + History::PATIENCE;
+        let git = |args: &[&str]| {
+            let mut c = command(&self.repo);
+            c.arg("--literal-pathspecs").args(args);
+            c
+        };
+        let trees = [
+            format!("{base}^{{tree}}"),
+            format!("{}^{{tree}}", self.head),
+        ];
+        let trees = within(git(&["rev-parse", &trees[0], &trees[1]]), until)?;
+        let mut trees = trees.split(|b| *b == b'\n');
+        let theirs = trees.next().filter(|tree| !tree.is_empty());
+        // The same files on both sides, as after merging the base back in.
+        if theirs.context("no tree to compare")? == trees.next().context("no tree to compare")? {
+            return Ok(Some(Landed::Same));
+        }
+        // The base has no commit that the worktree lacks.
+        if behind == 0 {
+            return Ok(Some(Landed::Missing));
+        }
+        let ours = format!("{base}...{}", self.head);
+        // After a rebase or a cherry-pick each commit has a twin on the base.
+        let twins = ["rev-list", "--count", "--right-only", "--cherry-pick"];
+        let mut alone = git(&twins);
+        alone.args([&ours, "--"]);
+        if within(alone, until)?.trim_ascii() == b"0" {
+            return Ok(Some(Landed::Merged));
+        }
+        // A squash puts all of them in one commit. Compare what they change
+        // together with each commit the base made to the same files.
+        let mut names = git(&["diff", "--name-only", "-z", "--no-renames"]);
+        names.args(["--ignore-submodules=none", &ours, "--"]);
+        let names = within(names, until)?;
+        if names.len() > History::NAMED {
+            return Ok(None);
+        }
+        let paths = names.split(|b| *b == 0).filter(|p| !p.is_empty());
+        let mut paths = paths.peekable();
+        // Together the commits change nothing.
+        if paths.peek().is_none() {
+            return Ok(Some(Landed::Same));
+        }
+        // A project's own settings must not start a program or change what
+        // the two sides print.
+        let plain = [
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-renames",
+            "--full-index",
+            "--ignore-submodules=none",
+            "--submodule=short",
+            "--unified=3",
+            "--inter-hunk-context=0",
+        ];
+        let mut whole = git(&["diff"]);
+        whole.args(plain).args([&ours, "--"]);
+        // One change has one name. Anything else isn't a patch to compare.
+        let mut ids = self.patch_ids(whole, until)?;
+        let (Some(whole), true) = (ids.pop(), ids.is_empty()) else {
+            return Ok(None);
+        };
+        let mut theirs = git(&["log", "-p", "--no-merges"]);
+        theirs
+            .args(["--no-show-signature", "--format=%H"])
+            .args(plain)
+            .arg(format!("{}..{base}", self.head))
+            .arg("--")
+            .args(paths.map(OsStr::from_bytes));
+        let merged = self.patch_ids(theirs, until)?.contains(&whole);
+        Ok(Some(if merged {
+            Landed::Merged
+        } else {
+            Landed::Missing
+        }))
+    }
+    /// The name `git patch-id` gives each change that `patch` prints. A
+    /// change keeps its name when its lines move or its commit is rewritten.
+    fn patch_ids(&self, mut patch: Command, until: Instant) -> Result<Vec<String>> {
+        let mut patch = patch
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .context("could not start Git")?;
+        let ids = patch
+            .stdout
+            .take()
+            .context("no patch to read")
+            .and_then(|out| {
+                let mut name = command(&self.repo);
+                name.args(["patch-id", "--stable"]).stdin(out);
+                within(name, until)
+            });
+        // Stop the first program when the second one gave up, and wait for it
+        // either way.
+        if ids.is_err() {
+            let _ = patch.kill();
+        }
+        let printed = patch.wait()?.success();
+        let ids = ids?;
+        ensure!(printed, "git could not print the patch");
+        Ok(String::from_utf8_lossy(&ids)
+            .lines()
+            .filter_map(|line| line.split(' ').next())
+            .map(String::from)
+            .collect())
+    }
+}
+/// Run Git and return what it printed. Git is stopped at `until`, so a search
+/// through a long history can't hold up what waits for it.
+fn within(mut c: Command, until: Instant) -> Result<Vec<u8>> {
+    let mut child = c
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("could not start Git")?;
+    let mut out = child.stdout.take().context("no output to read")?;
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut printed = vec![];
+        let _ = tx.send(out.read_to_end(&mut printed).map(|_| printed));
+    });
+    let printed = rx.recv_timeout(until.saturating_duration_since(Instant::now()));
+    if printed.is_err() {
+        let _ = child.kill();
+    }
+    let ended = child.wait()?;
+    let printed = printed.context("Git took too long")??;
+    ensure!(ended.success(), "git failed");
+    Ok(printed)
 }
 pub fn lookup(repo: &Path, path: &Path) -> Result<Tree> {
     matching(repo, |p| p == path)?

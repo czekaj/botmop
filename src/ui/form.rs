@@ -21,7 +21,7 @@ impl MethodPrompt<'_> {
         let batch = self.total.is_some();
         let roomy = r.height >= 18;
         let head = if batch {
-            tabs(t, 1)
+            tabs(t, &STEPS, 1)
         } else {
             Line::from(span("Generated files", t.muted))
         };
@@ -174,18 +174,19 @@ pub(super) fn review(
     phrase: &str,
     summary: &str,
     body: &[String],
-    batch: bool,
+    // The steps of the cleanup this review ends, when it ends one.
+    steps: Option<&[&str]>,
 ) -> Result<Decision<()>> {
+    let batch = steps.is_some();
     let mut input = String::new();
     let mut offset = 0;
     let mut last = 0;
     let mut invalid = false;
     loop {
         let key = ui.key(|f, r, t| {
-            let head = if batch {
-                tabs(t, 2)
-            } else {
-                Line::from(span("Review", t.muted))
+            let head = match steps {
+                Some(steps) => tabs(t, steps, steps.len() - 1),
+                None => Line::from(span("Review", t.muted)),
             };
             header(f, r, t, title, head);
             let tone = if phrase == "CLEAN" {
@@ -276,7 +277,7 @@ impl Wizard {
         body: &[String],
     ) -> Result<bool> {
         Ok(matches!(
-            review(&mut self.ui, title, phrase, summary, body, false)?,
+            review(&mut self.ui, title, phrase, summary, body, None)?,
             Next(())
         ))
     }
