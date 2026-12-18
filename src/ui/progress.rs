@@ -1,17 +1,51 @@
 //! Two phases: a spinner when the amount of work is unknown, a gauge
 //! once Git has enumerated the worktrees. The UI never delays real work.
 use super::*;
+use botmop::inventory::{Report, Scan, Tally};
 use ratatui::widgets::LineGauge;
-use std::{path::Path, sync::mpsc, time::Duration};
+use std::sync::mpsc;
 use throbber_widgets_tui::{BRAILLE_EIGHT, Throbber, ThrobberState, WhichUse};
 
-pub struct Progress(Option<mpsc::Sender<(usize, usize, String)>>);
-impl Progress {
-    pub fn checking(&self, index: usize, total: usize, path: &Path) {
-        if let Some(tx) = &self.0 {
-            let _ = tx.send((index, total, human_path(path)));
+/// What the screen says about the work so far.
+#[derive(Default)]
+pub(super) struct Status {
+    pub title: String,
+    /// How far along, such as `3 of 8`.
+    pub count: Option<String>,
+    /// The share that is done, and what was done last.
+    pub gauge: Option<(f64, String)>,
+    /// Whether a key stops the work.
+    pub stoppable: bool,
+}
+impl Status {
+    pub fn of(tally: &Tally) -> Self {
+        let some = |n: usize, one: &str, many: &str| {
+            (n > 0).then(|| format!("{n} {}", if n == 1 { one } else { many }))
+        };
+        let Some(trees) = &tally.trees else {
+            return Self {
+                title: "Finding worktrees".into(),
+                count: some(tally.listed, "worktree", "worktrees")
+                    .or_else(|| some(tally.repos, "repository", "repositories")),
+                gauge: None,
+                stoppable: true,
+            };
+        };
+        let latest = tally.latest.and_then(|i| trees.get(i));
+        Self {
+            title: "Checking worktrees".into(),
+            count: Some(format!("{} of {}", tally.checked, trees.len())),
+            gauge: Some((
+                tally.checked as f64 / trees.len().max(1) as f64,
+                latest.map_or_else(String::new, |t| human_path(&t.path)),
+            )),
+            stoppable: true,
         }
     }
+}
+/// How long a frame stays up.
+pub(super) fn tick(motion: bool) -> Duration {
+    Duration::from_millis(if motion { 85 } else { 250 })
 }
 /// The handle pivots around the gripper. Its lower end and the mop head
 /// share a position, so the strands follow the stroke on every frame.
@@ -128,8 +162,7 @@ fn portrait(f: &mut Frame, r: Rect, t: Theme, frame: usize) {
 pub(super) fn draw(
     f: &mut Frame,
     t: Theme,
-    title: &str,
-    item: Option<&(usize, usize, String)>,
+    status: &Status,
     spin: &mut ThrobberState,
     frame: usize,
     motion: bool,
@@ -160,74 +193,110 @@ pub(super) fn draw(
     } else if animated {
         mascot(f, r, t, frame)
     }
-    let text = if item.is_some() {
-        "Checking worktrees"
-    } else {
-        title
-    };
     if motion {
         let widget = Throbber::default()
-            .label(format!(" {text}"))
+            .label(format!(" {}", status.title))
             .style(t.title)
             .throbber_style(t.accent)
             .throbber_set(BRAILLE_EIGHT)
             .use_type(WhichUse::Spin);
         f.render_stateful_widget(widget, row(r, y + 1), spin);
     } else {
-        f.render_widget(span(text, t.title), row(r, y + 1))
+        f.render_widget(span(status.title.clone(), t.title), row(r, y + 1))
     }
-    if let Some((index, total, path)) = item {
+    if let Some(count) = &status.count {
         pair(
             f,
             row(r, y + 1),
             Line::default(),
-            Line::from(span(format!("{index} of {total}"), t.muted)),
+            Line::from(span(count.clone(), t.muted)),
         );
+    }
+    if let Some((ratio, latest)) = &status.gauge {
         let gauge = LineGauge::default()
-            .ratio((*index as f64 - 1.) / *total as f64)
+            .ratio(ratio.clamp(0., 1.))
             .label("")
             .filled_symbol("━")
             .unfilled_symbol("─")
             .filled_style(t.accent)
             .unfilled_style(t.edge);
         f.render_widget(gauge, row(r, y + 2));
-        f.render_widget(span(path, t.muted), row(r, y + 3));
+        f.render_widget(span(latest.clone(), t.muted), row(r, y + 3));
+    }
+    if status.stoppable {
+        let hint = Line::from(vec![span("q ", t.accent), span("quit", t.muted)]);
+        pair(f, row(r, y + 4), Line::default(), hint);
     }
 }
 
-pub fn run<T>(enabled: bool, motion: bool, title: &str, work: impl FnOnce(&Progress) -> T) -> T {
-    if !enabled {
-        return work(&Progress(None));
+/// Show a scan until it ends. `None` means the person stopped it.
+pub fn watch(mut scan: Scan, motion: bool) -> Result<Option<Report>> {
+    // A terminal that refuses the screen still gets its report.
+    let Ok(mut ui) = Ui::open() else {
+        return scan.wait().map(Some);
+    };
+    let mut spin = ThrobberState::default();
+    let mut frame = 0;
+    loop {
+        scan.poll()?;
+        if scan.tally.finished() {
+            return Ok(Some(scan.report()));
+        }
+        let status = Status::of(&scan.tally);
+        ui.terminal
+            .draw(|f| draw(f, ui.theme, &status, &mut spin, frame, motion))?;
+        spin.calc_next();
+        frame += 1;
+        if stopped(tick(motion))? {
+            return Ok(None);
+        }
     }
-    let (tx, rx) = mpsc::channel::<(usize, usize, String)>();
+}
+/// Wait one frame. Returns whether the person pressed a key that stops.
+pub(super) fn stopped(wait: Duration) -> Result<bool> {
+    if !event::poll(wait)? {
+        return Ok(false);
+    }
+    let Event::Key(key) = event::read()? else {
+        return Ok(false);
+    };
+    Ok(key.kind != KeyEventKind::Release
+        && (interrupts(&key) || matches!(key.code, Key::Char('q') | Key::Esc)))
+}
+
+/// Show a title while `work` runs. No key stops it: the work may be deleting
+/// folders, and it ends each one properly.
+pub fn run<T>(enabled: bool, motion: bool, title: &str, work: impl FnOnce() -> T) -> T {
+    if !enabled {
+        return work();
+    }
+    let (tx, rx) = mpsc::channel::<()>();
     std::thread::scope(|scope| {
         scope.spawn(move || {
             let Ok(mut ui) = Ui::open() else { return };
             let mut state = ThrobberState::default();
-            let mut item = None;
+            let status = Status {
+                title: title.into(),
+                ..Default::default()
+            };
             let mut frame = 0;
             loop {
                 if ui
                     .terminal
-                    .draw(|f| draw(f, ui.theme, title, item.as_ref(), &mut state, frame, motion))
+                    .draw(|f| draw(f, ui.theme, &status, &mut state, frame, motion))
                     .is_err()
                 {
                     return;
                 }
                 state.calc_next();
                 frame += 1;
-                let tick = if motion {
-                    Duration::from_millis(85)
-                } else {
-                    Duration::from_secs(1)
-                };
-                match rx.recv_timeout(tick) {
-                    Ok(next) => item = Some(rx.try_iter().last().unwrap_or(next)),
-                    Err(mpsc::RecvTimeoutError::Timeout) => {}
-                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                if rx.recv_timeout(tick(motion)) != Err(mpsc::RecvTimeoutError::Timeout) {
+                    break;
                 }
             }
         });
-        work(&Progress(Some(tx)))
+        let done = work();
+        drop(tx);
+        done
     })
 }

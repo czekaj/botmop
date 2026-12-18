@@ -3,7 +3,7 @@ use botmop::{
     artifact::Kind,
     disk::{Space, Usage},
     git::{Owner, Tree},
-    inventory::{Options, Output, Report, Row},
+    inventory::{Event, Options, Output, Report, Row, Tally},
     journal::Target,
     policy::DAY,
 };
@@ -53,8 +53,12 @@ fn motion_is_optional_and_independent_of_the_gauge() {
             progress::draw(
                 f,
                 Theme::palette(true, true, false),
-                "Scanning",
-                Some(&(3, 8, "/worktrees/demo".into())),
+                &progress::Status {
+                    title: "Checking worktrees".into(),
+                    count: Some("3 of 8".into()),
+                    gauge: Some((0.375, "/worktrees/demo".into())),
+                    stoppable: true,
+                },
                 &mut Default::default(),
                 frame,
                 motion,
@@ -63,7 +67,9 @@ fn motion_is_optional_and_independent_of_the_gauge() {
     };
     assert_ne!(view(0, true), view(6, true));
     assert_eq!(view(0, false), view(6, false));
-    assert!(view(0, false).contains("3 of 8"));
+    for part in ["Checking worktrees", "3 of 8", "/worktrees/demo", "q quit"] {
+        assert!(view(0, false).contains(part), "lost {part}");
+    }
     assert_eq!(include_str!("mop.txt").lines().count(), 24 * 32);
 }
 
@@ -199,4 +205,64 @@ fn shared_space_counts_only_when_every_copy_is_selected() {
     assert_eq!((later.ready_bytes, later.waiting_bytes), (0, shared));
     let never = report("recent");
     assert_eq!((never.ready_bytes, never.waiting_bytes), (0, 0));
+}
+
+#[test]
+fn the_list_opens_before_every_worktree_is_checked() {
+    let checked = sample("ready", Owner::Git);
+    let waiting = Row::waiting(&sample("recent", Owner::Codex).tree);
+    assert!(waiting.is_waiting() && !checked.is_waiting());
+    let report = Report::new(vec![checked.early(), waiting], vec![], &Options::default());
+    let rows = report.rows.iter().collect::<Vec<_>>();
+    let view = |checking| {
+        let mut list = browser::Browser::default();
+        list.checking = checking;
+        render(82, 21, |f| {
+            list.draw(
+                f,
+                f.area(),
+                Theme::palette(true, true, false),
+                &report,
+                &rows,
+            )
+        })
+    };
+    let early = view(Some((1, 2)));
+    for text in [
+        "Checking 1 of 2",
+        "◌ Checking",
+        "● Can clean now",
+        " q quit",
+    ] {
+        assert!(early.contains(text), "lost {text}");
+    }
+    // Cleaning waits for the last check, which settles what each folder frees.
+    assert!(!early.contains(" c clean"));
+    let done = view(None);
+    assert!(done.contains(" c clean") && done.contains("2 worktrees"));
+}
+#[test]
+fn progress_counts_what_is_found_and_then_what_is_checked() {
+    let mut tally = Tally::default();
+    let mut step = |event| {
+        tally.accept(event).unwrap();
+        let status = progress::Status::of(&tally);
+        assert!(status.stoppable);
+        (status.title, status.count, status.gauge)
+    };
+    let finding = |count: &str| ("Finding worktrees".into(), Some(count.to_owned()), None);
+    assert_eq!(step(Event::Repos(1)), finding("1 repository"));
+    assert_eq!(step(Event::Repos(14)), finding("14 repositories"));
+    assert_eq!(step(Event::Listed(212)), finding("212 worktrees"));
+    let row = sample("ready", Owner::Git);
+    let trees = vec![row.tree.clone(), row.tree.clone()];
+    let (title, count, gauge) = step(Event::Trees(trees));
+    assert_eq!(
+        (title.as_str(), count.as_deref()),
+        ("Checking worktrees", Some("0 of 2"))
+    );
+    assert_eq!(gauge, Some((0., String::new())));
+    let (_, count, gauge) = step(Event::Checked(1, Box::new(Ok(row))));
+    assert_eq!(count.as_deref(), Some("1 of 2"));
+    assert_eq!(gauge, Some((0.5, "/trees/site".into())));
 }

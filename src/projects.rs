@@ -112,7 +112,8 @@ impl Found {
 }
 
 /// Look in the current repository, Codex storage, `~/dev` and saved folders.
-pub fn find(state: &Path) -> Result<Found> {
+/// `progress` hears how many repositories there are so far.
+pub fn find(state: &Path, progress: &mut dyn FnMut(usize)) -> Result<Found> {
     let home = env::home_dir().context("no home directory")?;
     let mut found = Found::default();
     let here = env::current_dir()?;
@@ -143,6 +144,7 @@ pub fn find(state: &Path) -> Result<Found> {
     }
     for dir in dirs {
         found.add(&dir);
+        progress(found.repos.len());
     }
     Ok(found)
 }

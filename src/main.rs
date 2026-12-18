@@ -7,7 +7,7 @@ use botmop::removal::Method;
 use botmop::{
     artifact::Kind,
     disk, git,
-    inventory::{self, Options},
+    inventory::{Options, Scan},
     journal::{self, Action, Check, Event, Journal, Rule, Target},
     maintenance::{self, System},
     policy::{DAY, UNDO},
@@ -285,11 +285,13 @@ fn write_log(log: &[String], structured: bool) -> Result<()> {
     }
     Ok(())
 }
-fn repos(cli: &Cli) -> Result<projects::Found> {
-    if cli.repo.is_empty() {
-        return projects::find(&journal::location()?);
+/// The repositories to scan: the ones named, or else every one Botmop finds.
+/// `progress` hears how many there are so far.
+fn repos(named: &[PathBuf], progress: &mut dyn FnMut(usize)) -> Result<projects::Found> {
+    if named.is_empty() {
+        return projects::find(&journal::location()?, progress);
     }
-    let repos = cli.repo.iter().map(|p| git::primary(p));
+    let repos = named.iter().map(|p| git::primary(p));
     Ok(projects::Found {
         repos: repos.collect::<Result<_>>()?,
         ..Default::default()
@@ -331,22 +333,31 @@ fn show(cli: &Cli) -> Result<()> {
     let color = interactive && std::env::var_os("NO_COLOR").is_none();
     let progress = interactive && io::stderr().is_terminal();
     let width = crossterm::terminal::size().map_or(80, |s| s.0 as usize);
-    let report = ui::progress::run(progress, !cli.no_motion, "Scanning worktrees", |p| {
-        let found = repos(cli)?;
-        let mut report = inventory::scan(&found.repos, &options, &state, |i, count, path| {
-            p.checking(i, count, path)
-        })?;
-        report.warnings.extend(found.warnings);
-        anyhow::Ok(report)
-    })?;
+    // The scan runs on its own, so the screen keeps drawing and reading keys.
+    let named = cli.repo.clone();
+    let scan = Scan::start(
+        move |progress| repos(&named, progress),
+        options.clone(),
+        state.clone(),
+    );
+    let report = if interactive && cli.cmd.is_none() {
+        match ui::browse(scan, !cli.no_motion, state.default_method)? {
+            ui::Outcome::Quit => return Ok(()),
+            ui::Outcome::Clean(approved) => {
+                return execute_batch(approved, options.at, scope.days, cli);
+            }
+            ui::Outcome::Empty(report) => report,
+        }
+    } else if progress {
+        match ui::progress::watch(scan, !cli.no_motion)? {
+            Some(report) => report,
+            None => return Ok(()),
+        }
+    } else {
+        scan.wait()?
+    };
     let plan = matches!(cli.cmd, Some(Cmd::Clean { .. } | Cmd::Plan { .. }));
     match &cli.cmd {
-        None if interactive && !report.rows.is_empty() => {
-            return match ui::browse(&report, state.default_method)? {
-                Some(approved) => execute_batch(approved, report.scanned_at, scope.days, cli),
-                None => Ok(()),
-            };
-        }
         Some(Cmd::Explain { id }) => {
             let row = report.find(id)?;
             if cli.json {
@@ -590,7 +601,7 @@ fn execute_batch(approved: ui::Approved, scanned_at: u64, days: u64, cli: &Cli) 
         ui::enabled(cli) && io::stderr().is_terminal() && !ready.is_empty(),
         !cli.no_motion,
         "Rechecking and cleaning folders",
-        |_| maintenance::clean(&mut j, &ready, method, days, &System, now),
+        || maintenance::clean(&mut j, &ready, method, days, &System, now),
     )?;
     if ui::enabled(cli) {
         return ui::receipts(&log, &j.data.receipts[start..], method, queued, remember);

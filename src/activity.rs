@@ -47,10 +47,14 @@ use macos::processes;
 
 impl Activity {
     pub fn observe() -> Self {
-        Self::inspect().unwrap_or_else(|_| Self {
+        Self::inspect().unwrap_or_else(|_| Self::unknown())
+    }
+    /// Nothing could be seen, which holds every worktree back.
+    pub fn unknown() -> Self {
+        Self {
             unavailable: true,
             ..Self::default()
-        })
+        }
     }
     fn inspect() -> Result<Self> {
         let seen = processes(disk::uid())?;

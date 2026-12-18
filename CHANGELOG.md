@@ -1,7 +1,13 @@
 # Changelog
 
-## Unreleased
+## 0.2.1
 
+- Scan hundreds of worktrees in a fraction of the time. A scan no longer reads every file in the folders it could clean, and it checks several worktrees at once. Cleanup still reads every file before it deletes one.
+- Open the list as soon as the worktrees are found. Each row fills in when its check ends.
+- Quit with `q` or Ctrl-C while Botmop finds and checks worktrees.
+- Show how many repositories and worktrees Botmop has found so far.
+- Refuse a folder when a file in it changed after your review, even if the file kept its size and modification time.
+- Review folders again if you queued them with 0.2.0. A queued cleanup from that version is cancelled, and a scheduled rule waits its quiet days again.
 - Install with one command, `brew install czekaj/tap/botmop`.
 - Accept Vite builds with the service worker and other files that `vite-plugin-pwa` adds.
 
