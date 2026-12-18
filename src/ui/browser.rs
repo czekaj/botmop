@@ -570,16 +570,23 @@ pub fn browse(scan: Scan, motion: bool, start: Start) -> Result<Outcome> {
                 // closer one or a copy on a remote, or a project got its main
                 // branch. Those are read again, and so is one that is still
                 // on its way from before.
-                // A worktree's own branch counts too: a commit made in it
-                // since the scan belongs in the review.
+                // A commit made in a worktree since the scan belongs in the
+                // review too, so each worktree is read where Git has it now.
+                // The scan's own listing stands in when Git can't say.
                 b.commits.begin();
                 let mut listings = BTreeMap::new();
+                let mut heads = BTreeMap::new();
                 for r in &included {
+                    let repo = &r.tree.repo;
                     let listed = listings
-                        .entry(&r.tree.repo)
-                        .or_insert_with(|| botmop::git::tips(&r.tree.repo).ok());
-                    let now = listed.as_deref().map(|listed| r.tree.basis(listed));
-                    b.commits.review(&r.tree, now);
+                        .entry(repo)
+                        .or_insert_with(|| botmop::git::tips(repo).ok());
+                    let heads = heads
+                        .entry(repo)
+                        .or_insert_with(|| botmop::git::heads(repo).unwrap_or_default());
+                    let tree = r.tree.now(heads);
+                    let now = listed.as_deref().map(|listed| tree.basis(listed));
+                    b.commits.review(&tree, now);
                 }
                 let mut frame = 0;
                 let mut left = false;

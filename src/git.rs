@@ -236,6 +236,25 @@ fn records(repo: &Path) -> Result<Vec<String>> {
     );
     Ok(records.map(str::to_owned).collect())
 }
+/// The commit each linked worktree is at now and the branch it is on, by its
+/// folder.
+pub type Heads = BTreeMap<PathBuf, (String, Option<String>)>;
+/// Where a project's worktrees are now. One listing answers for all of them,
+/// and for one on no branch nothing else says which commit it is at.
+pub fn heads(repo: &Path) -> Result<Heads> {
+    let field = |record: &str, key: &str| {
+        let mut lines = record.split('\0');
+        lines.find_map(|line| line.strip_prefix(key).map(str::to_owned))
+    };
+    let commit = |head: &String| head.len() >= 40 && head.bytes().all(|b| b.is_ascii_hexdigit());
+    let found = records(repo)?;
+    let found = found.iter().filter_map(|record| {
+        let head = field(record, "HEAD ").filter(commit)?;
+        let path = PathBuf::from(field(record, "worktree ")?);
+        Some((path, (head, field(record, "branch refs/heads/"))))
+    });
+    Ok(found.collect())
+}
 /// Each worktree is read when the caller asks for it, so a scan can count
 /// them as it goes.
 pub fn list(repo: &Path) -> Result<impl Iterator<Item = Result<Tree>> + '_> {
@@ -563,14 +582,28 @@ impl Tree {
     pub fn history(&self) -> Result<Option<History>> {
         self.history_from(&tips(&self.repo)?)
     }
+    /// This worktree at the commit and on the branch that [`heads`] found
+    /// it. One that the listing lacks stays as it was.
+    pub fn now(&self, heads: &Heads) -> Self {
+        let Some((head, branch)) = heads.get(&self.path) else {
+            return self.clone();
+        };
+        Self {
+            head: head.clone(),
+            branch: branch.clone(),
+            ..self.clone()
+        }
+    }
     /// A number that changes when this worktree's comparison, read from what
     /// [`tips`] printed, could come out differently: what [`basis`] numbers,
-    /// and the commit the worktree's own branch names.
+    /// the worktree's own branch and the commit that branch names. A worktree
+    /// on no branch is at a commit of its own, which counts in its place.
     pub fn basis(&self, listed: &str) -> u64 {
         let own = self.branch.as_ref().map(|b| format!("refs/heads/{b} "));
         let own = own.and_then(|own| listed.lines().find(|line| line.starts_with(&own)));
+        let detached = self.branch.is_none().then_some(&self.head);
         let mut hash = DefaultHasher::new();
-        (basis(listed), own).hash(&mut hash);
+        (basis(listed), &self.branch, own, detached).hash(&mut hash);
         hash.finish()
     }
     /// The same, from what [`tips`] printed. Whoever keeps the answer can

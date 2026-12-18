@@ -1373,4 +1373,23 @@ fn a_cleanup_review_reads_again_what_rests_on_branches_that_changed() {
     assert_eq!(state(&reader), "reading");
     reader.take(tree.clone(), 7, None, found());
     assert_eq!(state(&reader), "read");
+
+    // A review finds the worktree at a commit made after the scan. A read
+    // that waits its turn starts from that commit, and so does the one that
+    // replaces an answer about the older commit.
+    let mut newer = tree.clone();
+    newer.head = "f".repeat(40);
+    let at_newer = |reader: &card::Reader| {
+        let waiting = reader.waiting().map(|t| t.head == newer.head);
+        waiting.collect::<Vec<_>>()
+    };
+    let mut reader = card::Reader::default();
+    reader.want(&tree, false);
+    assert_eq!(at_newer(&reader), [false]);
+    reader.begin();
+    reader.review(&newer, Some(1));
+    assert_eq!(at_newer(&reader), [true]);
+    reader.take(tree.clone(), 0, Some(0), found());
+    assert_eq!(state(&reader), "reading");
+    assert_eq!(at_newer(&reader), [true, true]);
 }

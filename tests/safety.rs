@@ -3017,6 +3017,30 @@ fn an_answer_about_commits_is_dated_by_the_branches_it_rests_on() {
     );
     git(&f.tree.path, &["reset", "-q", "--hard", "HEAD~1"]);
     assert_eq!(scanned, own(&f.tree));
+    // A worktree on no branch is at a commit that no branch names. Git's own
+    // list of the worktrees says where it is now.
+    git(&f.tree.path, &["checkout", "-q", "--detach"]);
+    let detached = f.tree.now(&git::heads(main).unwrap());
+    assert_eq!(
+        (detached.branch.as_deref(), &detached.head),
+        (None, &f.tree.head)
+    );
+    let scanned = own(&detached);
+    fs::write(f.tree.path.join("late"), "late").unwrap();
+    git(&f.tree.path, &["add", "."]);
+    git(&f.tree.path, &["commit", "-m", "Add a late fix"]);
+    // The worktree as the scan listed it can't tell.
+    assert_eq!(scanned, own(&detached));
+    assert_eq!(detached.history().unwrap().map(|h| h.ahead), Some(0));
+    let moved = detached.now(&git::heads(main).unwrap());
+    assert_ne!(scanned, own(&moved));
+    let h = moved.history().unwrap().unwrap();
+    assert_eq!(
+        (h.ahead, h.commits[0].subject.as_str()),
+        (1, "Add a late fix")
+    );
+    git(&f.tree.path, &["checkout", "-q", "agent/fix"]);
+    assert_eq!(f.tree.now(&git::heads(main).unwrap()), f.tree);
 
     // A fetch brings the remote's main branch. The local one didn't move,
     // and a comparison could still come out differently.

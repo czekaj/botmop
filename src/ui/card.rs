@@ -41,8 +41,9 @@ pub(super) struct Reader {
     /// listed, or when they changed while the answer was read.
     basis: BTreeMap<String, Option<u64>>,
     /// The worktrees a cleanup review asked about, each with the round of
-    /// that review and the project's branches at that moment.
-    asked: BTreeMap<String, (u64, Option<u64>)>,
+    /// that review, the project's branches at that moment and the worktree
+    /// as the review found it.
+    asked: BTreeMap<String, (u64, Option<u64>, Tree)>,
     /// Counts the reviews. A read carries the round it started in.
     round: u64,
     queue: VecDeque<Tree>,
@@ -102,9 +103,17 @@ impl Reader {
     /// `now` numbers its project's branches as they are. An answer that rests
     /// on other branches is read again, also when it had no main branch to
     /// compare with, and so is one that failed.
+    ///
+    /// `tree` is the worktree as it is now. A commit made in it since the
+    /// scan belongs in the review, so a read that waits its turn starts from
+    /// there too.
     pub(super) fn review(&mut self, tree: &Tree, now: Option<u64>) {
         let id = tree.id();
-        self.asked.insert(id.clone(), (self.round, now));
+        self.asked
+            .insert(id.clone(), (self.round, now, tree.clone()));
+        if let Some(waiting) = self.queue.iter_mut().find(|t| t.path == tree.path) {
+            *waiting = tree.clone();
+        }
         let stale = match self.known.get(&id) {
             None | Some(Commits::Reading) => false,
             Some(Commits::Failed) => true,
@@ -127,11 +136,13 @@ impl Reader {
         answer: Result<Option<History>>,
     ) {
         let id = tree.id();
-        let current = self
-            .asked
-            .get(&id)
-            .is_none_or(|&(asked, now)| round >= asked || (now.is_some() && basis == now));
+        let asked = self.asked.get(&id);
+        let current =
+            asked.is_none_or(|(asked, now, _)| round >= *asked || (now.is_some() && basis == *now));
         if !current {
+            // The review may have found the worktree at a newer commit than
+            // this read knew.
+            let tree = asked.map_or(tree, |(_, _, tree)| tree.clone());
             self.queue.push_back(tree);
             return;
         }
@@ -179,6 +190,11 @@ impl Reader {
     }
     pub(super) fn get(&self, id: &str) -> Option<&Commits> {
         self.known.get(id)
+    }
+    /// The worktrees whose reads wait their turn, as the reader knows them.
+    #[cfg(test)]
+    pub(super) fn waiting(&self) -> impl Iterator<Item = &Tree> {
+        self.queue.iter()
     }
     /// How many of these worktrees have an answer, of how many were asked.
     pub(super) fn read(&self, ids: &BTreeSet<String>) -> usize {
