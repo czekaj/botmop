@@ -46,10 +46,10 @@ pub struct Output {
     pub reason: String,
     #[serde(skip)]
     pub target: Option<Target>,
-    /// For an install on offer, its space with every folder inside it,
-    /// whether or not a filter lists those folders.
+    /// For an install on offer, the space of the folders inside it that a
+    /// filter left out of this list. Cleaning the install removes them too.
     #[serde(skip)]
-    pub whole: Option<Usage>,
+    pub hidden: Option<Usage>,
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct Row {
@@ -127,16 +127,18 @@ impl Row {
         offered
             .filter(|_| self.reasons.is_empty())
             .map(|o| {
-                let listed = || {
-                    let mut usage = o.usage.clone();
-                    let inside = |i: &&Output| i.path != o.path && i.path.starts_with(&o.path);
-                    for inner in self.outputs.iter().filter(inside) {
-                        usage.merge(&inner.usage);
-                    }
-                    usage
-                };
-                // The scan measured all of it, also what a filter left out.
-                let usage = o.whole.clone().unwrap_or_else(listed);
+                // Its own files, the folders inside it that are listed apart
+                // and the ones a filter left out. No file is in two of them,
+                // and all of them count their shared space the way every
+                // other folder of the report does.
+                let mut usage = o.usage.clone();
+                let inside = |i: &&Output| i.path != o.path && i.path.starts_with(&o.path);
+                for inner in self.outputs.iter().filter(inside) {
+                    usage.merge(&inner.usage);
+                }
+                if let Some(hidden) = &o.hidden {
+                    usage.merge(hidden);
+                }
                 Offer {
                     tree: self.tree.clone(),
                     path: o.path.clone(),
@@ -167,7 +169,7 @@ impl Row {
                     usage: o.usage.alone(),
                     reason: o.reason.clone(),
                     target: None,
-                    whole: o.whole.as_ref().map(Usage::alone),
+                    hidden: o.hidden.as_ref().map(Usage::alone),
                 })
                 .collect(),
             history: self.history.clone(),
@@ -227,11 +229,15 @@ impl Report {
     pub fn new(mut rows: Vec<Row>, warnings: Vec<String>, options: &Options) -> Self {
         let mut whole: Vec<_> = rows.iter_mut().map(|r| &mut r.usage.copies).collect();
         Copies::compact(&mut whole);
-        let mut folders: Vec<_> = rows
-            .iter_mut()
-            .flat_map(|r| &mut r.outputs)
-            .map(|o| &mut o.usage.copies)
-            .collect();
+        // An install on offer brings the folders inside it that a filter
+        // left out. They are counted with the listed folders, so that space
+        // an install shares with a folder that is ready counts once when
+        // both are cleaned.
+        let mut folders = vec![];
+        for o in rows.iter_mut().flat_map(|r| &mut r.outputs) {
+            folders.push(&mut o.usage.copies);
+            folders.extend(o.hidden.as_mut().map(|hidden| &mut hidden.copies));
+        }
         Copies::compact(&mut folders);
         for o in rows.iter_mut().flat_map(|r| &mut r.outputs) {
             if let Some(target) = &mut o.target {
@@ -659,7 +665,6 @@ fn examine(
             }
             total
         };
-        let mut offer = None;
         // An install is cleaned only when someone asks for it. Whatever else
         // holds the worktree back comes first.
         if kind.download() && !options.downloads && matches!(reason.as_str(), "ready" | "app_open")
@@ -667,7 +672,6 @@ fn examine(
             // One with no files of its own is nothing to offer: its caches
             // are listed apart from it.
             reason = if u.files == 0 { "empty" } else { OFFERED }.into();
-            offer = (reason == OFFERED).then(|| entire(&u));
         }
         let mut target = None;
         if matches!(reason.as_str(), "ready" | "app_open") {
@@ -690,8 +694,20 @@ fn examine(
             usage: u,
             reason,
             target,
-            whole: offer,
+            hidden: None,
         });
+    }
+    // What an install on offer holds besides its own files and the folders
+    // listed above: the folders inside it that a filter left out.
+    let listed: Vec<PathBuf> = outputs.iter().map(|o| o.path.clone()).collect();
+    for o in outputs.iter_mut().filter(|o| o.reason == OFFERED) {
+        let mut hidden = Usage::default();
+        for (path, (_, nested)) in &all {
+            if path != &o.path && path.starts_with(&o.path) && !listed.contains(path) {
+                hidden.merge(nested);
+            }
+        }
+        o.hidden = (hidden.files > 0).then_some(hidden);
     }
     outputs.sort_by_key(|o| std::cmp::Reverse(o.usage.estimate()));
     Ok(Row {

@@ -21,7 +21,7 @@ Run `botmop help <command>` for flags. With no command, Botmop opens the worktre
 
 **↑2** after a worktree’s name means two of its commits aren’t in the main branch. The mark appears whatever the cleanup status is. The card and the panel under the list say whether only this computer has those commits or a branch on the remote has them, as of your last fetch.
 
-The status card says whether the worktree can be cleaned now, has to wait or is protected, and shows each check behind that answer. It lists the build and package folders with their sizes and the reason for each one Botmop protects, and the messages of the worktree’s own commits. When Botmop can tell, a line above the commits says whether the same changes were merged into the project’s main branch, for example as a squash, or that it didn’t find them there. Botmop compares with the main branch as you last fetched it and looks for at most five seconds.
+The status card says whether the worktree can be cleaned now, has to wait or is protected, and shows each check behind that answer. It lists the build and package folders with their sizes and the reason for each one Botmop protects, and the messages of the worktree’s own commits. When Botmop can tell, a line above the commits says whether the same changes were merged into the project’s main branch, for example as a squash, or that it didn’t find them there. A commit on the main branch counts as a squash of the worktree’s changes when it makes the same edits, to the letter, at the same lines. Botmop compares with the main branch as you last fetched it and looks for at most five seconds.
 
 The list opens as soon as Botmop has found your worktrees. Each row shows its size and status when that worktree’s check ends, and `c` becomes available after the last one. On the cleanup screen, `i` checks the npm packages and Playwright browsers Botmop found and adds the ones that pass. Press `q` or Ctrl-C to quit at any time, including while Botmop is still looking.
 
@@ -62,7 +62,7 @@ With `--json`, a worktree carries a `commits` object when its project has a main
 | --- | --- |
 | `ahead`, `behind` | How many commits the worktree has that the main branch lacks, and the reverse |
 | `landed` | `"same"`, `"merged"` or `"missing"`. `null` when the worktree has no commits of its own, or when Botmop couldn’t tell. |
-| `held` | Where commits that are missing from the main branch are: `"here"` when only this computer has them, or `{"remote": "origin/feature"}` for a branch on the remote as of your last fetch. `null` when nothing is missing, or when Botmop couldn’t tell. |
+| `held` | Where commits that are missing from the main branch are. `{"remote": "origin/feature"}` names a branch on a remote that holds all of them as of your last fetch. `{"here": 2}` says that no such branch does, and that this computer has the only copy of that many, the newest ones. A remote may hold the older ones. `null` when nothing is missing, or when Botmop couldn’t tell. |
 
 ## Preferences and recovery
 

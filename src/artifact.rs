@@ -247,32 +247,33 @@ fn build(t: &Tree, pkg: &Path, root: &Path, meta: &Value, m: &Manifest) -> Resul
         .iter()
         .any(|e| e.relative == Path::new("hashmap.json"));
     if indexed && runs(meta, "vitepress build") {
-        let unknown = originals(t, pkg, root, vitepress_site(root, m)?, None)?;
+        let unknown = originals(t, pkg, root, m, vitepress_site(root, m)?, None)?;
         ensure!(unknown.is_empty(), "unexpected_build_entry");
         Ok(())
     } else {
         let (unknown, run) = vite_site(root, m)?;
-        offline(root, meta, m, &originals(t, pkg, root, unknown, run)?)
+        offline(root, meta, m, &originals(t, pkg, root, m, unknown, run)?)
     }
 }
 
 /// Vite and VitePress copy the `public` folder unchanged. An identical tracked
 /// original stays in the worktree, so removing the copy loses nothing. Return
-/// the files without one.
+/// the files that are still unexplained.
 ///
 /// A copy that differs from its tracked original was edited after the build
-/// made it, so it stays unexplained whenever it was written. Any other file
-/// from the build's own `run`, from its start to its end, needs no original.
+/// made it. It is unexplained whatever its name and whenever it was written,
+/// so every file of the build with such an original is compared, not only
+/// the `unknown` ones. Any other file from the build's own `run`, from its
+/// start to its end, needs no original. A script does: a browser can run one
+/// as a service worker, so its time alone never explains it.
 fn originals<'a>(
     t: &Tree,
     pkg: &Path,
     root: &Path,
+    m: &'a Manifest,
     mut unknown: Vec<&'a Entry>,
     run: Option<(i64, i64)>,
 ) -> Result<Vec<&'a Entry>> {
-    if unknown.is_empty() {
-        return Ok(unknown);
-    }
     // Index the tracked files by their path below a `public` folder. A build
     // can hold a hundred thousand pages, too many to compare with each file.
     let tracked = t.files(pkg)?;
@@ -289,19 +290,58 @@ fn originals<'a>(
             files.entry(below).or_default().push(p);
         }
     }
+    if files.is_empty() && unknown.is_empty() {
+        return Ok(unknown);
+    }
+    // Whether a file is the same as one of its originals. A different size
+    // settles it without reading either.
+    let copied = |e: &Entry, sources: &[&Path]| {
+        let size = |p: &Path| p.symlink_metadata().map(|m| m.len()).ok();
+        let own = size(&root.join(&e.relative));
+        let sized: Vec<_> = sources
+            .iter()
+            .map(|p| t.path.join(p))
+            .filter(|p| own.is_some() && size(p) == own)
+            .collect();
+        !sized.is_empty()
+            && disk::contents(root, e).is_ok_and(|own| {
+                sized
+                    .iter()
+                    .any(|p| disk::digest(p).is_ok_and(|d| d == own))
+            })
+    };
+    let named: BTreeSet<&Path> = unknown.iter().map(|e| &*e.relative).collect();
+    let mut edited = vec![];
+    let mut same = BTreeSet::new();
+    for e in m
+        .entries
+        .iter()
+        .filter(|e| !e.directory && e.link.is_none())
+    {
+        let Some(sources) = files.get(&e.relative) else {
+            continue;
+        };
+        if copied(e, sources) {
+            same.insert(&*e.relative);
+        } else if !named.contains(&*e.relative) {
+            edited.push(e);
+        }
+    }
     let built = |e: &Entry| run.is_some_and(|(start, end)| (start..=end).contains(&e.mtime));
+    let script = |e: &Entry| {
+        let ext = e.relative.extension().and_then(|s| s.to_str());
+        matches!(ext, Some("js" | "mjs"))
+    };
     unknown.retain(|e| {
         !if e.directory {
             folders.contains(&e.relative) || built(e)
-        } else if let Some(sources) = files.get(&e.relative) {
-            disk::contents(root, e).is_ok_and(|own| {
-                let same = |p: &&Path| disk::digest(&t.path.join(p)).is_ok_and(|d| d == own);
-                sources.iter().any(same)
-            })
+        } else if files.contains_key(&e.relative) {
+            same.contains(&*e.relative)
         } else {
-            built(e)
+            built(e) && !script(e)
         }
     });
+    unknown.extend(edited);
     Ok(unknown)
 }
 
@@ -473,7 +513,8 @@ fn run(m: &Manifest, record: i64) -> (i64, i64) {
     (start, end)
 }
 /// Vite's own list of what a build wrote, kept when `build.manifest` is on.
-/// Returns when it was written, if every file it names is in the folder.
+/// Returns when it was written, if every file it names is in the folder: each
+/// chunk's own file, its styles and the other files it loads.
 fn vite_record(root: &Path, m: &Manifest) -> Option<i64> {
     let at = Path::new(".vite/manifest.json");
     let file = |e: &&Entry| !e.directory && e.link.is_none();
@@ -486,11 +527,12 @@ fn vite_record(root: &Path, m: &Manifest) -> Option<i64> {
         .filter(file)
         .map(|e| &*e.relative)
         .collect();
-    let written = |chunk: &Value| {
-        chunk["file"]
-            .as_str()
-            .is_some_and(|f| files.contains(Path::new(f)))
-    };
+    let here = |f: &Value| f.as_str().is_some_and(|f| files.contains(Path::new(f)));
+    // A chunk names its own file and, in two lists, the styles and the other
+    // files it loads. A list that isn't one names nothing Botmop can check.
+    let all = |list: &Value| list.is_null() || list.as_array().is_some_and(|l| l.iter().all(here));
+    let written =
+        |chunk: &Value| here(&chunk["file"]) && all(&chunk["css"]) && all(&chunk["assets"]);
     chunks.values().all(written).then_some(entry.mtime)
 }
 

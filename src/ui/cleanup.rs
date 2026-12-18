@@ -36,16 +36,18 @@ pub(super) struct Item {
     /// Waits for an app to quit.
     pub(super) later: bool,
     pub(super) selected: bool,
+    /// An install that holds a folder the person had unselected.
+    pub(super) overrides: bool,
 }
 pub(super) struct Folders {
     pub(super) items: Vec<Item>,
     /// Installs that aren't in the list yet.
     installs: Vec<Offer>,
-    /// How many installs joined the list, and how many Botmop couldn't
-    /// verify, once the person asked for them.
-    added: Option<(usize, usize)>,
+    /// How many installs joined the list, how many Botmop couldn't verify,
+    /// and how many joined unselected, once the person asked for them.
+    added: Option<(usize, usize, usize)>,
     method_locked: bool,
-    index: usize,
+    pub(super) index: usize,
 }
 impl Folders {
     pub(super) fn new(
@@ -59,6 +61,7 @@ impl Folders {
                 target: target.clone(),
                 later,
                 selected: true,
+                overrides: false,
             }
         };
         let items = ready.iter().map(item(false));
@@ -86,11 +89,15 @@ impl Folders {
         }
     }
     /// Take the answers to a check of the installs. Those that passed join
-    /// the list, selected, in place of the caches inside them. Those that
-    /// weren't checked stay on offer.
+    /// the list in place of the caches inside them. Those that weren't
+    /// checked stay on offer.
+    ///
+    /// An install joins selected, unless the person had unselected a folder
+    /// inside it. Cleaning the install would remove that folder after all, so
+    /// it joins unselected and the screen says why.
     pub(super) fn add(&mut self, answers: Vec<Option<Result<Target>>>) {
         let offers = std::mem::take(&mut self.installs);
-        let (mut added, mut failed) = self.added.unwrap_or_default();
+        let (mut added, mut failed, mut left) = self.added.unwrap_or_default();
         // An install that passed takes the installs inside it along, so those
         // neither join the list nor stay on offer. One inside an install that
         // failed still stands by itself.
@@ -109,20 +116,24 @@ impl Folders {
                 None => self.installs.push(offer),
                 Some(Err(_)) => failed += 1,
                 Some(Ok(target)) => {
+                    let inside = |item: &&Item| offer.holds(&item.target);
+                    let selected = self.items.iter().filter(inside).all(|item| item.selected);
                     self.items.retain(|item| !offer.holds(&item.target));
                     new.push(Item {
                         target,
                         later: false,
-                        selected: true,
+                        selected,
+                        overrides: !selected,
                     });
                     added += 1;
+                    left += usize::from(!selected);
                 }
             }
         }
         let at = self.items.iter().position(|item| item.later);
         let at = at.unwrap_or(self.items.len());
         self.items.splice(at..at, new);
-        self.added = Some((added, failed));
+        self.added = Some((added, failed, left));
         self.index = self.index.min(self.items.len().saturating_sub(1));
     }
     /// What the screen says about installs, when there is something to say.
@@ -145,9 +156,9 @@ impl Folders {
             }
             return Some(Line::from(note));
         }
-        let (added, failed) = self.added?;
+        let (added, failed, left) = self.added?;
         let stay = if failed == 1 { "stays" } else { "stay" };
-        let note = match (added, failed) {
+        let mut note = match (added, failed) {
             (0, 0) => return None,
             (0, _) => format!("↻ {failed} {} {stay} protected", plural(failed)),
             (_, 0) => format!("↻ {added} {} added", plural(added)),
@@ -156,7 +167,17 @@ impl Folders {
                 plural(added)
             ),
         };
-        Some(Line::from(span(note, t.offer)))
+        // An install takes the folders inside it along, also one the person
+        // had unselected. The install is then theirs to select.
+        match left {
+            0 => {}
+            1 => note += "  ·  1 not selected: it holds a folder you unselected",
+            _ => note += &format!("  ·  {left} not selected: they hold folders you unselected"),
+        }
+        Some(Line::from(span(
+            fit(&note, width).trim_end().to_owned(),
+            t.offer,
+        )))
     }
     pub(super) fn draw(&self, f: &mut Frame, r: Rect, t: Theme, method: Option<Method>) {
         let (count, total) = self.total();
@@ -276,6 +297,8 @@ impl Folders {
         if large {
             let hint = if item.later {
                 "◷ After the app quits  ·  Approval expires in 24 hours."
+            } else if item.overrides && !item.selected {
+                "□ Holds a folder you unselected. Selecting this removes that folder too."
             } else if target.kind.download() {
                 "↻ Reinstalling may require downloads and scripts."
             } else {

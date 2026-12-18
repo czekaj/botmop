@@ -5,7 +5,7 @@ use crate::console::{
     app_name, blocker, brief, cleanable, commits_title, date, held, idle_label, label, unmerged,
 };
 use botmop::{
-    git::{History, Landed, Tree},
+    git::{self, History, Landed, Tree},
     inventory::{self, OFFERED, Report, Row},
     policy::{self, DAY, HOUR},
 };
@@ -36,6 +36,14 @@ impl Commits {
 /// project can't hold up keys, and only a few run at a time.
 pub(super) struct Reader {
     known: BTreeMap<String, Commits>,
+    /// What each answer rests on: the project's branches as [`git::basis`]
+    /// numbers them. Nothing when they couldn't be listed.
+    basis: BTreeMap<String, Option<u64>>,
+    /// The worktrees a cleanup review asked about, each with the round of
+    /// that review and the project's branches at that moment.
+    asked: BTreeMap<String, (u64, Option<u64>)>,
+    /// Counts the reviews. A read carries the round it started in.
+    round: u64,
     queue: VecDeque<Tree>,
     running: usize,
     /// How many may run at once.
@@ -43,12 +51,17 @@ pub(super) struct Reader {
     tx: mpsc::Sender<Answer>,
     rx: mpsc::Receiver<Answer>,
 }
-type Answer = (String, Result<Option<History>>);
+/// A worktree, the round its read started in, what the answer rests on and
+/// the answer.
+type Answer = (Tree, u64, Option<u64>, Result<Option<History>>);
 impl Default for Reader {
     fn default() -> Self {
         let (tx, rx) = mpsc::channel();
         Self {
             known: BTreeMap::new(),
+            basis: BTreeMap::new(),
+            asked: BTreeMap::new(),
+            round: 0,
             queue: VecDeque::new(),
             running: 0,
             limit: 2,
@@ -72,33 +85,83 @@ impl Reader {
     }
     /// Read this worktree's commits once more, when what it was compared
     /// with has changed since.
-    pub(super) fn again(&mut self, tree: &Tree) {
+    fn again(&mut self, tree: &Tree) {
         if matches!(self.known.get(&tree.id()), Some(Commits::Reading)) {
             return;
         }
         self.known.insert(tree.id(), Commits::Reading);
         self.queue.push_back(tree.clone());
     }
+    /// Start a cleanup review. What it shows has to be true now, so the
+    /// answers from before it count only where nothing has changed.
+    pub(super) fn begin(&mut self) {
+        self.round += 1;
+    }
+    /// Have a current answer for this worktree in the review that began last.
+    /// `now` numbers its project's branches as they are. An answer that rests
+    /// on other branches is read again, also when it had no main branch to
+    /// compare with, and so is one that failed.
+    pub(super) fn review(&mut self, tree: &Tree, now: Option<u64>) {
+        let id = tree.id();
+        self.asked.insert(id.clone(), (self.round, now));
+        let stale = match self.known.get(&id) {
+            None | Some(Commits::Reading) => false,
+            Some(Commits::Failed) => true,
+            Some(_) => now.is_none() || self.basis.get(&id).copied().flatten() != now,
+        };
+        if stale {
+            self.again(tree);
+        }
+        self.want(tree, false);
+    }
+    /// Keep an answer. One that was on its way when a review began counts
+    /// for that review only if the branches it rests on are still the ones
+    /// the review found. Otherwise the worktree is read once more, and that
+    /// read starts after the review did.
+    pub(super) fn take(
+        &mut self,
+        tree: Tree,
+        round: u64,
+        basis: Option<u64>,
+        answer: Result<Option<History>>,
+    ) {
+        let id = tree.id();
+        let current = self
+            .asked
+            .get(&id)
+            .is_none_or(|&(asked, now)| round >= asked || (now.is_some() && basis == now));
+        if !current {
+            self.queue.push_back(tree);
+            return;
+        }
+        let commits = match answer {
+            Ok(Some(history)) => Commits::Read(history),
+            Ok(None) => Commits::NoBase,
+            Err(_) => Commits::Failed,
+        };
+        self.known.insert(id.clone(), commits);
+        self.basis.insert(id, basis);
+    }
     /// Take the answers that have arrived and start the next reads. Returns
     /// whether any are still on their way.
     pub(super) fn poll(&mut self) -> bool {
-        while let Ok((id, answer)) = self.rx.try_recv() {
+        while let Ok((tree, round, basis, answer)) = self.rx.try_recv() {
             self.running = self.running.saturating_sub(1);
-            let commits = match answer {
-                Ok(Some(history)) => Commits::Read(history),
-                Ok(None) => Commits::NoBase,
-                Err(_) => Commits::Failed,
-            };
-            self.known.insert(id, commits);
+            self.take(tree, round, basis, answer);
         }
         while self.running < self.limit
             && let Some(tree) = self.queue.pop_front()
         {
-            let tx = self.tx.clone();
+            let (tx, round) = (self.tx.clone(), self.round);
             self.running += 1;
             // Nothing here writes, so the program can end while this runs.
             std::thread::spawn(move || {
-                let _ = tx.send((tree.id(), tree.history()));
+                // The answer comes from one listing of the branches, and so
+                // does the number that says which listing it was.
+                let listed = git::tips(&tree.repo);
+                let basis = listed.as_ref().ok().map(|listed| git::basis(listed));
+                let answer = listed.and_then(|listed| tree.history_from(&listed));
+                let _ = tx.send((tree, round, basis, answer));
             });
         }
         self.running > 0

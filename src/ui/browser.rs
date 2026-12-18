@@ -7,6 +7,7 @@ use botmop::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 use throbber_widgets_tui::ThrobberState;
+use unicode_width::UnicodeWidthStr;
 
 /// The width of the column that counts a worktree's unmerged commits.
 const MARK: usize = 5;
@@ -263,7 +264,9 @@ impl Browser {
             if let Some(h) = self.commits.get(&r.id).and_then(card::Commits::unmerged) {
                 let room = body.width as usize;
                 let brief = format!("↑ {}", unmerged_brief(h));
-                if changed.width() + 7 + brief.chars().count() <= room {
+                // Counted in the cells a terminal draws, which a wide letter
+                // takes two of.
+                if changed.width() + 7 + brief.width() <= room {
                     changed.push_span(span("   ·   ", t.edge));
                     changed.push_span(span(brief, t.wait));
                 } else {
@@ -271,11 +274,7 @@ impl Browser {
                     // commits are matters more than the last change, which
                     // the card shows. The column's heading names the branch.
                     let short = format!("↑ {}", unmerged_short(h));
-                    let text = if brief.chars().count() <= room {
-                        brief
-                    } else {
-                        short
-                    };
+                    let text = if brief.width() <= room { brief } else { short };
                     changed = Line::from(span(fit(&text, room), t.wait));
                 }
             }
@@ -566,22 +565,19 @@ pub fn browse(scan: Scan, motion: bool, start: Start) -> Result<Outcome> {
                 // The review names the worktrees whose commits the main
                 // branch lacks, so those commits are read first.
                 let ids: BTreeSet<String> = included.iter().map(|r| r.id.clone()).collect();
-                // A comparison read earlier may be with a main branch that
-                // has moved since, so those are read again.
-                let mut tips = BTreeMap::new();
+                // An answer from earlier may rest on branches that have
+                // changed since: the main branch moved, a fetch brought a
+                // closer one or a copy on a remote, or a project got its main
+                // branch. Those are read again, and so is one that is still
+                // on its way from before.
+                b.commits.begin();
+                let mut now = BTreeMap::new();
                 for r in &included {
-                    let now = tips
-                        .entry(&r.tree.repo)
-                        .or_insert_with(|| botmop::git::tips(&r.tree.repo).ok());
-                    let stale = match b.commits.get(&r.id) {
-                        Some(card::Commits::Read(h)) => now.as_ref().is_none_or(|now| h.moved(now)),
-                        Some(card::Commits::Failed) => true,
-                        _ => false,
-                    };
-                    if stale {
-                        b.commits.again(&r.tree);
-                    }
-                    b.commits.want(&r.tree, false);
+                    let now = *now.entry(&r.tree.repo).or_insert_with(|| {
+                        let listed = botmop::git::tips(&r.tree.repo).ok();
+                        listed.map(|listed| botmop::git::basis(&listed))
+                    });
+                    b.commits.review(&r.tree, now);
                 }
                 let mut frame = 0;
                 let mut left = false;

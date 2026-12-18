@@ -163,7 +163,9 @@ fn place(h: &History) -> String {
     match &h.held {
         // A remote's branch is known only as it was at the last fetch.
         Some(Held::Remote(name)) => format!(", also on {name} as of last fetch"),
-        Some(Held::Here) => ", only on this computer".into(),
+        // A remote holds the older ones.
+        Some(Held::Here(only)) if *only < h.ahead => format!(", {only} only on this computer"),
+        Some(Held::Here(_)) => ", only on this computer".into(),
         None => String::new(),
     }
 }

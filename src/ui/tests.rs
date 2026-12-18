@@ -182,7 +182,7 @@ fn sample(reason: &str, owner: Owner) -> Row {
             usage,
             reason: reason.into(),
             target: None,
-            whole: None,
+            hidden: None,
         }],
         history: None,
     }
@@ -429,7 +429,6 @@ fn history(ahead: usize, behind: usize) -> History {
         remote: false,
         landed: (ahead > 0).then_some(Landed::Missing),
         held: None,
-        tip: Default::default(),
     }
 }
 /// The card as Enter opens it on the only row of a list.
@@ -651,7 +650,7 @@ fn folder(row: &Row, path: &str, kind: Kind, bytes: u64, reason: &str) -> Output
         usage,
         reason: reason.into(),
         target: matches!(reason, "ready" | "app_open").then_some(target),
-        whole: None,
+        hidden: None,
     }
 }
 /// A worktree whose main branch lacks `ahead` of its commits.
@@ -703,8 +702,10 @@ fn unmerged_commits_are_marked_apart_from_the_cleanup_status() {
     assert!(!tasks.any(|l| l.contains('↑')), "{quiet}");
 
     // The mark shows whatever the cleanup status is.
-    list.commits
-        .know("W100", card::Commits::Read(unmerged(2, Some(Held::Here))));
+    list.commits.know(
+        "W100",
+        card::Commits::Read(unmerged(2, Some(Held::Here(2)))),
+    );
     let remote = Held::Remote("origin/task-1".into());
     list.commits
         .know("W101", card::Commits::Read(unmerged(120, Some(remote))));
@@ -745,13 +746,41 @@ fn unmerged_commits_are_marked_apart_from_the_cleanup_status() {
     let narrow = view(&mut list, 48);
     let said = "↑ 2 commits, only on this computer";
     assert!(narrow.contains(said), "{narrow}");
+    // A remote can hold the older commits and lack the newest.
+    let partly = unmerged(3, Some(Held::Here(1)));
+    assert_eq!(
+        partly.elsewhere().as_deref(),
+        Some("Only this computer has 1 of them.")
+    );
+    list.commits.know("W100", card::Commits::Read(partly));
+    let said = "↑ 3 commits not in main, 1 only on this computer";
+    let some = view(&mut list, 100);
+    assert!(some.contains(said), "{some}");
+    // Room is counted in the cells a terminal draws. A wide letter takes
+    // two, so this line is 47 cells of 44 letters: too long for the 44 cells
+    // of a 48-column window, where the short form fits.
+    let wide = History {
+        base: "設定値".into(),
+        ..unmerged(1, Some(Held::Here(1)))
+    };
+    list.commits.know("W100", card::Commits::Read(wide));
+    let narrow = view(&mut list, 48);
+    let said = "↑ 1 commit, only on this computer";
+    assert!(narrow.contains(said), "{narrow}");
+    let roomy = view(&mut list, 51);
+    assert!(roomy.contains("↑ 1 commit not in"), "{roomy}");
+    assert!(roomy.contains("only on this computer"), "{roomy}");
+    list.commits.know(
+        "W100",
+        card::Commits::Read(unmerged(2, Some(Held::Here(2)))),
+    );
 
     // The card says it under the path, in full, at any width.
     let read = |held| card::Commits::Read(unmerged(1, held));
     let wide = card(
         (100, 30),
         sample("ready", Owner::Git),
-        read(Some(Held::Here)),
+        read(Some(Held::Here(1))),
         true,
     );
     let said = "▲ 1 commit here isn't in main. Only this computer has it.";
@@ -764,7 +793,7 @@ fn unmerged_commits_are_marked_apart_from_the_cleanup_status() {
     let narrow = card(
         (46, 40),
         sample("ready", Owner::Git),
-        read(Some(Held::Here)),
+        read(Some(Held::Here(1))),
         true,
     );
     assert!(
@@ -862,7 +891,7 @@ fn the_review_names_unmerged_work_before_the_folders() {
     assert!(report.unmerged(&ready[2..]).is_empty());
 }
 fn unmerged_history() -> History {
-    unmerged(2, Some(botmop::git::Held::Here))
+    unmerged(2, Some(botmop::git::Held::Here(2)))
 }
 
 #[test]
@@ -955,6 +984,32 @@ fn installs_are_offered_on_the_cleanup_screen_and_join_it_when_asked_for() {
         "{after}"
     );
 
+    // The person unselected the cache, and the install would remove it after
+    // all. So the install joins unselected, and its row says why.
+    let mut kept = cleanup::Folders::new(&targets, &[], row.offers(), true);
+    let cache = |item: &&mut cleanup::Item| item.target.rel.ends_with(".vite");
+    kept.items.iter_mut().find(cache).unwrap().selected = false;
+    kept.add(vec![passed.target.clone().map(Ok)]);
+    kept.index = 1;
+    let held = draw(&kept, 100);
+    for text in [
+        "3.00 MB selected   ·   1 of 2 folders",
+        "↻ 1 install added  ·  1 not selected: it holds a folder you unselected",
+        "□ Holds a folder you unselected. Selecting this removes that folder too.",
+    ] {
+        assert!(held.contains(text), "lost {text} in {held}");
+    }
+    assert!(!held.contains("Vite cache"), "{held}");
+    // Selecting it is then the person's own choice.
+    kept.items[1].selected = true;
+    let chosen = draw(&kept, 100);
+    for text in [
+        "85.0 MB selected   ·   2 of 2 folders",
+        "↻ Reinstalling may require downloads and scripts.",
+    ] {
+        assert!(chosen.contains(text), "lost {text} in {chosen}");
+    }
+
     // A check that was stopped leaves the install on offer.
     folders.add(vec![None]);
     let stopped = draw(&folders, 100);
@@ -988,11 +1043,13 @@ fn an_install_inside_another_is_counted_and_chosen_once() {
         folder(&row, "dist", Kind::Build, 3_000_000, "ready"),
     ];
     row.usage.exclusive = 133_000_000;
-    // The scan measured the packages with everything inside them, also the
-    // cache that a filter left out of the list.
-    let mut all = row.outputs[0].usage.clone();
-    all.exclusive += 52_000_000;
-    row.outputs[0].whole = Some(all);
+    // The scan measured a cache inside the packages that a filter left out
+    // of the list. The packages take it along.
+    row.outputs[0].hidden = Some(Usage {
+        exclusive: 2_000_000,
+        files: 1,
+        ..Default::default()
+    });
     let offers = row.offers();
     let sizes: Vec<_> = offers.iter().map(|o| o.usage.estimate()).collect();
     assert_eq!(sizes, [132_000_000, 50_000_000]);
@@ -1122,4 +1179,71 @@ fn a_worktree_with_almost_nothing_to_clean_leads_with_what_is_protected() {
     small.outputs.remove(0);
     small.usage.exclusive = 4_100;
     assert_eq!(card::state(&small, &report).2, "Can clean now");
+}
+
+#[test]
+fn a_cleanup_review_reads_again_what_rests_on_branches_that_changed() {
+    use card::Commits::*;
+    let tree = sample("ready", Owner::Git).tree;
+    let id = tree.id();
+    let state = |reader: &card::Reader| match reader.get(&id) {
+        Some(Reading) => "reading",
+        Some(Read(_)) => "read",
+        Some(NoBase) => "no main branch",
+        Some(Failed) => "failed",
+        None => "not asked",
+    };
+    let found = || Ok(Some(history(1, 0)));
+    let mut reader = card::Reader::default();
+    // An answer from before any review counts as it is. The number says
+    // which branches it rests on.
+    reader.want(&tree, false);
+    reader.take(tree.clone(), 0, Some(1), Ok(None));
+    assert_eq!(state(&reader), "no main branch");
+    // A review keeps it while the branches are as they were.
+    reader.begin();
+    reader.review(&tree, Some(1));
+    assert_eq!(state(&reader), "no main branch");
+    // Once a branch changed it is read again, also where the project had no
+    // main branch before: it may have one now.
+    reader.begin();
+    reader.review(&tree, Some(2));
+    assert_eq!(state(&reader), "reading");
+    // An answer that was on its way from before the review rests on the old
+    // branches, so the review waits for a new one.
+    reader.take(tree.clone(), 1, Some(1), found());
+    assert_eq!(state(&reader), "reading");
+    // The read that started after the review counts, whatever it found.
+    reader.take(tree.clone(), 2, Some(3), found());
+    assert_eq!(state(&reader), "read");
+
+    // An answer on its way counts when it rests on the branches the review
+    // found.
+    reader.begin();
+    reader.review(&tree, Some(4));
+    reader.begin();
+    reader.review(&tree, Some(5));
+    assert_eq!(state(&reader), "reading");
+    reader.take(tree.clone(), 3, Some(5), Ok(None));
+    assert_eq!(state(&reader), "no main branch");
+
+    // A read that failed is tried again.
+    reader.begin();
+    reader.review(&tree, Some(6));
+    reader.take(tree.clone(), 5, Some(6), Err(anyhow::anyhow!("git failed")));
+    assert_eq!(state(&reader), "failed");
+    reader.begin();
+    reader.review(&tree, Some(6));
+    assert_eq!(state(&reader), "reading");
+    reader.take(tree.clone(), 6, Some(6), found());
+    assert_eq!(state(&reader), "read");
+    // Where the branches can't be listed, no earlier answer is taken on
+    // trust.
+    reader.begin();
+    reader.review(&tree, None);
+    assert_eq!(state(&reader), "reading");
+    reader.take(tree.clone(), 6, None, found());
+    assert_eq!(state(&reader), "reading");
+    reader.take(tree.clone(), 7, None, found());
+    assert_eq!(state(&reader), "read");
 }

@@ -7,6 +7,7 @@ use std::{
     env,
     ffi::{OsStr, OsString},
     fs,
+    hash::{DefaultHasher, Hash, Hasher},
     io::Read,
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
@@ -92,13 +93,54 @@ fn personal_ignores() -> &'static OsStr {
         }
     })
 }
-/// A project's branches, here and on its remote, one to a line: the full
-/// name, the commit it names now and, for a name that stands for another
-/// branch, that branch.
+/// What a comparison with a project's main branch rests on, one to a line:
+/// each branch here and on a remote with its full name, the commit it names
+/// now and, for a name that stands for another branch, that branch. The last
+/// line is `HEAD` with the branch the main checkout is on.
 pub fn tips(repo: &Path) -> Result<String> {
     let format = "--format=%(refname) %(objectname) %(symref)";
-    let places = ["refs/heads", "refs/remotes/origin"];
-    run(repo, &["for-each-ref", format, places[0], places[1]])
+    let places = ["refs/heads", "refs/remotes"];
+    let mut listed = run(repo, &["for-each-ref", format, places[0], places[1]])?;
+    let checked_out = run(repo, &["symbolic-ref", "--short", "-q", "HEAD"]);
+    listed.push_str("HEAD ");
+    listed.push_str(checked_out.as_deref().map_or("", str::trim));
+    listed.push('\n');
+    Ok(listed)
+}
+/// The names a project's main branch can have, the likeliest first: the one
+/// its remote names, `main`, `master` and the branch of the main checkout.
+fn mains(listed: &str) -> Vec<&str> {
+    let mut names = vec![];
+    let mut checked_out = None;
+    for line in listed.lines() {
+        let mut parts = line.splitn(3, ' ');
+        match (parts.next(), parts.next(), parts.next()) {
+            (Some("refs/remotes/origin/HEAD"), _, Some(target)) => {
+                names.extend(target.strip_prefix("refs/remotes/origin/"))
+            }
+            (Some("HEAD"), Some(branch), _) if !branch.is_empty() => checked_out = Some(branch),
+            _ => {}
+        }
+    }
+    names.extend(["main", "master"]);
+    names.extend(checked_out);
+    names
+}
+/// A number that changes when a comparison read from what [`tips`] printed
+/// could come out differently: a branch that can be the main one appears,
+/// moves or goes, a branch on a remote does, or the main checkout changes
+/// branch. Another worktree's own branch moves without changing it.
+pub fn basis(listed: &str) -> u64 {
+    let names = mains(listed);
+    let mut hash = DefaultHasher::new();
+    for line in listed.lines() {
+        let name = line.split(' ').next().unwrap_or("");
+        let local = name.strip_prefix("refs/heads/");
+        if local.is_none_or(|branch| names.contains(&branch)) {
+            line.hash(&mut hash);
+        }
+    }
+    hash.finish()
 }
 pub(crate) fn run(dir: &Path, args: &[&str]) -> Result<String> {
     finish(command(dir), dir, args)
@@ -448,10 +490,6 @@ pub struct History {
     /// Where else its commits are when the base lacks them. Nothing when
     /// Botmop didn't look or couldn't tell.
     pub held: Option<Held>,
-    /// The base branch's full name and the commit it named when this was
-    /// read. Everything above compares with that commit.
-    #[serde(skip)]
-    pub tip: (String, String),
 }
 /// Where a worktree's own commits stand on its base branch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -471,8 +509,9 @@ pub enum Landed {
 pub enum Held {
     /// A branch on a remote holds all of them, as of the last fetch.
     Remote(String),
-    /// No branch on a remote does, so this computer has the only copy.
-    Here,
+    /// No branch on a remote holds all of them. This computer has the only
+    /// copy of this many, the newest among them. A remote may hold the rest.
+    Here(usize),
 }
 impl History {
     pub const LISTED: usize = 50;
@@ -480,16 +519,6 @@ impl History {
     const PATIENCE: Duration = Duration::from_secs(5);
     /// The most file names, in bytes, that the search is narrowed to.
     const NAMED: usize = 64 * 1024;
-    /// Whether the branch this was compared with has moved since. `tips` is
-    /// what [`tips`] prints for the repository now.
-    pub fn moved(&self, tips: &str) -> bool {
-        let (name, commit) = &self.tip;
-        let now = tips.lines().find_map(|line| {
-            let mut parts = line.splitn(3, ' ');
-            (parts.next() == Some(name)).then(|| parts.next().unwrap_or(""))
-        });
-        now != Some(commit)
-    }
     /// The worktree has commits that Botmop didn't find on the base.
     pub fn unmerged(&self) -> bool {
         self.ahead > 0 && self.landed == Some(Landed::Missing)
@@ -499,7 +528,10 @@ impl History {
         let them = if self.ahead == 1 { "it" } else { "them" };
         Some(match self.held.as_ref().filter(|_| self.unmerged())? {
             Held::Remote(name) => format!("{name} has {them} as of your last fetch."),
-            Held::Here => format!("Only this computer has {them}."),
+            Held::Here(only) if *only < self.ahead => {
+                format!("Only this computer has {only} of them.")
+            }
+            Held::Here(_) => format!("Only this computer has {them}."),
         })
     }
     /// Where the worktree's own commits stand, in a sentence.
@@ -526,24 +558,22 @@ impl Tree {
     /// Git runs in the main checkout and never in the worktree, where a
     /// running program would make the worktree look in use.
     pub fn history(&self) -> Result<Option<History>> {
-        let listed = tips(&self.repo)?;
+        self.history_from(&tips(&self.repo)?)
+    }
+    /// The same, from what [`tips`] printed. Whoever keeps the answer can
+    /// then tell with [`basis`] whether it still holds.
+    pub fn history_from(&self, listed: &str) -> Result<Option<History>> {
         // Each branch with the commit it names now. Everything below compares
         // with that commit, so a branch that moves meanwhile changes nothing.
         let mut known = BTreeMap::new();
-        let mut names = vec![];
         for line in listed.lines() {
             let mut parts = line.splitn(3, ' ');
             let (name, commit) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
-            let target = parts.next().unwrap_or("");
-            if name == "refs/remotes/origin/HEAD" {
-                names.extend(target.strip_prefix("refs/remotes/origin/"));
-            } else {
+            if name != "refs/remotes/origin/HEAD" && name != "HEAD" {
                 known.insert(name, commit);
             }
         }
-        names.extend(["main", "master"]);
-        let checked_out = run(&self.repo, &["symbolic-ref", "--short", "-q", "HEAD"]);
-        names.extend(checked_out.as_deref().map(str::trim));
+        let names = mains(listed);
         let own = self.branch.as_ref().map(|b| format!("refs/heads/{b}"));
         let mut best: Option<(usize, usize, String, &str)> = None;
         for name in names {
@@ -606,7 +636,7 @@ impl Tree {
             _ => self.landed(tip, behind, &commits).unwrap_or(None),
         };
         let held = match landed {
-            Some(Landed::Missing) => self.held(),
+            Some(Landed::Missing) => self.held(tip),
             _ => None,
         };
         let remote = base.starts_with("refs/remotes/");
@@ -622,16 +652,17 @@ impl Tree {
             remote,
             landed,
             held,
-            tip: (base.clone(), tip.to_owned()),
         }))
     }
-    /// Look for a branch on a remote that holds every commit here.
-    fn held(&self) -> Option<Held> {
+    /// Look for a branch on a remote that holds every commit here that
+    /// `base` lacks. Without one, count the commits that no remote holds.
+    fn held(&self, base: &str) -> Option<Held> {
+        let until = Instant::now() + History::PATIENCE;
         let mut refs = command(&self.repo);
         refs.args(["for-each-ref", "--format=%(refname) %(symref)"])
             .arg(format!("--contains={}", self.head))
             .arg("refs/remotes");
-        let listed = within(refs, Instant::now() + History::PATIENCE).ok()?;
+        let listed = within(refs, until).ok()?;
         let listed = String::from_utf8_lossy(&listed);
         // A remote's `HEAD` is another name for one of its branches, and the
         // only name here that points at a name. A branch can end in `/HEAD`.
@@ -639,7 +670,16 @@ impl Tree {
             .lines()
             .filter_map(|line| line.strip_suffix(' '))
             .find_map(|name| name.strip_prefix("refs/remotes/"));
-        Some(branch.map_or(Held::Here, |name| Held::Remote(crate::safe(name))))
+        if let Some(name) = branch {
+            return Some(Held::Remote(crate::safe(name)));
+        }
+        // No branch holds the newest commit. One may hold the older ones.
+        let mut only = command(&self.repo);
+        only.args(["rev-list", "--count", &self.head, "--not", base]);
+        only.args(["--remotes", "--"]);
+        let only = within(only, until).ok()?;
+        let only: usize = String::from_utf8_lossy(&only).trim().parse().ok()?;
+        (only > 0).then_some(Held::Here(only))
     }
     /// Where this worktree's own commits stand on `base`. Like `history`,
     /// this only reads and stays out of the worktree. Nothing when it can't
@@ -668,11 +708,16 @@ impl Tree {
         }
         let ours = format!("{base}...{}", self.head);
         // After a rebase or a cherry-pick each commit has a twin on the base.
-        let twins = ["rev-list", "--count", "--right-only", "--cherry-pick"];
-        let mut alone = git(&twins);
-        alone.args([&ours, "--"]);
-        if within(alone, until)?.trim_ascii() == b"0" {
-            return Ok(Some(Landed::Merged));
+        // Git finds twins by its own rule, which leaves spaces out. A single
+        // commit is its own whole change, so the search below finds its twin
+        // too and compares it to the letter.
+        if own.len() > 1 {
+            let twins = ["rev-list", "--count", "--right-only", "--cherry-pick"];
+            let mut alone = git(&twins);
+            alone.args([&ours, "--"]);
+            if within(alone, until)?.trim_ascii() == b"0" {
+                return Ok(Some(Landed::Merged));
+            }
         }
         // A squash puts all of them in one commit. Compare what they change
         // together with each commit the base made to the same files.
@@ -728,27 +773,66 @@ impl Tree {
                 .map(|(_, commit)| commit);
             Ok(Some(found.collect()))
         };
-        // The lines around an edit say where it is, so two commits that make
-        // the same edit in two places differ.
-        let Some(exact) = same("--unified=3")? else {
-            return Ok(None);
-        };
-        if !exact.is_empty() {
-            return Ok(Some(Landed::Merged));
-        }
-        // The base can change those lines before it takes the squash. The
-        // edits are then the same and the lines around them aren't.
+        // The base can change the lines around an edit before it takes the
+        // squash. Git names a change by its edits alone, without the lines
+        // around them and without their spaces, so the search goes by that.
         let Some(found) = same("--unified=0")? else {
             return Ok(None);
         };
         if found.is_empty() {
             return Ok(Some(Landed::Missing));
         }
-        // Without the lines around it an edit could be another one that looks
-        // the same, such as the same number raised in a second place. The
-        // title says which it is: a squash takes it from the commit it
-        // replaces. Every candidate is read, however many, in the time left.
-        for some in found.chunks(64) {
+        // Such a name fits every commit that makes edits which look the same
+        // anywhere in those files, such as the same number raised in a second
+        // place. The squash makes the worktree's own edits: the same text to
+        // the letter, at the same lines once the lines the base added and
+        // removed above them are counted.
+        let fork = within(git(&["merge-base", base, &self.head]), until)?;
+        let fork = String::from_utf8_lossy(&fork);
+        let fork = fork.lines().next().context("no commit in common")?;
+        let places = |from: &str, to: &str| -> Result<Places> {
+            let mut patch = git(&["diff"]);
+            patch.args(plain).args(["--unified=0", from, to, "--"]);
+            patch.args(&paths);
+            places(&within(patch, until)?).context("unexpected patch")
+        };
+        let ours = places(fork, &self.head)?;
+        // The commits that make the same edits where nothing says at which
+        // lines: the base changed those very lines first.
+        let mut unplaced = vec![];
+        for commit in &found {
+            let before = format!("{commit}^");
+            // A commit that can't be read this way, such as a project's
+            // first one, is no match. Running out of time is no answer.
+            let read = places(fork, &before).and_then(|between| {
+                let theirs = places(&before, commit)?;
+                Ok(placed(&ours, &theirs, &between))
+            });
+            match read {
+                Ok(Place::Same) => return Ok(Some(Landed::Merged)),
+                Ok(Place::Unknown) => unplaced.push(commit.as_str()),
+                Ok(Place::Elsewhere) => {}
+                Err(_) => ensure!(Instant::now() < until, "Git took too long"),
+            }
+        }
+        if unplaced.is_empty() {
+            return Ok(Some(Landed::Missing));
+        }
+        // Two things can still say that such a commit is the squash. The
+        // lines around its edits are the ones around the worktree's.
+        let Some(around) = same("--unified=3")? else {
+            return Ok(None);
+        };
+        if unplaced
+            .iter()
+            .any(|commit| around.iter().any(|c| c == commit))
+        {
+            return Ok(Some(Landed::Merged));
+        }
+        // Or it has the title of a commit here: a squash takes its title
+        // from the commit it replaces. Every one is read, however many, in
+        // the time left.
+        for some in unplaced.chunks(64) {
             let mut titles = git(&["log", "--no-walk", "--no-show-signature", "--format=%s"]);
             titles.args(some).arg("--");
             let titles = within(titles, until)?;
@@ -758,46 +842,6 @@ impl Tree {
                     .any(|ours| !ours.subject.is_empty() && retitled(&ours.subject, &theirs))
             });
             if merged {
-                return Ok(Some(Landed::Merged));
-            }
-        }
-        // Under another title, where the edit is says which it is. A squash
-        // edits the very lines the worktree does: the same line numbers, once
-        // the lines the base added and removed above them are counted.
-        let fork = within(git(&["merge-base", base, &self.head]), until)?;
-        let fork = String::from_utf8_lossy(&fork);
-        let fork = fork.lines().next().context("no commit in common")?;
-        let places = |from: &str, to: &str| -> Result<Option<Places>> {
-            let mut patch = git(&["diff"]);
-            patch.args(plain).args(["--unified=0", from, to, "--"]);
-            patch.args(&paths);
-            Ok(places(&within(patch, until)?))
-        };
-        let Some(ours) = places(fork, &self.head)? else {
-            return Ok(Some(Landed::Missing));
-        };
-        for commit in &found {
-            let before = format!("{commit}^");
-            // A commit that can't be read this way, such as a project's
-            // first one, is no match. Running out of time is no answer.
-            let read = places(fork, &before).and_then(|between| {
-                let theirs = places(&before, commit)?;
-                Ok(between.zip(theirs))
-            });
-            let Ok(read) = read else {
-                ensure!(Instant::now() < until, "Git took too long");
-                continue;
-            };
-            let same_lines = read.is_some_and(|(between, theirs)| {
-                ours.len() == theirs.len()
-                    && ours.iter().all(|(file, edits)| {
-                        let moved = between.get(file).map_or(&[][..], Vec::as_slice);
-                        theirs
-                            .get(file)
-                            .is_some_and(|theirs| aligned(edits, theirs, moved))
-                    })
-            });
-            if same_lines {
                 return Ok(Some(Landed::Merged));
             }
         }
@@ -839,18 +883,42 @@ impl Tree {
 /// An edit in a patch without context: the old line it starts at, or follows
 /// when it removes none, then how many lines it removes and adds.
 type Edit = (u64, u64, u64);
-/// The edits a patch makes to each file, under the line that names the file.
-type Places = BTreeMap<Vec<u8>, Vec<Edit>>;
-/// Read where a patch printed without context changes each file. Nothing
-/// when a change has no lines to place, as for a binary file or a new mode.
+/// What a patch printed without context does to one file.
+#[derive(Debug, Default, PartialEq)]
+struct Change {
+    edits: Vec<Edit>,
+    /// The lines it removes and adds as the patch prints them, with every
+    /// space. For a file whose lines the patch doesn't print, what it says
+    /// in their place: the two versions' names, or the new mode.
+    text: Vec<u8>,
+}
+/// The changes a patch makes, each under the line that names its file.
+type Places = BTreeMap<Vec<u8>, Change>;
+/// Read what a patch printed without context changes in each file, and
+/// where. Nothing when it isn't such a patch.
 fn places(patch: &[u8]) -> Option<Places> {
     let mut files = Places::new();
-    let mut file = None;
+    let mut file: Option<&[u8]> = None;
+    // Whether the lines are an edit's own. Before the first edit they
+    // describe the file.
+    let mut edits = false;
+    let mut versions: &[u8] = b"";
     for line in patch.split(|b| *b == b'\n') {
         if line.starts_with(b"diff --git ") {
-            files.insert(line.to_vec(), vec![]);
-            file = Some(line);
-        } else if let Some(edit) = line.strip_prefix(b"@@ -") {
+            files.insert(line.to_vec(), Change::default());
+            (file, edits, versions) = (Some(line), false, b"");
+            continue;
+        }
+        let Some(change) = file.and_then(|file| files.get_mut(file)) else {
+            continue;
+        };
+        let mut keep = |lines: &[&[u8]]| {
+            for line in lines {
+                change.text.extend_from_slice(line);
+                change.text.push(b'\n');
+            }
+        };
+        if let Some(edit) = line.strip_prefix(b"@@ -") {
             // `@@ -12,3 +14,2 @@`, where a count of one is left out.
             let edit = std::str::from_utf8(edit).ok()?;
             let (old, rest) = edit.split_once(" +")?;
@@ -860,23 +928,75 @@ fn places(patch: &[u8]) -> Option<Places> {
                 Some((at.parse().ok()?, count.parse().ok()?))
             };
             let ((at, removed), (_, added)) = (span(old)?, span(new)?);
-            files.get_mut(file?)?.push((at, removed, added));
+            change.edits.push((at, removed, added));
+            edits = true;
+        } else if edits {
+            // The last one can say that the file doesn't end in a line break.
+            if matches!(line.first(), Some(b'-' | b'+' | b'\\')) {
+                keep(&[line]);
+            }
+        } else if line.starts_with(b"index ") {
+            versions = line;
+        } else if line.starts_with(b"Binary files ") {
+            // Only the two versions' names say what a change to such a file
+            // is. For any other file they differ with the rest of the file.
+            keep(&[versions, line]);
+        } else if [
+            &b"old mode "[..],
+            b"new mode ",
+            b"new file mode ",
+            b"deleted file mode ",
+        ]
+        .iter()
+        .any(|mode| line.starts_with(mode))
+        {
+            keep(&[line]);
         }
     }
-    files
-        .values()
-        .all(|edits| !edits.is_empty())
-        .then_some(files)
+    Some(files)
 }
-/// Whether `theirs` edits the lines of one file that `ours` edits. The two
-/// start from different versions of the file, and `moved` is what changed
-/// from ours to theirs: its edits above a line shift that line. An edit of
-/// `moved` that touches the same lines leaves no place to compare.
-fn aligned(ours: &[Edit], theirs: &[Edit], moved: &[Edit]) -> bool {
-    let place = |&(at, removed, _): &Edit| -> Option<i64> {
+/// Where the edits of one change are, seen from another.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Place {
+    /// At the same lines.
+    Same,
+    /// At other lines, or they aren't the same edits.
+    Elsewhere,
+    /// The same edits, where nothing says at which lines.
+    Unknown,
+}
+/// Whether `theirs` makes the edits of `ours`, to the letter and at the same
+/// lines. The two start from different versions of the files, and `between`
+/// is what changed from ours to theirs.
+fn placed(ours: &Places, theirs: &Places, between: &Places) -> Place {
+    if ours.len() != theirs.len() {
+        return Place::Elsewhere;
+    }
+    let mut all = Place::Same;
+    for (file, mine) in ours {
+        let Some(other) = theirs.get(file).filter(|other| other.text == mine.text) else {
+            return Place::Elsewhere;
+        };
+        let moved = between.get(file).map_or(&[][..], |c| &c.edits);
+        match aligned(&mine.edits, &other.edits, moved) {
+            Place::Same => {}
+            Place::Unknown => all = Place::Unknown,
+            Place::Elsewhere => return Place::Elsewhere,
+        }
+    }
+    all
+}
+/// Whether `theirs` edits the lines of one file that `ours` edits. `moved` is
+/// what changed in the file from ours to theirs: its edits above a line shift
+/// that line. Where it added lines at the very point ours adds lines, theirs
+/// can be before, among or after them. Any other edit of `moved` that touches
+/// the same lines leaves no place to compare.
+fn aligned(ours: &[Edit], theirs: &[Edit], moved: &[Edit]) -> Place {
+    // The first and the last line an edit can be at, seen from theirs.
+    let place = |&(at, removed, _): &Edit| -> Option<(i64, i64)> {
         // The lines the edit removes, or the two lines it adds between.
         let last = at + removed.saturating_sub(1);
-        let mut shift = 0;
+        let (mut shift, mut room) = (0, 0);
         for &(start, gone, came) in moved {
             let above = if gone > 0 {
                 let end = start + gone - 1;
@@ -896,6 +1016,9 @@ fn aligned(ours: &[Edit], theirs: &[Edit], moved: &[Edit]) -> bool {
                 true
             } else if start >= last && (removed > 0 || start > at) {
                 false
+            } else if removed == 0 {
+                room += came as i64;
+                false
             } else {
                 return None;
             };
@@ -903,12 +1026,23 @@ fn aligned(ours: &[Edit], theirs: &[Edit], moved: &[Edit]) -> bool {
                 shift += came as i64 - gone as i64;
             }
         }
-        Some(at as i64 + shift)
+        Some((at as i64 + shift, at as i64 + shift + room))
     };
-    ours.len() == theirs.len()
-        && ours.iter().zip(theirs).all(|(mine, other)| {
-            (mine.1, mine.2) == (other.1, other.2) && place(mine) == Some(other.0 as i64)
-        })
+    if ours.len() != theirs.len() {
+        return Place::Elsewhere;
+    }
+    let mut all = Place::Same;
+    for (mine, other) in ours.iter().zip(theirs) {
+        if (mine.1, mine.2) != (other.1, other.2) {
+            return Place::Elsewhere;
+        }
+        match place(mine) {
+            Some((first, last)) if (first..=last).contains(&(other.0 as i64)) => {}
+            Some(_) => return Place::Elsewhere,
+            None => all = Place::Unknown,
+        }
+    }
+    all
 }
 /// Whether a commit on the base carries the title of one of the worktree's
 /// commits: the same words, or those words and the pull request's number that
@@ -965,31 +1099,98 @@ mod tests {
 
     #[test]
     fn an_edit_is_placed_by_the_lines_changed_above_it() {
-        let patch =
-            b"diff --git a/limits b/limits\nindex 1..2 100644\n--- a/limits\n+++ b/limits\n\
-            @@ -4 +4 @@\n-wait: 1\n+wait: 2\n@@ -9,0 +10,2 @@ tail\n+x\n+y\n";
+        let patch = b"diff --git a/limits b/limits\nindex 1..2 100644\n--- a/limits\n+++ b/limits\n\
+            @@ -4 +4 @@\n-wait: 1\n+wait:  2\n@@ -9,0 +10,2 @@ tail\n+x\n+y\n\\ No newline at end of file\n\
+            diff --git a/logo b/logo\nindex 3..4 100644\nBinary files a/logo and b/logo differ\n\
+            diff --git a/run b/run\nold mode 100644\nnew mode 100755\n";
         let read = places(patch).unwrap();
-        let edits = &read[&b"diff --git a/limits b/limits"[..]];
-        assert_eq!(edits, &[(4, 1, 1), (9, 0, 2)]);
-        // A file whose change has no lines can't be placed.
-        assert!(places(b"diff --git a/logo b/logo\nBinary files differ\n").is_none());
+        let limits = &read[&b"diff --git a/limits b/limits"[..]];
+        assert_eq!(limits.edits, [(4, 1, 1), (9, 0, 2)]);
+        // The edits keep every space. The lines that name the file and its
+        // two versions are no part of them.
+        let text = "-wait: 1\n+wait:  2\n+x\n+y\n\\ No newline at end of file\n";
+        assert_eq!(String::from_utf8_lossy(&limits.text), text);
+        // A file whose lines aren't printed is known by its two versions, and
+        // a new mode by its number.
+        let logo = &read[&b"diff --git a/logo b/logo"[..]];
+        let named = "index 3..4 100644\nBinary files a/logo and b/logo differ\n";
+        assert_eq!(String::from_utf8_lossy(&logo.text), named);
+        assert!(logo.edits.is_empty());
+        let run = &read[&b"diff --git a/run b/run"[..]];
+        assert_eq!(
+            String::from_utf8_lossy(&run.text),
+            "old mode 100644\nnew mode 100755\n"
+        );
 
+        use Place::*;
         let ours = [(4, 1, 1)];
         // Two lines added above and one changed there move the edit by two.
-        assert!(aligned(&ours, &[(6, 1, 1)], &[(0, 0, 2), (2, 1, 1)]));
-        assert!(!aligned(&ours, &[(4, 1, 1)], &[(0, 0, 2)]));
+        assert_eq!(aligned(&ours, &[(6, 1, 1)], &[(0, 0, 2), (2, 1, 1)]), Same);
+        assert_eq!(aligned(&ours, &[(4, 1, 1)], &[(0, 0, 2)]), Elsewhere);
         // Changes below it don't move it.
-        assert!(aligned(&ours, &[(4, 1, 1)], &[(4, 0, 3), (9, 2, 0)]));
+        assert_eq!(aligned(&ours, &[(4, 1, 1)], &[(4, 0, 3), (9, 2, 0)]), Same);
         // A change to the same line leaves no place to compare.
-        assert!(!aligned(&ours, &[(4, 1, 1)], &[(4, 1, 1)]));
-        assert!(!aligned(&ours, &[(4, 1, 1)], &[(3, 2, 0)]));
-        // Added lines follow a line. Lines added at the same point leave no
-        // order to compare.
+        assert_eq!(aligned(&ours, &[(4, 1, 1)], &[(4, 1, 1)]), Unknown);
+        assert_eq!(aligned(&ours, &[(4, 1, 1)], &[(3, 2, 0)]), Unknown);
+        // Added lines follow a line.
         let added = [(4, 0, 2)];
-        assert!(aligned(&added, &[(3, 0, 2)], &[(4, 1, 0)]));
-        assert!(aligned(&added, &[(5, 0, 2)], &[(2, 0, 1)]));
-        assert!(!aligned(&added, &[(4, 0, 2)], &[(4, 0, 1)]));
-        // The same place with another size is another edit.
-        assert!(!aligned(&ours, &[(4, 1, 2)], &[]));
+        assert_eq!(aligned(&added, &[(3, 0, 2)], &[(4, 1, 0)]), Same);
+        assert_eq!(aligned(&added, &[(5, 0, 2)], &[(2, 0, 1)]), Same);
+        // Where the other side added a line at the same point, they can come
+        // before or after that line, and nowhere else.
+        for (at, place) in [(3, Elsewhere), (4, Same), (5, Same), (6, Elsewhere)] {
+            assert_eq!(aligned(&added, &[(at, 0, 2)], &[(4, 0, 1)]), place, "{at}");
+        }
+        // Lines removed around that point leave no place to compare.
+        assert_eq!(aligned(&added, &[(3, 0, 2)], &[(4, 2, 0)]), Unknown);
+        // The same place with another size is another edit, and so is one
+        // edit where there were two.
+        assert_eq!(aligned(&ours, &[(4, 1, 2)], &[]), Elsewhere);
+        assert_eq!(
+            aligned(&[(4, 1, 1), (9, 1, 1)], &[(4, 1, 1)], &[]),
+            Elsewhere
+        );
+        // One edit at another place settles it, whatever the others are.
+        let two = [(4, 1, 1), (9, 1, 1)];
+        assert_eq!(
+            aligned(&two, &[(4, 1, 1), (8, 1, 1)], &[(4, 1, 1)]),
+            Elsewhere
+        );
+        assert_eq!(
+            aligned(&two, &[(4, 1, 1), (9, 1, 1)], &[(4, 1, 1)]),
+            Unknown
+        );
+    }
+
+    #[test]
+    fn a_change_is_the_same_only_to_the_letter_and_at_the_same_lines() {
+        let patch = |at: u32, text: &str| {
+            let patch = format!(
+                "diff --git a/limits b/limits\n--- a/limits\n+++ b/limits\n@@ -{at} +{at} @@\n-wait: 1\n+{text}\n"
+            );
+            places(patch.as_bytes()).unwrap()
+        };
+        let none = Places::new();
+        let ours = patch(4, "wait: 2");
+        assert_eq!(placed(&ours, &patch(4, "wait: 2"), &none), Place::Same);
+        // A space more is another edit, though Git gives both one name.
+        assert_eq!(
+            placed(&ours, &patch(4, "wait:  2"), &none),
+            Place::Elsewhere
+        );
+        assert_eq!(placed(&ours, &patch(7, "wait: 2"), &none), Place::Elsewhere);
+        // The other side moved the line down by three first.
+        let moved = places(b"diff --git a/limits b/limits\n@@ -1,0 +2,3 @@\n+a\n+b\n+c\n").unwrap();
+        assert_eq!(placed(&ours, &patch(7, "wait: 2"), &moved), Place::Same);
+        // It changed that very line first.
+        let rewritten = patch(4, "wait: 9");
+        assert_eq!(
+            placed(&ours, &patch(4, "wait: 2"), &rewritten),
+            Place::Unknown
+        );
+        // A change to a second file is no part of ours.
+        let mut wider = patch(4, "wait: 2");
+        wider.insert(b"diff --git a/other b/other".to_vec(), Change::default());
+        assert_eq!(placed(&ours, &wider, &none), Place::Elsewhere);
     }
 }

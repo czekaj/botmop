@@ -109,7 +109,7 @@ The plan lists the largest eligible folders on one volume until the estimate rea
 
 ## Installs
 
-The cleanup screen says how many [npm packages and Playwright browsers](safety.md#supported-outputs) it found and how much space they hold. Press `i` to check them. The ones that pass join the list, selected, and replace the caches inside them.
+The cleanup screen says how many [npm packages and Playwright browsers](safety.md#supported-outputs) it found and how much space they hold. Press `i` to check them. The ones that pass join the list, selected, and replace the caches inside them. If you had unselected one of those caches, the install joins unselected, because cleaning it removes the cache too.
 
 To check and select them from the start, add `--downloads`.
 
@@ -117,6 +117,6 @@ To check and select them from the start, add `--downloads`.
 botmop clean --repo . --downloads
 ```
 
-Add `--preview` to print the same selection as a read-only report.
+Add `--preview` to print a read-only report instead. It lists the folders this command selects. Under “After apps quit” it also lists folders that an open app holds, which `clean` selects only with [`--when-quiet`](#finish-once-the-apps-quit).
 
 Reinstalling can require network access and install scripts. Botmop doesn’t check registry availability. Keep private, unpublished or locally patched packages you can’t replace.
