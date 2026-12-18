@@ -8,7 +8,7 @@ use std::{
     ffi::{OsStr, OsString},
     fs,
     hash::{DefaultHasher, Hash, Hasher},
-    io::Read,
+    io::{Read, Write},
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -659,7 +659,7 @@ impl Tree {
             _ => self.landed(tip, behind, &commits).unwrap_or(None),
         };
         let held = match landed {
-            Some(Landed::Missing) => self.held(tip),
+            Some(Landed::Missing) => self.held(tip, listed),
             _ => None,
         };
         let remote = base.starts_with("refs/remotes/");
@@ -679,28 +679,46 @@ impl Tree {
     }
     /// Look for a branch on a remote that holds every commit here that
     /// `base` lacks. Without one, count the commits that no remote holds.
-    fn held(&self, base: &str) -> Option<Held> {
+    ///
+    /// The remote's branches count as `listed` has them, which is what
+    /// [`tips`] printed and the rest of the answer comes from. A branch that
+    /// a fetch brings, moves or removes during the read is no part of it.
+    fn held(&self, base: &str, listed: &str) -> Option<Held> {
         let until = Instant::now() + History::PATIENCE;
+        let remote = |line: &&str| line.starts_with("refs/remotes/");
+        let known: BTreeSet<&str> = listed.lines().filter(remote).collect();
+        // Git says which branches hold the commit, in the listing's own
+        // words. One that the listing doesn't have in those words came or
+        // moved since.
         let mut refs = command(&self.repo);
-        refs.args(["for-each-ref", "--format=%(refname) %(symref)"])
-            .arg(format!("--contains={}", self.head))
-            .arg("refs/remotes");
-        let listed = within(refs, until).ok()?;
-        let listed = String::from_utf8_lossy(&listed);
+        refs.args([
+            "for-each-ref",
+            "--format=%(refname) %(objectname) %(symref)",
+        ])
+        .arg(format!("--contains={}", self.head))
+        .arg("refs/remotes");
+        let holding = within(refs, until).ok()?;
+        let holding = String::from_utf8_lossy(&holding);
         // A remote's `HEAD` is another name for one of its branches, and the
         // only name here that points at a name. A branch can end in `/HEAD`.
-        let branch = listed
+        let branch = holding
             .lines()
+            .filter(|line| known.contains(line))
             .filter_map(|line| line.strip_suffix(' '))
+            .filter_map(|line| line.split(' ').next())
             .find_map(|name| name.strip_prefix("refs/remotes/"));
         if let Some(name) = branch {
             return Some(Held::Remote(crate::safe(name)));
         }
-        // No branch holds the newest commit. One may hold the older ones.
+        // No branch holds the newest commit. One may hold the older ones:
+        // count what none of the listed commits holds. A remote can have
+        // more branches than a command has room for, so Git reads them.
         let mut only = command(&self.repo);
-        only.args(["rev-list", "--count", &self.head, "--not", base]);
-        only.args(["--remotes", "--"]);
-        let only = within(only, until).ok()?;
+        only.args(["rev-list", "--count", "--stdin", &self.head]);
+        only.arg(format!("^{base}")).arg("--");
+        let commits = known.iter().filter_map(|line| line.split(' ').nth(1));
+        let others: String = commits.map(|commit| format!("^{commit}\n")).collect();
+        let only = fed(only, others.into_bytes(), until).ok()?;
         let only: usize = String::from_utf8_lossy(&only).trim().parse().ok()?;
         (only > 0).then_some(Held::Here(only))
     }
@@ -1167,11 +1185,30 @@ fn aligned(ours: &[Edit], theirs: &[Edit], moved: &[Edit]) -> Place {
 /// Run Git and return what it printed. Git is stopped at `until`, so a search
 /// through a long history can't hold up what waits for it.
 fn within(mut c: Command, until: Instant) -> Result<Vec<u8>> {
-    let mut child = c
+    let child = c
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .context("could not start Git")?;
+    answer(child, until)
+}
+/// The same for a command that reads `input`.
+fn fed(mut c: Command, input: Vec<u8>, until: Instant) -> Result<Vec<u8>> {
+    let mut child = c
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("could not start Git")?;
+    let mut to = child.stdin.take().context("no input to write")?;
+    // Git may end before it has read everything, and its answer says so.
+    std::thread::spawn(move || {
+        let _ = to.write_all(&input);
+    });
+    answer(child, until)
+}
+/// What a started command prints, if it ends in time.
+fn answer(mut child: std::process::Child, until: Instant) -> Result<Vec<u8>> {
     let mut out = child.stdout.take().context("no output to read")?;
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {

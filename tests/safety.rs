@@ -2951,6 +2951,22 @@ fn a_worktree_says_where_else_its_unmerged_commits_are() {
     assert_eq!(h.held, Some(git::Held::Here(2)));
     let both = "Only this computer has them.";
     assert_eq!(h.elsewhere().as_deref(), Some(both));
+    // An answer rests on one listing of the branches. A branch that a fetch
+    // brings after that listing is no part of it.
+    let listed = git::tips(main).unwrap();
+    git(main, &["update-ref", pushed, &newer.head]);
+    let then = newer.history_from(&listed).unwrap().unwrap();
+    assert_eq!(then.held, Some(git::Held::Here(2)));
+    let now = newer.history().unwrap().unwrap();
+    let remote = git::Held::Remote("origin/agent/fix".into());
+    assert_eq!(now.held, Some(remote));
+    // Neither does it lose a branch that a fetch removes after the listing:
+    // the older commit still counts as held there.
+    git(main, &["update-ref", pushed, &tree.head]);
+    let listed = git::tips(main).unwrap();
+    git(main, &["update-ref", "-d", pushed]);
+    let then = newer.history_from(&listed).unwrap().unwrap();
+    assert_eq!(then.held, Some(git::Held::Here(1)));
     git(main, &["update-ref", pushed, &tree.head]);
 
     // Once main has the commits, nothing is said about copies.
