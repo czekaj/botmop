@@ -415,14 +415,14 @@ impl Tree {
     }
 }
 /// A commit a worktree has that its base branch doesn't.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Commit {
     pub id: String,
     pub time: u64,
     pub subject: String,
 }
 /// What a worktree holds, compared with the branch its project starts from.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct History {
     /// The branch it is compared with, such as `main` or `origin/main`.
     pub base: String,
@@ -437,9 +437,13 @@ pub struct History {
     /// Where the worktree's own commits stand on the base. Nothing when it
     /// has none, or when Botmop couldn't tell.
     pub landed: Option<Landed>,
+    /// Where else its commits are when the base lacks them. Nothing when
+    /// Botmop didn't look or couldn't tell.
+    pub held: Option<Held>,
 }
 /// Where a worktree's own commits stand on its base branch.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Landed {
     /// The base holds the same files, so nothing here is missing from it.
     Same,
@@ -449,12 +453,36 @@ pub enum Landed {
     /// The base has neither.
     Missing,
 }
+/// Where commits are that the base branch lacks.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Held {
+    /// A branch on a remote holds all of them, as of the last fetch.
+    Remote(String),
+    /// No branch on a remote does, so this computer has the only copy.
+    Here,
+}
 impl History {
     pub const LISTED: usize = 50;
     /// How long the search for the same changes on the base may take.
     const PATIENCE: Duration = Duration::from_secs(5);
     /// The most file names, in bytes, that the search is narrowed to.
     const NAMED: usize = 64 * 1024;
+    /// How many changed lines make a change large enough to recognize by
+    /// those lines alone, whatever its commit is called.
+    const SURE: u64 = 10;
+    /// The worktree has commits that Botmop didn't find on the base.
+    pub fn unmerged(&self) -> bool {
+        self.ahead > 0 && self.landed == Some(Landed::Missing)
+    }
+    /// Where else those commits are, in a sentence.
+    pub fn elsewhere(&self) -> Option<String> {
+        let them = if self.ahead == 1 { "it" } else { "them" };
+        Some(match self.held.as_ref().filter(|_| self.unmerged())? {
+            Held::Remote(name) => format!("{name} has {them} as of your last fetch."),
+            Held::Here => format!("Only this computer has {them}."),
+        })
+    }
     /// Where the worktree's own commits stand, in a sentence.
     pub fn standing(&self) -> Option<String> {
         let base = &self.base;
@@ -466,7 +494,7 @@ impl History {
                 format!("Not found in {base} as of your last fetch.")
             }
             Some(Landed::Missing) => format!("Not found in {base}."),
-            None => return None,
+            None => format!("Botmop couldn't tell whether {base} has these changes."),
         })
     }
 }
@@ -543,7 +571,7 @@ impl Tree {
             .context("could not start Git")?;
         ensure!(log.status.success(), "git log failed");
         let log = String::from_utf8_lossy(&log.stdout);
-        let commits = log
+        let commits: Vec<Commit> = log
             .split_terminator('\0')
             .filter_map(|record| {
                 let mut parts = record.splitn(3, '\x1f');
@@ -557,7 +585,11 @@ impl Tree {
         let landed = match ahead {
             0 => None,
             // What the commits are is known either way.
-            _ => self.landed(&base, behind).unwrap_or(None),
+            _ => self.landed(&base, behind, &commits).unwrap_or(None),
+        };
+        let held = match landed {
+            Some(Landed::Missing) => self.held(),
+            _ => None,
         };
         let remote = base.starts_with("refs/remotes/");
         let base = base
@@ -571,12 +603,27 @@ impl Tree {
             commits,
             remote,
             landed,
+            held,
         }))
+    }
+    /// Look for a branch on a remote that holds every commit here.
+    fn held(&self) -> Option<Held> {
+        let mut refs = command(&self.repo);
+        refs.args(["for-each-ref", "--format=%(refname)"])
+            .arg(format!("--contains={}", self.head))
+            .arg("refs/remotes");
+        let listed = within(refs, Instant::now() + History::PATIENCE).ok()?;
+        let listed = String::from_utf8_lossy(&listed);
+        let branch = listed
+            .lines()
+            .filter_map(|name| name.strip_prefix("refs/remotes/"))
+            .find(|name| !name.ends_with("/HEAD"));
+        Some(branch.map_or(Held::Here, |name| Held::Remote(crate::safe(name))))
     }
     /// Where this worktree's own commits stand on `base`. Like `history`,
     /// this only reads and stays out of the worktree. Nothing when it can't
-    /// tell in the time it has.
-    fn landed(&self, base: &str, behind: usize) -> Result<Option<Landed>> {
+    /// tell in the time it has. `own` lists the worktree's commits.
+    fn landed(&self, base: &str, behind: usize, own: &[Commit]) -> Result<Option<Landed>> {
         let until = Instant::now() + History::PATIENCE;
         let git = |args: &[&str]| {
             let mut c = command(&self.repo);
@@ -614,10 +661,13 @@ impl Tree {
         if names.len() > History::NAMED {
             return Ok(None);
         }
-        let paths = names.split(|b| *b == 0).filter(|p| !p.is_empty());
-        let mut paths = paths.peekable();
+        let paths: Vec<_> = names
+            .split(|b| *b == 0)
+            .filter(|p| !p.is_empty())
+            .map(OsStr::from_bytes)
+            .collect();
         // Together the commits change nothing.
-        if paths.peek().is_none() {
+        if paths.is_empty() {
             return Ok(Some(Landed::Same));
         }
         // A project's own settings must not start a program or change what
@@ -630,33 +680,84 @@ impl Tree {
             "--full-index",
             "--ignore-submodules=none",
             "--submodule=short",
-            "--unified=3",
             "--inter-hunk-context=0",
         ];
-        let mut whole = git(&["diff"]);
-        whole.args(plain).args([&ours, "--"]);
-        // One change has one name. Anything else isn't a patch to compare.
-        let mut ids = self.patch_ids(whole, until)?;
-        let (Some(whole), true) = (ids.pop(), ids.is_empty()) else {
+        // The base's commits that make the worktree's whole change, compared
+        // with this many unchanged lines around each edit. Nothing when the
+        // change isn't a patch to compare.
+        let same = |around: &str| -> Result<Option<Vec<String>>> {
+            let mut whole = git(&["diff"]);
+            whole.args(plain).arg(around).args([&ours, "--"]);
+            // One change has one name.
+            let mut ids = self.patch_ids(whole, until)?;
+            let (Some((whole, _)), true) = (ids.pop(), ids.is_empty()) else {
+                return Ok(None);
+            };
+            let mut theirs = git(&["log", "-p", "--no-merges"]);
+            theirs
+                .args(["--no-show-signature", "--format=%H"])
+                .args(plain)
+                .arg(around)
+                .arg(format!("{}..{base}", self.head))
+                .arg("--")
+                .args(&paths);
+            let theirs = self.patch_ids(theirs, until)?.into_iter();
+            let found = theirs
+                .filter(|(id, _)| *id == whole)
+                .map(|(_, commit)| commit);
+            Ok(Some(found.collect()))
+        };
+        // The lines around an edit say where it is, so two commits that make
+        // the same edit in two places differ.
+        let Some(exact) = same("--unified=3")? else {
             return Ok(None);
         };
-        let mut theirs = git(&["log", "-p", "--no-merges"]);
-        theirs
-            .args(["--no-show-signature", "--format=%H"])
-            .args(plain)
-            .arg(format!("{}..{base}", self.head))
-            .arg("--")
-            .args(paths.map(OsStr::from_bytes));
-        let merged = self.patch_ids(theirs, until)?.contains(&whole);
+        if !exact.is_empty() {
+            return Ok(Some(Landed::Merged));
+        }
+        // The base can change those lines before it takes the squash. The
+        // edits are then the same and the lines around them aren't.
+        let Some(found) = same("--unified=0")? else {
+            return Ok(None);
+        };
+        if found.is_empty() {
+            return Ok(Some(Landed::Missing));
+        }
+        // Without the lines around it a small edit could be another one that
+        // looks the same, such as the same number raised in a second place.
+        // A large change is its own evidence. A small one also needs the
+        // commit's title, which a squash takes from the commit it replaces.
+        let mut count = git(&["diff", "--numstat", "-z"]);
+        count
+            .args(["--no-ext-diff", "--no-textconv", "--no-renames"])
+            .args(["--ignore-submodules=none", &ours, "--"]);
+        let count = within(count, until)?;
+        let changed: u64 = count
+            .split(|b| *b == 0)
+            .flat_map(|file| file.splitn(3, |b| *b == b'\t').take(2))
+            .filter_map(|lines| std::str::from_utf8(lines).ok()?.parse::<u64>().ok())
+            .sum();
+        if changed >= History::SURE {
+            return Ok(Some(Landed::Merged));
+        }
+        let mut titles = git(&["log", "--no-walk", "--no-show-signature", "--format=%s"]);
+        titles.args(found.iter().take(16)).arg("--");
+        let titles = within(titles, until)?;
+        let titles = String::from_utf8_lossy(&titles);
+        let merged = titles.lines().map(crate::safe).any(|theirs| {
+            own.iter()
+                .any(|ours| !ours.subject.is_empty() && retitled(&ours.subject, &theirs))
+        });
         Ok(Some(if merged {
             Landed::Merged
         } else {
             Landed::Missing
         }))
     }
-    /// The name `git patch-id` gives each change that `patch` prints. A
-    /// change keeps its name when its lines move or its commit is rewritten.
-    fn patch_ids(&self, mut patch: Command, until: Instant) -> Result<Vec<String>> {
+    /// The name `git patch-id` gives each change that `patch` prints, with
+    /// the commit that makes it when `patch` names one. A change keeps its
+    /// name when its lines move or its commit is rewritten.
+    fn patch_ids(&self, mut patch: Command, until: Instant) -> Result<Vec<(String, String)>> {
         let mut patch = patch
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -681,10 +782,23 @@ impl Tree {
         ensure!(printed, "git could not print the patch");
         Ok(String::from_utf8_lossy(&ids)
             .lines()
-            .filter_map(|line| line.split(' ').next())
-            .map(String::from)
+            .filter_map(|line| line.split_once(' '))
+            .map(|(id, commit)| (id.into(), commit.trim().into()))
             .collect())
     }
+}
+/// Whether a commit on the base carries the title of one of the worktree's
+/// commits: the same words, or those words and the pull request's number that
+/// GitHub adds to a squash, as in `Fix the login (#12)`.
+fn retitled(ours: &str, theirs: &str) -> bool {
+    let number = |rest: &str| {
+        rest.strip_prefix(" (#")
+            .and_then(|rest| rest.strip_suffix(')'))
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    };
+    theirs
+        .strip_prefix(ours)
+        .is_some_and(|rest| rest.is_empty() || number(rest))
 }
 /// Run Git and return what it printed. Git is stopped at `until`, so a search
 /// through a long history can't hold up what waits for it.

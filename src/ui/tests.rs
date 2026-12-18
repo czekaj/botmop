@@ -424,6 +424,7 @@ fn history(ahead: usize, behind: usize) -> History {
         commits: commits.into_iter().take(ahead).collect(),
         remote: false,
         landed: (ahead > 0).then_some(Landed::Missing),
+        held: None,
     }
 }
 /// The card as Enter opens it on the only row of a list.

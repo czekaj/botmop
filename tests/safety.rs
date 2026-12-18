@@ -2616,6 +2616,121 @@ fn a_worktree_says_when_main_already_holds_its_changes() {
     let h = read(&f);
     assert_eq!((h.ahead, h.behind, h.landed), (1, 1, Some(Missing)));
 }
+
+#[test]
+fn a_squash_is_found_after_main_changed_the_lines_around_it() {
+    use git::Landed::{Merged, Missing};
+    let read = |f: &Fixture| f.tree.refresh().unwrap().history().unwrap().unwrap();
+    let save = |dir: &Path, text: &str, message: &str| {
+        fs::write(dir.join("limits"), text).unwrap();
+        git(dir, &["add", "."]);
+        git(dir, &["commit", "-m", message]);
+    };
+    // `added` lines follow the limit, which is two lines below `setting`.
+    let limits = |setting: &str, wait: u8, added: usize| {
+        let more: String = (0..added).map(|i| format!("retry {i}: on\n")).collect();
+        format!("a\n{setting}\nc\nwait: {wait}\n{more}d\ne\nf\n")
+    };
+    // The worktree changes the limit. Main renames a setting two lines above
+    // it and then takes the worktree's change as one squashed commit.
+    let merged = |added: usize, ours: &str, theirs: &str| {
+        let f = Fixture::new();
+        let main = &f.tree.repo;
+        save(main, &limits("b", 1, 0), "Add the limits");
+        git(&f.tree.path, &["merge", "--ff-only", "main"]);
+        save(&f.tree.path, &limits("b", 2, added), ours);
+        save(main, &limits("B", 1, 0), "Rename a setting");
+        assert_eq!(read(&f).landed, Some(Missing));
+        git(main, &["merge", "--squash", "agent/fix"]);
+        git(main, &["commit", "-m", theirs]);
+        let text = fs::read_to_string(main.join("limits")).unwrap();
+        assert_eq!(text, limits("B", 2, added));
+        f
+    };
+
+    // GitHub titles the squash after the commit and adds the pull request.
+    let f = merged(0, "Raise the limit", "Raise the limit (#7)");
+    let main = f.tree.repo.clone();
+    let objects = || {
+        let mut count = Command::new("git");
+        count.args(["count-objects", "-v"]).current_dir(&main);
+        String::from_utf8(count.output().unwrap().stdout).unwrap()
+    };
+    let before = objects();
+    let h = read(&f);
+    assert_eq!((h.ahead, h.behind, h.landed), (1, 2, Some(Merged)));
+    let standing = "The same changes were merged into main.";
+    assert_eq!(h.standing().as_deref(), Some(standing));
+    assert!(!h.unmerged() && h.held.is_none() && h.elsewhere().is_none());
+    // Looking added nothing to the repository, and Git stayed out of the
+    // worktree: the answer holds once its folder is gone.
+    assert_eq!(objects(), before);
+    let tree = f.tree.refresh().unwrap();
+    fs::rename(&tree.path, tree.path.with_extension("moved")).unwrap();
+    assert_eq!(tree.history().unwrap(), Some(h));
+
+    // The title alone, without the number, is the same commit too.
+    let f = merged(0, "Raise the limit", "Raise the limit");
+    assert_eq!(read(&f).landed, Some(Merged));
+
+    // Two changed lines under another title could be another edit that only
+    // looks the same, so they stay unproven.
+    for theirs in ["Tune the timeouts (#8)", "Raise the limit (again)"] {
+        let f = merged(0, "Raise the limit", theirs);
+        let h = read(&f);
+        assert_eq!((h.landed, h.unmerged()), (Some(Missing), true), "{theirs}");
+    }
+
+    // Ten changed lines are recognized whatever the squash is called.
+    let f = merged(8, "Retry more often", "Tune the timeouts (#8)");
+    assert_eq!(read(&f).landed, Some(Merged));
+    // One line short of that, the title decides.
+    let f = merged(7, "Retry more often", "Tune the timeouts (#8)");
+    assert_eq!(read(&f).landed, Some(Missing));
+    let f = merged(7, "Retry more often", "Retry more often (#9)");
+    assert_eq!(read(&f).landed, Some(Merged));
+}
+
+#[test]
+fn a_worktree_says_where_else_its_unmerged_commits_are() {
+    let f = Fixture::new();
+    let main = &f.tree.repo;
+    fs::write(f.tree.path.join("one"), "one").unwrap();
+    git(&f.tree.path, &["add", "."]);
+    git(&f.tree.path, &["commit", "-m", "Fix the login redirect"]);
+    let tree = f.tree.refresh().unwrap();
+    let h = tree.history().unwrap().unwrap();
+    assert!(h.unmerged());
+    assert_eq!(h.held, Some(git::Held::Here));
+    let only = "Only this computer has it.";
+    assert_eq!(h.elsewhere().as_deref(), Some(only));
+
+    // The remote's main branch is no copy of this branch's work.
+    let base = format!("{}~1", tree.head);
+    git(main, &["update-ref", "refs/remotes/origin/main", &base]);
+    let head = ["symbolic-ref", "refs/remotes/origin/HEAD"];
+    git(main, &[head[0], head[1], "refs/remotes/origin/main"]);
+    assert_eq!(tree.history().unwrap().unwrap().held, Some(git::Held::Here));
+
+    // A pushed branch is, and its name can't redraw the terminal.
+    let pushed = "refs/remotes/origin/agent/fix";
+    git(main, &["update-ref", pushed, &tree.head]);
+    let h = tree.history().unwrap().unwrap();
+    let remote = git::Held::Remote("origin/agent/fix".into());
+    assert_eq!((h.unmerged(), h.held.clone()), (true, Some(remote)));
+    let has = "origin/agent/fix has it as of your last fetch.";
+    assert_eq!(h.elsewhere().as_deref(), Some(has));
+
+    // Once main has the commits, nothing is said about copies.
+    git(main, &["merge", "--ff-only", "agent/fix"]);
+    git(
+        main,
+        &["update-ref", "refs/remotes/origin/main", &tree.head],
+    );
+    let h = tree.history().unwrap().unwrap();
+    assert_eq!((h.ahead, h.unmerged(), h.held), (0, false, None));
+}
+
 /// Give a file the time of a write that many seconds after `start`.
 fn dated(path: &Path, start: SystemTime, after: u64) {
     let file = fs::File::options().write(true).open(path).unwrap();
