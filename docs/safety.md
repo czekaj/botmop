@@ -21,7 +21,7 @@ Botmop checks ignored, untracked directories in registered Git worktrees. Each p
 
 **A cache belongs to the project when one of its packages lists the tool.** In a project of several packages, the cache sits in the first package while another one lists Vite or Vitest. Botmop reads the `package.json` files Git tracks below the cache’s package. It never runs them.
 
-**Service workers from `vite-plugin-pwa` are fine.** The package must declare the plugin, and the service worker must list this build’s own files and be at least as new as them. A handwritten `sw.js` blocks the build folder unless Git tracks the original in `public`, also when it was written during the build run.
+**Service workers from `vite-plugin-pwa` are fine.** The package must declare the plugin, and the service worker must list this build’s own files and be at least as new as them. A handwritten `sw.js` blocks the build folder unless Git tracks the original in `public`, also when it was written during the build run. So does a service worker that differs from a tracked original in `public`, whatever it lists.
 
 **npm and Playwright are cleaned only when you choose them.** They start unselected on the cleanup screen, where `i` checks them and adds the ones that pass. `--downloads` checks and selects them from the start, and a [scheduled rule](automation.md#generated-files) needs it. Botmop can’t verify that a package is still available or compare every installed file with its original archive. The command links npm creates in `.bin` are fine. A link to anything else, such as a workspace package, blocks the whole folder. **Cleaning `node_modules` also removes the caches inside it.** Shared package stores and global browser caches stay in place.
 

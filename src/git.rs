@@ -748,37 +748,30 @@ impl Tree {
             "--submodule=short",
             "--inter-hunk-context=0",
         ];
-        // The base's commits that make the worktree's whole change, compared
-        // with this many unchanged lines around each edit. Nothing when the
-        // change isn't a patch to compare.
-        let same = |around: &str| -> Result<Option<Vec<String>>> {
-            let mut whole = git(&["diff"]);
-            whole.args(plain).arg(around).args([&ours, "--"]);
-            // One change has one name.
-            let mut ids = self.patch_ids(whole, until)?;
-            let (Some((whole, _)), true) = (ids.pop(), ids.is_empty()) else {
-                return Ok(None);
-            };
-            let mut theirs = git(&["log", "-p", "--no-merges"]);
-            theirs
-                .args(["--no-show-signature", "--format=%H"])
-                .args(plain)
-                .arg(around)
-                .arg(format!("{}..{base}", self.head))
-                .arg("--")
-                .args(&paths);
-            let theirs = self.patch_ids(theirs, until)?.into_iter();
-            let found = theirs
-                .filter(|(id, _)| *id == whole)
-                .map(|(_, commit)| commit);
-            Ok(Some(found.collect()))
-        };
         // The base can change the lines around an edit before it takes the
         // squash. Git names a change by its edits alone, without the lines
         // around them and without their spaces, so the search goes by that.
-        let Some(found) = same("--unified=0")? else {
+        let mut whole = git(&["diff"]);
+        whole.args(plain).args(["--unified=0", &ours, "--"]);
+        // One change has one name. Without one, the change isn't a patch to
+        // compare.
+        let mut ids = self.patch_ids(whole, until)?;
+        let (Some((whole, _)), true) = (ids.pop(), ids.is_empty()) else {
             return Ok(None);
         };
+        let mut theirs = git(&["log", "-p", "--no-merges"]);
+        theirs
+            .args(["--no-show-signature", "--format=%H"])
+            .args(plain)
+            .arg("--unified=0")
+            .arg(format!("{}..{base}", self.head))
+            .arg("--")
+            .args(&paths);
+        let theirs = self.patch_ids(theirs, until)?.into_iter();
+        let found: Vec<String> = theirs
+            .filter(|(id, _)| *id == whole)
+            .map(|(_, commit)| commit)
+            .collect();
         if found.is_empty() {
             return Ok(Some(Landed::Missing));
         }
@@ -797,9 +790,9 @@ impl Tree {
             places(&within(patch, until)?).context("unexpected patch")
         };
         let ours = places(fork, &self.head)?;
-        // The commits that make the same edits where nothing says at which
-        // lines: the base changed those very lines first.
-        let mut unplaced = vec![];
+        // Whether a commit makes the same edits where nothing says at which
+        // lines: the base moved or rewrote those very lines first.
+        let mut unplaced = false;
         for commit in &found {
             let before = format!("{commit}^");
             // A commit that can't be read this way, such as a project's
@@ -810,42 +803,15 @@ impl Tree {
             });
             match read {
                 Ok(Place::Same) => return Ok(Some(Landed::Merged)),
-                Ok(Place::Unknown) => unplaced.push(commit.as_str()),
+                Ok(Place::Unknown) => unplaced = true,
                 Ok(Place::Elsewhere) => {}
                 Err(_) => ensure!(Instant::now() < until, "Git took too long"),
             }
         }
-        if unplaced.is_empty() {
-            return Ok(Some(Landed::Missing));
-        }
-        // Two things can still say that such a commit is the squash. The
-        // lines around its edits are the ones around the worktree's.
-        let Some(around) = same("--unified=3")? else {
-            return Ok(None);
-        };
-        if unplaced
-            .iter()
-            .any(|commit| around.iter().any(|c| c == commit))
-        {
-            return Ok(Some(Landed::Merged));
-        }
-        // Or it has the title of a commit here: a squash takes its title
-        // from the commit it replaces. Every one is read, however many, in
-        // the time left.
-        for some in unplaced.chunks(64) {
-            let mut titles = git(&["log", "--no-walk", "--no-show-signature", "--format=%s"]);
-            titles.args(some).arg("--");
-            let titles = within(titles, until)?;
-            let titles = String::from_utf8_lossy(&titles);
-            let merged = titles.lines().map(crate::safe).any(|theirs| {
-                own.iter()
-                    .any(|ours| !ours.subject.is_empty() && retitled(&ours.subject, &theirs))
-            });
-            if merged {
-                return Ok(Some(Landed::Merged));
-            }
-        }
-        Ok(Some(Landed::Missing))
+        // Such a commit is the squash, or the same edit to other lines that
+        // read alike. Neither its title nor the lines around it can say
+        // which, so there is no answer.
+        Ok((!unplaced).then_some(Landed::Missing))
     }
     /// The name `git patch-id` gives each change that `patch` prints, with
     /// the commit that makes it when `patch` names one. A change keeps its
@@ -1043,19 +1009,6 @@ fn aligned(ours: &[Edit], theirs: &[Edit], moved: &[Edit]) -> Place {
         }
     }
     all
-}
-/// Whether a commit on the base carries the title of one of the worktree's
-/// commits: the same words, or those words and the pull request's number that
-/// GitHub adds to a squash, as in `Fix the login (#12)`.
-fn retitled(ours: &str, theirs: &str) -> bool {
-    let number = |rest: &str| {
-        rest.strip_prefix(" (#")
-            .and_then(|rest| rest.strip_suffix(')'))
-            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-    };
-    theirs
-        .strip_prefix(ours)
-        .is_some_and(|rest| rest.is_empty() || number(rest))
 }
 /// Run Git and return what it printed. Git is stopped at `until`, so a search
 /// through a long history can't hold up what waits for it.

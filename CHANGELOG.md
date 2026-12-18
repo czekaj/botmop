@@ -3,7 +3,7 @@
 ## 0.2.5
 
 - Mark a worktree whose commits aren’t in the main branch with ↑ and their number, whatever its cleanup status. The card says whether a branch on a remote has them or how many only this computer has, and the review names such a worktree before you confirm. `botmop scan`, `botmop explain` and `--json` report the same.
-- Recognize a squash merge when the main branch changed the lines around it. Such a worktree read “Not found in main” before. A commit counts as the squash only when it makes the same edits, to the letter, at the same lines.
+- Recognize a squash merge when the main branch changed the lines around it. Such a worktree read “Not found in main” before. A commit counts as the squash only when it makes the same edits, to the letter, at the same lines. Where the main branch moved those lines first, the card says Botmop couldn’t tell.
 - Open `botmop clean` on the live list, as `botmop` does, with its options applied. It no longer waits for every worktree to be checked before it shows anything.
 - Offer npm packages and Playwright browsers on the cleanup screen. They start unselected, and `i` checks them and adds the ones that pass. `--downloads` still selects them from the start.
 - Clean a Vite build that holds files under names Botmop doesn’t know, when Vite’s own list of the build is in the folder and those files were written in the same stretch of writes as the list. Botmop goes by when each file was written, not by which program wrote it. A script still needs a name Botmop knows. Turn on `build.manifest` for that.

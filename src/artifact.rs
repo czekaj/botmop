@@ -261,11 +261,14 @@ fn build(t: &Tree, pkg: &Path, root: &Path, meta: &Value, m: &Manifest) -> Resul
 /// the files that are still unexplained.
 ///
 /// A copy that differs from its tracked original was edited after the build
-/// made it. It is unexplained whatever its name and whenever it was written,
-/// so every file of the build with such an original is compared, not only
-/// the `unknown` ones. Any other file from the build's own `run`, from its
-/// start to its end, needs no original. A script does: a browser can run one
-/// as a service worker, so its time alone never explains it.
+/// made it, or a build step wrote over it. Nothing explains it, whatever its
+/// name and whenever it was written, and no later check may: a service worker
+/// that lists the build's files is one such check. So every file of the
+/// build with such an original is compared, not only the `unknown` ones, and
+/// the first that differs ends the check. Any other file from the build's
+/// own `run`, from its start to its end, needs no original. A script does: a
+/// browser can run one as a service worker, so its time alone never explains
+/// it.
 fn originals<'a>(
     t: &Tree,
     pkg: &Path,
@@ -310,21 +313,13 @@ fn originals<'a>(
                     .any(|p| disk::digest(p).is_ok_and(|d| d == own))
             })
     };
-    let named: BTreeSet<&Path> = unknown.iter().map(|e| &*e.relative).collect();
-    let mut edited = vec![];
-    let mut same = BTreeSet::new();
     for e in m
         .entries
         .iter()
         .filter(|e| !e.directory && e.link.is_none())
     {
-        let Some(sources) = files.get(&e.relative) else {
-            continue;
-        };
-        if copied(e, sources) {
-            same.insert(&*e.relative);
-        } else if !named.contains(&*e.relative) {
-            edited.push(e);
+        if let Some(sources) = files.get(&e.relative) {
+            ensure!(copied(e, sources), "unexpected_build_entry");
         }
     }
     let built = |e: &Entry| run.is_some_and(|(start, end)| (start..=end).contains(&e.mtime));
@@ -335,13 +330,12 @@ fn originals<'a>(
     unknown.retain(|e| {
         !if e.directory {
             folders.contains(&e.relative) || built(e)
-        } else if files.contains_key(&e.relative) {
-            same.contains(&*e.relative)
         } else {
-            built(e) && !script(e)
+            // A file with an original is the same as it, or the check ended
+            // above.
+            files.contains_key(&e.relative) || (built(e) && !script(e))
         }
     });
-    unknown.extend(edited);
     Ok(unknown)
 }
 

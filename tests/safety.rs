@@ -1202,6 +1202,22 @@ fn real_offline_app_builds_are_cleaned_but_handwritten_workers_are_not() {
     git(&f.tree.path, &["commit", "-am", "Add the plugin"]);
     f.tree = f.tree.refresh().unwrap();
 
+    // A worker that differs from a tracked original in `public` is an edited
+    // copy of that file. The files it lists don't make it the plugin's.
+    f.put("public/sw.js", "self.addEventListener('fetch', () => {})");
+    git(&f.tree.path, &["add", "public"]);
+    git(&f.tree.path, &["commit", "-m", "Add a worker"]);
+    f.tree = f.tree.refresh().unwrap();
+    for dist in ["dist", "dist-test"] {
+        assert_eq!(f.reason(dist), "unexpected_build_entry", "{dist}");
+    }
+    git(&f.tree.path, &["rm", "-q", "public/sw.js"]);
+    git(&f.tree.path, &["commit", "-m", "Remove the worker"]);
+    f.tree = f.tree.refresh().unwrap();
+    for dist in ["dist", "dist-test"] {
+        assert_eq!(f.reason(dist), "ready", "{dist}");
+    }
+
     let outputs = f.inspect().outputs.into_iter();
     let targets: Vec<_> = outputs.filter_map(|o| o.target).collect();
     assert_eq!(targets.len(), 2);
@@ -2756,9 +2772,11 @@ fn a_squash_is_found_after_main_changed_the_lines_around_it() {
     assert_eq!(spaced("x y", "old"), Some(git::Landed::Same));
     assert_eq!(spaced("x y", "new"), Some(Merged));
 
-    // When main moved the lines first, there is no place to compare, and
-    // only the title says it is the same change.
-    let moved = |theirs: &str| {
+    // When main moved the lines first, there is no place to compare. The
+    // commit that then makes the same edit may be the squash or not, and its
+    // title doesn't settle it. Botmop says that it can't tell.
+    let unsure = "Botmop couldn't tell whether main has these changes.";
+    for theirs in ["Raise the limit (#7)", "Tune the timeouts (#8)"] {
         let f = Fixture::new();
         let main = &f.tree.repo;
         save(main, &limits("b", 1, 0), "Add the limits");
@@ -2766,13 +2784,25 @@ fn a_squash_is_found_after_main_changed_the_lines_around_it() {
         save(&f.tree.path, &limits("b", 2, 0), "Raise the limit");
         save(main, "a\nb\nc\nd\ne\nf\nwait: 1\n", "Move the limit");
         save(main, "a\nb\nc\nd\ne\nf\nwait: 2\n", theirs);
-        read(&f).landed
-    };
-    assert_eq!(moved("Raise the limit (#7)"), Some(Merged));
-    assert_eq!(moved("Tune the timeouts (#8)"), Some(Missing));
+        let h = read(&f);
+        assert_eq!((h.landed, h.unmerged()), (None, false), "{theirs}");
+        assert_eq!(h.standing().as_deref(), Some(unsure), "{theirs}");
+    }
+    // Here it is not the squash: main moved the first of two limits to the
+    // end and raised the second one, under the worktree's own title. The
+    // worktree's change to the first limit is nowhere on main.
+    let f = Fixture::new();
+    let main = &f.tree.repo;
+    save(main, &twice(1, 1), "Add two limits");
+    git(&f.tree.path, &["merge", "--ff-only", "main"]);
+    save(&f.tree.path, &twice(2, 1), "Raise the limit");
+    let moved = |second: u8| format!("a\nb\nc\nd\ne\nwait: {second}\nf\nwait: 1\n");
+    save(main, &moved(1), "Move the first limit");
+    save(main, &moved(2), "Raise the limit");
+    let h = read(&f);
+    assert_eq!((h.landed, h.standing().as_deref()), (None, Some(unsure)));
 
-    // The squash's title counts however many later commits make the same
-    // edit under other titles.
+    // The squash is found however many later commits make the same edit.
     let f = merged(0, "Raise the limit", "Raise the limit (#7)");
     for round in 0..17 {
         let main = &f.tree.repo;
@@ -2953,6 +2983,7 @@ fn dated(path: &Path, start: SystemTime, after: u64) {
 fn a_build_folder_is_trusted_when_one_build_run_wrote_all_of_it() {
     let mut f = Fixture::new();
     f.site();
+    f.put("dist/assets/app-1234abcd.css", "body{}");
     // Pages that the project's own plugin writes, under names no rule knows.
     let page = f.put("dist/pages/about.txt", "about");
     let rules = f.put("dist/_redirects", "/old /new");
@@ -2985,8 +3016,9 @@ fn a_build_folder_is_trusted_when_one_build_run_wrote_all_of_it() {
     assert_eq!(f.reason("dist"), "later_writes");
     dated(&page, written, 0);
     assert_eq!(f.reason("dist"), "unexpected_build_entry");
-    // The same goes for a style or another file that a chunk loads.
-    dated(&f.put("dist/assets/app-1234abcd.css", "body{}"), written, 0);
+    // The same goes for a style or another file that a chunk loads. Only
+    // the list changes here: a new file would date its folder after the
+    // record.
     for (key, name) in [
         ("css", "gone-1234abcd.css"),
         ("assets", "gone-1234abcd.png"),
