@@ -1,6 +1,7 @@
 pub use botmop::bytes;
 use botmop::{
-    inventory::{Report, Row},
+    git::{Held, History},
+    inventory::{OFFERED, Output, Report, Row},
     journal::Target,
     policy::{self, DAY},
     safe,
@@ -110,17 +111,70 @@ pub(super) fn idle_label(latest: u64, now: u64, days: u64) -> String {
     let idle = now.saturating_sub(latest) / DAY;
     format!("{idle} of {days} days idle")
 }
-pub(super) fn verdict(row: &Row, report: &Report) -> String {
-    if row.outputs.iter().any(|o| o.reason == "ready") {
-        return format!("Can clean now · {}", bytes(row.bytes("ready")));
-    }
-    let code = row
-        .reasons
+/// Less than this isn't worth leading with in a worktree that holds twenty
+/// times as much.
+const LITTLE: u64 = 1_000_000;
+/// What a cleanup frees here now, when that is what the worktree should lead
+/// with. One whose space is almost all protected leads with what protects it.
+pub(super) fn cleanable(row: &Row) -> Option<u64> {
+    let ready = row.bytes("ready");
+    let little = ready < LITTLE && ready.saturating_mul(20) < row.usage.estimate();
+    (ready > 0 && (!little || held(row).is_none())).then_some(ready)
+}
+/// The largest folder that a cleanup leaves in place.
+pub(super) fn held(row: &Row) -> Option<&Output> {
+    let kept = row.outputs.iter().filter(|o| o.reason != "ready");
+    kept.max_by_key(|o| o.usage.estimate())
+}
+/// The first thing that holds a worktree back, as a reason code.
+pub(super) fn blocker(row: &Row) -> &str {
+    let folder = held(row).map(|o| o.reason.as_str());
+    row.reasons
         .first()
         .map(String::as_str)
-        .or_else(|| row.outputs.first().map(|o| o.reason.as_str()))
-        .unwrap_or("no_outputs");
-    brief(code, row, report)
+        .or(folder)
+        .unwrap_or(if row.outputs.is_empty() {
+            "no_outputs"
+        } else {
+            "shared_space"
+        })
+}
+pub(super) fn verdict(row: &Row, report: &Report) -> String {
+    match cleanable(row) {
+        Some(ready) => format!("Can clean now · {}", bytes(ready)),
+        None => brief(blocker(row), row, report),
+    }
+}
+/// How many commits, in words.
+pub(super) fn commits(n: usize) -> String {
+    format!("{n} commit{}", if n == 1 { "" } else { "s" })
+}
+/// What a worktree holds that its main branch lacks, in a sentence or two.
+pub(super) fn unmerged(h: &History) -> String {
+    let verb = if h.ahead == 1 { "isn't" } else { "aren't" };
+    let mut text = format!("{} here {verb} in {}.", commits(h.ahead), h.base);
+    if let Some(place) = h.elsewhere() {
+        text = format!("{text} {place}");
+    }
+    text
+}
+/// Where else a worktree's unmerged commits are, in a few words.
+fn place(h: &History) -> String {
+    match &h.held {
+        Some(Held::Remote(name)) => format!(", also on {name}"),
+        Some(Held::Here) => ", only on this computer".into(),
+        None => String::new(),
+    }
+}
+/// What a worktree holds that its main branch lacks, short enough for one
+/// line of a panel.
+pub(super) fn unmerged_brief(h: &History) -> String {
+    format!("{} not in {}{}", commits(h.ahead), h.base, place(h))
+}
+/// A worktree and its unmerged commits, for a list under a heading that
+/// already says what the commits lack.
+pub(super) fn unmerged_entry(row: &Row, h: &History) -> String {
+    format!("{}  ·  {}{}", label(row), commits(h.ahead), place(h))
 }
 /// A reason in a few words, short enough for a column.
 pub(super) fn brief(code: &str, row: &Row, report: &Report) -> String {
@@ -131,9 +185,21 @@ pub(super) fn brief(code: &str, row: &Row, report: &Report) -> String {
         "activity_unavailable" => "Activity unknown",
         "in_use" => "In use",
         "session_open" => "Open session",
-        "downloads_off" => "Needs --downloads",
+        OFFERED => "Install, unselected",
+        "empty" => "Nothing to clean",
         "unverified" => "Unverified files",
         "unsupported_git_config" => "Custom Git settings",
+        "shared_space" => "Shared with copies",
+        "later_writes" => "Changed after build",
+        "unexpected_build_entry" => "Unrecognized files",
+        "unknown_producer" => "Tool not declared",
+        "unknown_build" => "Unknown build",
+        "missing_bundle" => "No compiled bundle",
+        "lock_mismatch" => "Lockfile mismatch",
+        "sensitive_file" => "Local data inside",
+        "unsafe_entry" => "Links or odd files",
+        "not_ignored" => "Not ignored by Git",
+        "tracked_output" => "Holds tracked files",
         _ => policy::describe(code),
     }
     .into()
@@ -188,12 +254,15 @@ pub fn detail(row: &Row, now: u64) {
     for l in lines(row, now) {
         println!("{l}");
     }
-    let Ok(Some(history)) = row.tree.history() else {
+    let Some(history) = &row.history else {
         return;
     };
     println!("\n{}  ·  {}", commits_title(row), history.ahead);
     if let Some(standing) = history.standing() {
         println!("{standing}");
+    }
+    if let Some(place) = history.elsewhere() {
+        println!("{place}");
     }
     for commit in &history.commits {
         println!("{}  {}", commit.id, commit.subject);
@@ -208,6 +277,9 @@ pub(super) fn summary(r: &Report) -> String {
     let mut out = format!("Can clean now  {}", bytes(r.ready_bytes));
     if r.waiting_bytes > 0 {
         out += &format!("    After apps quit  {}", bytes(r.waiting_bytes));
+    }
+    if r.offered_bytes > 0 {
+        out += &format!("    Installs  {}", bytes(r.offered_bytes));
     }
     format!("{out}    {} worktrees", r.rows.len())
 }
@@ -237,21 +309,23 @@ pub fn report(r: &Report, plan: bool, width: usize, color: bool) {
     } else if !plan {
         println!();
         for row in &r.rows {
+            let mut status = verdict(row, r);
+            if let Some(h) = row.history.as_ref().filter(|h| h.unmerged()) {
+                status = format!("{status}  ·  {} not in {}", commits(h.ahead), h.base);
+            }
             if width < 70 {
                 println!(
-                    "{}  {:>10}  {}\n  {}",
+                    "{}  {:>10}  {}\n  {status}",
                     &row.id[..9],
                     bytes(row.usage.estimate()),
                     label(row),
-                    verdict(row, r)
                 );
             } else {
                 println!(
-                    "{}  {:>10}  {}  {}",
+                    "{}  {:>10}  {}  {status}",
                     &row.id[..9],
                     bytes(row.usage.estimate()),
                     fit(&label(row), width.saturating_sub(50).min(44)),
-                    verdict(row, r)
                 );
             }
         }
@@ -266,6 +340,13 @@ pub fn report(r: &Report, plan: bool, width: usize, color: bool) {
                 print_targets(&items)
             }
         }
+        let folders: Vec<Target> = r
+            .rows
+            .iter()
+            .flat_map(|row| &row.outputs)
+            .filter_map(|o| o.target.clone())
+            .collect();
+        print_unmerged(&r.unmerged(&folders));
         let mut counts = std::collections::BTreeMap::new();
         for row in &r.rows {
             for o in &row.outputs {
@@ -284,6 +365,27 @@ pub fn report(r: &Report, plan: bool, width: usize, color: bool) {
     for warning in &r.warnings {
         eprintln!("Skipped check · {}", safe(warning));
     }
+}
+/// What a cleanup leaves alone, said where unmerged work is named.
+pub const STAYS: &str =
+    "A cleanup removes only the folders listed. Worktrees, branches and commits stay.";
+/// Name the worktrees whose commits the main branch lacks.
+pub fn print_unmerged(rows: &[&Row]) {
+    if rows.is_empty() {
+        return;
+    }
+    println!("\nCommits not in the main branch");
+    for line in unmerged_lines(rows) {
+        println!("{line}");
+    }
+    println!("{STAYS}");
+}
+pub(super) fn unmerged_lines(rows: &[&Row]) -> Vec<String> {
+    let lines = rows.iter().filter_map(|row| {
+        let h = row.history.as_ref()?;
+        Some(format!("  {}", unmerged_entry(row, h)))
+    });
+    lines.collect()
 }
 pub const SHARED: &str = "Shared by these folders, freed once all copies are gone";
 /// What no check on this computer can find, said before a cleanup.

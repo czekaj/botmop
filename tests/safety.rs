@@ -2818,3 +2818,139 @@ fn a_cache_is_accepted_when_a_package_below_it_lists_the_tool() {
     f.clean("node_modules/.vitest-cache");
     f.tree.check().unwrap();
 }
+#[test]
+fn an_install_is_offered_and_checked_only_when_someone_asks_for_it() {
+    let mut f = Fixture::new();
+    let lock = r#"{"lockfileVersion":3,"packages":{"node_modules/demo":{"version":"1.0.0","integrity":"sha512-ZGVtbw==","resolved":"https://example.invalid/demo.tgz"}}}"#;
+    f.put("package-lock.json", lock);
+    git(&f.tree.path, &["add", "package-lock.json"]);
+    git(&f.tree.path, &["commit", "-m", "Tracked package lock"]);
+    f.tree = f.tree.refresh().unwrap();
+    f.put("node_modules/demo/package.json", r#"{"version":"1.0.0"}"#);
+    f.put("node_modules/.package-lock.json", lock);
+    f.site();
+    f.caches();
+
+    let row = f.inspect();
+    let output = |row: &inventory::Row, path: &str| {
+        let found = row.outputs.iter().find(|o| o.path == Path::new(path));
+        found.unwrap_or_else(|| panic!("{path}: {row:?}")).clone()
+    };
+    // A scan measures the install and checks nothing in it.
+    let install = output(&row, "node_modules");
+    assert_eq!(install.reason, "downloads_off");
+    assert!(install.target.is_none());
+    let offers = row.offers();
+    assert_eq!(offers.len(), 1);
+    assert_eq!(
+        (offers[0].path.as_path(), offers[0].kind),
+        (Path::new("node_modules"), Kind::Npm)
+    );
+    // The offer counts the caches that go with the install.
+    assert!(offers[0].usage.estimate() > install.usage.estimate());
+    let cache = output(&row, "node_modules/.vite").target.unwrap();
+    let site = output(&row, "dist").target.unwrap();
+    assert!(offers[0].holds(&cache) && !offers[0].holds(&site));
+
+    // Asking for it gives the folder a scan with installs would have found.
+    let asked = output(&f.downloads(), "node_modules").target.unwrap();
+    let accepted = offers[0].accept().unwrap();
+    assert!(accepted.approved() == asked.approved());
+    assert_eq!(accepted.bytes, asked.bytes);
+    assert!(!offers[0].holds(&accepted));
+
+    // The totals keep it apart from what is cleaned without asking.
+    let options = Options {
+        at: f.now,
+        ..Default::default()
+    };
+    let without = inventory::Report::new(vec![row], vec![], &options);
+    let with = inventory::Report::new(vec![f.downloads()], vec![], &options);
+    assert!(without.offered_bytes > 0 && with.offered_bytes == 0);
+    assert_eq!(
+        without.ready_bytes + without.offered_bytes,
+        with.ready_bytes
+    );
+
+    // A worktree that something else holds back offers nothing.
+    let recent = Options {
+        at: botmop::now(),
+        ..Default::default()
+    };
+    let busy = inventory::inspect(&f.tree, &recent, &f.j.data, &Activity::default()).unwrap();
+    assert_eq!(output(&busy, "node_modules").reason, "recent");
+    assert!(busy.offers().is_empty());
+
+    // An install that fails its check stays where it is.
+    f.put(
+        "node_modules/.package-lock.json",
+        &lock.replace("1.0.0", "1.0.1"),
+    );
+    assert!(f.inspect().offers()[0].accept().is_err());
+    f.put("node_modules/.package-lock.json", lock);
+
+    let accepted = f.inspect().offers()[0].accept().unwrap();
+    let method = Method::Permanent;
+    let log = maintenance::clean(&mut f.j, &[accepted], method, 3, &Idle, f.now).unwrap();
+    assert!(log[0].contains("Removed"), "{log:?}");
+    assert!(!f.tree.path.join("node_modules").exists());
+    assert!(f.tree.path.join("dist").is_dir());
+    f.tree.check().unwrap();
+}
+#[test]
+fn an_install_folder_with_no_files_is_not_offered() {
+    let f = Fixture::new();
+    fs::create_dir(f.tree.path.join("node_modules")).unwrap();
+    let row = f.inspect();
+    assert_eq!(row.outputs.len(), 1, "{row:?}");
+    assert_eq!(row.outputs[0].reason, "empty");
+    assert!(row.offers().is_empty());
+}
+#[test]
+fn reports_name_the_commits_a_worktree_has_that_main_lacks() {
+    let f = Fixture::new();
+    f.site();
+    let run = |args: &[&str]| {
+        let state = f.j.dir.join("app-state");
+        let out = Command::new(env!("CARGO_BIN_EXE_botmop"))
+            .env("XDG_STATE_HOME", &state)
+            .args(args)
+            .args(["--repo", f.tree.repo.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        assert!(!state.exists());
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let json = |args: &[&str]| -> serde_json::Value { serde_json::from_str(&run(args)).unwrap() };
+    let id = f.tree.id();
+
+    // Nothing to warn about while main holds every commit.
+    let merged = json(&["scan", "--json"]);
+    assert_eq!(merged["rows"][0]["commits"]["ahead"], 0);
+    assert!(!run(&["scan", "--days", "1"]).contains("not in main"));
+
+    f.put("notes.md", "notes");
+    git(&f.tree.path, &["add", "notes.md"]);
+    git(&f.tree.path, &["commit", "-m", "Add notes"]);
+    let commits = &json(&["scan", "--json"])["rows"][0]["commits"];
+    assert_eq!(commits["ahead"], 1);
+    assert_eq!(commits["landed"], "missing");
+    assert_eq!(commits["held"], "here");
+    assert_eq!(commits["base"], "main");
+    let one = &json(&["explain", &id, "--json"])["row"]["commits"];
+    assert_eq!(one, commits);
+
+    let list = run(&["scan"]);
+    assert!(list.contains("1 commit not in main"), "{list}");
+    let detail = run(&["explain", &id]);
+    assert!(detail.contains("Not found in main."), "{detail}");
+    assert!(detail.contains("Only this computer has it."), "{detail}");
+    // A preview names it only beside folders it would remove, and nothing
+    // here is old enough to clean.
+    let preview = run(&["clean", "--preview", "--days", "1"]);
+    assert!(
+        !preview.contains("Commits not in the main branch"),
+        "{preview}"
+    );
+}

@@ -2,7 +2,15 @@ use super::{
     form::{Decision::*, MethodPrompt, review},
     *,
 };
-use botmop::journal::Target;
+use botmop::{inventory::Offer, journal::Target};
+use std::{
+    collections::BTreeMap,
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
+        mpsc,
+    },
+};
+use throbber_widgets_tui::ThrobberState;
 
 pub struct Approved {
     pub ready: Vec<Target>,
@@ -10,28 +18,64 @@ pub struct Approved {
     pub method: Method,
     pub remember: bool,
 }
-pub(super) struct Folders<'a> {
-    items: Vec<&'a Target>,
-    now: usize,
+/// What a cleanup is chosen from.
+pub(super) struct Batch<'a> {
+    pub ready: &'a [Target],
+    pub waiting: &'a [Target],
+    /// Installs the scan measured and didn't check. They join the list when
+    /// the person asks for them.
+    pub installs: Vec<Offer>,
+    pub explicit: Option<Method>,
+    pub saved: Option<Method>,
+    /// The worktrees whose commits the main branch lacks, by ID, each with
+    /// the line that says so.
+    pub unmerged: &'a BTreeMap<String, String>,
+}
+pub(super) struct Item {
+    pub(super) target: Target,
+    /// Waits for an app to quit.
+    pub(super) later: bool,
+    pub(super) selected: bool,
+}
+pub(super) struct Folders {
+    pub(super) items: Vec<Item>,
+    /// Installs that aren't in the list yet.
+    installs: Vec<Offer>,
+    /// How many installs joined the list, and how many Botmop couldn't
+    /// verify, once the person asked for them.
+    added: Option<(usize, usize)>,
     method_locked: bool,
-    pub(super) selected: Vec<bool>,
     index: usize,
 }
-impl<'a> Folders<'a> {
-    pub(super) fn new(ready: &'a [Target], waiting: &'a [Target], method_locked: bool) -> Self {
-        let items = ready.iter().chain(waiting).collect::<Vec<_>>();
+impl Folders {
+    pub(super) fn new(
+        ready: &[Target],
+        waiting: &[Target],
+        installs: Vec<Offer>,
+        method_locked: bool,
+    ) -> Self {
+        let item = |later: bool| {
+            move |target: &Target| Item {
+                target: target.clone(),
+                later,
+                selected: true,
+            }
+        };
+        let items = ready.iter().map(item(false));
         Self {
-            selected: vec![true; items.len()],
-            items,
-            now: ready.len(),
+            items: items.chain(waiting.iter().map(item(true))).collect(),
+            installs,
+            added: None,
             method_locked,
             index: 0,
         }
     }
+    fn chosen(&self) -> impl Iterator<Item = &Item> + Clone {
+        self.items.iter().filter(|item| item.selected)
+    }
     fn total(&self) -> (usize, u64) {
-        let selected = self.items.iter().zip(&self.selected);
-        let selected = selected.filter(|(_, yes)| **yes).map(|(item, _)| *item);
-        (selected.clone().count(), Target::together(selected))
+        let chosen = self.chosen().map(|item| &item.target);
+        (chosen.clone().count(), Target::together(chosen))
     }
     /// Where one method is all there is, no step asks for it.
     fn steps(&self) -> &'static [&'static str] {
@@ -41,14 +85,66 @@ impl<'a> Folders<'a> {
             &STEPS
         }
     }
+    /// Take the answers to a check of the installs. Those that passed join
+    /// the list, selected, in place of the caches inside them. Those that
+    /// weren't checked stay on offer.
+    pub(super) fn add(&mut self, answers: Vec<Option<Result<Target>>>) {
+        let offers = std::mem::take(&mut self.installs);
+        let (mut added, mut failed) = self.added.unwrap_or_default();
+        let mut new = vec![];
+        for (offer, answer) in offers.into_iter().zip(answers) {
+            match answer {
+                None => self.installs.push(offer),
+                Some(Err(_)) => failed += 1,
+                Some(Ok(target)) => {
+                    self.items.retain(|item| !offer.holds(&item.target));
+                    new.push(Item {
+                        target,
+                        later: false,
+                        selected: true,
+                    });
+                    added += 1;
+                }
+            }
+        }
+        let at = self.items.iter().position(|item| item.later);
+        let at = at.unwrap_or(self.items.len());
+        self.items.splice(at..at, new);
+        self.added = Some((added, failed));
+        self.index = self.index.min(self.items.len().saturating_sub(1));
+    }
+    /// What the screen says about installs, when there is something to say.
+    fn installs_note(&self, t: Theme, width: usize) -> Option<Line<'static>> {
+        let plural = |n: usize| if n == 1 { "install" } else { "installs" };
+        let n = self.installs.len();
+        if n > 0 {
+            let more = botmop::disk::Usage::together(self.installs.iter().map(|o| &o.usage));
+            let mut note = vec![
+                span(format!("↻ {n} {}", plural(n)), t.offer),
+                span(format!("  ·  up to {}  ·  ", bytes(more)), t.muted),
+                span("i", t.accent),
+                span(" adds them", t.muted),
+            ];
+            if width >= 76 {
+                note.push(span("  ·  each needs npm install again", t.muted));
+            }
+            return Some(Line::from(note));
+        }
+        let (added, failed) = self.added?;
+        let mut note = format!("↻ {added} {} added", plural(added));
+        if failed > 0 {
+            note += &format!("  ·  {failed} stay protected");
+        }
+        Some(Line::from(span(note, t.offer)))
+    }
     pub(super) fn draw(&self, f: &mut Frame, r: Rect, t: Theme, method: Option<Method>) {
         let (count, total) = self.total();
-        let all = Target::together(self.items.iter().copied());
+        let all = Target::together(self.items.iter().map(|item| &item.target));
         let large = r.height >= 18;
         let wide = r.width >= 66;
         header(f, r, t, "Clean once", tabs(t, self.steps(), 0));
         let y = if large { 3 } else { 2 };
-        let [_, heading, bar, _, list, info, _] = Layout::vertical([
+        let [_, heading, bar, note, list, info, _] = Layout::vertical([
             Length(y),
             Length(1),
             Length(1),
@@ -79,15 +175,22 @@ impl<'a> Folders<'a> {
             total as f64 / all as f64
         };
         f.render_widget(gauge(ratio, bar.width, t), bar);
+        if let Some(line) = self.installs_note(t, r.width as usize) {
+            f.render_widget(line, note);
+        }
         let entries = self.items.iter().enumerate().map(|(i, item)| {
-            let selected = self.selected[i];
-            let repo = item
+            let (target, selected) = (&item.target, item.selected);
+            let repo = target
                 .tree
                 .repo
                 .file_name()
                 .unwrap_or_default()
                 .to_string_lossy();
-            let branch = item.tree.branch.as_deref().unwrap_or(&item.tree.head[..8]);
+            let branch = target
+                .tree
+                .branch
+                .as_deref()
+                .unwrap_or(&target.tree.head[..8]);
             let style = if !selected {
                 t.muted
             } else if i == self.index {
@@ -98,7 +201,7 @@ impl<'a> Folders<'a> {
             let title = if wide {
                 format!("{repo} / {branch}")
             } else {
-                item.rel.display().to_string()
+                target.rel.display().to_string()
             };
             let mut parts = vec![
                 span(
@@ -111,19 +214,16 @@ impl<'a> Folders<'a> {
                 ),
             ];
             if wide {
-                parts.push(span(
-                    fit(
-                        if i >= self.now {
-                            "◷ After app quits"
-                        } else {
-                            item.kind.label()
-                        },
-                        20,
-                    ),
-                    if i >= self.now { t.wait } else { t.muted },
-                ));
+                let (kind, tone) = if item.later {
+                    ("◷ After app quits", t.wait)
+                } else if target.kind.download() {
+                    (target.kind.label(), t.offer)
+                } else {
+                    (target.kind.label(), t.muted)
+                };
+                parts.push(span(fit(kind, 20), tone));
             }
-            parts.push(span(format!("{:>10}", bytes(item.bytes)), style));
+            parts.push(span(format!("{:>10}", bytes(target.bytes)), style));
             ListItem::new(Line::from(parts))
         });
         let mut state = ListState::default().with_selected(Some(self.index));
@@ -134,23 +234,30 @@ impl<'a> Folders<'a> {
             list,
             &mut state,
         );
-        let item = self.items[self.index];
+        let Some(item) = self.items.get(self.index) else {
+            // Nothing but installs, and none of them chosen yet.
+            let empty = "Nothing is in the list yet. Press i to add the installs.";
+            f.render_widget(span(empty, t.muted), row(list, 0));
+            self.keys(f, r, t, count, method);
+            return;
+        };
+        let target = &item.target;
         f.render_widget(
-            panel(t, false).title(span(format!(" {} ", item.kind.label()), t.accent)),
+            panel(t, false).title(span(format!(" {} ", target.kind.label()), t.accent)),
             info,
         );
         let inside = inner(info);
-        let mut lines = vec![Line::from(span(human_path(&item.path()), t.title))];
+        let mut lines = vec![Line::from(span(human_path(&target.path()), t.title))];
         if large {
-            let hint = if self.index >= self.now {
+            let hint = if item.later {
                 "◷ After the app quits  ·  Approval expires in 24 hours."
-            } else if item.kind.download() {
+            } else if target.kind.download() {
                 "↻ Reinstalling may require downloads and scripts."
             } else {
                 "✓ Generated files only. The worktree and branch stay."
             };
             lines.push(Line::from(span(hint, t.muted)));
-            let shared = item.copies.waiting();
+            let shared = target.copies.waiting();
             if shared > 0 {
                 lines.push(Line::from(span(
                     format!("Shares {} with copies in other folders.", bytes(shared)),
@@ -159,6 +266,9 @@ impl<'a> Folders<'a> {
             }
         }
         f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inside);
+        self.keys(f, r, t, count, method);
+    }
+    fn keys(&self, f: &mut Frame, r: Rect, t: Theme, count: usize, method: Option<Method>) {
         keys(
             f,
             r,
@@ -179,6 +289,14 @@ impl<'a> Folders<'a> {
                 ("q", "quit"),
                 ("a", "all"),
                 (
+                    "i",
+                    if self.installs.is_empty() {
+                        ""
+                    } else {
+                        "installs"
+                    },
+                ),
+                (
                     "m",
                     if self.method_locked || count == 0 {
                         ""
@@ -191,6 +309,136 @@ impl<'a> Folders<'a> {
     }
 }
 
+/// Check the installs someone asked for, a few at a time, and show how far
+/// the check is. One it didn't reach has no answer and stays on offer.
+fn check(ui: &mut Ui, installs: &[Offer], motion: bool) -> Result<Vec<Option<Result<Target>>>> {
+    let next = AtomicUsize::new(0);
+    let stop = AtomicBool::new(false);
+    let mut answers: Vec<Option<Result<Target>>> = installs.iter().map(|_| None).collect();
+    let (tx, rx) = mpsc::channel();
+    std::thread::scope(|scope| {
+        for _ in 0..installs.len().min(4) {
+            let (tx, next, stop) = (tx.clone(), &next, &stop);
+            scope.spawn(move || {
+                while !stop.load(Relaxed) {
+                    let i = next.fetch_add(1, Relaxed);
+                    let Some(offer) = installs.get(i) else { break };
+                    let _ = tx.send((i, offer.accept()));
+                }
+            });
+        }
+        drop(tx);
+        let mut spin = ThrobberState::default();
+        let (mut frame, mut done) = (0, 0);
+        let mut latest = String::new();
+        let mut watch = || -> Result<()> {
+            loop {
+                loop {
+                    match rx.try_recv() {
+                        Ok((i, answer)) => {
+                            let offer: &Offer = &installs[i];
+                            latest = human_path(&offer.tree.path.join(&offer.path));
+                            answers[i] = Some(answer);
+                            done += 1;
+                        }
+                        Err(mpsc::TryRecvError::Empty) => break,
+                        Err(mpsc::TryRecvError::Disconnected) => return Ok(()),
+                    }
+                }
+                let stopping = stop.load(Relaxed);
+                let status = progress::Status {
+                    title: "Checking installs".into(),
+                    count: Some(format!("{done} of {}", installs.len())),
+                    gauge: Some((done as f64 / installs.len() as f64, latest.clone())),
+                    key: (!stopping).then_some("stop"),
+                    note: stopping.then_some("Stopping after these"),
+                };
+                ui.terminal
+                    .draw(|f| progress::draw(f, ui.theme, &status, &mut spin, frame, motion))?;
+                spin.calc_next();
+                frame += 1;
+                if progress::stopped(progress::tick(motion))? {
+                    stop.store(true, Relaxed);
+                }
+            }
+        };
+        let end = watch();
+        // Whatever ended the screen, the checks end with it.
+        stop.store(true, Relaxed);
+        end
+    })?;
+    Ok(answers)
+}
+
+/// What the review says before it asks for the word that starts a cleanup,
+/// and that word.
+pub(super) fn outline(
+    ready: &[Target],
+    waiting: &[Target],
+    unmerged: &BTreeMap<String, String>,
+    method: Method,
+    remember: bool,
+) -> (&'static str, Vec<String>) {
+    let mut lines = Vec::new();
+    // What a person could lose by mistaking this for the removal of a
+    // worktree comes before everything else.
+    let mut named = std::collections::BTreeSet::new();
+    for folder in ready.iter().chain(waiting) {
+        let id = folder.tree.id();
+        if let Some(line) = unmerged.get(&id).filter(|_| named.insert(id.clone())) {
+            if lines.is_empty() {
+                lines.push("Commits not in the main branch".to_owned());
+            }
+            lines.push(format!("  {line}"));
+        }
+    }
+    if !lines.is_empty() {
+        lines.push(crate::console::STAYS.into());
+        lines.push(String::new());
+    }
+    for (title, group) in [
+        ("Can clean now", ready),
+        (
+            "Queue for up to 24 hours. Run botmop run after quitting apps.",
+            waiting,
+        ),
+    ] {
+        if group.is_empty() {
+            continue;
+        }
+        lines.push(title.to_string());
+        for v in group {
+            lines.push(format!(
+                "  {:>9}  {}",
+                bytes(v.bytes),
+                human_path(&v.path())
+            ));
+        }
+        lines.push(String::new());
+    }
+    let shared = Target::shared(ready.iter().chain(waiting));
+    if shared > 0 {
+        lines.push(format!("  {:>9}  {}", bytes(shared), SHARED));
+        lines.push(String::new());
+    }
+    let (phrase, impact) = match method {
+        Method::Trash => ("TRASH", "Space stays in use until Trash is emptied."),
+        Method::Permanent => (
+            "CLEAN",
+            "Any edits inside these folders will be lost. No undo.",
+        ),
+    };
+    lines.push(impact.to_owned());
+    if remember {
+        lines.push(format!("New default  ·  {}", method.label()))
+    }
+    if ready.iter().chain(waiting).any(|v| v.kind.download()) {
+        lines.push("Reinstallation may require downloads and scripts.".into());
+    }
+    lines.push(crate::console::UNSEEN.into());
+    (phrase, lines)
+}
+
 #[derive(Clone, Copy)]
 enum Stage {
     Folders,
@@ -198,28 +446,17 @@ enum Stage {
     Review,
 }
 
-pub fn batch(
-    ready: &[Target],
-    waiting: &[Target],
-    explicit: Option<Method>,
-    saved: Option<Method>,
-) -> Result<Option<Approved>> {
-    Ok(
-        match pick(&mut Ui::open()?, ready, waiting, explicit, saved)? {
-            Next(approved) => Some(approved),
-            Back | Cancel => None,
-        },
-    )
-}
-pub(super) fn pick(
-    ui: &mut Ui,
-    ready: &[Target],
-    waiting: &[Target],
-    explicit: Option<Method>,
-    saved: Option<Method>,
-) -> Result<form::Decision<Approved>> {
+pub(super) fn pick(ui: &mut Ui, batch: Batch, motion: bool) -> Result<form::Decision<Approved>> {
+    let Batch {
+        ready,
+        waiting,
+        installs,
+        explicit,
+        saved,
+        unmerged,
+    } = batch;
     let locked = explicit.is_some() || !cfg!(target_os = "macos");
-    let mut folders = Folders::new(ready, waiting, locked);
+    let mut folders = Folders::new(ready, waiting, installs, locked);
     let mut stage = Stage::Folders;
     let mut chosen = explicit.or(saved);
     if let Some(method) = chosen {
@@ -241,8 +478,22 @@ pub(super) fn pick(
                 match key {
                     Key::Null | Key::Char('q') => return Ok(Cancel),
                     Key::Esc => return Ok(Back),
-                    Key::Char(' ') => folders.selected[folders.index] ^= true,
-                    Key::Char('a') => folders.selected.fill(count != folders.items.len()),
+                    Key::Char(' ') => {
+                        if let Some(item) = folders.items.get_mut(folders.index) {
+                            item.selected ^= true
+                        }
+                    }
+                    Key::Char('a') => {
+                        let all = count != folders.items.len();
+                        folders
+                            .items
+                            .iter_mut()
+                            .for_each(|item| item.selected = all)
+                    }
+                    Key::Char('i' | 'I') if !folders.installs.is_empty() => {
+                        let answers = check(ui, &folders.installs, motion)?;
+                        folders.add(answers)
+                    }
                     Key::Char('m' | 'M') if count > 0 && !folders.method_locked => {
                         stage = Stage::Method
                     }
@@ -258,11 +509,8 @@ pub(super) fn pick(
             }
             Stage::Method => {
                 let names = folders
-                    .items
-                    .iter()
-                    .zip(&folders.selected)
-                    .filter(|(_, active)| **active)
-                    .map(|(item, _)| item.rel.display().to_string())
+                    .chosen()
+                    .map(|item| item.target.rel.display().to_string())
                     .collect::<Vec<_>>();
                 let scope = format!(
                     "{count} {}  ·  {}",
@@ -291,60 +539,12 @@ pub(super) fn pick(
             }
             Stage::Review => {
                 let method = chosen.expect("method selected before review");
-                let keep = |i: usize| folders.selected[i];
-                let ready = ready
-                    .iter()
-                    .enumerate()
-                    .filter(|(i, _)| keep(*i))
-                    .map(|(_, v)| v.clone())
-                    .collect::<Vec<_>>();
-                let waiting = waiting
-                    .iter()
-                    .enumerate()
-                    .filter(|(i, _)| keep(i + folders.now))
-                    .map(|(_, v)| v.clone())
-                    .collect::<Vec<_>>();
-                let mut lines = Vec::new();
-                for (title, group) in [
-                    ("Can clean now", &ready),
-                    (
-                        "Queue for up to 24 hours. Run botmop run after quitting apps.",
-                        &waiting,
-                    ),
-                ] {
-                    if group.is_empty() {
-                        continue;
-                    }
-                    lines.push(title.to_string());
-                    for v in group {
-                        lines.push(format!(
-                            "  {:>9}  {}",
-                            bytes(v.bytes),
-                            human_path(&v.path())
-                        ));
-                    }
-                    lines.push(String::new());
-                }
-                let shared = Target::shared(ready.iter().chain(&waiting));
-                if shared > 0 {
-                    lines.push(format!("  {:>9}  {}", bytes(shared), SHARED));
-                    lines.push(String::new());
-                }
-                let (phrase, impact) = match method {
-                    Method::Trash => ("TRASH", "Space stays in use until Trash is emptied."),
-                    Method::Permanent => (
-                        "CLEAN",
-                        "Any edits inside these folders will be lost. No undo.",
-                    ),
+                let group = |later: bool| -> Vec<Target> {
+                    let chosen = folders.chosen().filter(|item| item.later == later);
+                    chosen.map(|item| item.target.clone()).collect()
                 };
-                lines.push(impact.to_owned());
-                if remember {
-                    lines.push(format!("New default  ·  {}", method.label()))
-                }
-                if ready.iter().chain(&waiting).any(|v| v.kind.download()) {
-                    lines.push("Reinstallation may require downloads and scripts.".into());
-                }
-                lines.push(crate::console::UNSEEN.into());
+                let (ready, waiting) = (group(false), group(true));
+                let (phrase, lines) = outline(&ready, &waiting, unmerged, method, remember);
                 let summary = format!(
                     "{}  ·  {}  ·  {count} {}",
                     method.label(),

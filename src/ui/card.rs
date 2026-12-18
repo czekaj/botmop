@@ -1,49 +1,112 @@
 //! One worktree at a glance: what it is, whether it can be cleaned, and the
 //! commits it adds to the main branch.
 use super::*;
-use crate::console::{app_name, brief, commits_title, date, idle_label, label, verdict};
+use crate::console::{
+    app_name, blocker, brief, cleanable, commits_title, date, held, idle_label, label, unmerged,
+};
 use botmop::{
     git::{History, Landed, Tree},
-    inventory::{self, Report, Row},
+    inventory::{self, OFFERED, Report, Row},
     policy::{self, DAY, HOUR},
 };
-use std::sync::mpsc;
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque, btree_map::Entry},
+    sync::mpsc,
+};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-/// A worktree's commits. Reading them starts when its card first opens.
+/// What is known about one worktree's commits.
 pub(super) enum Commits {
-    Reading(mpsc::Receiver<Result<Option<History>>>),
+    Reading,
     Read(History),
     /// The project has no main branch to compare with.
     NoBase,
     Failed,
 }
 impl Commits {
-    /// Git answers on its own thread, so a large project can't hold up keys.
-    pub(super) fn read(tree: &Tree) -> Self {
-        let (tx, rx) = mpsc::channel();
-        let tree = tree.clone();
-        std::thread::spawn(move || {
-            let _ = tx.send(tree.history());
-        });
-        Self::Reading(rx)
-    }
-    /// Take the answer if it has arrived. Returns whether it is still on its
-    /// way.
-    pub(super) fn poll(&mut self) -> bool {
-        let Self::Reading(rx) = self else {
-            return false;
-        };
-        *self = match rx.try_recv() {
-            Err(mpsc::TryRecvError::Empty) => return true,
-            Ok(Ok(Some(history))) => Self::Read(history),
-            Ok(Ok(None)) => Self::NoBase,
-            _ => Self::Failed,
-        };
-        false
+    /// The commits, when they are read and the main branch lacks them.
+    pub(super) fn unmerged(&self) -> Option<&History> {
+        match self {
+            Self::Read(history) if history.unmerged() => Some(history),
+            _ => None,
+        }
     }
 }
-
+/// Reads each worktree's commits. Git answers on its own threads, so a large
+/// project can't hold up keys, and only a few run at a time.
+pub(super) struct Reader {
+    known: BTreeMap<String, Commits>,
+    queue: VecDeque<Tree>,
+    running: usize,
+    /// How many may run at once.
+    pub(super) limit: usize,
+    tx: mpsc::Sender<Answer>,
+    rx: mpsc::Receiver<Answer>,
+}
+type Answer = (String, Result<Option<History>>);
+impl Default for Reader {
+    fn default() -> Self {
+        let (tx, rx) = mpsc::channel();
+        Self {
+            known: BTreeMap::new(),
+            queue: VecDeque::new(),
+            running: 0,
+            limit: 2,
+            tx,
+            rx,
+        }
+    }
+}
+impl Reader {
+    /// Read this worktree's commits unless that has started. `first` puts it
+    /// ahead of the others, for the card that is open.
+    pub(super) fn want(&mut self, tree: &Tree, first: bool) {
+        if let Entry::Vacant(new) = self.known.entry(tree.id()) {
+            new.insert(Commits::Reading);
+            self.queue.push_back(tree.clone());
+        }
+        if first && let Some(at) = self.queue.iter().position(|t| t.path == tree.path) {
+            let tree = self.queue.remove(at).unwrap();
+            self.queue.push_front(tree);
+        }
+    }
+    /// Take the answers that have arrived and start the next reads. Returns
+    /// whether any are still on their way.
+    pub(super) fn poll(&mut self) -> bool {
+        while let Ok((id, answer)) = self.rx.try_recv() {
+            self.running = self.running.saturating_sub(1);
+            let commits = match answer {
+                Ok(Some(history)) => Commits::Read(history),
+                Ok(None) => Commits::NoBase,
+                Err(_) => Commits::Failed,
+            };
+            self.known.insert(id, commits);
+        }
+        while self.running < self.limit
+            && let Some(tree) = self.queue.pop_front()
+        {
+            let tx = self.tx.clone();
+            self.running += 1;
+            // Nothing here writes, so the program can end while this runs.
+            std::thread::spawn(move || {
+                let _ = tx.send((tree.id(), tree.history()));
+            });
+        }
+        self.running > 0
+    }
+    pub(super) fn get(&self, id: &str) -> Option<&Commits> {
+        self.known.get(id)
+    }
+    /// How many of these worktrees have an answer, of how many were asked.
+    pub(super) fn read(&self, ids: &BTreeSet<String>) -> usize {
+        let done = |id: &&String| !matches!(self.get(id), None | Some(Commits::Reading));
+        ids.iter().filter(done).count()
+    }
+    #[cfg(test)]
+    pub(super) fn know(&mut self, id: &str, commits: Commits) {
+        self.known.insert(id.into(), commits);
+    }
+}
 /// Whether a worktree can be cleaned: now, later, or not as it is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Tone {
@@ -65,27 +128,32 @@ pub(super) fn state(r: &Row, report: &Report) -> (Tone, &'static str, String) {
     if r.is_waiting() {
         return (Tone::Hold, "◌", "Checking".into());
     }
-    if r.outputs.iter().any(|o| o.reason == "ready") {
+    if cleanable(r).is_some() {
         return (Tone::Go, "●", "Can clean now".into());
     }
-    let name = verdict(r, report);
+    let code = blocker(r);
+    let name = brief(code, r, report);
     let app_open = r.outputs.iter().any(|o| o.reason == "app_open");
-    if app_open || r.reasons.first().is_some_and(|s| s == "recent") {
+    if app_open || code == "recent" {
         return (Tone::Wait, "◷", name);
     }
-    let icon = if name == "Locked in Git" {
-        "⊘"
-    } else {
-        "◇"
+    let icon = match code {
+        "locked" => "⊘",
+        OFFERED => "↻",
+        _ => "◇",
     };
     (Tone::Hold, icon, name)
 }
-/// The first thing that holds a worktree back.
-pub(super) fn blocker(r: &Row) -> &str {
-    r.reasons
-        .first()
-        .or_else(|| r.outputs.first().map(|o| &o.reason))
-        .map_or("no_outputs", String::as_str)
+/// The largest folder a cleanup leaves behind in a worktree that nothing
+/// else holds back: what it is, and why it stays.
+pub(super) fn kept(r: &Row) -> Option<String> {
+    let o = held(r).filter(|_| r.reasons.is_empty())?;
+    Some(format!(
+        "{}  ·  {}  ·  {}",
+        safe(&o.path.display().to_string()),
+        bytes(o.usage.estimate()),
+        policy::describe(&o.reason)
+    ))
 }
 /// What to do about it, when there is something to do.
 pub(super) fn advice(r: &Row, report: &Report) -> Option<String> {
@@ -98,6 +166,7 @@ pub(super) fn advice(r: &Row, report: &Report) -> Option<String> {
             "Needs {} full days without changes before cleanup.",
             report.days
         )),
+        OFFERED => Some("Press c in the list to add installs to a cleanup.".into()),
         _ => None,
     }
 }
@@ -282,17 +351,30 @@ pub(super) fn lines(
         vec![Line::from(span(clip(&name, w), t.title)), Line::from(badge)]
     };
     out.push(muted(tail(&human_path(&r.tree.path), w).trim_end().into()));
+    // Kept apart from the cleanup status: a folder can be safe to clean in a
+    // worktree whose work was never merged.
+    if let Some(h) = commits.and_then(Commits::unmerged) {
+        let text = format!("▲ {}", unmerged(h));
+        let words = text
+            .split(' ')
+            .map(|word| vec![span(word.to_owned(), t.wait)]);
+        out.extend(flow(words.collect(), &Span::raw(" "), w));
+    }
     out.push(Line::default());
 
     let ready = r.bytes("ready");
     let wait = inventory::freed([r], &["ready", "app_open"]).saturating_sub(ready);
+    let installs = inventory::offered(&[r]);
     let total = r.usage.estimate();
-    let kept = total.saturating_sub(ready + wait);
+    let kept = total.saturating_sub(ready + wait + installs);
     let mut parts = vec![(ready, t.accent, "●", "Can clean now")];
-    // As in the list, the part that waits for an app shows only when there
-    // is one.
+    // As in the list, a part that few worktrees have shows only when this
+    // one does.
     if wait > 0 {
         parts.push((wait, t.wait, "◷", "After apps quit"));
+    }
+    if installs > 0 {
+        parts.push((installs, t.offer, "↻", "Installs"));
     }
     parts.push((kept, t.muted, "◇", "Protected"));
     let mut legend = Line::default();
@@ -338,17 +420,30 @@ pub(super) fn lines(
     }
     let biggest = r.outputs.iter().map(|o| o.usage.estimate()).max();
     for o in r.outputs.iter().take(FOLDERS) {
+        let size = o.usage.estimate();
         let (icon, style, status) = match o.reason.as_str() {
+            // Its space is shared with copies, so cleaning it alone frees
+            // nothing.
+            "ready" if size == 0 => ("◇", t.muted, brief("shared_space", r, report)),
             "ready" => ("●", t.accent, "Can clean now".to_owned()),
             "app_open" => (
                 "◷",
                 t.wait,
                 format!("After {} quits", app_name(r.tree.owner)),
             ),
+            OFFERED => ("↻", t.offer, brief(OFFERED, r, report)),
             code => ("◇", t.muted, brief(code, r, report)),
         };
+        // The whole reason, on a line of its own when the short form beside
+        // the folder leaves something out.
+        let reason = match o.reason.as_str() {
+            "ready" if size > 0 => None,
+            "ready" => Some(policy::describe("shared_space")),
+            "app_open" | "recent" => None,
+            code => Some(policy::describe(code)),
+        };
+        let reason = reason.filter(|full| *full != status);
         let path = safe(&o.path.display().to_string());
-        let size = o.usage.estimate();
         let mut line = Line::from(span(format!("{icon} "), style));
         if w >= 84 {
             line.push_span(tail(&path, 28));
@@ -367,12 +462,22 @@ pub(super) fn lines(
         } else {
             line.push_span(tail(&path, w.saturating_sub(12)));
             line.push_span(span(format!("{:>10}", bytes(size)), t.title));
-            if o.reason != "ready" {
+            if o.reason != "ready" || size == 0 {
                 out.push(line);
                 line = Line::from(span(format!("  {}", clip(&status, w - 2)), style));
             }
         }
         out.push(line);
+        if let Some(reason) = reason {
+            let words = reason
+                .split(' ')
+                .map(|word| vec![span(word.to_owned(), t.muted)]);
+            let lines = flow(words.collect(), &Span::raw(" "), w.saturating_sub(2));
+            out.extend(lines.into_iter().map(|mut line| {
+                line.spans.insert(0, Span::raw("  "));
+                line
+            }));
+        }
     }
     if r.outputs.len() > FOLDERS {
         out.push(muted(format!(
@@ -386,11 +491,15 @@ pub(super) fn lines(
     match commits {
         Some(Commits::Read(h)) => {
             out.push(heading(commits_title(r).into(), Some(h.ahead), w, t));
-            if let Some(standing) = h.standing() {
+            if let Some(mut standing) = h.standing() {
                 let style = match h.landed {
                     Some(Landed::Same | Landed::Merged) => Tone::Go.style(t),
-                    _ => t.muted,
+                    Some(Landed::Missing) => t.wait,
+                    None => t.muted,
                 };
+                if let Some(place) = h.elsewhere() {
+                    standing = format!("{standing} {place}");
+                }
                 let words = standing
                     .split(' ')
                     .map(|word| vec![span(word.to_owned(), style)]);
@@ -426,7 +535,7 @@ pub(super) fn lines(
                 match other {
                     Some(Commits::NoBase) => "No main branch to compare with.",
                     Some(Commits::Failed) => "Could not read the commits.",
-                    _ => "◌ Reading the commits",
+                    Some(Commits::Reading | Commits::Read(_)) | None => "◌ Reading the commits",
                 }
                 .into(),
             ));

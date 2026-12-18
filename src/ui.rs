@@ -12,8 +12,8 @@ pub mod progress;
 use super::console::{SHARED, bytes, fit, human_path};
 use anyhow::Result;
 use botmop::{removal::Method, safe};
-pub use browser::{Outcome, browse};
-pub use cleanup::{Approved, batch};
+pub use browser::{Outcome, Start, browse};
+pub use cleanup::Approved;
 use crossterm::event::{self, Event, KeyCode as Key, KeyEventKind, KeyModifiers};
 pub use form::Wizard;
 use std::time::Duration;
@@ -34,6 +34,8 @@ struct Theme {
     accent: Style,
     wait: Style,
     danger: Style,
+    /// Something more a person can choose to clean.
+    offer: Style,
     muted: Style,
     edge: Style,
     focus: Style,
@@ -68,6 +70,7 @@ impl Theme {
             accent: accent.bold(),
             wait: fg(tone(0xf3bd72, 0x905000, 215, 130)),
             danger: fg(tone(0xff918b, 0xae3240, 210, 124)).bold(),
+            offer: fg(tone(0x8fb8ff, 0x2456a6, 111, 25)),
             edge: fg(tone(0x485569, 0x8a96a3, 240, 246)),
             muted: fg(tone(0x9baac0, 0x525e71, 248, 240)),
             focus: if color {

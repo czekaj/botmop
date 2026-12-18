@@ -1,10 +1,15 @@
 use super::*;
-use crate::console::label;
+use crate::console::{cleanable, label, unmerged_brief, unmerged_entry};
 use botmop::{
     disk::Usage,
     inventory::{self, Report, Row, Scan},
+    journal::Target,
 };
+use std::collections::{BTreeMap, BTreeSet};
 use throbber_widgets_tui::ThrobberState;
+
+/// The width of the column that counts a worktree's unmerged commits.
+const MARK: usize = 5;
 
 fn status(r: &Row, t: Theme, report: &Report) -> Span<'static> {
     let (tone, icon, text) = card::state(r, report);
@@ -15,8 +20,9 @@ fn totals(f: &mut Frame, r: Rect, t: Theme, rows: &[&Row]) {
     let freed = |codes: &[&str]| inventory::freed(rows.iter().copied(), codes);
     let ready = freed(&["ready"]);
     let wait = freed(&["ready", "app_open"]).saturating_sub(ready);
+    let installs = inventory::offered(rows);
     let total = Usage::together(rows.iter().map(|v| &v.usage));
-    let kept = total.saturating_sub(ready + wait);
+    let kept = total.saturating_sub(ready + wait + installs);
     let mut parts = vec![("● ", "Can clean now", ready, t.accent)];
     // Few scans find anything that waits for an app, so that total has a
     // place only when one does.
@@ -27,6 +33,10 @@ fn totals(f: &mut Frame, r: Rect, t: Theme, rows: &[&Row]) {
             "App open"
         };
         parts.push(("◷ ", label, wait, t.wait));
+    }
+    // What choosing every install on the cleanup screen would add.
+    if installs > 0 {
+        parts.push(("↻ ", "Installs", installs, t.offer));
     }
     parts.push(("◇ ", "Protected", kept, t.muted));
     let inline = r.width >= 76;
@@ -56,12 +66,14 @@ pub(super) struct Browser {
     editing: bool,
     /// The selected worktree's card is open.
     pub(super) details: bool,
-    /// What each card that was opened knows about its worktree's commits.
-    pub(super) commits: std::collections::BTreeMap<String, card::Commits>,
+    /// What is known about each worktree's commits.
+    pub(super) commits: card::Reader,
+    /// Also offer the folders that wait for an app to quit.
+    pub(super) when_quiet: bool,
     oldest: bool,
-    index: usize,
+    pub(super) index: usize,
     offset: usize,
-    excluded: std::collections::BTreeSet<String>,
+    excluded: BTreeSet<String>,
     /// How many worktrees are checked, and how many there are, until all are.
     pub(super) checking: Option<(usize, usize)>,
     /// The rows as last drawn, to keep the same one selected when they move.
@@ -138,7 +150,17 @@ impl Browser {
         let name_w = (area.width as usize).saturating_sub(info_w + size_w);
         let [a, b, c] = Layout::horizontal([Fill(1), Length(size_w as u16), Length(info_w as u16)])
             .areas(row(area, table_y));
-        f.render_widget(legend, a);
+        let ahead = |r: &Row| {
+            let commits = self.commits.get(&r.id).and_then(card::Commits::unmerged);
+            commits.map(|h| h.ahead)
+        };
+        // The column is named once a worktree has something in it.
+        let named = if rows.iter().any(|r| ahead(r).is_some()) {
+            span("↑ not in main ", t.wait)
+        } else {
+            span("", t.wait)
+        };
+        pair(f, a, Line::from(legend), Line::from(named));
         f.render_widget(span("  Estimate", t.muted), b);
         f.render_widget(span("Status", t.muted), c);
         let preview_h = if room { 5 } else { 0 };
@@ -165,10 +187,15 @@ impl Browser {
             } else {
                 "  "
             };
+            let mark = match ahead(r) {
+                Some(n) if n > 99 => " ↑99+".into(),
+                Some(n) => format!(" ↑{n}"),
+                None => String::new(),
+            };
             let mut line = Line::from(vec![
                 span(marker, t.accent),
                 span(
-                    fit(&label(r), name_w - 2),
+                    fit(&label(r), name_w.saturating_sub(2 + MARK)),
                     if skipped {
                         t.muted
                     } else if active {
@@ -177,6 +204,7 @@ impl Browser {
                         Style::default()
                     },
                 ),
+                span(fit(&mark, MARK), t.wait),
                 span(
                     if r.is_waiting() {
                         " ".repeat(12)
@@ -222,39 +250,43 @@ impl Browser {
             let body = inner(preview);
             f.render_widget(span(human_path(&r.tree.path), t.title), row(body, 0));
             let age = report.scanned_at.saturating_sub(r.usage.latest) / 86400;
-            f.render_widget(
-                span(
-                    if r.is_waiting() {
-                        "Not checked yet".into()
-                    } else if r.usage.latest == 0 {
-                        "Last change unknown".into()
-                    } else {
-                        format!("Last change {age}d ago")
-                    },
-                    t.muted,
-                ),
-                row(body, 1),
-            );
+            let mut changed = Line::from(span(
+                if r.is_waiting() {
+                    "Not checked yet".into()
+                } else if r.usage.latest == 0 {
+                    "Last change unknown".into()
+                } else {
+                    format!("Last change {age}d ago")
+                },
+                t.muted,
+            ));
+            if let Some(h) = self.commits.get(&r.id).and_then(card::Commits::unmerged) {
+                changed.push_span(span("   ·   ", t.edge));
+                changed.push_span(span(format!("↑ {}", unmerged_brief(h)), t.wait));
+            }
+            f.render_widget(changed, row(body, 1));
+            let ready = r.outputs.iter().find(|o| o.reason == "ready");
             let hint = if r.is_waiting() {
                 span(
                     "◌ Its size and status appear here when the check ends.",
                     t.muted,
                 )
-            } else if let Some(o) = r.outputs.iter().find(|o| o.reason == "ready") {
+            } else if let (Some(o), Some(bytes_ready)) = (ready, cleanable(r)) {
                 span(
                     format!(
                         "✓ {}   ·   {}   ·   Can clean {} now",
                         o.kind.label(),
                         o.path.display(),
-                        bytes(r.bytes("ready"))
+                        bytes(bytes_ready)
                     ),
                     t.accent,
                 )
             } else {
                 // The same mark and color as this row's status in the list.
                 let (tone, icon, _) = card::state(r, report);
-                let tip = card::advice(r, report)
-                    .unwrap_or_else(|| botmop::policy::describe(card::blocker(r)).into());
+                let tip = card::kept(r)
+                    .or_else(|| card::advice(r, report))
+                    .unwrap_or_else(|| botmop::policy::describe(crate::console::blocker(r)).into());
                 span(format!("{icon} {tip}"), tone.style(t))
             };
             f.render_widget(hint, row(body, 2));
@@ -271,11 +303,7 @@ impl Browser {
                     ("↵", "inspect"),
                     (
                         "c",
-                        if self.checking.is_none()
-                            && included
-                                .iter()
-                                .any(|r| r.outputs.iter().any(|o| o.reason == "ready"))
-                        {
+                        if self.checking.is_none() && self.cleanable(&included) {
                             "clean"
                         } else {
                             ""
@@ -289,6 +317,30 @@ impl Browser {
             )
         }
     }
+}
+
+impl Browser {
+    /// Whether the cleanup screen would have anything to show for these.
+    fn cleanable(&self, rows: &[&Row]) -> bool {
+        let folders = |r: &&Row| {
+            r.outputs
+                .iter()
+                .any(|o| o.reason == "ready" || (self.when_quiet && o.reason == "app_open"))
+                || !r.offers().is_empty()
+        };
+        rows.iter().any(folders)
+    }
+}
+
+/// What a visit to the list starts with.
+#[derive(Default)]
+pub struct Start {
+    /// The method saved as the default.
+    pub saved: Option<Method>,
+    /// The method named on the command line, which no screen asks about.
+    pub explicit: Option<Method>,
+    /// Also offer the folders that wait for an app to quit.
+    pub when_quiet: bool,
 }
 
 /// How a visit to the list ended.
@@ -307,9 +359,12 @@ fn arrange(rows: &mut [Row]) {
 
 /// Open the list as soon as the worktrees are known, and fill each row in when
 /// its check ends. Folders can be cleaned once every check has ended.
-pub fn browse(scan: Scan, motion: bool, saved: Option<Method>) -> Result<Outcome> {
+pub fn browse(scan: Scan, motion: bool, start: Start) -> Result<Outcome> {
     let mut ui = Ui::open()?;
-    let mut b = Browser::default();
+    let mut b = Browser {
+        when_quiet: start.when_quiet,
+        ..Default::default()
+    };
     let mut spin = ThrobberState::default();
     let mut frame = 0;
     let mut view = Report::new(vec![], vec![], &scan.options);
@@ -331,7 +386,10 @@ pub fn browse(scan: Scan, motion: bool, saved: Option<Method>) -> Result<Outcome
                     continue;
                 };
                 match tally.row(i) {
-                    Some(row) => view.rows[at] = row.early(),
+                    Some(row) => {
+                        b.commits.want(&row.tree, false);
+                        view.rows[at] = row.early()
+                    }
                     None => {
                         view.rows.remove(at);
                     }
@@ -342,6 +400,11 @@ pub fn browse(scan: Scan, motion: bool, saved: Option<Method>) -> Result<Outcome
             if tally.finished() {
                 view = scan.take().unwrap().report();
                 b.checking = None;
+                // The scan is over, so more of Git can run at once.
+                b.commits.limit = 6;
+                for row in &view.rows {
+                    b.commits.want(&row.tree, false);
+                }
                 changed = true;
                 if view.rows.is_empty() {
                     return Ok(Outcome::Empty(view));
@@ -396,14 +459,9 @@ pub fn browse(scan: Scan, motion: bool, saved: Option<Method>) -> Result<Outcome
         if b.details
             && let Some(r) = rows.get(b.index)
         {
-            b.commits
-                .entry(r.id.clone())
-                .or_insert_with(|| card::Commits::read(&r.tree));
+            b.commits.want(&r.tree, true);
         }
-        let mut reading = false;
-        for commits in b.commits.values_mut() {
-            reading |= commits.poll();
-        }
+        let reading = b.commits.poll();
         let wait = (scan.is_some() || reading).then(|| progress::tick(motion));
         let Some(key) = ui.turn(wait, &mut |f, r, t| b.draw(f, r, t, report, &rows))? else {
             continue;
@@ -464,19 +522,84 @@ pub fn browse(scan: Scan, motion: bool, saved: Option<Method>) -> Result<Outcome
                 b.offset = 0
             }
             Key::Char('c' | 'C') if !b.details && scan.is_none() => {
-                let ready = rows
+                let included: Vec<&Row> = rows
                     .iter()
+                    .copied()
                     .filter(|r| !b.excluded.contains(&r.id))
-                    .flat_map(|r| &r.outputs)
-                    .filter(|o| o.reason == "ready")
-                    .filter_map(|o| o.target.clone())
-                    .collect::<Vec<_>>();
-                if !ready.is_empty() {
-                    match cleanup::pick(&mut ui, &ready, &[], None, saved)? {
-                        form::Decision::Next(batch) => return Ok(Outcome::Clean(batch)),
-                        form::Decision::Cancel => break,
-                        form::Decision::Back => {}
+                    .collect();
+                if !b.cleanable(&included) {
+                    continue;
+                }
+                let targets = |code: &str| -> Vec<Target> {
+                    let mut list: Vec<Target> = included
+                        .iter()
+                        .flat_map(|r| &r.outputs)
+                        .filter(|o| o.reason == code)
+                        .filter_map(|o| o.target.clone())
+                        .collect();
+                    list.sort_by_key(|t| std::cmp::Reverse(t.bytes));
+                    list
+                };
+                let ready = targets("ready");
+                let waiting = if b.when_quiet {
+                    targets("app_open")
+                } else {
+                    vec![]
+                };
+                let mut installs: Vec<_> = included.iter().flat_map(|r| r.offers()).collect();
+                installs.sort_by_key(|o| std::cmp::Reverse(o.usage.estimate()));
+                // The review names the worktrees whose commits the main
+                // branch lacks, so those commits are read first.
+                let ids: BTreeSet<String> = included.iter().map(|r| r.id.clone()).collect();
+                for r in &included {
+                    b.commits.want(&r.tree, false);
+                }
+                let mut frame = 0;
+                let mut left = false;
+                loop {
+                    b.commits.poll();
+                    let done = b.commits.read(&ids);
+                    if done == ids.len() {
+                        break;
                     }
+                    let status = progress::Status {
+                        title: "Reading commits".into(),
+                        count: Some(format!("{done} of {}", ids.len())),
+                        gauge: Some((done as f64 / ids.len() as f64, String::new())),
+                        key: Some("back"),
+                        note: None,
+                    };
+                    ui.terminal
+                        .draw(|f| progress::draw(f, ui.theme, &status, &mut spin, frame, motion))?;
+                    spin.calc_next();
+                    frame += 1;
+                    if progress::stopped(progress::tick(motion))? {
+                        left = true;
+                        break;
+                    }
+                }
+                if left {
+                    continue;
+                }
+                let unmerged: BTreeMap<String, String> = included
+                    .iter()
+                    .filter_map(|r| {
+                        let h = b.commits.get(&r.id)?.unmerged()?;
+                        Some((r.tree.id(), unmerged_entry(r, h)))
+                    })
+                    .collect();
+                let batch = cleanup::Batch {
+                    ready: &ready,
+                    waiting: &waiting,
+                    installs,
+                    explicit: start.explicit,
+                    saved: start.saved,
+                    unmerged: &unmerged,
+                };
+                match cleanup::pick(&mut ui, batch, motion)? {
+                    form::Decision::Next(batch) => return Ok(Outcome::Clean(batch)),
+                    form::Decision::Cancel => break,
+                    form::Decision::Back => {}
                 }
             }
             Key::Char('/') if !b.details => b.editing = true,
