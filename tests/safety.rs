@@ -5,7 +5,7 @@
 use anyhow::{Result, bail};
 use botmop::{
     activity::Activity,
-    artifact::Kind,
+    artifact::{self, Kind},
     disk, disposable,
     git::{self, Tree},
     inventory::{self, Options},
@@ -49,6 +49,19 @@ fn git(p: &Path, args: &[&str]) {
         "git {args:?}: {}",
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+/// What a Git command prints.
+fn git_output(p: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .args(args)
+        .current_dir(p)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?}");
+    String::from_utf8(out.stdout).unwrap()
 }
 
 struct Fixture {
@@ -1255,6 +1268,203 @@ fn real_vitepress_output_is_cleaned_without_touching_the_source() {
     assert!(!f.tree.path.join(dist).exists());
     assert!(f.tree.path.join("docs/guide/Start.md").is_file());
     f.tree.check().unwrap();
+}
+/// What `swift build`, `swift test` and `swift run` leave beside a package
+/// that has a dependency, a prebuilt tool and a build plugin.
+#[test]
+fn real_swift_build_folder_is_cleaned_without_touching_the_source() {
+    // Swift 6.4's build system, then the one before it.
+    for (project, built) in [("swift", "out"), ("swift-native", "build.db")] {
+        let Some(f) = Fixture::real(project, &[]) else {
+            return;
+        };
+        let made = f.tree.path.join(".build").join(built);
+        assert!(made.exists(), "{project} was built another way");
+        swift_build_folder_is_cleaned(f);
+    }
+}
+fn swift_build_folder_is_cleaned(mut f: Fixture) {
+    let row = f.inspect();
+    // The dependency's repository inside the folder is checked with it, so
+    // the worktree holds no repository Botmop can't see.
+    assert!(row.reasons.is_empty(), "{:?}", row.reasons);
+    let [output] = &row.outputs[..] else {
+        panic!("{row:?}")
+    };
+    assert_eq!(output.path, Path::new(".build"));
+    assert_eq!(
+        (output.kind, output.reason.as_str()),
+        (Kind::Swift, "ready")
+    );
+    assert!(output.usage.files > 100, "{:?}", output.usage);
+    assert!(output.usage.allocated > 1_000_000, "{:?}", output.usage);
+    let fetched = f.tree.path.join(".build/checkouts/swift-dep/.git");
+    assert!(fetched.is_dir(), "the dependency was not fetched");
+
+    f.clean(".build");
+    for kept in [
+        "Package.swift",
+        "Package.resolved",
+        "Sources/Lib/Lib.swift",
+        "Tool.artifactbundle.zip",
+    ] {
+        assert!(f.tree.path.join(kept).is_file(), "{kept}");
+    }
+    f.tree.check().unwrap();
+}
+#[test]
+fn swift_build_folder_stays_when_a_file_in_it_is_not_from_swiftpm() {
+    let Some(f) = Fixture::real("swift", &[]) else {
+        return;
+    };
+    let build = f.tree.path.join(".build");
+    assert_eq!(f.reason(".build"), "ready");
+    for (file, reason) in [
+        // A name SwiftPM doesn't use, and files its record doesn't name.
+        (".build/notes.txt", "unexpected_build_entry"),
+        (".build/artifacts/notes.txt", "unexpected_build_entry"),
+        (".build/checkouts/notes.txt", "unexpected_build_entry"),
+        (".build/repositories/notes.txt", "unexpected_build_entry"),
+        // Git answers for a dependency: a file added to it or edited in it.
+        (".build/checkouts/swift-dep/notes.txt", "changed_checkout"),
+        (
+            ".build/checkouts/swift-dep/Sources/Dep/Dep.swift",
+            "changed_checkout",
+        ),
+        // Local data, even where the build system writes what it likes.
+        (".build/out/Products/app.sqlite", "sensitive_file"),
+        (".build/out/.env", "sensitive_file"),
+    ] {
+        assert_eq!(f.reason_with(".build", file, "kept"), reason, "{file}");
+    }
+    // Another tool's marker says nothing about SwiftPM.
+    let marker = "Signature: 8a477f597d28d172789f06886806bc55\n";
+    assert_eq!(
+        f.reason_with(".build", ".build/CACHEDIR.TAG", marker),
+        "cache_signature"
+    );
+
+    // The record says what SwiftPM fetched. Without one nothing is known,
+    // one that names no dependency disowns the checkout, and one that names
+    // another commit no longer matches it.
+    let record = ".build/workspace-state.json";
+    let written = fs::read_to_string(f.tree.path.join(record)).unwrap();
+    let commit = git_output(&build.join("checkouts/swift-dep"), &["rev-parse", "HEAD"]);
+    assert!(written.contains(commit.trim()), "{written}");
+    let another = written.replace(commit.trim(), &"0".repeat(40));
+    for (content, reason) in [
+        ("{}", "no_swift_record"),
+        (
+            r#"{"object":{"dependencies":[],"artifacts":[]}}"#,
+            "unexpected_build_entry",
+        ),
+        (another.as_str(), "changed_checkout"),
+    ] {
+        assert_eq!(
+            f.reason_with(".build", record, content),
+            reason,
+            "{content}"
+        );
+    }
+
+    // A repository SwiftPM didn't fetch, where it keeps the ones it did.
+    age(&f.put(".build/checkouts/mine/.git/HEAD", "ref: refs/heads/main"));
+    assert_eq!(f.reason(".build"), "unexpected_build_entry");
+    fs::remove_dir_all(build.join("checkouts/mine")).unwrap();
+    // Anywhere else, a repository is work Botmop can't see into.
+    f.put(".build/out/.git/HEAD", "ref: refs/heads/main");
+    assert_eq!(f.reason(".build"), "incomplete");
+    fs::remove_dir_all(build.join("out/.git")).unwrap();
+    assert_eq!(f.reason(".build"), "ready");
+
+    // A file written after SwiftPM last ran is not from a build, whatever
+    // its name. The next SwiftPM command rewrites the marker.
+    let late = f.put(".build/out/Products/notes.txt", "kept");
+    assert_eq!(f.reason(".build"), "later_writes");
+    fs::remove_file(late).unwrap();
+    assert_eq!(f.reason(".build"), "ready");
+
+    // What someone commits or stashes inside a dependency is stored in that
+    // checkout alone, and stays there once the files are back as they were
+    // and SwiftPM has run again.
+    let checkout = build.join("checkouts/swift-dep");
+    let work = f.tree.repo.join("work.txt");
+    fs::write(&work, "local work").unwrap();
+    git(&checkout, &["hash-object", "-w", work.to_str().unwrap()]);
+    assert_eq!(f.reason(".build"), "later_writes");
+    let marker = build.join("CACHEDIR.TAG");
+    fs::write(&marker, fs::read(&marker).unwrap()).unwrap();
+    assert_eq!(f.reason(".build"), "changed_checkout");
+}
+#[test]
+fn swift_build_folder_keeps_its_links_inside() {
+    let Some(f) = Fixture::real("swift", &[]) else {
+        return;
+    };
+    let build = f.tree.path.join(".build");
+    let link = build.join("debug");
+    let made = fs::read_link(&link).unwrap();
+    assert!(made.starts_with("out/Products"), "{made:?}");
+    // SwiftPM points `debug` at the latest build. Anywhere else, it is not
+    // SwiftPM's link.
+    for (target, reason) in [
+        ("../Sources", "unsafe_entry"),
+        ("/bin", "unsafe_entry"),
+        ("checkouts/swift-dep", "unexpected_build_entry"),
+    ] {
+        fs::remove_file(&link).unwrap();
+        symlink(target, &link).unwrap();
+        assert_eq!(f.reason(".build"), reason, "{target}");
+    }
+    fs::remove_file(&link).unwrap();
+    symlink(&made, &link).unwrap();
+    assert_eq!(f.reason(".build"), "ready");
+
+    // A second name outside the folder keeps a file's contents alive after
+    // the folder is gone, so the space isn't the folder's to free.
+    let outside = f.tree.repo.join("manifest.pif");
+    fs::hard_link(build.join("manifest.pif"), &outside).unwrap();
+    assert_eq!(f.reason(".build"), "unsafe_entry");
+    fs::remove_file(outside).unwrap();
+    assert_eq!(f.reason(".build"), "ready");
+}
+#[test]
+fn swift_build_folder_needs_a_tracked_package_and_an_ignore_rule() {
+    let Some(mut f) = Fixture::real("swift", &[]) else {
+        return;
+    };
+    let commit = |f: &mut Fixture, message: &str| {
+        git(&f.tree.path, &["commit", "--all", "-m", message]);
+        f.tree = f.tree.refresh().unwrap();
+    };
+    let refusal = |f: &Fixture| {
+        let checked = artifact::verify(&f.tree, Path::new(".build"), Kind::Swift);
+        checked.unwrap_err().to_string()
+    };
+
+    // A file that Git tracks is part of the project.
+    git(&f.tree.path, &["add", "--force", ".build/CACHEDIR.TAG"]);
+    commit(&mut f, "Keep the marker");
+    assert_eq!(f.reason(".build"), "tracked_output");
+    git(&f.tree.path, &["rm", "--cached", ".build/CACHEDIR.TAG"]);
+    commit(&mut f, "Drop the marker");
+    assert_eq!(f.reason(".build"), "ready");
+
+    // Only the project can say that the folder is generated. Until it does,
+    // the folder is files nobody has committed.
+    f.put(".gitignore", "");
+    commit(&mut f, "Stop ignoring the build folder");
+    assert_eq!(f.reason(".build"), "local_changes");
+    assert_eq!(refusal(&f), "not_ignored");
+    f.put(".gitignore", ".build/\n");
+    commit(&mut f, "Ignore the build folder");
+    assert_eq!(f.reason(".build"), "ready");
+
+    // SwiftPM builds beside a Package.swift. Any other `.build` is unknown.
+    git(&f.tree.path, &["mv", "Package.swift", "Manifest.swift"]);
+    commit(&mut f, "Rename the package file");
+    assert_eq!(f.reason(".build"), "no_swift_package");
+    assert_eq!(refusal(&f), "no_swift_package");
 }
 /// One test, because a program named after an agent is visible to every check
 /// that runs at the same time.
@@ -2900,8 +3110,8 @@ fn a_squash_is_found_after_main_changed_the_lines_around_it() {
 fn a_scan_names_the_largest_folders_it_leaves_alone() {
     let f = Fixture::new();
     let filled = |megabytes: usize| "x".repeat(megabytes * 1_000_000);
-    f.put(".build/debug/app", &filled(3));
-    f.put(".build/release/app", &filled(1));
+    f.put("target/debug/app", &filled(3));
+    f.put("target/release/app", &filled(1));
     f.put("build/App.app/binary", &filled(2));
     f.put("docs/guide.md", "A short page");
     // A file at the top is in no folder to name.
@@ -2914,7 +3124,7 @@ fn a_scan_names_the_largest_folders_it_leaves_alone() {
     let row = f.inspect();
     let named: Vec<_> = row.other_folders.iter().collect();
     let paths: Vec<_> = named.iter().map(|o| o.path.to_str().unwrap()).collect();
-    assert_eq!(paths, [".build", "build"], "{named:?}");
+    assert_eq!(paths, ["target", "build"], "{named:?}");
     let megabytes = |bytes: u64| (bytes as f64 / 1e6).round() as u64;
     assert_eq!(megabytes(named[0].bytes), 4, "{named:?}");
     assert_eq!(megabytes(named[1].bytes), 2, "{named:?}");

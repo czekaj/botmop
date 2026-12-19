@@ -159,6 +159,33 @@ fn finish(mut c: Command, dir: &Path, args: &[&str]) -> Result<String> {
     );
     Ok(String::from_utf8(r.stdout)?)
 }
+/// Whether a folder is a checkout of exactly this commit: nothing in it is
+/// changed, added or ignored. A build tool that fetches a dependency with Git
+/// leaves such a folder, with a `.git` folder of its own. Git is pointed at
+/// that one, so it can't answer for the worktree around it.
+pub fn exact(dir: &Path, commit: &str) -> Result<bool> {
+    let store = dir.join(".git");
+    if !store.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+        return Ok(false);
+    }
+    let name = |p: &Path| p.to_str().map(str::to_owned).context("unsupported name");
+    let mut c = command(dir);
+    c.arg(format!("--git-dir={}", name(&store)?))
+        .arg(format!("--work-tree={}", name(dir)?));
+    let options = ["--porcelain=v2", "--branch", "-z"];
+    let every = ["--untracked-files=all", "--ignored"];
+    let listed = finish(c, dir, &[&["status"][..], &options, &every].concat())?;
+    // A line that starts with `#` describes the checkout. Any other line is a
+    // file that differs from the commit.
+    let mut head = None;
+    for line in listed.split(['\0', '\n']).filter(|line| !line.is_empty()) {
+        let Some(note) = line.strip_prefix("# ") else {
+            return Ok(false);
+        };
+        head = note.strip_prefix("branch.oid ").or(head);
+    }
+    Ok(head == Some(commit))
+}
 pub fn primary(dir: &Path) -> Result<PathBuf> {
     let common = PathBuf::from(
         run(

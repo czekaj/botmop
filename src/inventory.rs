@@ -661,18 +661,25 @@ fn examine(
         let p = e.path();
         let rel = p.strip_prefix(&t.path)?;
         let m = e.metadata()?;
+        while stack.last().is_some_and(|dir| !rel.starts_with(dir)) {
+            stack.pop();
+        }
+        // A repository inside the worktree holds work that Botmop can't see,
+        // unless a build tool keeps it in a folder that is checked as a
+        // whole, as SwiftPM does with a dependency.
+        let fetched = stack.last().is_some_and(|dir| {
+            let below = rel.strip_prefix(dir).unwrap_or(rel);
+            groups[dir].0.repository(below)
+        });
         if m.dev() != t.root_id.dev
             || !disk::valid_path(rel)
-            || (rel.ends_with(".git") && e.depth() > 1)
+            || (rel.ends_with(".git") && e.depth() > 1 && !fetched)
         {
             reasons.push("incomplete".to_string());
             if m.is_dir() {
                 walk.skip_current_dir()
             }
             continue;
-        }
-        while stack.last().is_some_and(|dir| !rel.starts_with(dir)) {
-            stack.pop();
         }
         if m.is_dir()
             && (stack.is_empty() || (stack.len() == 1 && stack[0].ends_with("node_modules")))
@@ -842,14 +849,14 @@ mod tests {
         let sizes = [
             (".git", 9_000_000),
             ("build", 2_000_000),
-            (".build", 3_000_000),
+            ("target", 3_000_000),
             ("docs", 999_999),
             ("assets", 2_000_000),
             ("vendor", 1_500_000),
         ];
         let named = largest(sizes.into_iter().map(|(p, n)| (p.into(), n)).collect());
         let named: Vec<_> = named.iter().map(|f| f.path.to_str().unwrap()).collect();
-        assert_eq!(named, [".build", "assets", "build"]);
+        assert_eq!(named, ["target", "assets", "build"]);
     }
 
     fn tree(name: &str) -> Tree {

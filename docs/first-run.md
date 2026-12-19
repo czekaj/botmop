@@ -45,7 +45,7 @@ The numbers show [estimated space](safety.md#estimates). Nothing has moved.
 | Can clean now | Review the eligible folders. Check whether a pending job or another user still needs them. |
 | After apps quit | Appears only when something waits for an app. On Linux, Codex or Claude Code can hide its open files, so Botmop can’t tell which worktrees it is using. Quit the app and its helpers, then scan again or [queue the folders](#finish-once-the-apps-quit). |
 | Installs | npm packages and Playwright browsers you can install again. They stay out of a cleanup until you [add them](#installs). |
-| Not cleaned | Everything a cleanup leaves in place. Part of it is folders Botmop cleans that didn’t pass a check: read the reason on the worktree, such as **Local changes** or **Locked in Git**. The rest is other files: the project’s own files, and folders of a kind Botmop doesn’t clean, such as a Swift or Rust build folder. |
+| Not cleaned | Everything a cleanup leaves in place. Part of it is folders Botmop cleans that didn’t pass a check: read the reason on the worktree, such as **Local changes** or **Locked in Git**. The rest is other files: the project’s own files, and folders of a kind Botmop doesn’t clean, such as a Rust build folder. |
 
 A worktree where almost nothing can be cleaned shows the reason for its largest folder that stays instead of **Can clean now**. Open its card to read the reason for every folder.
 

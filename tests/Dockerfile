@@ -6,6 +6,13 @@ FROM node:22-slim AS real
 COPY tests/real /real
 RUN sh /real/build.sh
 
+# SwiftPM writes the folder it fetched a dependency into inside that
+# dependency's checkout, so the package is built where the tests look for it.
+FROM swift:6.4-noble AS swift
+COPY tests/real/swift /real/swift
+COPY tests/real/swift.sh /real/swift.sh
+RUN sh /real/swift.sh
+
 # Git is the only program Botmop needs on Linux.
 FROM rust:1-slim-trixie
 RUN apt-get update \
@@ -18,6 +25,8 @@ RUN apt-get update \
 USER dev
 WORKDIR /work
 COPY --from=real --chown=dev /real /real
+COPY --from=swift --chown=dev /real/swift /real/swift
+COPY --from=swift --chown=dev /real/swift-native /real/swift-native
 COPY --chown=dev . .
 RUN cargo fetch --locked
 

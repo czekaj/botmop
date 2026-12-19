@@ -1322,7 +1322,7 @@ fn a_worktree_with_nothing_botmop_cleans_names_what_is_there() {
     row.outputs.clear();
     row.usage.exclusive = 768_000_000;
     row.other_bytes = 768_000_000;
-    row.other_folders = vec![folder("build", 383_000_000), folder(".build", 344_000_000)];
+    row.other_folders = vec![folder("build", 383_000_000), folder("target", 344_000_000)];
     let report = Report::new(vec![row.clone()], vec![], &Options::default());
     assert_eq!(crate::console::verdict(&row, &report), "Nothing supported");
     let old = ["Protected", "Nothing to clean", "No build or package"];
@@ -1337,7 +1337,7 @@ fn a_worktree_with_nothing_botmop_cleans_names_what_is_there() {
         for text in [
             "◇ Nothing supported",
             "Not cleaned",
-            "◇ build 383 MB  ·  .build 344 MB  ·  Not folders Botmop cleans",
+            "◇ build 383 MB  ·  target 344 MB  ·  Not folders Botmop cleans",
         ] {
             assert!(view.contains(text), "width {w} lost {text} in {view}");
         }
@@ -1357,7 +1357,7 @@ fn a_worktree_with_nothing_botmop_cleans_names_what_is_there() {
             "The project’s own files",
             "◇ build",
             "383 MB",
-            "◇ .build",
+            "◇ target",
             "344 MB",
         ] {
             assert!(view.contains(text), "{size:?} lost {text} in {view}");
@@ -1371,7 +1371,7 @@ fn a_worktree_with_nothing_botmop_cleans_names_what_is_there() {
         "This worktree has none.",
         "    768 MB  Other files",
         "    383 MB  build",
-        "    344 MB  .build",
+        "    344 MB  target",
     ] {
         assert!(explained.contains(text), "{explained}");
     }

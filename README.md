@@ -42,7 +42,7 @@ brew install czekaj/tap/botmop
 
 ## What can I clean?
 
-Botmop checks [Vite and VitePress builds, Vite caches and Vitest caches](docs/safety.md#supported-outputs). npm packages and Playwright browsers you can reinstall start unselected: press `i` on the cleanup screen to add them, or start with `botmop clean --downloads`.
+Botmop checks [Vite and VitePress builds, Swift package builds, Vite caches and Vitest caches](docs/safety.md#supported-outputs). npm packages and Playwright browsers you can reinstall start unselected: press `i` on the cleanup screen to add them, or start with `botmop clean --downloads`.
 
 A worktree with commits that aren’t in the main branch is marked in the list, whatever its cleanup status. Botmop removes only the folders you choose. The worktree, its branch and its commits stay.
 

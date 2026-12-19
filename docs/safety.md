@@ -4,12 +4,13 @@
 
 ## Supported outputs
 
-Botmop checks ignored, untracked directories in registered Git worktrees. Each package needs a tracked `package.json`.
+Botmop checks ignored, untracked directories in registered Git worktrees. Each package needs a tracked `package.json`, and a Swift package a tracked `Package.swift`.
 
 | Output | Path | What Botmop checks |
 | --- | --- | --- |
 | Vite build | `dist`, `dist-test` | Build script, HTML entry, hashed bundle and known file layout. Extra pages need indexed routes or [Vite’s own list of the build](#files-your-build-adds). When the folder holds a build record, writes after it block cleanup: after the build run that Vite’s list is in, or else after `indexnow-manifest.json`. |
 | VitePress build | `.vitepress/dist`, `dist` | Build script, the page record in `hashmap.json`, and a page or loaded file behind every name. Writes after that record block cleanup, except the sitemap. |
+| Swift package build | `.build` | Tracked `Package.swift` beside it, SwiftPM’s marker and its record of what it fetched. Each dependency has to be the commit in that record, with nothing added, edited or committed in it. Names SwiftPM doesn’t use, and writes after its last run, block cleanup. |
 | Vite cache | `node_modules/.vite`, `.vite-cache/deps` | Dependency declared by the package or a package below it, cache index and matching optimized files. Vitest results can sit beside them. Unknown entries and the record a running Vite server keeps block cleanup. |
 | Vitest cache | `node_modules/.vitest-cache` | Dependency declared by the package or a package below it, cache signature, lockfile hash and known entries. Temporary files block cleanup. |
 | npm packages | `node_modules` | Tracked `package-lock.json` and matching version 3 installation record, package versions, integrity metadata and command links. Vite, Vitest and Playwright folders inside must pass their own checks. Other later writes block cleanup. |
@@ -22,6 +23,8 @@ Botmop checks ignored, untracked directories in registered Git worktrees. Each p
 **A cache belongs to the project when one of its packages lists the tool.** In a project of several packages, the cache sits in the first package while another one lists Vite or Vitest. Botmop reads the `package.json` files Git tracks below the cache’s package. It never runs them.
 
 **Service workers from `vite-plugin-pwa` are fine.** The package must declare the plugin, and the service worker must list this build’s own files and be at least as new as them. A handwritten `sw.js` blocks the build folder unless Git tracks the original in `public`, also when it was written during the build run. So does a service worker that differs from a tracked original in `public`, whatever it lists.
+
+**A Swift package’s `.build` folder holds the build and everything SwiftPM fetched for it.** Botmop reads `workspace-state.json`, SwiftPM’s record of the dependencies and prebuilt files it fetched, and never runs `Package.swift`. Git says whether each dependency under `checkouts` is still the commit in that record. A file added or edited in one blocks the folder, and so does a commit or a stash made there. So does a dependency or a prebuilt file that the record doesn’t name. SwiftPM keeps no list of the files a build writes. For those Botmop goes by name and by time: a file named like local data, such as `.env` or `notes.sqlite`, blocks the folder, and so does any file written after SwiftPM last finished. An older file under an ordinary name passes there, so keep your own files out of `.build`. A build that was stopped partway reads as changed after the build until a SwiftPM command, such as `swift build`, runs to its end. Dependencies from a package registry block the folder. After a cleanup the next build starts from nothing and fetches each dependency again, from SwiftPM’s cache on your computer or from the network.
 
 **npm and Playwright are cleaned only when you choose them.** They start unselected on the cleanup screen, where `i` checks them and adds the ones that pass. `--downloads` checks and selects them from the start, and a [scheduled rule](automation.md#generated-files) needs it. Botmop can’t verify that a package is still available or compare every installed file with its original archive. The command links npm creates in `.bin` are fine. A link to anything else, such as a workspace package, blocks the whole folder. **Cleaning `node_modules` also removes the caches inside it.** Shared package stores and global browser caches stay in place.
 
