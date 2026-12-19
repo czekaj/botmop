@@ -9,7 +9,7 @@
 [![Latest release](https://img.shields.io/github/v/release/czekaj/botmop)](https://github.com/czekaj/botmop/releases)
 [![MIT license](https://img.shields.io/github/license/czekaj/botmop)](LICENSE)
 
-**[Botmop](https://botmop.dev/)** frees disk space on macOS and Linux by removing build files and caches from idle Git worktrees. Your branches and checkouts stay in place.
+**[Botmop](https://botmop.dev/)** frees disk space on macOS and Linux by removing build files and caches from idle Git worktrees. You can also remove a finished worktree and keep its branch.
 
 ## Why not just an agent skill?
 
@@ -27,8 +27,8 @@ Install with Homebrew or [use Cargo](docs/first-run.md#install-with-cargo).
 brew install czekaj/tap/botmop
 ```
 
-- `botmop` shows where the space went. Press `c` to pick folders and confirm a [one-time cleanup](docs/first-run.md#choose-folders).
-- `botmop clean` opens the same list with options, such as `--days 14` or `--kind build`.
+- `botmop` opens the worktree list. Press Enter to inspect one, then `c` to [choose folders](docs/first-run.md#choose-folders) or `w` to [review the whole worktree](docs/first-run.md#remove-a-finished-worktree).
+- `botmop clean --repo .` previews a scripted cleanup. Add `--yes` and either `--trash` or `--delete` to run it without a prompt.
 - `botmop init` sets up a rule for this repo without cleaning it. Schedule checks on [macOS](docs/automation.md#schedule-on-macos) or [Linux](docs/automation.md#schedule-on-linux) separately.
 
 ## Demo
@@ -42,9 +42,9 @@ brew install czekaj/tap/botmop
 
 ## What can I clean?
 
-Botmop checks [Vite and VitePress builds, Vite caches and Vitest caches](docs/safety.md#supported-outputs). npm packages and Playwright browsers you can reinstall start unselected: press `i` on the cleanup screen to add them, or start with `botmop clean --downloads`.
+Botmop checks [Vite and VitePress builds, Vite caches and Vitest caches](docs/safety.md#supported-outputs). npm packages and Playwright browsers you can reinstall start unselected: press `i` on the cleanup screen to add them, or start with `botmop --downloads`.
 
-A worktree with commits that aren’t in the main branch is marked in the list, whatever its cleanup status. Botmop removes only the folders you choose. The worktree, its branch and its commits stay.
+A worktree with commits that aren’t in the main branch is marked in the list, whatever its cleanup status. Folder cleanup keeps the worktree and branch. Whole-worktree removal requires the checkout’s commit to be in the base branch and a separate confirmation. It permanently removes any listed ignored files and folders.
 
 Two copies of a file can share space on APFS. Botmop accounts for shared data in its [cleanup estimate](docs/safety.md#estimates) when macOS reports it.
 

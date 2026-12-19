@@ -7,7 +7,6 @@ use std::{
     env,
     ffi::{OsStr, OsString},
     fs,
-    hash::{DefaultHasher, Hash, Hasher},
     io::{Read, Write},
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
@@ -107,43 +106,35 @@ pub fn tips(repo: &Path) -> Result<String> {
     listed.push('\n');
     Ok(listed)
 }
-/// The names a project's main branch can have, the likeliest first: the one
-/// its remote names, `main`, `master` and the branch of the main checkout.
-fn mains(listed: &str) -> Vec<&str> {
-    let mut names = vec![];
-    let mut checked_out = None;
-    for line in listed.lines() {
-        let mut parts = line.splitn(3, ' ');
-        match (parts.next(), parts.next(), parts.next()) {
-            (Some("refs/remotes/origin/HEAD"), _, Some(target)) => {
-                names.extend(target.strip_prefix("refs/remotes/origin/"))
-            }
-            (Some("HEAD"), Some(branch), _) if !branch.is_empty() => checked_out = Some(branch),
-            _ => {}
-        }
-    }
-    names.extend(["main", "master"]);
-    names.extend(checked_out);
-    names
+/// Read the same snapshot for display and for an exact ancestry check.
+fn branches(listed: &str) -> BTreeMap<&str, &str> {
+    listed
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split(' ');
+            Some((fields.next()?, fields.next()?))
+        })
+        .collect()
 }
-/// A number that changes when a comparison read from what [`tips`] printed
-/// could come out differently: a branch that can be the main one appears,
-/// moves or goes, a branch on a remote does, or the main checkout changes
-/// branch. Another worktree's own branch moves without changing it.
-pub fn basis(listed: &str) -> u64 {
-    let names = mains(listed);
-    let mut hash = DefaultHasher::new();
-    for line in listed.lines() {
-        let name = line.split(' ').next().unwrap_or("");
-        let local = name.strip_prefix("refs/heads/");
-        if local.is_none_or(|branch| names.contains(&branch)) {
-            line.hash(&mut hash);
-        }
-    }
-    hash.finish()
+fn origin_head(listed: &str) -> Option<&str> {
+    listed.lines().find_map(|line| {
+        line.strip_prefix("refs/remotes/origin/HEAD ")?
+            .split_once(' ')?
+            .1
+            .strip_prefix("refs/remotes/origin/")
+    })
 }
 pub(crate) fn run(dir: &Path, args: &[&str]) -> Result<String> {
     finish(command(dir), dir, args)
+}
+/// Match the user's Git status for interactive checkout removal. Folder
+/// cleanup and scheduled removal still require the project's own rules.
+pub(crate) fn with_ignores(dir: &Path, args: &[&str]) -> Result<String> {
+    let mut c = command(dir);
+    let mut ignores = OsString::from("core.excludesFile=");
+    ignores.push(personal_ignores());
+    c.arg("-c").arg(ignores);
+    finish(c, dir, args)
 }
 fn finish(mut c: Command, dir: &Path, args: &[&str]) -> Result<String> {
     let r = c
@@ -235,25 +226,6 @@ fn records(repo: &Path) -> Result<Vec<String>> {
         "primary path mismatch"
     );
     Ok(records.map(str::to_owned).collect())
-}
-/// The commit each linked worktree is at now and the branch it is on, by its
-/// folder.
-pub type Heads = BTreeMap<PathBuf, (String, Option<String>)>;
-/// Where a project's worktrees are now. One listing answers for all of them,
-/// and for one on no branch nothing else says which commit it is at.
-pub fn heads(repo: &Path) -> Result<Heads> {
-    let field = |record: &str, key: &str| {
-        let mut lines = record.split('\0');
-        lines.find_map(|line| line.strip_prefix(key).map(str::to_owned))
-    };
-    let commit = |head: &String| head.len() >= 40 && head.bytes().all(|b| b.is_ascii_hexdigit());
-    let found = records(repo)?;
-    let found = found.iter().filter_map(|record| {
-        let head = field(record, "HEAD ").filter(commit)?;
-        let path = PathBuf::from(field(record, "worktree ")?);
-        Some((path, (head, field(record, "branch refs/heads/"))))
-    });
-    Ok(found.collect())
 }
 /// Each worktree is read when the caller asks for it, so a scan can count
 /// them as it goes.
@@ -370,14 +342,7 @@ impl Tree {
                 .all(|s| s.starts_with("H ") && !s.starts_with("H 160000")),
             "hidden_index"
         );
-        // Generated folders still have to be ignored by the project itself,
-        // and removing a whole worktree still refuses every extra file.
-        let mut c = command(&self.path);
-        let mut ignores = OsString::from("core.excludesFile=");
-        ignores.push(personal_ignores());
-        c.arg("-c").arg(ignores);
-        let status = finish(
-            c,
+        let status = with_ignores(
             &self.path,
             &[
                 "status",
@@ -456,16 +421,76 @@ impl Tree {
         let list = run(&self.path, &["ls-files", "-z", "--", scope])?;
         Ok(list.split_terminator('\0').map(PathBuf::from).collect())
     }
+    /// Removal needs a specific base, not the closest branch chosen for
+    /// display. Prefer the last fetched default. Never guess from the branch
+    /// the primary checkout happens to be on.
+    pub(crate) fn integrated(&self) -> Result<(String, String)> {
+        let refs = tips(&self.repo)?;
+        let tips = branches(&refs);
+        let remote = origin_head(&refs);
+        ensure!(
+            remote.is_some() || !tips.contains_key("refs/remotes/origin/HEAD"),
+            "Cannot identify the default branch on origin"
+        );
+        let has_origin = tips.keys().any(|r| r.starts_with("refs/remotes/origin/"))
+            || run(&self.repo, &["remote"])?.lines().any(|r| r == "origin");
+        let prefix = if has_origin {
+            "refs/remotes/origin/"
+        } else {
+            "refs/heads/"
+        };
+        let choices = remote.map_or(&["main", "master"][..], |_| remote.as_slice());
+        let (name, tip) = choices
+            .iter()
+            .find_map(|&name| {
+                tips.get(format!("{prefix}{name}").as_str())
+                    .map(|&tip| (name, tip))
+            })
+            .context("No base branch available for removal")?;
+        ensure!(
+            self.branch.as_deref() != Some(name),
+            "This is the base branch"
+        );
+        let base = if has_origin {
+            format!("origin/{name}")
+        } else {
+            name.to_owned()
+        };
+        run(
+            &self.repo,
+            &["merge-base", "--is-ancestor", &self.head, tip],
+        )
+        .with_context(|| format!("Cannot confirm that {base} contains this commit"))?;
+        Ok((base, tip.to_owned()))
+    }
+
+    /// List exactly what Git will discard alongside tracked files. A linked
+    /// checkout can have both ignored directories and individual files.
+    pub(crate) fn ignored_paths(&self) -> Result<Vec<PathBuf>> {
+        let list = with_ignores(
+            &self.path,
+            &[
+                "ls-files",
+                "--others",
+                "--ignored",
+                "--exclude-standard",
+                "--directory",
+                "-z",
+            ],
+        )?;
+        Ok(list.split_terminator('\0').map(PathBuf::from).collect())
+    }
+
     /// A clean status alone can hide ignored data, empty directories, or
     /// files whose bytes differ from the index after Git normalization.
     /// `generated` lists the only extra folders allowed, with their digests.
     pub fn pristine(&self, generated: &BTreeMap<PathBuf, String>) -> Result<String> {
-        use sha1::{Digest, Sha1};
-        self.check()?;
         ensure!(
             self.owner == Owner::Git && self.branch.is_some(),
             "owner_or_branch"
         );
+        use sha1::{Digest, Sha1};
+        self.check()?;
         let expected = run(&self.path, &["ls-tree", "-r", "-z", "HEAD"])?;
         let mut files = BTreeSet::new();
         let mut dirs = BTreeSet::new();
@@ -609,44 +634,14 @@ impl Tree {
     pub fn history(&self) -> Result<Option<History>> {
         self.history_from(&tips(&self.repo)?)
     }
-    /// This worktree at the commit and on the branch that [`heads`] found
-    /// it. One that the listing lacks stays as it was.
-    pub fn now(&self, heads: &Heads) -> Self {
-        let Some((head, branch)) = heads.get(&self.path) else {
-            return self.clone();
-        };
-        Self {
-            head: head.clone(),
-            branch: branch.clone(),
-            ..self.clone()
-        }
-    }
-    /// A number that changes when this worktree's comparison, read from what
-    /// [`tips`] printed, could come out differently: what [`basis`] numbers,
-    /// the worktree's own branch and the commit that branch names. A worktree
-    /// on no branch is at a commit of its own, which counts in its place.
-    pub fn basis(&self, listed: &str) -> u64 {
-        let own = self.branch.as_ref().map(|b| format!("refs/heads/{b} "));
-        let own = own.and_then(|own| listed.lines().find(|line| line.starts_with(&own)));
-        let detached = self.branch.is_none().then_some(&self.head);
-        let mut hash = DefaultHasher::new();
-        (basis(listed), &self.branch, own, detached).hash(&mut hash);
-        hash.finish()
-    }
-    /// The same, from what [`tips`] printed. Whoever keeps the answer can
-    /// then tell with [`Tree::basis`] whether it still holds.
     pub fn history_from(&self, listed: &str) -> Result<Option<History>> {
         // Each branch with the commit it names now. Everything below compares
         // with that commit, so a branch that moves meanwhile changes nothing.
-        let mut known = BTreeMap::new();
-        for line in listed.lines() {
-            let mut parts = line.splitn(3, ' ');
-            let (name, commit) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
-            if name != "refs/remotes/origin/HEAD" && name != "HEAD" {
-                known.insert(name, commit);
-            }
-        }
-        let names = mains(listed);
+        let known = branches(listed);
+        let names = origin_head(listed)
+            .into_iter()
+            .chain(["main", "master"])
+            .chain(known.get("HEAD").copied().filter(|s| !s.is_empty()));
         let own = self.branch.as_ref().map(|b| format!("refs/heads/{b}"));
         // The worktree's own branch may have a commit that was made after
         // the worktree was listed. Its commits are the branch's as it is now.

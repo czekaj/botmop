@@ -5,7 +5,8 @@ use crate::console::{
 use botmop::{
     disk::Usage,
     inventory::{self, Report, Row, Scan},
-    journal::Target,
+    journal::{self, Target},
+    maintenance::{self, Checkout, System, WithoutApps},
 };
 use std::collections::{BTreeMap, BTreeSet};
 use throbber_widgets_tui::ThrobberState;
@@ -25,7 +26,8 @@ fn totals(f: &mut Frame, r: Rect, t: Theme, rows: &[&Row]) {
     let wait = freed(&["ready", "app_open"]).saturating_sub(ready);
     let installs = inventory::offered(rows);
     let total = Usage::together(rows.iter().map(|v| &v.usage));
-    let kept = total.saturating_sub(ready + wait + installs);
+    let review = inventory::reviewable(rows.iter().copied());
+    let kept = total.saturating_sub(ready + wait + installs + review);
     let mut parts = vec![("● ", "Can clean now", ready, t.accent)];
     // Few scans find anything that waits for an app, so that total has a
     // place only when one does.
@@ -41,8 +43,11 @@ fn totals(f: &mut Frame, r: Rect, t: Theme, rows: &[&Row]) {
     if installs > 0 {
         parts.push(("↻ ", "Installs", installs, t.offer));
     }
+    if review > 0 {
+        parts.push(("□ ", "Review", review, t.wait));
+    }
     parts.push(("◇ ", "Not cleaned", kept, t.muted));
-    let inline = r.width >= 76;
+    let inline = r.width as usize >= (parts.len() * 25).max(76);
     let areas = Layout::horizontal(vec![Fill(1); parts.len()]).split(r);
     for (i, &(icon, label, amount, color)) in parts.iter().enumerate() {
         let line = if inline {
@@ -69,6 +74,7 @@ pub(super) struct Browser {
     editing: bool,
     /// The selected worktree's card is open.
     pub(super) details: bool,
+    pub(super) expanded: bool,
     /// What is known about each worktree's commits.
     pub(super) commits: card::Reader,
     /// Also offer the folders that wait for an app to quit.
@@ -119,8 +125,9 @@ impl Browser {
                 row: r,
                 place: (self.index, rows.len()),
                 commits: self.commits.get(&r.id),
+                folders: self.cleanable(&[r]),
             };
-            card.draw(f, area, t, &mut self.offset);
+            card.draw(f, area, t, &mut self.offset, self.expanded);
             return;
         }
         let top = if room { 3 } else { 2 };
@@ -287,6 +294,15 @@ impl Browser {
                     "◌ Its size and status appear here when the check ends.",
                     t.muted,
                 )
+            } else if let Some(choice) = r.outputs.iter().find(|o| o.review.is_some()) {
+                span(
+                    format!(
+                        "□ Review {}   ·   {}   ·   c choose folders",
+                        bytes(inventory::reviewable([*r])),
+                        safe(&choice.path.display().to_string())
+                    ),
+                    t.wait,
+                )
             } else if let (Some(o), Some(bytes_ready)) = (ready, cleanable(r)) {
                 span(
                     format!(
@@ -324,8 +340,12 @@ impl Browser {
                     ("↵", "inspect"),
                     (
                         "c",
-                        if self.checking.is_none() && self.cleanable(&included) {
-                            "clean"
+                        if self.cleanable(&included) {
+                            if self.checking.is_some() {
+                                "clean checked"
+                            } else {
+                                "clean list"
+                            }
                         } else {
                             ""
                         },
@@ -341,13 +361,30 @@ impl Browser {
 }
 
 impl Browser {
+    /// Freeze the displayed scope when review opens. Later scan results
+    /// cannot join a batch, and inspecting a card never selects its neighbors.
+    pub(super) fn scope<'a>(&self, rows: &[&'a Row]) -> Vec<&'a Row> {
+        rows.iter()
+            .enumerate()
+            .filter_map(|(i, &r)| {
+                let included = if self.details {
+                    i == self.index
+                } else {
+                    !self.excluded.contains(&r.id)
+                };
+                (included && !r.is_waiting() && self.cleanable(&[r])).then_some(r)
+            })
+            .collect()
+    }
+
     /// Whether the cleanup screen would have anything to show for these.
     fn cleanable(&self, rows: &[&Row]) -> bool {
         let folders = |r: &&Row| {
-            r.outputs
-                .iter()
-                .any(|o| o.reason == "ready" || (self.when_quiet && o.reason == "app_open"))
-                || !r.offers().is_empty()
+            r.outputs.iter().any(|o| {
+                o.reason == "ready"
+                    || o.review.is_some()
+                    || (self.when_quiet && o.reason == "app_open")
+            }) || !r.offers().is_empty()
         };
         rows.iter().any(folders)
     }
@@ -369,8 +406,100 @@ pub enum Outcome {
     Quit,
     /// The person approved these folders.
     Clean(cleanup::Approved),
+    Remove(Box<Checkout>),
     /// There was no worktree to list.
     Empty(Report),
+}
+
+fn checkout_review(
+    ui: &mut Ui,
+    r: &Row,
+    days: u64,
+    motion: bool,
+) -> Result<form::Decision<Box<Checkout>>> {
+    use form::Decision::{Back, Cancel, Next};
+    let tree = r.tree.clone();
+    let check = std::thread::spawn(move || {
+        let state = journal::load(&journal::location()?)?;
+        maintenance::review_checkout(&tree, days, &state, &WithoutApps(&System), botmop::now())
+    });
+    let mut spin = ThrobberState::default();
+    let mut frame = 0;
+    let status = progress::Status {
+        title: "Checking worktree and base branch".into(),
+        key: Some("back"),
+        ..Default::default()
+    };
+    while !check.is_finished() {
+        ui.terminal
+            .draw(|f| progress::draw(f, ui.theme, &status, &mut spin, frame, motion))?;
+        if progress::stopped(progress::tick(motion))? {
+            return Ok(Back);
+        }
+        spin.calc_next();
+        frame += 1;
+    }
+    let plan = match check
+        .join()
+        .map_err(|_| anyhow::anyhow!("Worktree check stopped"))?
+    {
+        Ok(plan) => plan,
+        Err(error) => {
+            let why = safe(&botmop::policy::reason(&error));
+            loop {
+                match ui.key(|f, area, t| {
+                    header(f, area, t, "Keep worktree", Line::default());
+                    let [_, content, _] =
+                        Layout::vertical([Length(3), Min(3), Length(2)]).areas(area);
+                    f.render_widget(
+                        Paragraph::new(vec![
+                            Line::from(span(label(r), t.title)),
+                            Line::default(),
+                            Line::from(span(&why, t.wait)),
+                        ])
+                        .wrap(Wrap { trim: false }),
+                        content,
+                    );
+                    keys(f, area, t, &[("esc", "back"), ("q", "quit")]);
+                })? {
+                    Key::Esc | Key::Enter => return Ok(Back),
+                    Key::Null | Key::Char('q') => return Ok(Cancel),
+                    _ => {}
+                }
+            }
+        }
+    };
+    let mut lines = vec![
+        label(r),
+        human_path(&r.tree.path),
+        format!(
+            "{} contains commit {}{}.",
+            safe(plan.base()),
+            &r.tree.head[..12],
+            if plan.base().starts_with("origin/") {
+                " as of the last fetch"
+            } else {
+                ""
+            }
+        ),
+        String::new(),
+    ];
+    if !plan.ignored().is_empty() {
+        lines.push("Git can’t restore these ignored files and folders".into());
+        for path in plan.ignored() {
+            lines.push(format!("  {}", safe(&path.display().to_string())));
+        }
+        lines.push(String::new());
+    }
+    lines.push("Permanently remove this checkout and its contents. Keep the branch.".into());
+    let summary = format!("Remove entire worktree · {}", bytes(r.usage.estimate()));
+    Ok(
+        match form::review(ui, "Remove worktree", "REMOVE", &summary, &lines, None)? {
+            Next(()) => Next(Box::new(plan)),
+            Cancel => Cancel,
+            Back => Back,
+        },
+    )
 }
 
 /// Sizes first, with the worktrees still being checked at the end.
@@ -379,7 +508,7 @@ fn arrange(rows: &mut [Row]) {
 }
 
 /// Open the list as soon as the worktrees are known, and fill each row in when
-/// its check ends. Folders can be cleaned once every check has ended.
+/// its check ends. Only completed rows can enter review.
 pub fn browse(scan: Scan, motion: bool, start: Start) -> Result<Outcome> {
     let mut ui = Ui::open()?;
     let mut b = Browser {
@@ -396,7 +525,7 @@ pub fn browse(scan: Scan, motion: bool, start: Start) -> Result<Outcome> {
         let mut changed = false;
         if let Some(live) = &mut scan {
             let checked = live.poll()?;
-            let tally = &live.tally;
+            let tally = &mut live.tally;
             if let Some(trees) = tally.trees.as_ref().filter(|_| !listed) {
                 view.rows = trees.iter().map(Row::waiting).collect();
                 listed = true;
@@ -406,10 +535,10 @@ pub fn browse(scan: Scan, motion: bool, start: Start) -> Result<Outcome> {
                 let Some(at) = view.rows.iter().position(|r| Some(&r.id) == id.as_ref()) else {
                     continue;
                 };
-                match tally.row(i) {
+                match tally.take_row(i) {
                     Some(row) => {
                         b.commits.want(&row.tree, false);
-                        view.rows[at] = row.early()
+                        view.rows[at] = row
                     }
                     None => {
                         view.rows.remove(at);
@@ -419,13 +548,10 @@ pub fn browse(scan: Scan, motion: bool, start: Start) -> Result<Outcome> {
                 changed = true;
             }
             if tally.finished() {
-                view = scan.take().unwrap().report();
+                view = Report::new(view.rows, tally.warnings(), &live.options);
+                scan = None;
                 b.checking = None;
-                // The scan is over, so more of Git can run at once.
                 b.commits.limit = 6;
-                for row in &view.rows {
-                    b.commits.want(&row.tree, false);
-                }
                 changed = true;
                 if view.rows.is_empty() {
                     return Ok(Outcome::Empty(view));
@@ -539,16 +665,26 @@ pub fn browse(scan: Scan, motion: bool, start: Start) -> Result<Outcome> {
             Key::Esc => b.search.clear(),
             Key::Enter if rows.get(b.index).is_some_and(|r| !r.is_waiting()) => {
                 b.details = !b.details;
+                b.expanded = false;
                 b.follow = true;
                 b.offset = 0
             }
-            Key::Char('c' | 'C') if !b.details && scan.is_none() => {
-                let included: Vec<&Row> = rows
-                    .iter()
-                    .copied()
-                    .filter(|r| !b.excluded.contains(&r.id))
-                    .collect();
-                if !b.cleanable(&included) {
+            Key::Char('w')
+                if b.details && rows.get(b.index).is_some_and(|r| r.reasons.is_empty()) =>
+            {
+                match checkout_review(&mut ui, rows[b.index], report.days, motion)? {
+                    form::Decision::Next(plan) => return Ok(Outcome::Remove(plan)),
+                    form::Decision::Cancel => break,
+                    form::Decision::Back => {}
+                }
+            }
+            Key::Char('d') if b.details => {
+                b.expanded = !b.expanded;
+                b.offset = 0;
+            }
+            Key::Char('c' | 'C') => {
+                let included = b.scope(&rows);
+                if included.is_empty() {
                     continue;
                 }
                 let targets = |code: &str| -> Vec<Target> {
@@ -561,7 +697,14 @@ pub fn browse(scan: Scan, motion: bool, start: Start) -> Result<Outcome> {
                     list.sort_by_key(|t| std::cmp::Reverse(t.bytes));
                     list
                 };
-                let ready = targets("ready");
+                let mut ready = targets("ready");
+                ready.extend(
+                    included
+                        .iter()
+                        .flat_map(|r| &r.outputs)
+                        .filter_map(|o| o.review.clone()),
+                );
+                ready.sort_by_key(|t| std::cmp::Reverse(t.bytes));
                 let waiting = if b.when_quiet {
                     targets("app_open")
                 } else {
@@ -569,59 +712,8 @@ pub fn browse(scan: Scan, motion: bool, start: Start) -> Result<Outcome> {
                 };
                 let mut installs: Vec<_> = included.iter().flat_map(|r| r.offers()).collect();
                 installs.sort_by_key(|o| std::cmp::Reverse(o.usage.estimate()));
-                // The review names the worktrees whose commits the main
-                // branch lacks, so those commits are read first.
-                let ids: BTreeSet<String> = included.iter().map(|r| r.id.clone()).collect();
-                // An answer from earlier may rest on branches that have
-                // changed since: the main branch moved, a fetch brought a
-                // closer one or a copy on a remote, or a project got its main
-                // branch. Those are read again, and so is one that is still
-                // on its way from before.
-                // A commit made in a worktree since the scan belongs in the
-                // review too, so each worktree is read where Git has it now.
-                // The scan's own listing stands in when Git can't say.
-                b.commits.begin();
-                let mut listings = BTreeMap::new();
-                let mut heads = BTreeMap::new();
-                for r in &included {
-                    let repo = &r.tree.repo;
-                    let listed = listings
-                        .entry(repo)
-                        .or_insert_with(|| botmop::git::tips(repo).ok());
-                    let heads = heads
-                        .entry(repo)
-                        .or_insert_with(|| botmop::git::heads(repo).unwrap_or_default());
-                    let tree = r.tree.now(heads);
-                    let now = listed.as_deref().map(|listed| tree.basis(listed));
-                    b.commits.review(&tree, now);
-                }
-                let mut frame = 0;
-                let mut left = false;
-                loop {
-                    b.commits.poll();
-                    let done = b.commits.read(&ids);
-                    if done == ids.len() {
-                        break;
-                    }
-                    let status = progress::Status {
-                        title: "Reading commits".into(),
-                        count: Some(format!("{done} of {}", ids.len())),
-                        gauge: Some((done as f64 / ids.len() as f64, String::new())),
-                        key: Some("back"),
-                        note: None,
-                    };
-                    ui.terminal
-                        .draw(|f| progress::draw(f, ui.theme, &status, &mut spin, frame, motion))?;
-                    spin.calc_next();
-                    frame += 1;
-                    if progress::stopped(progress::tick(motion))? {
-                        left = true;
-                        break;
-                    }
-                }
-                if left {
-                    continue;
-                }
+                // Folders keep their checkout. Show warnings already available
+                // from the scan without making the picker wait on history.
                 let unmerged: BTreeMap<String, String> = included
                     .iter()
                     .filter_map(|r| {

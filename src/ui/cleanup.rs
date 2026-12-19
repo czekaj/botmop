@@ -61,7 +61,7 @@ impl Folders {
             move |target: &Target| Item {
                 target: target.clone(),
                 later,
-                selected: true,
+                selected: target.review.is_none(),
                 beside: None,
             }
         };
@@ -84,7 +84,9 @@ impl Folders {
     /// Select every row, or none.
     pub(super) fn all(&mut self, selected: bool) {
         for item in &mut self.items {
-            item.selected = selected;
+            if !selected || item.target.review.is_none() {
+                item.selected = selected;
+            }
         }
         self.absorb();
     }
@@ -295,7 +297,7 @@ impl Folders {
             } else {
                 Style::default()
             };
-            let title = if wide {
+            let title = if wide && target.review.is_none() {
                 format!("{repo} / {branch}")
             } else {
                 target.rel.display().to_string()
@@ -311,7 +313,9 @@ impl Folders {
                 ),
             ];
             if wide {
-                let (kind, tone) = if item.later {
+                let (kind, tone) = if target.review.is_some() {
+                    ("Check contents", t.wait)
+                } else if item.later {
                     ("◷ After app quits", t.wait)
                 } else if target.kind.download() {
                     (target.kind.label(), t.offer)
@@ -350,7 +354,9 @@ impl Folders {
         let inside = inner(info);
         let mut lines = vec![Line::from(span(human_path(&target.path()), t.title))];
         if large {
-            let hint = if item.later {
+            let hint = if let Some(why) = &target.review {
+                why.as_str()
+            } else if item.later {
                 "◷ After the app quits  ·  Approval expires in 24 hours."
             } else if item.beside.is_some() {
                 "□ Holds a folder you unselected. Selecting this removes that folder too."
@@ -390,7 +396,14 @@ impl Folders {
                     },
                 ),
                 ("q", "quit"),
-                ("a", "all"),
+                (
+                    "a",
+                    if self.items.iter().any(|i| i.target.review.is_some()) {
+                        "verified"
+                    } else {
+                        "all"
+                    },
+                ),
                 (
                     "i",
                     if self.installs.is_empty() {
@@ -524,6 +537,9 @@ pub(super) fn outline(
                 bytes(v.bytes),
                 human_path(&v.path())
             ));
+            if let Some(why) = &v.review {
+                lines.push(format!("  Includes all files · {why}"));
+            }
         }
         lines.push(String::new());
     }
@@ -590,7 +606,12 @@ pub(super) fn pick(ui: &mut Ui, batch: Batch, motion: bool) -> Result<form::Deci
                     Key::Null | Key::Char('q') => return Ok(Cancel),
                     Key::Esc => return Ok(Back),
                     Key::Char(' ') => folders.toggle(),
-                    Key::Char('a') => folders.all(count != folders.items.len()),
+                    Key::Char('a') => folders.all(
+                        folders
+                            .items
+                            .iter()
+                            .any(|i| !i.selected && i.target.review.is_none()),
+                    ),
                     Key::Char('i' | 'I') if !folders.installs.is_empty() => {
                         let answers = check(ui, &folders.installs, motion)?;
                         folders.add(answers)

@@ -362,7 +362,14 @@ fn cache_requires_metadata_and_every_entry() {
     );
     assert_eq!(f.target().kind, Kind::Vitest);
     f.put("node_modules/.vitest-cache/.tmp-42-test", "unfinished");
-    assert!(f.inspect().outputs.iter().all(|o| o.target.is_none()));
+    assert!(f.inspect().outputs.iter().any(|o| o.review.is_some()));
+    f.put("node_modules/.vitest-cache/lock", "running");
+    assert!(
+        f.inspect()
+            .outputs
+            .iter()
+            .all(|o| o.target.is_none() && o.review.is_none())
+    );
 }
 #[test]
 fn vite_checks_the_index() {
@@ -1019,6 +1026,16 @@ fn builds_accept_dashed_hashes_and_tracked_public_files() {
         );
     }
     assert_eq!(f.reason("dist"), "ready");
+    f.put(
+        "dist/assets/data-old-copy.js",
+        "handwritten data-old-copy.js",
+    );
+    let row = f.inspect();
+    let choice = row.outputs[0].review.as_ref().unwrap();
+    assert!(choice.review.as_ref().unwrap().contains("data-old-copy.js"));
+    assert!(row.outputs[0].target.is_none());
+    f.put("dist/404.html", "<p>Edited</p>");
+    assert!(f.inspect().outputs[0].review.is_none());
 }
 #[test]
 fn vite_cache_may_hold_vitest_results_but_not_a_running_server() {
@@ -1189,6 +1206,15 @@ fn real_offline_app_builds_are_cleaned_but_handwritten_workers_are_not() {
     let page = f.tree.path.join("dist/index.html");
     fs::write(&page, read("dist/index.html")).unwrap();
     assert_eq!(f.reason("dist"), "later_writes");
+    assert!(
+        f.inspect()
+            .outputs
+            .iter()
+            .find(|o| o.path == Path::new("dist"))
+            .unwrap()
+            .review
+            .is_none()
+    );
     age(&page);
 
     // Without the plugin, nothing explains the same files.
@@ -1820,6 +1846,14 @@ fn personal_ignores_never_allow_a_deletion() {
     assert!(f.tree.check().is_ok());
     let error = f.tree.pristine(&Default::default()).unwrap_err();
     assert_eq!(error.to_string(), "extra_files");
+    // An unmerged change still wins over a personal ignore.
+    assert!(maintenance::review_checkout(&f.tree, 3, &f.j.data, &Idle, f.now).is_err());
+    git(&f.tree.repo, &["merge", "--ff-only", "agent/fix"]);
+    // A separately confirmed whole worktree removal lists the file.
+    let plan = maintenance::review_checkout(&f.tree, 3, &f.j.data, &Idle, f.now).unwrap();
+    assert_eq!(plan.ignored(), &[PathBuf::from(".DS_Store")]);
+    maintenance::remove_checkout(&mut f.j, plan, &Idle, f.now).unwrap();
+    assert!(!f.tree.path.exists());
 }
 #[test]
 fn a_deleted_worktree_does_not_stop_setup() {
@@ -3032,108 +3066,58 @@ fn a_worktree_says_where_else_its_unmerged_commits_are() {
 }
 
 #[test]
-fn an_answer_about_commits_is_dated_by_the_branches_it_rests_on() {
+fn a_new_read_sees_moved_branches_and_detached_heads() {
     let f = Fixture::new();
     let main = &f.tree.repo;
-    let basis = || git::basis(&git::tips(main).unwrap());
-    let first = basis();
-    let seen = std::cell::RefCell::new(vec![first]);
-    let changed = |what: &str| {
-        let now = basis();
-        assert!(!seen.borrow().contains(&now), "{what}");
-        seen.borrow_mut().push(now);
-    };
-    // Nothing changed, and another worktree's own branch can move freely.
-    assert_eq!(first, basis());
     git(main, &["branch", "agent/other"]);
-    assert_eq!(first, basis());
-    // A worktree's own branch is another matter for that worktree. A commit
-    // made in it after the scan changes what its answer rests on, and the
-    // answer counts the commit though the scan's listing of the worktree
-    // doesn't know it.
-    let own = |tree: &git::Tree| tree.basis(&git::tips(main).unwrap());
-    let scanned = own(&f.tree);
     assert_eq!(f.tree.history().unwrap().map(|h| h.ahead), Some(0));
     fs::write(f.tree.path.join("late"), "late").unwrap();
     git(&f.tree.path, &["add", "."]);
     git(&f.tree.path, &["commit", "-m", "Add a late fix"]);
-    assert_ne!(scanned, own(&f.tree));
-    assert_eq!(first, basis());
     let h = f.tree.history().unwrap().unwrap();
     assert_eq!(
         (h.ahead, h.commits[0].subject.as_str()),
         (1, "Add a late fix")
     );
     git(&f.tree.path, &["reset", "-q", "--hard", "HEAD~1"]);
-    assert_eq!(scanned, own(&f.tree));
     // A worktree on no branch is at a commit that no branch names. Git's own
     // list of the worktrees says where it is now.
     git(&f.tree.path, &["checkout", "-q", "--detach"]);
-    let detached = f.tree.now(&git::heads(main).unwrap());
+    let detached = f.tree.refresh().unwrap();
     assert_eq!(
         (detached.branch.as_deref(), &detached.head),
         (None, &f.tree.head)
     );
-    let scanned = own(&detached);
     fs::write(f.tree.path.join("late"), "late").unwrap();
     git(&f.tree.path, &["add", "."]);
     git(&f.tree.path, &["commit", "-m", "Add a late fix"]);
     // The worktree as the scan listed it can't tell.
-    assert_eq!(scanned, own(&detached));
     assert_eq!(detached.history().unwrap().map(|h| h.ahead), Some(0));
-    let moved = detached.now(&git::heads(main).unwrap());
-    assert_ne!(scanned, own(&moved));
+    let moved = detached.refresh().unwrap();
     let h = moved.history().unwrap().unwrap();
     assert_eq!(
         (h.ahead, h.commits[0].subject.as_str()),
         (1, "Add a late fix")
     );
     git(&f.tree.path, &["checkout", "-q", "agent/fix"]);
-    assert_eq!(f.tree.now(&git::heads(main).unwrap()), f.tree);
+    assert_eq!(f.tree.refresh().unwrap(), f.tree);
 
     // A fetch brings the remote's main branch. The local one didn't move,
     // and a comparison could still come out differently.
     let head = f.tree.head.clone();
     git(main, &["update-ref", "refs/remotes/origin/main", &head]);
-    changed("the remote's main branch appeared");
-    // A copy of a branch on any remote says where else commits are.
-    git(main, &["update-ref", "refs/remotes/fork/agent/fix", &head]);
-    changed("a branch on a remote appeared");
-    let named = ["symbolic-ref", "refs/remotes/origin/HEAD"];
-    git(main, &[named[0], named[1], "refs/remotes/origin/main"]);
-    changed("the remote named its main branch");
-    // The main branch moves.
-    fs::write(main.join("new"), "new").unwrap();
-    git(main, &["add", "."]);
-    git(main, &["commit", "-m", "Move main"]);
-    changed("main moved");
-    // The main checkout changes branch, and that branch can be the base.
+    assert!(f.tree.history().unwrap().unwrap().remote);
     git(main, &["checkout", "-q", "-b", "release"]);
-    changed("the main checkout changed branch");
-    git(main, &["commit", "--allow-empty", "-m", "Release"]);
-    changed("the main checkout's branch moved");
     // A project with no main branch has none to compare with. Once it has
     // one, the answer is another.
     git(main, &["checkout", "-q", "--detach"]);
     for branch in ["main", "release", "agent/other"] {
         git(main, &["branch", "-D", branch]);
     }
-    for name in ["origin/main", "origin/HEAD", "fork/agent/fix"] {
-        git(
-            main,
-            &[
-                "update-ref",
-                "--no-deref",
-                "-d",
-                &format!("refs/remotes/{name}"),
-            ],
-        );
-    }
-    changed("the project has no main branch");
+    git(main, &["update-ref", "-d", "refs/remotes/origin/main"]);
     let tree = f.tree.refresh().unwrap();
     assert_eq!(tree.history().unwrap(), None);
     git(main, &["branch", "main", &head]);
-    changed("the project has a main branch again");
     assert_eq!(tree.history().unwrap().map(|h| h.ahead), Some(0));
 }
 
@@ -3464,4 +3448,205 @@ fn reports_name_the_commits_a_worktree_has_that_main_lacks() {
         !preview.contains("Commits not in the main branch"),
         "{preview}"
     );
+}
+
+#[test]
+fn layout_exceptions_require_a_manual_choice_and_an_unchanged_folder() {
+    let mut f = Fixture::new();
+    f.site();
+    f.put("dist/plugin-output.txt", "generated page");
+    f.caches();
+    f.put("node_modules/.package-lock.json", "{}");
+    f.put("node_modules/.vitest-cache/v6-entry", "cache");
+    let r = f.inspect();
+    assert!(r.offers().is_empty());
+    assert_eq!(inventory::offered(&[&r]), 0);
+    let options = Options {
+        at: f.now,
+        ..Default::default()
+    };
+    let report = inventory::Report::new(vec![r], vec![], &options);
+    assert_eq!(report.targets("ready").len(), 1);
+    let choices: Vec<_> = report.rows[0]
+        .outputs
+        .iter()
+        .filter_map(|o| o.review.clone())
+        .collect();
+    assert_eq!(choices.len(), 2);
+    let find = |kind| choices.iter().find(|t| t.kind == kind).unwrap();
+    let dist = find(Kind::Build);
+    let vitest = find(Kind::Vitest);
+    assert!(dist.review.as_ref().unwrap().contains("plugin-output.txt"));
+    assert!(vitest.review.as_ref().unwrap().contains("v6-entry"));
+    assert!(maintenance::queue(&mut f.j, choices.clone(), Method::Permanent, 3, f.now).is_err());
+    f.put("dist/plugin-output.txt", "edited");
+    let log = maintenance::clean(&mut f.j, &choices, Method::Permanent, 3, &Idle, f.now).unwrap();
+    assert!(dist.path().is_dir() && !vitest.path().exists(), "{log:?}");
+    f.put("dist/.env", "mine");
+    let r = f.inspect();
+    let held = r.outputs.iter().find(|o| o.kind == Kind::Build).unwrap();
+    assert!(held.target.is_none() && held.review.is_none());
+    assert_eq!(held.reason, "sensitive_file");
+}
+
+#[test]
+fn a_custom_output_needs_a_compiled_site_even_for_manual_cleanup() {
+    let mut f = Fixture::new();
+    f.put(".gitignore", "dist/\ndist-test/\n");
+    git(&f.tree.path, &["commit", "-am", "Ignore test output"]);
+    f.tree = f.tree.refresh().unwrap();
+    f.site();
+    fs::rename(f.tree.path.join("dist"), f.tree.path.join("dist-test")).unwrap();
+    let row = f.inspect();
+    assert_eq!(row.outputs[0].reason, "unknown_build");
+    assert!(row.outputs[0].target.is_none() && row.outputs[0].review.is_some());
+    f.put("dist-test/index.html", "handwritten");
+    assert!(f.inspect().outputs[0].review.is_none());
+}
+
+#[test]
+fn a_finished_agent_worktree_can_be_removed_and_its_commit_recovered() {
+    let mut f = Fixture::new();
+    let path = f.tree.repo.join(".claude/worktrees/example");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    git(
+        &f.tree.repo,
+        &[
+            "worktree",
+            "move",
+            f.tree.path.to_str().unwrap(),
+            path.to_str().unwrap(),
+        ],
+    );
+    f.tree = git::lookup(&f.tree.repo, &path).unwrap();
+    assert_eq!(f.tree.owner, git::Owner::Claude);
+    fs::write(
+        f.tree.repo.join(".git/info/exclude"),
+        ".local/\n.wrangler/\n",
+    )
+    .unwrap();
+    f.put(".env", "ignored settings");
+    f.put(".local/.env.local", "copy");
+    f.put(".wrangler/state/local.sqlite", "local data");
+    f.put(".local/cache/data", "local");
+    // This folder has none of the signatures required for folder cleanup.
+    f.put("dist/custom-output.txt", "part of the build");
+    f.put("node_modules/.vitest-cache/unfamiliar", "cached");
+    git(
+        &f.tree.repo,
+        &["commit", "--allow-empty", "-m", "Later on main"],
+    );
+    git(
+        &f.tree.repo,
+        &["update-ref", "refs/remotes/origin/main", "HEAD"],
+    );
+    let plan = maintenance::review_checkout(&f.tree, 3, &f.j.data, &Idle, f.now).unwrap();
+    assert_eq!(plan.base(), "origin/main");
+    let ignored = plan
+        .ignored()
+        .iter()
+        .map(|p| p.to_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        ignored,
+        [".env", ".local/", ".wrangler/", "dist/", "node_modules/"]
+    );
+    let id = maintenance::remove_checkout(&mut f.j, plan, &Idle, f.now).unwrap();
+    assert!(!path.exists());
+    assert_eq!(f.j.data.receipts[0].phase, Phase::Removed);
+    git(
+        &f.tree.repo,
+        &["rev-parse", "--verify", "refs/heads/agent/fix"],
+    );
+    let mut j = Journal::open({
+        let dir = f.j.dir.clone();
+        drop(f.j);
+        dir
+    })
+    .unwrap();
+    maintenance::restore(&mut j, &id, f.now).unwrap();
+    assert!(path.join("package.json").is_file());
+    assert!(!path.join("dist").exists());
+}
+
+#[test]
+fn whole_worktree_review_rejects_unfinished_and_changed_work() {
+    let mut f = Fixture::new();
+    let review = |f: &Fixture| maintenance::review_checkout(&f.tree, 3, &f.j.data, &Idle, f.now);
+    assert!(maintenance::review_checkout(&f.tree, 3, &f.j.data, &Idle, botmop::now()).is_err());
+    f.j.data.pins.insert(f.tree.id());
+    assert!(review(&f).is_err());
+    f.j.data.pins.clear();
+    f.j.data.session(&f.tree, "session".into(), true, f.now);
+    assert!(review(&f).is_err());
+    f.j.data.sessions.clear();
+    git(
+        &f.tree.repo,
+        &["worktree", "lock", f.tree.path.to_str().unwrap()],
+    );
+    assert!(review(&f).is_err());
+    git(
+        &f.tree.repo,
+        &["worktree", "unlock", f.tree.path.to_str().unwrap()],
+    );
+    git(&f.tree.repo, &["remote", "add", "origin", "./unused"]);
+    assert!(review(&f).is_err());
+    git(&f.tree.repo, &["remote", "remove", "origin"]);
+    f.site();
+    let plan = review(&f).unwrap();
+    f.put("dist/late.txt", "mine");
+    assert!(maintenance::remove_checkout(&mut f.j, plan, &Idle, f.now).is_err());
+    assert!(f.tree.path.join("dist/late.txt").is_file());
+    let plan = review(&f).unwrap();
+    git(
+        &f.tree.repo,
+        &["commit", "--allow-empty", "-m", "New base tip"],
+    );
+    assert!(maintenance::remove_checkout(&mut f.j, plan, &Idle, f.now).is_err());
+    for name in [".env", "dist/.env.local"] {
+        let settings = f.put(name, "local");
+        let plan = review(&f).unwrap();
+        fs::write(&settings, "edited after review").unwrap();
+        assert!(maintenance::remove_checkout(&mut f.j, plan, &Idle, f.now).is_err());
+        fs::remove_file(settings).unwrap();
+    }
+    f.put("notes.md", "uncommitted");
+    assert!(review(&f).is_err());
+    git(&f.tree.path, &["add", "notes.md"]);
+    git(&f.tree.path, &["commit", "-m", "Pending change"]);
+    f.tree = f.tree.refresh().unwrap();
+    assert!(review(&f).is_err());
+    assert!(f.j.data.receipts.is_empty());
+}
+
+#[test]
+fn scripted_clean_requires_scope_method_and_explicit_consent() {
+    let f = Fixture::new();
+    f.site();
+    let state = f.j.dir.join("cli");
+    let cmd = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_botmop"))
+            .env("XDG_STATE_HOME", &state)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let repo = f.tree.repo.to_str().unwrap();
+    for args in [
+        &["clean", "--delete", "--yes"][..],
+        &["clean", "--yes", "--repo", repo],
+        &["clean", "--yes", "--preview", "--repo", repo, "--delete"],
+        &[
+            "--kind", "vite", "clean", "--repo", repo, "--yes", "--delete",
+        ],
+    ] {
+        assert!(!cmd(args).status.success(), "{args:?}");
+    }
+    let preview = cmd(&["clean", "--delete", "--repo", repo]);
+    assert!(String::from_utf8_lossy(&preview.stdout).contains("Preview only"));
+    let apply = cmd(&["clean", "--delete", "--yes", "--repo", repo, "--json"]);
+    assert!(apply.status.success(), "{apply:?}");
+    let result: serde_json::Value = serde_json::from_slice(&apply.stdout).unwrap();
+    assert!(result["events"].is_array(), "{result}");
+    assert!(f.tree.path.join("dist").exists() && !state.exists());
 }

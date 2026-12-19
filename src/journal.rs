@@ -29,6 +29,9 @@ pub struct Target {
     /// Only for adding up estimates. It isn't saved.
     #[serde(skip)]
     pub copies: Copies,
+    /// Only selectable by hand. Never a grant for a queue or a rule.
+    #[serde(skip)]
+    pub review: Option<String>,
 }
 impl Target {
     /// The space that cleaning all of these together frees.
@@ -55,13 +58,14 @@ impl Target {
             root_id,
             bytes: _,
             copies: _,
+            review: _,
         } = self;
         (tree, rel, kind, digest, parent_id, root_id)
     }
 }
 impl PartialEq for Target {
     fn eq(&self, other: &Self) -> bool {
-        self.approved() == other.approved()
+        self.review == other.review && self.approved() == other.approved()
     }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -124,9 +128,15 @@ impl Rule {
     }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Evidence {
+    PullRequest(Merge),
+    Integrated { base: String, tip: String },
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Retirement {
-    pub grant: String,
-    pub evidence: Merge,
+    pub grant: Option<String>,
+    pub evidence: Evidence,
     pub digest: String,
     /// Build and package folders that go with the worktree.
     #[serde(default)]

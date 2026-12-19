@@ -265,17 +265,26 @@ pub(super) fn lines(r: &Row, now: u64) -> Vec<String> {
         out.push(none(r).into())
     }
     for o in &r.outputs {
+        let size = o.usage.estimate();
+        if size == 0 && o.kind.download() {
+            continue;
+        }
         out.push(format!(
-            "\n{:>10}  {}",
-            bytes(o.usage.estimate()),
-            o.path.display()
+            "{:>10}  {}",
+            bytes(size),
+            safe(&o.path.display().to_string())
         ));
-        out.push(format!("            {} · {}", o.kind.label(), r.why(o)));
+        let why = match &o.review {
+            Some(choice) => format!("Review · {}", choice.review.as_deref().unwrap_or_default()),
+            None if size == 0 && o.reason == "ready" => policy::describe("shared_space").into(),
+            None => r.why(o).to_owned(),
+        };
+        out.push(format!("            {} · {why}", o.kind.label()));
     }
     // The total stands without a folder to name, as when one file at the
     // top holds the space.
     if r.other_bytes > 0 {
-        out.push(format!("\n{:>10}  Other files", bytes(r.other_bytes)));
+        out.push(format!("{:>10}  Other files", bytes(r.other_bytes)));
         out.push(format!("            {OTHER}"));
         for f in &r.other_folders {
             let path = safe(&f.path.display().to_string());
@@ -293,26 +302,34 @@ pub(super) fn commits_title(row: &Row) -> &'static str {
         "Commits here"
     }
 }
-pub fn detail(row: &Row, now: u64) {
-    for l in lines(row, now) {
-        println!("{l}");
-    }
-    let Some(history) = &row.history else {
-        return;
-    };
-    println!("\n{}  ·  {}", commits_title(row), history.ahead);
-    if let Some(standing) = history.standing() {
-        println!("{standing}");
-    }
-    if let Some(place) = history.elsewhere() {
-        println!("{place}");
-    }
+pub(super) fn commit_lines(row: &Row, history: &History) -> Vec<String> {
+    let mut out = vec![format!("{}  ·  {}", commits_title(row), history.ahead)];
+    out.extend(history.standing());
+    out.extend(history.elsewhere());
     for commit in &history.commits {
-        println!("{}  {}", commit.id, commit.subject);
+        out.push(format!("{}  {}", commit.id, commit.subject));
     }
     if history.ahead > history.commits.len() {
-        println!("and {} older", history.ahead - history.commits.len());
+        out.push(format!(
+            "and {} older",
+            history.ahead - history.commits.len()
+        ));
     }
+    if history.behind > 0 {
+        let plural = if history.behind == 1 { "" } else { "s" };
+        out.push(format!(
+            "{} has {} newer commit{plural}.",
+            history.base, history.behind
+        ));
+    }
+    out
+}
+pub fn detail(row: &Row, now: u64) {
+    let mut out = lines(row, now);
+    if let Some(history) = &row.history {
+        out.extend(commit_lines(row, history));
+    }
+    println!("{}", out.join("\n"));
 }
 /// The totals that head the plain report. Few scans find anything that waits
 /// for an app, so that total is named only when one does.
@@ -372,9 +389,7 @@ pub fn report(r: &Report, plan: bool, width: usize, color: bool) {
                 );
             }
         }
-        println!(
-            "\nInspect with botmop explain <ID>  ·  Review a one-time cleanup with botmop clean"
-        );
+        println!("\nInspect with botmop explain <ID>  ·  Open botmop to choose what to clean");
     } else {
         for (code, label) in [("ready", "Can clean now"), ("app_open", "After apps quit")] {
             let items = r.targets(code);
