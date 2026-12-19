@@ -9,7 +9,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::{
@@ -652,6 +652,8 @@ fn examine(
     let mut sizes: BTreeMap<PathBuf, u64> = BTreeMap::new();
     let mut groups: BTreeMap<PathBuf, (Kind, Usage)> = BTreeMap::new();
     let mut stack: Vec<PathBuf> = vec![];
+    // The folders that hold a repository their build tool keeps there.
+    let mut lenders: BTreeSet<PathBuf> = BTreeSet::new();
     let mut walk = walkdir::WalkDir::new(&t.path)
         .follow_root_links(false)
         .into_iter();
@@ -666,21 +668,21 @@ fn examine(
         }
         // A repository inside the worktree holds work that Botmop can't see,
         // unless a build tool keeps it in a folder that is checked as a
-        // whole, as SwiftPM does with a dependency.
-        let fetched = stack.last().is_some_and(|dir| {
+        // whole, as SwiftPM does with a dependency. Whether the folder passes
+        // that check is settled below.
+        let repository = rel.ends_with(".git") && e.depth() > 1;
+        let fetched = stack.last().filter(|dir| {
             let below = rel.strip_prefix(dir).unwrap_or(rel);
-            groups[dir].0.repository(below)
+            repository && groups[*dir].0.repository(below)
         });
-        if m.dev() != t.root_id.dev
-            || !disk::valid_path(rel)
-            || (rel.ends_with(".git") && e.depth() > 1 && !fetched)
-        {
+        if m.dev() != t.root_id.dev || !disk::valid_path(rel) || (repository && fetched.is_none()) {
             reasons.push("incomplete".to_string());
             if m.is_dir() {
                 walk.skip_current_dir()
             }
             continue;
         }
+        lenders.extend(fetched.cloned());
         if m.is_dir()
             && (stack.is_empty() || (stack.len() == 1 && stack[0].ends_with("node_modules")))
             && let Some(k) = Kind::at(rel)
@@ -719,6 +721,8 @@ fn examine(
             }
         }
     }
+    // Where the walk's own reasons end, among the worktree's.
+    let walked = reasons.len();
     for name in ["HEAD", "index", "logs/HEAD", "gitdir"] {
         let path = t.admin.join(name);
         if !disk::vacant(&path) {
@@ -740,10 +744,36 @@ fn examine(
     if let Some(code) = activity.reason(&t.path, t.owner) {
         reasons.push(code.into());
     }
+    let all = groups.clone();
+    // The folder with every folder inside it, listed or not.
+    let entire = |path: &Path, own: &Usage| {
+        let mut total = own.clone();
+        for (p, (_, nested)) in &all {
+            if p != path && p.starts_with(path) {
+                total.merge(nested);
+            }
+        }
+        total
+    };
+    // A repository counted as part of its folder during the walk. That holds
+    // only for a folder that passes as its build tool's, whether or not a
+    // filter leaves it out of the list. In any other folder it is a
+    // repository Botmop can't see into, which holds the whole worktree back
+    // as it would anywhere else.
+    let mut checked: BTreeMap<PathBuf, Result<Target, String>> = BTreeMap::new();
+    if matches!(reasons.first().map(String::as_str), None | Some("app_open")) {
+        for path in lenders {
+            let (kind, own) = &all[&path];
+            let plan = verify(t, &path, *kind, entire(&path, own).estimate());
+            checked.insert(path, plan.map_err(|e| policy::code(&e)));
+        }
+        if checked.values().any(Result::is_err) {
+            reasons.insert(walked, "incomplete".into());
+        }
+    }
     reasons.dedup();
     let mut outputs = vec![];
     // A node_modules folder comes before the caches inside it.
-    let all = groups.clone();
     let mut whole: Vec<PathBuf> = vec![];
     let mut filtered = 0;
     for (path, (kind, mut u)) in groups {
@@ -757,16 +787,7 @@ fn examine(
             continue;
         }
         let mut reason = reasons.first().cloned().unwrap_or("ready".into());
-        // The folder with every folder inside it, listed or not.
-        let entire = |own: &Usage| {
-            let mut total = own.clone();
-            for (p, (_, nested)) in &all {
-                if p != &path && p.starts_with(&path) {
-                    total.merge(nested);
-                }
-            }
-            total
-        };
+        let entire = |own: &Usage| entire(&path, own);
         // An install is cleaned only when someone asks for it. Whatever else
         // holds the worktree back comes first.
         if kind.download() && !options.downloads && matches!(reason.as_str(), "ready" | "app_open")
@@ -776,9 +797,17 @@ fn examine(
             reason = if u.files == 0 { "empty" } else { OFFERED }.into();
         }
         let mut target = None;
-        if matches!(reason.as_str(), "ready" | "app_open") {
+        let known = checked.remove(&path);
+        if let Some(Err(own)) = &known {
+            // What keeps this folder says more than what it does to the
+            // worktree.
+            reason = own.clone();
+        } else if matches!(reason.as_str(), "ready" | "app_open") {
             let total = entire(&u);
-            match verify(t, &path, kind, total.estimate()) {
+            let plan = known.unwrap_or_else(|| {
+                verify(t, &path, kind, total.estimate()).map_err(|e| policy::code(&e))
+            });
+            match plan {
                 Ok(plan) => {
                     target = Some(Target {
                         copies: total.copies.clone(),
@@ -787,7 +816,7 @@ fn examine(
                     u = total;
                     whole.push(path.clone());
                 }
-                Err(e) => reason = policy::code(&e),
+                Err(code) => reason = code,
             }
         }
         outputs.push(Output {

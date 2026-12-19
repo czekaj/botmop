@@ -1010,18 +1010,11 @@ fn browsers(root: &Path, pkg: &Path, m: &Manifest) -> Result<()> {
 struct Fetched {
     /// Each dependency's folder below `checkouts`, with the commit it is at.
     checkouts: BTreeMap<PathBuf, String>,
-    /// The names of the repositories they came from.
-    sources: BTreeSet<String>,
     /// The prebuilt files it unpacked, as paths below the build folder.
     artifacts: Vec<PathBuf>,
 }
 /// The name SwiftPM stores a repository under: the last part of its address,
 /// without `.git`. A hash of the whole address follows it.
-fn source(location: &str) -> &str {
-    let name = location.trim_end_matches('/');
-    let name = name.rsplit(['/', ':']).next().unwrap_or(name);
-    name.strip_suffix(".git").unwrap_or(name)
-}
 fn fetched(root: &Path) -> Result<Fetched> {
     const UNREADABLE: &str = "no_swift_record";
     let record = json(&root.join("workspace-state.json"));
@@ -1029,16 +1022,9 @@ fn fetched(root: &Path) -> Result<Fetched> {
     let list = |key: &str| record["object"][key].as_array().context(UNREADABLE);
     let mut found = Fetched {
         checkouts: BTreeMap::new(),
-        sources: BTreeSet::new(),
         artifacts: vec![],
     };
     for dependency in list("dependencies")? {
-        // A package someone is editing names the one it stands in for.
-        for package in [dependency, &dependency["basedOn"]] {
-            if let Some(location) = package["packageRef"]["location"].as_str() {
-                found.sources.insert(source(location).to_owned());
-            }
-        }
         if dependency["state"]["name"] != "sourceControlCheckout" {
             continue;
         }
@@ -1069,6 +1055,63 @@ fn fetched(root: &Path) -> Result<Fetched> {
     }
     Ok(found)
 }
+/// Whether Git itself keeps this entry in a repository it cloned and that
+/// nobody worked in, at `below` its folder. `bare` is a copy with no files
+/// checked out, which has no list of them and no log.
+///
+/// Most of what Git keeps has a fixed name and place. A branch or a tag is a
+/// file with any name that holds the name of a commit, and its log holds a
+/// line for each commit it has named. Those are read, so a file that someone
+/// left among them doesn't pass as one.
+fn git_keeps(root: &Path, e: &Entry, below: &[&str], bare: bool) -> bool {
+    let plain = !e.directory && e.link.is_none();
+    let commit = |s: &str| hex(s, 40) || hex(s, 64);
+    let text = |limit| {
+        let read = disk::read(&root.join(&e.relative), limit).ok();
+        read.and_then(|bytes| String::from_utf8(bytes).ok())
+    };
+    let named = |text: String| {
+        let Some(name) = text.strip_suffix('\n') else {
+            return false;
+        };
+        let other = name.strip_prefix("ref: refs/");
+        commit(name) || other.is_some_and(|to| !to.is_empty() && !to.contains(['\n', ' ']))
+    };
+    let logged = |text: String| {
+        text.split_terminator('\n').all(|line| {
+            let mut words = line.splitn(3, ' ');
+            let moved = [words.next(), words.next()];
+            moved.iter().all(|word| word.is_some_and(commit)) && words.next().is_some()
+        })
+    };
+    let pack = |name: &str| {
+        let parts = name.strip_prefix("pack-").and_then(|n| n.split_once('.'));
+        parts.is_some_and(|(id, kind)| {
+            commit(id) && matches!(kind, "pack" | "idx" | "rev" | "bitmap" | "mtimes")
+        })
+    };
+    match below {
+        [] => e.directory,
+        ["HEAD" | "config" | "description" | "packed-refs" | "FETCH_HEAD"] => plain,
+        ["index" | "ORIG_HEAD"] => plain && !bare,
+        ["branches" | "hooks" | "info" | "objects" | "refs"] => e.directory,
+        // Git installs each hook switched off, under a name that ends so.
+        ["hooks", name] => plain && name.ends_with(".sample"),
+        ["info", "exclude" | "refs"] => plain,
+        ["objects", "info" | "pack"] => e.directory,
+        ["objects", "info", "alternates" | "packs" | "commit-graph"] => plain,
+        ["objects", "pack", name] => plain && pack(name),
+        ["objects", dir] => e.directory && hex(dir, 2),
+        ["objects", dir, name] => plain && hex(dir, 2) && (hex(name, 38) || hex(name, 62)),
+        ["refs", _, ..] => e.directory || (plain && text(256).is_some_and(named)),
+        ["logs"] | ["logs", "refs"] => e.directory && !bare,
+        ["logs", "HEAD"] => plain && !bare && text(1 << 20).is_some_and(logged),
+        ["logs", "refs", _, ..] => {
+            !bare && (e.directory || (plain && text(1 << 20).is_some_and(logged)))
+        }
+        _ => false,
+    }
+}
 /// Whether a compiler keeps a file of this name among the modules it has
 /// compiled: a module, or its own note of when it last checked or cleared
 /// them.
@@ -1088,10 +1131,11 @@ fn module(name: &str) -> bool {
 ///
 /// The names at the top are SwiftPM's own, and so is every fetched folder the
 /// record names. Git confirms that each dependency is still the commit in the
-/// record, with nothing changed or added. The build system keeps no list of
-/// the files it writes, so inside its folders Botmop goes by name and by
-/// time: SwiftPM rewrites its marker at the end of every run, and a file
-/// written after that is not from a build.
+/// record, with nothing changed or added, and the folders Git keeps for it
+/// hold only what Git keeps there. The build system keeps no list of the
+/// files it writes, so inside its folders Botmop goes by name and by time:
+/// SwiftPM rewrites its marker at the end of every run, and a file written
+/// after that is not from a build.
 fn swift(root: &Path, m: &Manifest) -> Result<()> {
     const UNEXPECTED: &str = "unexpected_build_entry";
     let tag = disk::read(&root.join("CACHEDIR.TAG"), 8192).ok();
@@ -1124,14 +1168,47 @@ fn swift(root: &Path, m: &Manifest) -> Result<()> {
         "later_writes"
     );
 
-    // A copy of a dependency's repository, as Git stores one. SwiftPM names
-    // it after the last part of its address and a hash of the whole address.
-    let repository = |dir: &Path, name: &str| {
-        let recorded = name
-            .rsplit_once('-')
-            .is_some_and(|(name, id)| hex(id, 8) && fetched.sources.contains(name));
+    // SwiftPM keeps a copy of each dependency's repository under
+    // `repositories`, named after the last part of its address and a few
+    // characters of a hash. A name like that says little, so a copy counts
+    // as a dependency's only when a checkout in the record uses it: a
+    // checkout stores no commits and names, in one line, the folder it
+    // borrows them from.
+    let mut copies: BTreeSet<String> = BTreeSet::new();
+    for dir in fetched.checkouts.keys() {
+        let dir = Path::new("checkouts").join(dir);
+        if !folder(&dir) {
+            continue;
+        }
+        // A submodule is a repository of its own inside the dependency.
+        ensure!(
+            !entries.contains_key(&*dir.join(".gitmodules")),
+            "submodule"
+        );
+        let note = dir.join(".git/objects/info/alternates");
+        let lender = || {
+            entries.get(&*note).filter(|e| plain(e))?;
+            let line = String::from_utf8(disk::read(&root.join(&note), 4096).ok()?).ok()?;
+            let objects = Path::new(line.strip_suffix('\n')?);
+            let name = objects.parent()?.file_name()?.to_str()?;
+            let ours = Path::new("repositories").join(name).join("objects");
+            let ours = entries.get(&*ours).filter(|e| e.directory)?;
+            // The line holds a whole path, and the worktree can have another
+            // name for the same folder.
+            let theirs = std::fs::metadata(objects).ok()?;
+            (ours.identity == (&theirs).into()).then(|| name.to_owned())
+        };
+        copies.insert(lender().context("changed_checkout")?);
+    }
+    // A copy of a dependency's repository, as Git stores one, and an entry
+    // in it that Git keeps there.
+    let repository = |dir: &Path, name: &str, e: &Entry| {
         let stored = folder(&dir.join("objects")) && folder(&dir.join("refs"));
-        recorded && stored && entries.get(&*dir.join("HEAD")).is_some_and(|e| plain(e))
+        let whole = stored && entries.get(&*dir.join("HEAD")).is_some_and(|e| plain(e));
+        let below = e.relative.strip_prefix(dir).ok();
+        let below: Option<Vec<&str>> = below.and_then(|p| p.iter().map(|s| s.to_str()).collect());
+        let kept = below.is_some_and(|below| git_keeps(root, e, &below, true));
+        copies.contains(name) && whole && kept
     };
 
     // Some folders at the top have no fixed name, so they are known by what
@@ -1166,7 +1243,7 @@ fn swift(root: &Path, m: &Manifest) -> Result<()> {
                 plain(e) && matches!(*name, "manifest.db" | "manifest.db-shm" | "manifest.db-wal")
             }
             ["repositories", name, ..] => {
-                repository(&Path::new(top).join("repositories").join(name), name)
+                repository(&Path::new(top).join("repositories").join(name), name, e)
             }
             _ => false,
         };
@@ -1200,11 +1277,23 @@ fn swift(root: &Path, m: &Manifest) -> Result<()> {
             }
             ["checkouts" | "repositories" | "artifacts"] => e.directory,
             [top] => e.directory && kept(top),
+            // Git answers below for every file of a dependency. Its own
+            // folder there holds what Git keeps in one, and nothing else.
             ["checkouts", ..] => {
                 let below = e.relative.strip_prefix("checkouts")?;
-                e.directory || fetched.checkouts.keys().any(|dir| below.starts_with(dir))
+                let inside = fetched.checkouts.keys();
+                let inside = inside.filter_map(|dir| below.strip_prefix(dir).ok()).next();
+                match inside.and_then(|p| p.iter().map(|s| s.to_str()).collect()) {
+                    Some::<Vec<&str>>(inside) => match &inside[..] {
+                        [".git", kept @ ..] => git_keeps(root, e, kept, false),
+                        _ => true,
+                    },
+                    None => e.directory,
+                }
             }
-            ["repositories", name, ..] => repository(&Path::new("repositories").join(name), name),
+            ["repositories", name, ..] => {
+                repository(&Path::new("repositories").join(name), name, e)
+            }
             ["artifacts", ..] => {
                 e.directory || fetched.artifacts.iter().any(|p| e.relative.starts_with(p))
             }
@@ -1215,10 +1304,9 @@ fn swift(root: &Path, m: &Manifest) -> Result<()> {
     }
     // Names that mean local data elsewhere are SwiftPM's own here: the build
     // system's database and SwiftPM's, and what a dependency's repository
-    // holds. Git answers for every file of a checkout, and a repository that
-    // the record doesn't name was turned away above. The compiler's index
-    // sorts its records into folders named with two characters, and `DB` is
-    // one of them.
+    // holds. Git answers for every file of a checkout, and every entry of a
+    // repository was checked above. The compiler's index sorts its records
+    // into folders named with two characters, and `DB` is one of them.
     let own = |e: &Entry| match parts(e)[..] {
         ["checkouts" | "repositories", ..] | ["build.db"] => true,
         ["out", "Intermediates.noindex", "XCBuildData", "build.db"] => true,

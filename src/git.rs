@@ -159,22 +159,74 @@ fn finish(mut c: Command, dir: &Path, args: &[&str]) -> Result<String> {
     );
     Ok(String::from_utf8(r.stdout)?)
 }
+/// A checkout's own settings can make Git start a program, read settings
+/// from another file or leave part of the checkout out. Git answers for a
+/// checkout only where none of them is set. `git` is Git pointed at it.
+fn plain_settings(git: Command, dir: &Path) -> Result<()> {
+    let config = finish(git, dir, &["config", "--name-only", "--list", "-z"])?;
+    for key in config.split('\0') {
+        let k = key.to_ascii_lowercase();
+        ensure!(
+            !k.starts_with("filter.")
+                && (!k.starts_with("submodule.") || k == "submodule.recurse")
+                && !k.starts_with("include")
+                && !matches!(
+                    k.as_str(),
+                    "core.worktree"
+                        | "core.sparsecheckout"
+                        | "core.ignorestat"
+                        | "core.sshcommand"
+                        | "core.fsmonitorhookversion"
+                ),
+            "unsupported_git_config"
+        );
+    }
+    Ok(())
+}
+/// Git can be told not to look at a file again, and then calls it unchanged
+/// after an edit. A submodule is a repository of its own that the checkout's
+/// Git doesn't answer for.
+fn nothing_hidden(git: Command, dir: &Path) -> Result<()> {
+    let files = finish(git, dir, &["ls-files", "-v", "--stage", "-z"])?;
+    ensure!(
+        files
+            .split_terminator('\0')
+            .all(|s| s.starts_with("H ") && !s.starts_with("H 160000")),
+        "hidden_index"
+    );
+    Ok(())
+}
 /// Whether a folder is a checkout of exactly this commit: nothing in it is
 /// changed, added or ignored. A build tool that fetches a dependency with Git
 /// leaves such a folder, with a `.git` folder of its own. Git is pointed at
 /// that one, so it can't answer for the worktree around it.
+///
+/// Its settings and its list of files are that folder's own too, and they get
+/// the checks a worktree gets before Git is asked what changed. Otherwise a
+/// filter set there would run, and a file marked to be skipped would pass as
+/// unchanged after an edit.
 pub fn exact(dir: &Path, commit: &str) -> Result<bool> {
     let store = dir.join(".git");
     if !store.symlink_metadata().is_ok_and(|m| m.is_dir()) {
         return Ok(false);
     }
     let name = |p: &Path| p.to_str().map(str::to_owned).context("unsupported name");
-    let mut c = command(dir);
-    c.arg(format!("--git-dir={}", name(&store)?))
-        .arg(format!("--work-tree={}", name(dir)?));
+    let (store, tree) = (name(&store)?, name(dir)?);
+    let git = || {
+        let mut c = command(dir);
+        c.arg(format!("--git-dir={store}"))
+            .arg(format!("--work-tree={tree}"));
+        c
+    };
+    if plain_settings(git(), dir).is_err()
+        || !disk::vacant(&dir.join(".gitmodules"))
+        || nothing_hidden(git(), dir).is_err()
+    {
+        return Ok(false);
+    }
     let options = ["--porcelain=v2", "--branch", "-z"];
     let every = ["--untracked-files=all", "--ignored"];
-    let listed = finish(c, dir, &[&["status"][..], &options, &every].concat())?;
+    let listed = finish(git(), dir, &[&["status"][..], &options, &every].concat())?;
     // A line that starts with `#` describes the checkout. Any other line is a
     // file that differs from the commit.
     let mut head = None;
@@ -371,32 +423,9 @@ impl Tree {
         ] {
             ensure!(disk::vacant(&self.admin.join(p)), "git_operation");
         }
-        let config = run(&self.path, &["config", "--name-only", "--list", "-z"])?;
-        for key in config.split('\0') {
-            let k = key.to_ascii_lowercase();
-            ensure!(
-                !k.starts_with("filter.")
-                    && (!k.starts_with("submodule.") || k == "submodule.recurse")
-                    && !k.starts_with("include")
-                    && !matches!(
-                        k.as_str(),
-                        "core.worktree"
-                            | "core.sparsecheckout"
-                            | "core.ignorestat"
-                            | "core.sshcommand"
-                            | "core.fsmonitorhookversion"
-                    ),
-                "unsupported_git_config"
-            );
-        }
+        plain_settings(command(&self.path), &self.path)?;
         ensure!(disk::vacant(&self.path.join(".gitmodules")), "submodule");
-        let files = run(&self.path, &["ls-files", "-v", "--stage", "-z"])?;
-        ensure!(
-            files
-                .split_terminator('\0')
-                .all(|s| s.starts_with("H ") && !s.starts_with("H 160000")),
-            "hidden_index"
-        );
+        nothing_hidden(command(&self.path), &self.path)?;
         // Generated folders still have to be ignored by the project itself,
         // and removing a whole worktree still refuses every extra file.
         let mut c = command(&self.path);

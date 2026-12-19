@@ -18,6 +18,10 @@ let package = Package(
 )
 END
 echo 'public func greeting() -> String { "hello" }' > Sources/Dep/Dep.swift
+# It names a filter for one of its files, as a project that keeps large files
+# elsewhere does. No filter of that name is set up.
+echo 'Notes that a filter would read.' > NOTES.txt
+echo 'NOTES.txt filter=sample' > .gitattributes
 $git init --quiet
 $git add .
 $git commit --quiet --message "A dependency"

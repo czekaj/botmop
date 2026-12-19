@@ -127,6 +127,20 @@ impl Fixture {
         }
         Some(f)
     }
+    /// A built Swift package from the image. A dependency's checkout names,
+    /// by its whole path, the folder it borrows its commits from. The copy
+    /// made here still names the one in the image, so it is pointed at its
+    /// own, as a build in this place leaves it.
+    fn swift(project: &str) -> Option<Self> {
+        let f = Self::real(project, &[])?;
+        let built = PathBuf::from(std::env::var_os("BOTMOP_REAL_OUTPUT")?).join(project);
+        let note = f.tree.path.join(SWIFT_LENDER);
+        let line = fs::read_to_string(&note).unwrap();
+        let here = line.replace(built.to_str()?, f.tree.path.to_str()?);
+        assert_ne!(line, here, "the checkout borrows from somewhere else");
+        rewrite(&note, &here);
+        Some(f)
+    }
     /// Keep timestamps, because some checks compare them.
     fn copy(&self, from: &Path, rel: &Path) {
         let parent = self.tree.path.join(rel).parent().unwrap().to_owned();
@@ -286,6 +300,26 @@ fn age(path: &Path) {
     let file = fs::File::options().write(true).open(path).unwrap();
     file.set_modified(std::time::UNIX_EPOCH).unwrap();
 }
+/// The same for a file its tool left read-only, as SwiftPM leaves a
+/// dependency's.
+fn age_locked(path: &Path) {
+    fs::set_permissions(path, fs::Permissions::from_mode(0o644)).unwrap();
+    age(path);
+}
+/// Replace such a file and make it look old.
+fn rewrite(path: &Path, content: &str) {
+    fs::set_permissions(path, fs::Permissions::from_mode(0o644)).unwrap();
+    fs::write(path, content).unwrap();
+    age(path);
+}
+/// Copy or move a folder with its timestamps as they are.
+fn shell(program: &str, args: &[&Path]) {
+    let status = Command::new(program).args(args).status().unwrap();
+    assert!(status.success(), "{program} {args:?}");
+}
+/// Where the sample dependency's checkout says which folder it borrows its
+/// commits from.
+const SWIFT_LENDER: &str = ".build/checkouts/swift-dep/.git/objects/info/alternates";
 struct Idle;
 impl Host for Idle {
     fn snapshot(&self) -> Activity {
@@ -1284,7 +1318,7 @@ fn real_swift_build_folder_is_cleaned_without_touching_the_source() {
         ("swift-native", &["build.db"]),
         ("swift-caches", &caches),
     ] {
-        let Some(f) = Fixture::real(project, &[]) else {
+        let Some(f) = Fixture::swift(project) else {
             return;
         };
         for made in built {
@@ -1298,7 +1332,7 @@ fn real_swift_build_folder_is_cleaned_without_touching_the_source() {
 /// compiled, and SwiftPM's database and copies of repositories.
 #[test]
 fn swift_build_folder_takes_only_cache_files_in_a_cache() {
-    let Some(f) = Fixture::real("swift-caches", &[]) else {
+    let Some(f) = Fixture::swift("swift-caches") else {
         return;
     };
     let build = f.tree.path.join(".build");
@@ -1329,12 +1363,175 @@ fn swift_build_folder_takes_only_cache_files_in_a_cache() {
     assert_eq!(f.reason(".build"), "unexpected_build_entry");
     fs::remove_dir(&deeper).unwrap();
     assert_eq!(f.reason(".build"), "ready");
-    // A repository that the record doesn't name is not a dependency's.
+    // SwiftPM's copy of a dependency's repository holds what Git keeps in
+    // one, and nothing else.
+    let name = fs::read_dir(&copy).unwrap().next().unwrap().unwrap();
+    let name = name.file_name().into_string().unwrap();
+    for file in ["notes.txt", "secrets.json", "refs/heads/notes"] {
+        let file = format!(".build/PackageCache/repositories/{name}/{file}");
+        let reason = f.reason_with(".build", &file, "kept");
+        assert_eq!(reason, "unexpected_build_entry", "{file}");
+    }
+    // A second copy with a name of the same kind is no dependency's, and
+    // neither is a repository that the record doesn't name.
+    let twin = copy.join("swift-dep-deadbeef");
+    shell("cp", &[Path::new("-a"), &copy.join(&name), &twin]);
+    assert_eq!(f.reason(".build"), "unexpected_build_entry");
+    fs::remove_dir_all(&twin).unwrap();
+    assert_eq!(f.reason(".build"), "ready");
     age(&f.put(
         ".build/PackageCache/repositories/mine-0a1b2c3d/HEAD",
         "ref: refs/heads/main",
     ));
     assert_eq!(f.reason(".build"), "unexpected_build_entry");
+}
+/// Git answers for a dependency's files. Its own folders there hold only what
+/// Git keeps in a repository, and only a copy that a dependency uses counts.
+#[test]
+fn swift_dependency_repositories_hold_only_what_git_keeps() {
+    let Some(f) = Fixture::swift("swift") else {
+        return;
+    };
+    let build = f.tree.path.join(".build");
+    assert_eq!(f.reason(".build"), "ready");
+    let line = fs::read_to_string(f.tree.path.join(SWIFT_LENDER)).unwrap();
+    let copy = Path::new(line.trim_end()).parent().unwrap();
+    assert_eq!(copy.parent(), Some(&*build.join("repositories")));
+    let name = copy.file_name().unwrap().to_str().unwrap();
+    let checkout = ".build/checkouts/swift-dep/.git";
+    let repository = format!(".build/repositories/{name}");
+    for file in [
+        // Not a name Git uses.
+        format!("{checkout}/secrets.json"),
+        format!("{checkout}/notes.txt"),
+        format!("{repository}/notes.txt"),
+        format!("{repository}/secrets.json"),
+        format!("{repository}/objects/pack/notes.txt"),
+        // A hook that is switched on, and settings Git reads from there.
+        format!("{checkout}/hooks/pre-commit"),
+        format!("{checkout}/info/attributes"),
+        // Not a branch or its log: the file holds no commit's name.
+        format!("{checkout}/refs/heads/notes"),
+        format!("{checkout}/logs/refs/heads/notes"),
+        format!("{repository}/refs/heads/notes"),
+        // A copy has no files checked out, so no list of them.
+        format!("{repository}/index"),
+    ] {
+        let reason = f.reason_with(".build", &file, "kept");
+        assert_eq!(reason, "unexpected_build_entry", "{file}");
+    }
+    // A branch is a file that holds a commit's name.
+    let commit = git_output(&build.join("checkouts/swift-dep"), &["rev-parse", "HEAD"]);
+    let branch = format!("{repository}/refs/heads/extra");
+    assert_eq!(f.reason_with(".build", &branch, &commit), "ready");
+
+    // A second copy with a name of the same kind is no dependency's: no
+    // checkout borrows from it.
+    let twin = build.join("repositories/swift-dep-deadbeef");
+    shell("cp", &[Path::new("-a"), copy, &twin]);
+    assert_eq!(f.reason(".build"), "unexpected_build_entry");
+    // Nor is the copy it was built with, once the checkout borrows from the
+    // other one or from outside the folder.
+    let lender = f.tree.path.join(SWIFT_LENDER);
+    rewrite(&lender, &format!("{}/objects\n", twin.display()));
+    assert_eq!(f.reason(".build"), "unexpected_build_entry");
+    let outside = f.tree.repo.join("elsewhere");
+    shell("mv", &[&twin, &outside]);
+    rewrite(&lender, &format!("{}/objects\n", outside.display()));
+    assert_eq!(f.reason(".build"), "changed_checkout");
+    rewrite(&lender, &line);
+    assert_eq!(f.reason(".build"), "ready");
+
+    // A submodule is a repository of its own inside the dependency.
+    let modules = ".build/checkouts/swift-dep/.gitmodules";
+    assert_eq!(f.reason_with(".build", modules, ""), "submodule");
+}
+/// Git is asked whether a dependency is unchanged. Its repository's own
+/// settings can't make Git look away from an edit or start a program.
+#[test]
+fn swift_dependency_cannot_hide_an_edit_or_start_a_program() {
+    let Some(f) = Fixture::swift("swift") else {
+        return;
+    };
+    let checkout = f.tree.path.join(".build/checkouts/swift-dep");
+    let (settings, index) = (checkout.join(".git/config"), checkout.join(".git/index"));
+    let clean = |checkout: &Path| {
+        let listed = git_output(checkout, &["--no-optional-locks", "status", "--porcelain"]);
+        listed.is_empty()
+    };
+    assert_eq!(f.reason(".build"), "ready");
+
+    // The dependency names a filter for its notes. Someone sets one up in
+    // the checkout, and Git would run it to read a file that looks changed.
+    let notes = checkout.join("NOTES.txt");
+    let ran = f.tree.repo.join("ran");
+    let filter = format!("sh -c 'touch {}; cat'", ran.display());
+    git(&checkout, &["config", "filter.sample.clean", &filter]);
+    age_locked(&settings);
+    age_locked(&notes);
+    assert_eq!(f.reason(".build"), "changed_checkout");
+    assert!(!ran.exists(), "Botmop ran the dependency's filter");
+    // Git itself does run it.
+    assert!(clean(&checkout) && ran.exists());
+    git(&checkout, &["config", "--unset", "filter.sample.clean"]);
+    age_locked(&settings);
+    age_locked(&index);
+    assert_eq!(f.reason(".build"), "ready");
+
+    // Git can be told not to look at a file again. An edit to it then
+    // passes as no change.
+    let source = checkout.join("Sources/Dep/Dep.swift");
+    let written = fs::read_to_string(&source).unwrap();
+    for (hide, show) in [
+        ("--assume-unchanged", "--no-assume-unchanged"),
+        ("--skip-worktree", "--no-skip-worktree"),
+    ] {
+        git(&checkout, &["update-index", hide, "Sources/Dep/Dep.swift"]);
+        age_locked(&index);
+        rewrite(&source, "public func greeting() -> String { \"edited\" }\n");
+        assert!(clean(&checkout), "{hide}: Git reports the edit");
+        assert_eq!(f.reason(".build"), "changed_checkout", "{hide}");
+        rewrite(&source, &written);
+        git(&checkout, &["update-index", show, "Sources/Dep/Dep.swift"]);
+        age_locked(&index);
+        assert_eq!(f.reason(".build"), "ready", "{hide}");
+    }
+}
+/// A dependency's repository counts as part of the build folder only while
+/// that folder passes as SwiftPM's. Otherwise it is a repository Botmop can't
+/// see into, and it holds the worktree's other folders back too.
+#[test]
+fn swift_dependency_holds_the_worktree_while_its_build_folder_does_not_pass() {
+    let Some(f) = Fixture::swift("swift") else {
+        return;
+    };
+    // The same whether or not a filter leaves the build folder out.
+    let others = |f: &Fixture| {
+        let options = Options {
+            at: f.now,
+            kinds: vec![Kind::Vite],
+            ..Default::default()
+        };
+        let row = inventory::inspect(&f.tree, &options, &f.j.data, &Activity::default());
+        row.unwrap().reasons
+    };
+    assert!(f.inspect().reasons.is_empty());
+    assert!(others(&f).is_empty());
+
+    let late = f.put(".build/out/Products/notes.txt", "kept");
+    assert_eq!(f.inspect().reasons, ["incomplete"]);
+    assert_eq!(others(&f), ["incomplete"]);
+    // The folder's own row still says what keeps it.
+    assert_eq!(f.reason(".build"), "later_writes");
+    fs::remove_file(late).unwrap();
+    assert!(f.inspect().reasons.is_empty());
+
+    // A copy of a built worktree borrows from the one it was copied from.
+    let Some(copied) = Fixture::real("swift", &[]) else {
+        return;
+    };
+    assert_eq!(copied.reason(".build"), "changed_checkout");
+    assert_eq!(copied.inspect().reasons, ["incomplete"]);
 }
 fn swift_build_folder_is_cleaned(mut f: Fixture) {
     let row = f.inspect();
@@ -1367,7 +1564,7 @@ fn swift_build_folder_is_cleaned(mut f: Fixture) {
 }
 #[test]
 fn swift_build_folder_stays_when_a_file_in_it_is_not_from_swiftpm() {
-    let Some(f) = Fixture::real("swift", &[]) else {
+    let Some(f) = Fixture::swift("swift") else {
         return;
     };
     let build = f.tree.path.join(".build");
@@ -1451,7 +1648,7 @@ fn swift_build_folder_stays_when_a_file_in_it_is_not_from_swiftpm() {
 }
 #[test]
 fn swift_build_folder_keeps_its_links_inside() {
-    let Some(f) = Fixture::real("swift", &[]) else {
+    let Some(f) = Fixture::swift("swift") else {
         return;
     };
     let build = f.tree.path.join(".build");
@@ -1483,7 +1680,7 @@ fn swift_build_folder_keeps_its_links_inside() {
 }
 #[test]
 fn swift_build_folder_needs_a_tracked_package_and_an_ignore_rule() {
-    let Some(mut f) = Fixture::real("swift", &[]) else {
+    let Some(mut f) = Fixture::swift("swift") else {
         return;
     };
     let commit = |f: &mut Fixture, message: &str| {
