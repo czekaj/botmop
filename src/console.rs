@@ -113,7 +113,29 @@ pub(super) fn idle_label(latest: u64, now: u64, days: u64) -> String {
 }
 /// Less than this isn't worth leading with in a worktree that holds twenty
 /// times as much.
-const LITTLE: u64 = 1_000_000;
+pub(super) const LITTLE: u64 = 1_000_000;
+/// The folders Botmop cleans, said where a worktree has none of them.
+pub(super) const NONE: &str = "Botmop cleans Vite and VitePress builds, Vite and Vitest caches, \
+    npm packages and Playwright browsers. This worktree has none.";
+/// Said instead where a worktree has some that this run was told to skip.
+pub(super) const FILTERED: &str = "The folders Botmop cleans here are left out by --kind or \
+    --path.";
+/// Why a worktree lists no folder.
+pub(super) fn none(row: &Row) -> &'static str {
+    if row.filtered > 0 { FILTERED } else { NONE }
+}
+/// What the rest of a worktree is.
+pub(super) const OTHER: &str = "The project’s own files, and folders of a kind Botmop doesn’t \
+    clean. A cleanup leaves them in place.";
+/// The largest folders outside the ones Botmop cleans, with their sizes.
+pub(super) fn other_folders(row: &Row) -> Option<String> {
+    let named = |f: &botmop::inventory::Folder| {
+        let path = safe(&f.path.display().to_string());
+        format!("{path} {}", bytes(f.bytes))
+    };
+    let all: Vec<_> = row.other_folders.iter().map(named).collect();
+    (!all.is_empty()).then(|| all.join("  ·  "))
+}
 /// What a cleanup frees here now, when that is what the worktree should lead
 /// with. One whose space is almost all protected leads with what protects it.
 pub(super) fn cleanable(row: &Row) -> Option<u64> {
@@ -133,10 +155,11 @@ pub(super) fn blocker(row: &Row) -> &str {
         .first()
         .map(String::as_str)
         .or(folder)
-        .unwrap_or(if row.outputs.is_empty() {
-            "no_outputs"
-        } else {
-            "shared_space"
+        .unwrap_or(match (row.outputs.is_empty(), row.filtered) {
+            (true, 0) => "no_outputs",
+            // It has folders Botmop cleans, and this run was told to skip them.
+            (true, _) => "filtered_out",
+            (false, _) => "shared_space",
         })
 }
 pub(super) fn verdict(row: &Row, report: &Report) -> String {
@@ -194,6 +217,8 @@ pub(super) fn brief(code: &str, row: &Row, report: &Report) -> String {
         "session_open" => "Open session",
         OFFERED => "Install, unselected",
         "empty" => "Nothing to clean",
+        "no_outputs" => "Nothing supported",
+        "filtered_out" => "Filtered out",
         "unverified" => "Unverified files",
         "unsupported_git_config" => "Custom Git settings",
         "shared_space" => "Shared with copies",
@@ -232,7 +257,7 @@ pub(super) fn lines(r: &Row, now: u64) -> Vec<String> {
         out.push(policy::describe(code).into())
     }
     if r.outputs.is_empty() {
-        out.push("No build or cache folders that Botmop can clean.".into())
+        out.push(none(r).into())
     }
     for o in &r.outputs {
         out.push(format!(
@@ -241,6 +266,16 @@ pub(super) fn lines(r: &Row, now: u64) -> Vec<String> {
             o.path.display()
         ));
         out.push(format!("            {} · {}", o.kind.label(), r.why(o)));
+    }
+    // The total stands without a folder to name, as when one file at the
+    // top holds the space.
+    if r.other_bytes > 0 {
+        out.push(format!("\n{:>10}  Other files", bytes(r.other_bytes)));
+        out.push(format!("            {OTHER}"));
+        for f in &r.other_folders {
+            let path = safe(&f.path.display().to_string());
+            out.push(format!("{:>10}  {path}", bytes(f.bytes)));
+        }
     }
     out
 }
@@ -359,7 +394,7 @@ pub fn report(r: &Report, plan: bool, width: usize, color: bool) {
             }
         }
         if !counts.is_empty() {
-            println!("\nProtected paths");
+            println!("\nNot cleaned");
         }
         for (reason, n) in counts {
             println!("{n:>5}  {}", policy::describe(reason))

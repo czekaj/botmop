@@ -19,6 +19,7 @@ Pull request titles and commit subjects use [conventional commits](CONTRIBUTING.
 
 - The type is `feat`, `fix`, `docs`, `style`, `refactor`, `perf`, `test`, `build`, `ci`, `chore` or `revert`. The scope in parentheses can be left out.
 - Check each subject before you commit. The check reads every commit on the branch except merges.
+- Merge a pull request by squashing it, as `gh pr merge --squash` does. `main` gets one commit per pull request, titled with the pull request’s title.
 
 ## Gates
 

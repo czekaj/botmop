@@ -58,10 +58,43 @@ pub struct Row {
     pub usage: Usage,
     pub reasons: Vec<String>,
     pub outputs: Vec<Output>,
+    /// The space outside the folders Botmop cleans: the project's own files
+    /// and any folder of a kind it doesn't know. A cleanup leaves it alone.
+    pub other_bytes: u64,
+    /// The largest folders in that space, largest first.
+    pub other_folders: Vec<Folder>,
+    /// How many folders Botmop cleans are here but not listed, because
+    /// `--kind` or `--path` left them out.
+    #[serde(skip)]
+    pub filtered: usize,
     /// Its commits, compared with the main branch. A scan leaves this out:
     /// `Report::read_commits` fills it in for a report that names them.
     #[serde(rename = "commits", skip_serializing_if = "Option::is_none")]
     pub history: Option<History>,
+}
+/// A folder a cleanup leaves in place, with the space under it that is
+/// outside the folders Botmop cleans.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Folder {
+    pub path: PathBuf,
+    pub bytes: u64,
+}
+/// How many of those folders a row names.
+const NAMED: usize = 3;
+/// A folder with less than this isn't worth naming.
+const NOTABLE: u64 = 1_000_000;
+/// The largest folders at the top of a worktree, by the space under each
+/// that is outside the folders Botmop cleans.
+fn largest(sizes: BTreeMap<PathBuf, u64>) -> Vec<Folder> {
+    let mut found: Vec<_> = sizes
+        .into_iter()
+        // Git's own folder is nothing a person would look for here.
+        .filter(|(path, bytes)| path != Path::new(".git") && *bytes >= NOTABLE)
+        .map(|(path, bytes)| Folder { path, bytes })
+        .collect();
+    found.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.path.cmp(&b.path)));
+    found.truncate(NAMED);
+    found
 }
 /// An install that a scan measured and left out, because nobody asked for
 /// installs. Cleaning it means installing again.
@@ -118,6 +151,9 @@ impl Row {
             usage: Usage::default(),
             reasons: vec![CHECKING.into()],
             outputs: vec![],
+            other_bytes: 0,
+            other_folders: vec![],
+            filtered: 0,
             history: None,
         }
     }
@@ -208,6 +244,9 @@ impl Row {
                     }
                 })
                 .collect(),
+            other_bytes: self.other_bytes,
+            other_folders: self.other_folders.clone(),
+            filtered: self.filtered,
             history: self.history.clone(),
         }
     }
@@ -609,6 +648,8 @@ fn examine(
         reasons.push(policy::code(&e));
     }
     let mut usage = Usage::default();
+    let mut other_bytes = 0;
+    let mut sizes: BTreeMap<PathBuf, u64> = BTreeMap::new();
     let mut groups: BTreeMap<PathBuf, (Kind, Usage)> = BTreeMap::new();
     let mut stack: Vec<PathBuf> = vec![];
     let mut walk = walkdir::WalkDir::new(&t.path)
@@ -650,9 +691,25 @@ fn examine(
         } else {
             disk::latest(&m)
         };
+        let before = usage.exclusive + usage.unknown;
         usage.add(&m, space, changed);
-        if let Some(parent) = stack.last() {
-            groups.get_mut(parent).unwrap().1.add(&m, space, changed);
+        match stack.last() {
+            Some(parent) => groups.get_mut(parent).unwrap().1.add(&m, space, changed),
+            // Outside every folder Botmop cleans. What deleting this file
+            // alone would free is its part of the space that stays.
+            None => {
+                let own = usage.exclusive + usage.unknown - before;
+                other_bytes += own;
+                // A file at the top is in no folder to name.
+                let mut parts = rel.components();
+                if let (Some(top), Some(_)) = (parts.next(), parts.next()) {
+                    let top = Path::new(top.as_os_str());
+                    match sizes.get_mut(top) {
+                        Some(bytes) => *bytes += own,
+                        None => drop(sizes.insert(top.into(), own)),
+                    }
+                }
+            }
         }
     }
     for name in ["HEAD", "index", "logs/HEAD", "gitdir"] {
@@ -681,6 +738,7 @@ fn examine(
     // A node_modules folder comes before the caches inside it.
     let all = groups.clone();
     let mut whole: Vec<PathBuf> = vec![];
+    let mut filtered = 0;
     for (path, (kind, mut u)) in groups {
         if whole.iter().any(|p| path.starts_with(p)) {
             continue;
@@ -688,6 +746,7 @@ fn examine(
         if (!options.kinds.is_empty() && !options.kinds.contains(&kind))
             || (!options.paths.is_empty() && !options.paths.contains(&path))
         {
+            filtered += 1;
             continue;
         }
         let mut reason = reasons.first().cloned().unwrap_or("ready".into());
@@ -752,6 +811,9 @@ fn examine(
         usage,
         reasons,
         outputs,
+        other_bytes,
+        other_folders: largest(sizes),
+        filtered,
         history: None,
     })
 }
@@ -774,6 +836,21 @@ pub fn verify(t: &Tree, rel: &Path, kind: Kind, bytes: u64) -> Result<Target> {
 mod tests {
     use super::*;
     use crate::git::Owner;
+
+    #[test]
+    fn the_largest_folders_leave_out_small_ones_and_gits_own() {
+        let sizes = [
+            (".git", 9_000_000),
+            ("build", 2_000_000),
+            (".build", 3_000_000),
+            ("docs", 999_999),
+            ("assets", 2_000_000),
+            ("vendor", 1_500_000),
+        ];
+        let named = largest(sizes.into_iter().map(|(p, n)| (p.into(), n)).collect());
+        let named: Vec<_> = named.iter().map(|f| f.path.to_str().unwrap()).collect();
+        assert_eq!(named, [".build", "assets", "build"]);
+    }
 
     fn tree(name: &str) -> Tree {
         Tree {

@@ -212,13 +212,12 @@ impl Folders {
             return Some(Line::from(note));
         }
         let (added, failed) = self.added?;
-        let stay = if failed == 1 { "stays" } else { "stay" };
         let mut note = match (added, failed) {
             (0, 0) => return None,
-            (0, _) => format!("↻ {failed} {} {stay} protected", plural(failed)),
+            (0, _) => format!("↻ {failed} {} failed a check", plural(failed)),
             (_, 0) => format!("↻ {added} {} added", plural(added)),
             _ => format!(
-                "↻ {added} {} added  ·  {failed} {stay} protected",
+                "↻ {added} {} added  ·  {failed} failed a check",
                 plural(added)
             ),
         };
