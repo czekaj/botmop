@@ -57,12 +57,12 @@ impl Host for WithoutApps<'_> {
 
 /// Sessions can start while Botmop works, so look for new ones each time.
 fn check_idle(j: &mut Journal, p: &dyn Host, t: &Tree, additional: &Path) -> Result<()> {
+    let a = p.snapshot();
     j.receive()?;
     ensure!(
         !j.data.active(&t.path) && !j.data.active(additional),
         "session_open"
     );
-    let a = p.snapshot();
     if let Some(code) = a.reason(&t.path, t.owner) {
         bail!("{code}")
     }
@@ -483,55 +483,39 @@ pub struct Checkout {
     tip: String,
     days: u64,
     digest: String,
-    ignored: Vec<PathBuf>,
 }
 impl Checkout {
+    /// Freeze the files and base already displayed. Opening the confirmation
+    /// needs no second scan, even for a large batch.
+    pub fn review(row: &inventory::Row, history: &git::History, days: u64) -> Option<Self> {
+        if !row.finished(history) {
+            return None;
+        }
+        Some(Self {
+            tree: row.tree.clone(),
+            base: history.base.clone(),
+            tip: history.tip.clone(),
+            days,
+            digest: row.stamp.clone()?,
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.tree.path
+    }
     pub fn base(&self) -> &str {
         &self.base
     }
-    pub fn ignored(&self) -> &[PathBuf] {
-        &self.ignored
-    }
 }
 
-pub fn review_checkout(
-    t: &Tree,
-    days: u64,
-    state: &crate::journal::State,
-    host: &dyn Host,
-    now: u64,
-) -> Result<Checkout> {
+fn check_quiet(j: &Journal, tree: &Tree, days: u64, now: u64) -> Result<()> {
     ensure!(
-        (1..=3650).contains(&days) && t.refresh()? == *t,
-        "Worktree changed since the scan"
+        j.data
+            .release_time(tree)
+            .is_none_or(|end| now.saturating_sub(end) >= days * DAY),
+        "A session recently ended"
     );
-    let (base, tip) = t.integrated()?;
-    let opts = Options {
-        days,
-        at: now,
-        ..Default::default()
-    };
-    let (reasons, _) = inventory::worktree(
-        t,
-        &opts,
-        state,
-        &host.snapshot(),
-        &AtomicBool::new(false),
-        |_, _, _, _| {},
-    )?;
-    if let Some(reason) = reasons.first() {
-        bail!("{}", policy::describe(reason))
-    }
-    let ignored = t.ignored_paths()?;
-    let digest = disk::checkout_stamp(&t.path)?;
-    Ok(Checkout {
-        tree: t.clone(),
-        base,
-        tip,
-        days,
-        digest,
-        ignored,
-    })
+    Ok(())
 }
 
 pub fn remove_checkout(
@@ -549,20 +533,47 @@ pub fn remove_checkout(
         "Cannot stage this worktree"
     );
     ensure!(
-        review_checkout(t, plan.days, &j.data, host, now)? == plan,
+        (1..=3650).contains(&plan.days) && t.refresh()? == *t,
+        "Worktree changed since review"
+    );
+    let options = Options {
+        days: plan.days,
+        at: now,
+        ..Default::default()
+    };
+    let (reasons, _, stamp) = inventory::worktree(
+        t,
+        &options,
+        &j.data,
+        &host.snapshot(),
+        &AtomicBool::new(false),
+        |_, _, _, _| {},
+    )?;
+    if let Some(reason) = reasons.first() {
+        bail!("{}", policy::describe(reason))
+    }
+    ensure!(
+        stamp.as_ref() == Some(&plan.digest),
+        "Files changed since review"
+    );
+    let history = t.history()?.context("No base branch available")?;
+    ensure!(
+        history.integrated() && history.base == plan.base && history.tip == plan.tip,
         "Worktree or base changed since review"
     );
     check_idle(j, host, t, &t.path)?;
+    check_quiet(j, t, plan.days, now)?;
     let i = move_checkout(
         j,
         t,
         Retirement {
             grant: None,
             evidence: Evidence::Integrated {
-                base: plan.base.clone(),
-                tip: plan.tip.clone(),
+                base: plan.base,
+                tip: plan.tip,
+                days: plan.days,
             },
-            digest: plan.digest.clone(),
+            digest: plan.digest,
             generated: BTreeMap::new(),
             recovery_ref: String::new(),
         },
@@ -576,12 +587,8 @@ pub fn remove_checkout(
     let mut expected = t.clone();
     expected.owner = current.owner;
     ensure!(
-        moved_matches(&expected, &current)
-            && disk::vacant(&t.path)
-            && current.ignored_paths()? == plan.ignored
-            && disk::checkout_stamp(&current.path)? == plan.digest
-            && current.integrated()? == (plan.base, plan.tip),
-        "Staged worktree or base changed"
+        moved_matches(&expected, &current) && disk::vacant(&t.path),
+        "Staged worktree changed"
     );
     current.check()?;
     reference(t, &format!("refs/botmop/recovery/{id}"))?;
@@ -694,7 +701,16 @@ fn finish_checkout(
     );
     check_idle(j, host, current, &t.path)?;
     let remove = match retire.evidence {
-        Evidence::Integrated { .. } => git::with_ignores,
+        Evidence::Integrated { base, tip, days } => {
+            check_quiet(j, t, days, now)?;
+            ensure!(
+                disk::checkout_stamp(&current.path)? == retire.digest
+                    && current.base(&git::tips(&t.repo)?) == Some((base, tip)),
+                "Staged worktree or base changed. Recover with botmop restore {}",
+                r.id
+            );
+            git::with_ignores
+        }
         Evidence::PullRequest(_) => git::run,
     };
     remove(
@@ -702,8 +718,14 @@ fn finish_checkout(
         &["worktree", "remove", "--", staged.to_str().unwrap()],
     )?;
     ensure!(disk::vacant(&staged), "removal incomplete");
-    reference(t, &retire.recovery_ref)?;
-    commit_delta(j, i, before, now)
+    reference(t, &retire.recovery_ref)
+        .and_then(|_| commit_delta(j, i, before, now))
+        .with_context(|| {
+            format!(
+                "Removed worktree, but could not finalize receipt {}. Check botmop history",
+                r.id
+            )
+        })
 }
 fn observe(
     watches: &mut BTreeMap<String, Watch>,

@@ -189,7 +189,7 @@ pub(super) fn review(
                 None => Line::from(span("Review", t.muted)),
             };
             header(f, r, t, title, head);
-            let tone = if matches!(phrase, "CLEAN" | "REMOVE") {
+            let tone = if phrase == "CLEAN" {
                 t.danger
             } else {
                 t.accent

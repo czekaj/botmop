@@ -131,7 +131,11 @@ impl Rule {
 #[serde(untagged)]
 pub enum Evidence {
     PullRequest(Merge),
-    Integrated { base: String, tip: String },
+    Integrated {
+        base: String,
+        tip: String,
+        days: u64,
+    },
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Retirement {
@@ -414,7 +418,10 @@ fn read(dir: &Path) -> Result<State> {
     }
     let mut state: State = serde_json::from_slice(&disk::read(&path, 64 * 1024 * 1024)?)
         .context("unreadable journal, cleanup stopped")?;
-    ensure!(state.version == 1, "unsupported journal version");
+    ensure!(
+        matches!(state.version, 1 | 2),
+        "unsupported journal version"
+    );
     for r in &mut state.receipts {
         ensure!(
             r.id.starts_with('R') && r.id.bytes().all(|c| c.is_ascii_alphanumeric()),
@@ -479,6 +486,13 @@ impl Journal {
             "staging destination occupied"
         );
         let i = self.data.receipts.len();
+        // Version 1 only supported retirements with a rule and a PR.
+        if r.retirement
+            .as_ref()
+            .is_some_and(|ret| matches!(ret.evidence, Evidence::Integrated { .. }))
+        {
+            self.data.version = 2;
+        }
         self.data.receipts.push(r);
         self.save()?;
         Ok(i)

@@ -17,13 +17,15 @@ With no command, Botmop opens the worktree browser in a terminal and prints a sc
 | `s` | Sort by size or age |
 | Space | Omit a worktree from this selection or include it again |
 | `c` | Review folders in the open worktree or, from the list, all checked rows in the filter except omitted worktrees |
-| `w` | From a card, check whether you can [remove the entire worktree](first-run.md#remove-a-finished-worktree) |
+| `w` | [Review finished worktrees](first-run.md#remove-a-finished-worktree) in the filtered list, or just the open card. Press `y` to remove the displayed batch. |
 | `d` | Toggle detailed checks, sizes and commit history on the card |
 | Esc / `q` | Go back or quit |
 
 **↑2** after a worktree’s name means two of its commits aren’t in the main branch. The mark appears whatever the cleanup status is. The card and the panel under the list say whether only this computer has those commits or a branch on the remote has them, as of your last fetch.
 
-The card shows ready folders and folders that need your review. Press `d` for the checks, largest other folders and commit messages. The history compares the checkout with your last fetch or local main branch. A matching change after a squash or rebase can appear in this report even when the original commit is absent. Whole-worktree removal checks the exact commit.
+The card shows ready folders and folders that need your review. Press `d` for the checks, largest other folders and commit messages. The list and removal check use the same base. A complete match after a squash or rebase counts even when the commit IDs differ. Unknown results stay out of the batch.
+
+The interactive browser reuses Git comparisons from the last run when both commits match. Botmop keeps counts and merge results in `comparisons.json` beside the journal. A missing or unreadable cache just means another comparison. File changes, activity and the final removal check are always checked live.
 
 Press `c` as soon as the rows you want have finished. New results stay outside the review. On the folder screen, Space toggles a row. Folders marked **Check contents** start unchecked and need individual selection. Press `i` to check npm installations and Playwright browsers. Enter reviews the paths and method before anything moves.
 
@@ -46,7 +48,7 @@ The browser needs at least 48 columns and 14 rows. Use `--no-motion` for static 
 | `clean --yes --repo DIR --delete` | Permanently delete verified outputs without prompting |
 | `clean --when-quiet` | With `--yes` and a method, also [queue folders](first-run.md#finish-once-the-apps-quit) held by a Linux app for up to 24 hours |
 
-Applying a scripted cleanup requires `--yes`, at least one `--repo` and an explicit method. `--preview` conflicts with `--yes`. This command never removes whole worktrees or folders that need individual review. If an approved folder fails the final check or removal, the command reports the result and exits with status 1.
+Applying a scripted cleanup requires `--yes`, at least one `--repo` and an explicit method. `--preview` conflicts with `--yes`. An incomplete scan stops the run before any deletion and returns a nonzero exit status. With `--json`, the result includes `warnings`. This command never removes whole worktrees or folders that need individual review. If an approved folder fails the final check or removal, the command reports the result and exits with status 1.
 
 Without `--repo`, Botmop checks the current repository, worktrees under `$CODEX_HOME/worktrees` (usually `~/.codex/worktrees`) and projects up to two levels under `~/dev` and your [project folders](#preferences-and-recovery). It scans linked worktrees for each repository, including siblings outside those directories. Repeat `--repo DIR` to limit the scan to specific repositories.
 

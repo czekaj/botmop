@@ -170,6 +170,7 @@ fn sample(reason: &str, owner: Owner) -> Row {
     };
     Row {
         id: "W101".into(),
+        stamp: Some("test".into()),
         tree,
         usage: usage.clone(),
         reasons: if reason == "ready" {
@@ -427,6 +428,7 @@ fn history(ahead: usize, behind: usize) -> History {
         commit("9f8e7d6", DAY, "Add a test for the redirect"),
     ];
     History {
+        tip: "base-tip".into(),
         base: "main".into(),
         ahead,
         behind,
@@ -488,12 +490,11 @@ fn the_card_shows_what_a_worktree_holds_and_whether_it_can_be_cleaned() {
         "9f8e7d6  Add a test for the redirect",
         "main has 14 newer commits.",
         "c folders",
-        "w remove tree",
         " esc back",
     ] {
         assert!(view.contains(text), "lost {text} in {view}");
     }
-    assert!(!view.contains("↑↓ scroll"));
+    assert!(!view.contains("↑↓ scroll") && !view.contains("w remove tree"));
     // A scan can't tell that an app is closed, so the card never says so.
     assert!(!view.contains("closed"));
     // The list's own keys and its rows are gone while the card is open.
@@ -820,7 +821,7 @@ fn the_review_names_unmerged_work_before_the_folders() {
     assert_eq!(phrase, "CLEAN");
     // Each worktree is named once, ahead of everything else, and only when
     // one of its folders is in the cleanup.
-    assert_eq!(lines[0], "Commits not in the main branch");
+    assert_eq!(lines[0], "Commits not in the main branch at scan time");
     assert_eq!(lines[1], format!("  {line}"));
     assert_eq!(lines[2], crate::console::STAYS);
     assert_eq!(lines.iter().filter(|l| l.contains("2 commits")).count(), 1);
@@ -1474,6 +1475,13 @@ fn a_checked_card_keeps_the_review_local_and_choices_explicit() {
         .collect();
     let mut picker = cleanup::Folders::new(&targets, &[], vec![], true);
     assert_eq!(picker.items.iter().filter(|i| i.selected).count(), 1);
+    let small = render(48, 14, |f| {
+        picker.draw(f, f.area(), Theme::palette(true, true, false), None)
+    });
+    assert!(
+        small.contains("Review · dist") && small.contains("Extra file · _redirects"),
+        "{small}"
+    );
     picker.all(true);
     assert_eq!(picker.items.iter().filter(|i| i.selected).count(), 1);
     picker.toggle();
@@ -1509,4 +1517,63 @@ fn a_checked_card_keeps_the_review_local_and_choices_explicit() {
             );
         }
     }
+}
+
+#[test]
+fn finished_batch_respects_the_live_filter_omissions_and_open_card() {
+    let mut list = browser::Browser::default();
+    let mut rows = Vec::new();
+    for (id, reason, history) in [
+        (
+            "squash",
+            "ready",
+            History {
+                landed: Some(Landed::Merged),
+                ..history(2, 15)
+            },
+        ),
+        ("ancestor", "ready", history(0, 49)),
+        ("omitted", "ready", history(0, 5)),
+        ("recent", "recent", history(0, 0)),
+        ("pending", "ready", history(1, 3)),
+        (
+            "uncertain",
+            "ready",
+            History {
+                landed: None,
+                ..history(2, 2)
+            },
+        ),
+    ] {
+        let mut row = sample(reason, Owner::Git);
+        row.id = id.into();
+        list.commits.know(id, card::Commits::Read(history));
+        rows.push(row);
+    }
+    rows.push(sample("ready", Owner::Git));
+    list.commits.know("W101", card::Commits::Reading);
+    list.excluded.insert("omitted".into());
+    let report = Report::new(rows, vec![], &Options::default());
+    let rows: Vec<_> = report.rows.iter().collect();
+    let batch = list.finished(&rows);
+    assert_eq!(
+        batch.iter().map(|(r, _)| &*r.id).collect::<Vec<_>>(),
+        ["squash", "ancestor"]
+    );
+    assert_eq!(list.finished(&rows[1..]).len(), 1);
+    for width in [48, 80, 112] {
+        let view = render(width, 19, |f| {
+            list.draw(
+                f,
+                f.area(),
+                Theme::palette(true, true, false),
+                &report,
+                &rows,
+            )
+        });
+        assert!(view.contains("w Remove 2 finished  ·  2.00 MB"), "{view}");
+    }
+    list.details = true;
+    assert_eq!(list.finished(&rows).len(), 1);
+    assert_eq!(list.finished(&rows)[0].0.id, "squash");
 }

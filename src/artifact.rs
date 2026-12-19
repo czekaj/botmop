@@ -394,10 +394,10 @@ fn offline(root: &Path, meta: &Value, m: &Manifest, unknown: &[&Entry]) -> Resul
     for e in unknown {
         let name = e.relative.to_str().unwrap();
         if e.directory || name.contains('/') {
-            return Ok(false);
+            continue;
         }
         let Ok(text) = String::from_utf8(read(&e.relative)?) else {
-            return Ok(false);
+            continue;
         };
         added.insert(name, (text, e.mtime));
     }
@@ -424,6 +424,11 @@ fn offline(root: &Path, meta: &Value, m: &Manifest, unknown: &[&Entry]) -> Resul
             .all(|(name, mtime)| added.contains_key(name) || mtime <= end),
         "later_writes"
     );
+    // Extras can require review, but never excuse a later write to a
+    // recognized build file.
+    if added.len() != unknown.len() {
+        return Ok(false);
+    }
     for (name, (text, _)) in &added {
         let known = if let Some(file) = name.strip_suffix(".map") {
             let link = format!("//# sourceMappingURL={name}");
@@ -781,12 +786,16 @@ fn vitest(root: &Path, m: &Manifest) -> Result<Option<Review>> {
     for e in m.entries.iter().skip(1) {
         let s = e.relative.to_str().unwrap();
         ensure!(!s.ends_with(".lock") && s != "lock", "cache_locked");
+        if e.directory {
+            extra.get_or_insert(s);
+            continue;
+        }
         let known = matches!(s, "CACHEDIR.TAG" | "_metadata.json")
             || hex(s, 40)
             || (s.starts_with("_manifest-")
                 && s.ends_with(".json")
                 && json(&root.join(s))?.is_object());
-        if e.directory || !known {
+        if !known {
             extra.get_or_insert(s);
         }
     }

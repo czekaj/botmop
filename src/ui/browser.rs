@@ -2,11 +2,13 @@ use super::*;
 use crate::console::{
     cleanable, label, other_folders, unmerged_brief, unmerged_entry, unmerged_short,
 };
+use anyhow::Context;
 use botmop::{
     disk::Usage,
+    git::{Comparisons, History},
     inventory::{self, Report, Row, Scan},
     journal::{self, Target},
-    maintenance::{self, Checkout, System, WithoutApps},
+    maintenance::Checkout,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use throbber_widgets_tui::ThrobberState;
@@ -24,9 +26,8 @@ fn totals(f: &mut Frame, r: Rect, t: Theme, rows: &[&Row]) {
     let freed = |codes: &[&str]| inventory::freed(rows.iter().copied(), codes);
     let ready = freed(&["ready"]);
     let wait = freed(&["ready", "app_open"]).saturating_sub(ready);
-    let installs = inventory::offered(rows);
+    let (installs, review) = inventory::optional_space(rows);
     let total = Usage::together(rows.iter().map(|v| &v.usage));
-    let review = inventory::reviewable(rows.iter().copied());
     let kept = total.saturating_sub(ready + wait + installs + review);
     let mut parts = vec![("● ", "Can clean now", ready, t.accent)];
     // Few scans find anything that waits for an app, so that total has a
@@ -82,7 +83,7 @@ pub(super) struct Browser {
     oldest: bool,
     pub(super) index: usize,
     offset: usize,
-    excluded: BTreeSet<String>,
+    pub(super) excluded: BTreeSet<String>,
     /// How many worktrees are checked, and how many there are, until all are.
     pub(super) checking: Option<(usize, usize)>,
     /// The rows as last drawn, to keep the same one selected when they move.
@@ -111,6 +112,12 @@ impl Browser {
             Line::from(span(
                 match self.checking {
                     Some((done, total)) => format!("Checking {done} of {total}"),
+                    None if rows.iter().any(|r| {
+                        matches!(self.commits.get(&r.id), Some(card::Commits::Reading))
+                    }) =>
+                    {
+                        "Checking merges…".into()
+                    }
                     None if rows.len() == 1 => "1 worktree".into(),
                     None => format!("{} worktrees", rows.len()),
                 },
@@ -136,7 +143,24 @@ impl Browser {
             .copied()
             .filter(|r| !self.excluded.contains(&r.id))
             .collect::<Vec<_>>();
-        totals(f, row(area, top).union(row(area, top + 1)), t, &included);
+        let finished = self.finished(rows);
+        if finished.is_empty() {
+            totals(f, row(area, top).union(row(area, top + 1)), t, &included);
+        } else {
+            let size = Usage::together(finished.iter().map(|(r, _)| &r.usage));
+            f.render_widget(
+                Line::from(vec![
+                    span(" w ", t.accent),
+                    span(format!("Remove {} finished", finished.len()), t.title),
+                    span(format!("  ·  {}", bytes(size)), t.accent),
+                ]),
+                row(area, top),
+            );
+            f.render_widget(
+                span(" Space to omit  ·  Enter to inspect one", t.muted),
+                row(area, top + 1),
+            );
+        }
         let table_y = top + if room { 3 } else { 2 };
         let legend = if self.editing || !self.search.is_empty() {
             span(
@@ -234,6 +258,13 @@ impl Browser {
             }
             line.push_span(if skipped {
                 span("− Omitted", t.muted)
+            } else if self
+                .commits
+                .get(&r.id)
+                .and_then(|c| c.finished(r))
+                .is_some()
+            {
+                span("✓ Finished", t.accent)
             } else {
                 status(r, t, report)
             });
@@ -294,6 +325,11 @@ impl Browser {
                     "◌ Its size and status appear here when the check ends.",
                     t.muted,
                 )
+            } else if let Some(h) = self.commits.get(&r.id).and_then(|c| c.finished(r)) {
+                span(
+                    format!("✓ Merged into {}  ·  Entire worktree can go", h.base),
+                    t.accent,
+                )
             } else if let Some(choice) = r.outputs.iter().find(|o| o.review.is_some()) {
                 span(
                     format!(
@@ -341,7 +377,9 @@ impl Browser {
                     (
                         "c",
                         if self.cleanable(&included) {
-                            if self.checking.is_some() {
+                            if !finished.is_empty() {
+                                "folders"
+                            } else if self.checking.is_some() {
                                 "clean checked"
                             } else {
                                 "clean list"
@@ -361,18 +399,33 @@ impl Browser {
 }
 
 impl Browser {
+    pub(super) fn finished<'a>(&'a self, rows: &[&'a Row]) -> Vec<(&'a Row, &'a History)> {
+        rows.iter()
+            .enumerate()
+            .filter_map(|(i, &r)| {
+                if !self.included(i, r) {
+                    return None;
+                }
+                Some((r, self.commits.get(&r.id)?.finished(r)?))
+            })
+            .collect()
+    }
+
+    fn included(&self, i: usize, r: &Row) -> bool {
+        if self.details {
+            i == self.index
+        } else {
+            !self.excluded.contains(&r.id)
+        }
+    }
+
     /// Freeze the displayed scope when review opens. Later scan results
     /// cannot join a batch, and inspecting a card never selects its neighbors.
     pub(super) fn scope<'a>(&self, rows: &[&'a Row]) -> Vec<&'a Row> {
         rows.iter()
             .enumerate()
             .filter_map(|(i, &r)| {
-                let included = if self.details {
-                    i == self.index
-                } else {
-                    !self.excluded.contains(&r.id)
-                };
-                (included && !r.is_waiting() && self.cleanable(&[r])).then_some(r)
+                (self.included(i, r) && !r.is_waiting() && self.cleanable(&[r])).then_some(r)
             })
             .collect()
     }
@@ -406,100 +459,83 @@ pub enum Outcome {
     Quit,
     /// The person approved these folders.
     Clean(cleanup::Approved),
-    Remove(Box<Checkout>),
+    Remove(Vec<Checkout>),
     /// There was no worktree to list.
     Empty(Report),
 }
 
+/// The list is frozen while this screen is open. One confirmation covers the
+/// displayed count, even when the paths span more than one page.
 fn checkout_review(
     ui: &mut Ui,
-    r: &Row,
+    rows: &[(&Row, &History)],
     days: u64,
-    motion: bool,
-) -> Result<form::Decision<Box<Checkout>>> {
+) -> Result<form::Decision<Vec<Checkout>>> {
     use form::Decision::{Back, Cancel, Next};
-    let tree = r.tree.clone();
-    let check = std::thread::spawn(move || {
-        let state = journal::load(&journal::location()?)?;
-        maintenance::review_checkout(&tree, days, &state, &WithoutApps(&System), botmop::now())
-    });
-    let mut spin = ThrobberState::default();
-    let mut frame = 0;
-    let status = progress::Status {
-        title: "Checking worktree and base branch".into(),
-        key: Some("back"),
-        ..Default::default()
+    let total = Usage::together(rows.iter().map(|(row, _)| &row.usage));
+    let noun = if rows.len() == 1 {
+        "worktree"
+    } else {
+        "worktrees"
     };
-    while !check.is_finished() {
-        ui.terminal
-            .draw(|f| progress::draw(f, ui.theme, &status, &mut spin, frame, motion))?;
-        if progress::stopped(progress::tick(motion))? {
-            return Ok(Back);
-        }
-        spin.calc_next();
-        frame += 1;
-    }
-    let plan = match check
-        .join()
-        .map_err(|_| anyhow::anyhow!("Worktree check stopped"))?
-    {
-        Ok(plan) => plan,
-        Err(error) => {
-            let why = safe(&botmop::policy::reason(&error));
-            loop {
-                match ui.key(|f, area, t| {
-                    header(f, area, t, "Keep worktree", Line::default());
-                    let [_, content, _] =
-                        Layout::vertical([Length(3), Min(3), Length(2)]).areas(area);
-                    f.render_widget(
-                        Paragraph::new(vec![
-                            Line::from(span(label(r), t.title)),
-                            Line::default(),
-                            Line::from(span(&why, t.wait)),
-                        ])
-                        .wrap(Wrap { trim: false }),
-                        content,
-                    );
-                    keys(f, area, t, &[("esc", "back"), ("q", "quit")]);
-                })? {
-                    Key::Esc | Key::Enter => return Ok(Back),
-                    Key::Null | Key::Char('q') => return Ok(Cancel),
-                    _ => {}
-                }
+    let summary = format!("Remove {} {noun} · {}?", rows.len(), bytes(total));
+    let mut offset = 0;
+    loop {
+        let mut last = 0;
+        let key = ui.key(|f, area, t| {
+            header(f, area, t, "Remove worktrees", Line::default());
+            let [_, intro, content, _] =
+                Layout::vertical([Length(3), Length(4), Min(1), Length(2)]).areas(area);
+            f.render_widget(span(&summary, t.title), row(intro, 0));
+            f.render_widget(
+                span("Permanently deletes all files, including", t.danger),
+                row(intro, 1),
+            );
+            f.render_widget(
+                span("ignored files. Git branches stay.", t.danger),
+                row(intro, 2),
+            );
+            let lines = rows
+                .iter()
+                .map(|(r, h)| {
+                    Line::from(vec![
+                        span(human_path(&r.tree.path), t.title),
+                        span(
+                            format!("  ·  {}  ·  {}", h.base, bytes(r.usage.estimate())),
+                            t.muted,
+                        ),
+                    ])
+                })
+                .collect();
+            last = scroll(f, content, t, lines, &mut offset);
+            keys(
+                f,
+                area,
+                t,
+                &[
+                    ("y", "remove"),
+                    ("esc", "back"),
+                    ("↑↓", if last > 0 { "scroll" } else { "" }),
+                    ("q", "quit"),
+                ],
+            );
+        })?;
+        match key {
+            Key::Char('y') => {
+                let plans = rows
+                    .iter()
+                    .map(|(row, h)| Checkout::review(row, h, days))
+                    .collect::<Option<Vec<_>>>()
+                    .context("Worktree selection changed")?;
+                return Ok(Next(plans));
+            }
+            Key::Esc | Key::Char('n') => return Ok(Back),
+            Key::Null | Key::Char('q') => return Ok(Cancel),
+            _ => {
+                move_by(key, &mut offset, last + 1, 6);
             }
         }
-    };
-    let mut lines = vec![
-        label(r),
-        human_path(&r.tree.path),
-        format!(
-            "{} contains commit {}{}.",
-            safe(plan.base()),
-            &r.tree.head[..12],
-            if plan.base().starts_with("origin/") {
-                " as of the last fetch"
-            } else {
-                ""
-            }
-        ),
-        String::new(),
-    ];
-    if !plan.ignored().is_empty() {
-        lines.push("Git can’t restore these ignored files and folders".into());
-        for path in plan.ignored() {
-            lines.push(format!("  {}", safe(&path.display().to_string())));
-        }
-        lines.push(String::new());
     }
-    lines.push("Permanently remove this checkout and its contents. Keep the branch.".into());
-    let summary = format!("Remove entire worktree · {}", bytes(r.usage.estimate()));
-    Ok(
-        match form::review(ui, "Remove worktree", "REMOVE", &summary, &lines, None)? {
-            Next(()) => Next(Box::new(plan)),
-            Cancel => Cancel,
-            Back => Back,
-        },
-    )
 }
 
 /// Sizes first, with the worktrees still being checked at the end.
@@ -510,11 +546,25 @@ fn arrange(rows: &mut [Row]) {
 /// Open the list as soon as the worktrees are known, and fill each row in when
 /// its check ends. Only completed rows can enter review.
 pub fn browse(scan: Scan, motion: bool, start: Start) -> Result<Outcome> {
+    let dir = journal::location()?;
+    let cache = std::sync::Arc::new(Comparisons::load(&dir));
+    let result = show(scan, motion, start, cache.clone());
+    cache.save(&dir);
+    result
+}
+
+fn show(
+    scan: Scan,
+    motion: bool,
+    start: Start,
+    cache: std::sync::Arc<Comparisons>,
+) -> Result<Outcome> {
     let mut ui = Ui::open()?;
     let mut b = Browser {
         when_quiet: start.when_quiet,
         ..Default::default()
     };
+    b.commits.cache = cache;
     let mut spin = ThrobberState::default();
     let mut frame = 0;
     let mut view = Report::new(vec![], vec![], &scan.options);
@@ -669,10 +719,12 @@ pub fn browse(scan: Scan, motion: bool, start: Start) -> Result<Outcome> {
                 b.follow = true;
                 b.offset = 0
             }
-            Key::Char('w')
-                if b.details && rows.get(b.index).is_some_and(|r| r.reasons.is_empty()) =>
-            {
-                match checkout_review(&mut ui, rows[b.index], report.days, motion)? {
+            Key::Char('w') => {
+                let finished = b.finished(&rows);
+                if finished.is_empty() {
+                    continue;
+                }
+                match checkout_review(&mut ui, &finished, report.days)? {
                     form::Decision::Next(plan) => return Ok(Outcome::Remove(plan)),
                     form::Decision::Cancel => break,
                     form::Decision::Back => {}

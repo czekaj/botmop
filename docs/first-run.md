@@ -20,7 +20,7 @@ Botmop uses Git, plus the `ps` and `lsof` that come with macOS. On Linux, it nee
 botmop --repo .
 ```
 
-Press Enter to open one worktree. Press `c` to choose folders, `w` to check whether the entire worktree can go, or `d` for details. For a read-only report use `botmop clean --preview --repo .`.
+Press `w` to review all finished worktrees or `c` to choose folders. For just one worktree, open it with Enter first. Press `d` on the card for details. For a read-only report use `botmop clean --preview --repo .`.
 
 **↑2 beside a worktree means two of its commits aren’t in the main branch.** The mark has nothing to do with the cleanup status: a build folder can be safe to clean in a worktree whose work was never merged. The card says whether only this computer has those commits or a branch on the remote has them too.
 
@@ -71,11 +71,17 @@ A path matches **every linked worktree** in the selected repository. Use `botmop
 
 ## Remove a finished worktree
 
-Press `w` on its card for a separate review. The worktree must be idle for the selected period (three days by default), unused and clean. Git must find its exact commit on the last fetched default branch of `origin` or, without an origin, local `main` or `master`. Botmop checks locally. It does not fetch or look up pull requests. A squash merge alone may leave the original commit outside the base.
+The list shows the count and estimated space of **Finished** worktrees. Press `w` to review them together. Use `/` to filter or Space to omit a row first. To remove just one, open it with Enter and press `w`. Only worktrees in the review can be removed, even if more results arrive.
 
-**Type `REMOVE` to delete the entire checkout permanently.** Botmop names the worktree, the base branch and the ignored paths Git will remove. This includes local settings and databases under those paths. The branch stays. The receipt can [recover the commit](safety.md#after-git-removes-a-worktree). Ignored files bypass Trash and cannot be restored from Git.
+**Press `y` once to permanently remove the listed worktrees.** Esc goes back. Each branch stays. The receipt can [recover committed files](safety.md#after-git-removes-a-worktree). Ignored files, including local settings and databases, bypass Trash and cannot be restored from Git.
+
+A finished worktree must be clean, unused and idle for the selected period (three days by default). Botmop checks that its commits or all their changes reached the base. This includes a matching squash merge. A partial match, uncertain result or change since review keeps the checkout.
+
+Botmop reads local Git history. It uses the last fetched `origin/HEAD`. If that name is absent, it tries `origin/main` and then `origin/master`. With no origin, it tries local `main` and then `master`. The review shows the base for each worktree. If a recent merge is missing, fetch in the repository before scanning again.
 
 ## Choose how to clean
+
+The following choices apply to folder cleanup with `c`.
 
 ![The cleanup method selector with macOS Trash selected](media/method.png)
 

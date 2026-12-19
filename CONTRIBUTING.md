@@ -42,11 +42,13 @@ Check both install methods and both demo outcomes with a keyboard and on a narro
 
 ## Releasing a version
 
-Merging a new version into `main` publishes it, so leave that merge to the maintainer.
+Every pull request into `main` ships a release. Include the version change in the same PR. Leave the merge to the maintainer.
 
-1. In `CHANGELOG.md`, rename **Unreleased** to the new version.
-2. Set the same version in `Cargo.toml`, then run `cargo check` to update `Cargo.lock`.
-3. Open a pull request with a title such as `chore: release 0.2.5`. It builds each download and tries it on an Intel Mac and on Linux.
+1. Increase the patch version in `Cargo.toml` by one. For a minor or major release, increase that number by one and reset the smaller numbers to zero.
+2. Run `cargo check` and commit the updated `Cargo.lock`.
+3. Add a `## X.Y.Z` section to `CHANGELOG.md` with the changes users will see.
+
+The Release check compares the version with the base branch, reads the release notes, builds each download and tries it on an Intel Mac and on Linux. If another release lands first, update the version in all three files.
 
 After the merge, GitHub repeats the checks, tags the commit and publishes the downloads with their checksums. It then updates the formula in [czekaj/homebrew-tap](https://github.com/czekaj/homebrew-tap) and installs the new version from there. To change the formula, edit `scripts/formula.sh`, because each release replaces the published copy. If only that last step fails, run the **Release** workflow by hand on `main`.
 

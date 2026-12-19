@@ -2,7 +2,9 @@
 
 ## Remove a worktree
 
-[Whole-worktree removal](first-run.md#remove-a-finished-worktree) uses Git’s own removal command. The checkout must be clean, idle and fully merged by commit ancestry. Botmop checks for active sessions, locks and changes since review. It lists ignored files and directories together, even when a build tool is unfamiliar. One confirmation covers everything in that checkout. Git keeps the branch and a recovery reference to the commit. It cannot recover ignored content.
+[Whole-worktree removal](first-run.md#remove-a-finished-worktree) uses Git’s own removal command. Botmop checks the idle period, sessions, locks and local changes. A complete squash or rebase can qualify even when the original commit is absent. Botmop rechecks each checkout and its base before deletion. One confirmation covers the listed worktrees, including ignored files. Git keeps the branches and recovery references to the commits. It cannot recover ignored files.
+
+**Upgrade scheduled jobs to 0.3.0 or later before your first interactive worktree removal.** That operation upgrades the journal to version 2. Older versions cannot read the new receipts. Version 0.3.0 reads both journal versions.
 
 ## Clean folders and keep the worktree
 

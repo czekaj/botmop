@@ -21,6 +21,8 @@ Pull request titles and commit subjects use [conventional commits](CONTRIBUTING.
 - Check each subject before you commit. The check reads every commit on the branch except merges.
 - Merge a pull request by squashing it, as `gh pr merge --squash` does. `main` gets one commit per pull request, titled with the pull request’s title.
 
+Every PR into `main` publishes a release. Include the [version and changelog](CONTRIBUTING.md#releasing-a-version) in the PR. Default to the next patch unless the owner requests a larger bump.
+
 ## Gates
 
 These stop accidents. Don't weaken, bypass or imitate them to make a command work. If a gate blocks something you need, ask the user.

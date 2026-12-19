@@ -266,9 +266,6 @@ pub(super) fn lines(r: &Row, now: u64) -> Vec<String> {
     }
     for o in &r.outputs {
         let size = o.usage.estimate();
-        if size == 0 && o.kind.download() {
-            continue;
-        }
         out.push(format!(
             "{:>10}  {}",
             bytes(size),

@@ -191,6 +191,9 @@ impl Fixture {
         assert!(log[0].contains("Removed"), "{log:?}");
         assert!(!self.tree.path.join(path).exists());
     }
+    fn review(&self) -> Option<maintenance::Checkout> {
+        maintenance::Checkout::review(&self.inspect(), &self.tree.history().ok()??, 3)
+    }
     fn inspect(&self) -> inventory::Row {
         inventory::inspect(
             &self.tree,
@@ -1206,6 +1209,9 @@ fn real_offline_app_builds_are_cleaned_but_handwritten_workers_are_not() {
     let page = f.tree.path.join("dist/index.html");
     fs::write(&page, read("dist/index.html")).unwrap();
     assert_eq!(f.reason("dist"), "later_writes");
+    let extra = f.put("dist/extra/notes.txt", "extra");
+    assert_eq!(f.reason("dist"), "later_writes");
+    fs::remove_file(extra).unwrap();
     assert!(
         f.inspect()
             .outputs
@@ -1648,11 +1654,10 @@ fn a_session_that_starts_during_cleanup_stops_it() {
                 maintenance::restore(&mut f.j, "R000001", now).unwrap();
                 assert!(dist.join("index.html").exists(), "look {at}: {log:?}");
             }
-            // The last look comes after the last moment to stop.
-            Some(r) => assert!(at == 4 && r.phase == Phase::Removed, "look {at}: {log:?}"),
+            Some(r) => panic!("look {at} did not stop cleanup: {:?}, {log:?}", r.phase),
         }
     }
-    assert_eq!(stopped, [2, 1]);
+    assert_eq!(stopped, [3, 1]);
 }
 /// Run the real command against a private folder of its own.
 fn botmop(f: &Fixture, args: &[&str]) -> Command {
@@ -1847,11 +1852,10 @@ fn personal_ignores_never_allow_a_deletion() {
     let error = f.tree.pristine(&Default::default()).unwrap_err();
     assert_eq!(error.to_string(), "extra_files");
     // An unmerged change still wins over a personal ignore.
-    assert!(maintenance::review_checkout(&f.tree, 3, &f.j.data, &Idle, f.now).is_err());
+    assert!(f.review().is_none());
     git(&f.tree.repo, &["merge", "--ff-only", "agent/fix"]);
-    // A separately confirmed whole worktree removal lists the file.
-    let plan = maintenance::review_checkout(&f.tree, 3, &f.j.data, &Idle, f.now).unwrap();
-    assert_eq!(plan.ignored(), &[PathBuf::from(".DS_Store")]);
+    // Whole worktree removal includes personally ignored files.
+    let plan = f.review().unwrap();
     maintenance::remove_checkout(&mut f.j, plan, &Idle, f.now).unwrap();
     assert!(!f.tree.path.exists());
 }
@@ -2701,6 +2705,22 @@ fn a_worktree_says_when_main_already_holds_its_changes() {
         let h = read(&f);
         assert_eq!((h.ahead, h.landed), (2, Some(landed)), "{first}");
     }
+    // Look-alike changes on the second block can't be placed while main
+    // also edits the first one. A squash can still prove the whole change.
+    let f = Fixture::new();
+    let main = &f.tree.repo;
+    commit(main, "limits", &limits(1, 1));
+    git(&f.tree.path, &["merge", "--ff-only", "main"]);
+    commit(&f.tree.path, "limits", &limits(2, 1));
+    commit(&f.tree.path, "limits", &limits(3, 1));
+    commit(main, "limits", &limits(4, 1));
+    commit(main, "limits", &limits(4, 2));
+    commit(main, "limits", &limits(4, 3));
+    assert_eq!(read(&f).landed, None);
+    commit(main, "limits", &limits(1, 3));
+    commit(main, "limits", &limits(3, 3));
+    assert_eq!(read(&f).landed, Some(Merged));
+
     // Lines that main added above the edit move it down, and the twin is
     // still found.
     let f = Fixture::new();
@@ -3457,6 +3477,22 @@ fn layout_exceptions_require_a_manual_choice_and_an_unchanged_folder() {
     f.put("dist/plugin-output.txt", "generated page");
     f.caches();
     f.put("node_modules/.package-lock.json", "{}");
+    f.put(
+        "node_modules/.vitest-cache/_manifest-extra.json/entry",
+        "cache",
+    );
+    assert!(
+        f.inspect()
+            .outputs
+            .iter()
+            .any(|o| o.kind == Kind::Vitest && o.review.is_some())
+    );
+    fs::remove_dir_all(
+        f.tree
+            .path
+            .join("node_modules/.vitest-cache/_manifest-extra.json"),
+    )
+    .unwrap();
     f.put("node_modules/.vitest-cache/v6-entry", "cache");
     let r = f.inspect();
     assert!(r.offers().is_empty());
@@ -3540,20 +3576,12 @@ fn a_finished_agent_worktree_can_be_removed_and_its_commit_recovered() {
         &f.tree.repo,
         &["update-ref", "refs/remotes/origin/main", "HEAD"],
     );
-    let plan = maintenance::review_checkout(&f.tree, 3, &f.j.data, &Idle, f.now).unwrap();
+    let plan = f.review().unwrap();
     assert_eq!(plan.base(), "origin/main");
-    let ignored = plan
-        .ignored()
-        .iter()
-        .map(|p| p.to_str().unwrap())
-        .collect::<Vec<_>>();
-    assert_eq!(
-        ignored,
-        [".env", ".local/", ".wrangler/", "dist/", "node_modules/"]
-    );
     let id = maintenance::remove_checkout(&mut f.j, plan, &Idle, f.now).unwrap();
     assert!(!path.exists());
     assert_eq!(f.j.data.receipts[0].phase, Phase::Removed);
+    assert_eq!(f.j.data.version, 2);
     git(
         &f.tree.repo,
         &["rev-parse", "--verify", "refs/heads/agent/fix"],
@@ -3572,32 +3600,55 @@ fn a_finished_agent_worktree_can_be_removed_and_its_commit_recovered() {
 #[test]
 fn whole_worktree_review_rejects_unfinished_and_changed_work() {
     let mut f = Fixture::new();
-    let review = |f: &Fixture| maintenance::review_checkout(&f.tree, 3, &f.j.data, &Idle, f.now);
-    assert!(maintenance::review_checkout(&f.tree, 3, &f.j.data, &Idle, botmop::now()).is_err());
+    let now = f.now;
+    f.now = botmop::now();
+    assert!(f.review().is_none());
+    f.now = now;
     f.j.data.pins.insert(f.tree.id());
-    assert!(review(&f).is_err());
+    assert!(f.review().is_none());
     f.j.data.pins.clear();
     f.j.data.session(&f.tree, "session".into(), true, f.now);
-    assert!(review(&f).is_err());
+    assert!(f.review().is_none());
     f.j.data.sessions.clear();
     git(
         &f.tree.repo,
         &["worktree", "lock", f.tree.path.to_str().unwrap()],
     );
-    assert!(review(&f).is_err());
+    assert!(f.review().is_none());
     git(
         &f.tree.repo,
         &["worktree", "unlock", f.tree.path.to_str().unwrap()],
     );
     git(&f.tree.repo, &["remote", "add", "origin", "./unused"]);
-    assert!(review(&f).is_err());
+    assert!(f.review().is_none());
     git(&f.tree.repo, &["remote", "remove", "origin"]);
+    git(
+        &f.tree.repo,
+        &["update-ref", "refs/remotes/origin/main", "HEAD"],
+    );
+    git(
+        &f.tree.repo,
+        &[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/missing",
+        ],
+    );
+    assert!(f.review().is_none());
+    git(
+        &f.tree.repo,
+        &["symbolic-ref", "--delete", "refs/remotes/origin/HEAD"],
+    );
+    git(
+        &f.tree.repo,
+        &["update-ref", "-d", "refs/remotes/origin/main"],
+    );
     f.site();
-    let plan = review(&f).unwrap();
+    let plan = f.review().unwrap();
     f.put("dist/late.txt", "mine");
     assert!(maintenance::remove_checkout(&mut f.j, plan, &Idle, f.now).is_err());
     assert!(f.tree.path.join("dist/late.txt").is_file());
-    let plan = review(&f).unwrap();
+    let plan = f.review().unwrap();
     git(
         &f.tree.repo,
         &["commit", "--allow-empty", "-m", "New base tip"],
@@ -3605,18 +3656,152 @@ fn whole_worktree_review_rejects_unfinished_and_changed_work() {
     assert!(maintenance::remove_checkout(&mut f.j, plan, &Idle, f.now).is_err());
     for name in [".env", "dist/.env.local"] {
         let settings = f.put(name, "local");
-        let plan = review(&f).unwrap();
+        let plan = f.review().unwrap();
         fs::write(&settings, "edited after review").unwrap();
         assert!(maintenance::remove_checkout(&mut f.j, plan, &Idle, f.now).is_err());
         fs::remove_file(settings).unwrap();
     }
     f.put("notes.md", "uncommitted");
-    assert!(review(&f).is_err());
+    assert!(f.review().is_none());
     git(&f.tree.path, &["add", "notes.md"]);
     git(&f.tree.path, &["commit", "-m", "Pending change"]);
     f.tree = f.tree.refresh().unwrap();
-    assert!(review(&f).is_err());
+    assert!(f.review().is_none());
     assert!(f.j.data.receipts.is_empty());
+}
+
+#[test]
+fn repeat_scans_reuse_comparisons_but_deletion_never_trusts_them() {
+    let mut f = Fixture::new();
+    let dir = f.j.dir.clone();
+    f.put("pending", "not merged");
+    git(&f.tree.path, &["add", "."]);
+    git(&f.tree.path, &["commit", "-m", "Pending"]);
+    f.tree = f.tree.refresh().unwrap();
+    let cache = git::Comparisons::load(&dir);
+    assert!(cache.history(&f.tree).unwrap().unwrap().unmerged());
+    cache.save(&dir);
+    let path = dir.join("comparisons.json");
+    let mut data: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let entry = data.as_object_mut().unwrap().values_mut().next().unwrap();
+    *entry = serde_json::json!([1, 0, "merged"]);
+    fs::write(&path, data.to_string()).unwrap();
+
+    // A contrived stale hit affects only the preview.
+    let next = git::Comparisons::load(&dir);
+    let cached = next.history(&f.tree).unwrap().unwrap();
+    assert!(cached.integrated());
+    let plan = maintenance::Checkout::review(&f.inspect(), &cached, 3).unwrap();
+    assert!(maintenance::remove_checkout(&mut f.j, plan, &Idle, f.now).is_err());
+    assert!(f.tree.path.is_dir() && f.j.data.receipts.is_empty());
+    fs::write(&path, "broken").unwrap();
+    assert!(
+        git::Comparisons::load(&dir)
+            .history(&f.tree)
+            .unwrap()
+            .unwrap()
+            .unmerged()
+    );
+    git(
+        &f.tree.repo,
+        &["commit", "--allow-empty", "-m", "Base moved"],
+    );
+    assert!(next.history(&f.tree).unwrap().unwrap().unmerged());
+    git(
+        &f.tree.path,
+        &["commit", "--allow-empty", "-m", "Branch moved"],
+    );
+    assert_eq!(next.history(&f.tree).unwrap().unwrap().ahead, 2);
+}
+
+#[test]
+fn squash_removal_needs_the_complete_change_on_the_fetched_base() {
+    let mut f = Fixture::new();
+    let main = &f.tree.repo;
+    git(main, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    for name in ["one", "two"] {
+        f.put(name, name);
+        git(&f.tree.path, &["add", "."]);
+        git(&f.tree.path, &["commit", "-m", name]);
+    }
+    f.tree = f.tree.refresh().unwrap();
+    git(
+        &f.tree.repo,
+        &["update-ref", "refs/remotes/origin/main", "agent/fix~1"],
+    );
+    git(&f.tree.repo, &["merge", "--squash", "agent/fix"]);
+    git(&f.tree.repo, &["commit", "-m", "Combined change (#25)"]);
+    assert!(f.review().is_none(), "Only part of the work reached origin");
+    git(
+        &f.tree.repo,
+        &["update-ref", "refs/remotes/origin/main", "HEAD"],
+    );
+    let plan = f.review().unwrap();
+    f.put("three", "new work");
+    git(&f.tree.path, &["add", "."]);
+    git(&f.tree.path, &["commit", "-m", "Follow-up"]);
+    assert!(maintenance::remove_checkout(&mut f.j, plan, &Idle, f.now).is_err());
+    f.tree = f.tree.refresh().unwrap();
+    assert!(f.review().is_none());
+    git(&f.tree.repo, &["merge", "--squash", "agent/fix"]);
+    git(&f.tree.repo, &["commit", "-m", "All changes"]);
+    git(
+        &f.tree.repo,
+        &["update-ref", "refs/remotes/origin/main", "HEAD"],
+    );
+    let plan = f.review().unwrap();
+    maintenance::remove_checkout(&mut f.j, plan, &Idle, f.now).unwrap();
+    assert!(!f.tree.path.exists());
+}
+
+#[test]
+fn a_short_session_during_removal_restarts_the_quiet_period() {
+    let mut f = Fixture::new();
+    struct BriefSession(PathBuf, Tree, u64);
+    impl Host for BriefSession {
+        fn snapshot(&self) -> Activity {
+            for start in [true, false] {
+                journal::record(
+                    &self.0,
+                    &Event {
+                        tree: self.1.clone(),
+                        session: "brief".into(),
+                        start,
+                        at: self.2,
+                    },
+                )
+                .unwrap();
+            }
+            Activity::default()
+        }
+    }
+    let plan = f.review().unwrap();
+    let session = BriefSession(f.j.dir.clone(), f.tree.clone(), f.now);
+    assert!(maintenance::remove_checkout(&mut f.j, plan, &session, f.now).is_err());
+    assert!(f.tree.path.is_dir() && f.j.data.receipts.is_empty());
+}
+
+#[test]
+fn a_write_during_the_last_activity_check_keeps_the_staged_worktree() {
+    let mut f = Fixture::new();
+    struct Writer(PathBuf);
+    impl Host for Writer {
+        fn snapshot(&self) -> Activity {
+            if self.0.is_dir() {
+                fs::write(self.0.join(".env"), "late edit").unwrap();
+            }
+            Activity::default()
+        }
+    }
+    let plan = f.review().unwrap();
+    let id = f.j.new_id();
+    let writer = Writer(f.j.stage(&id));
+    assert!(maintenance::remove_checkout(&mut f.j, plan, &writer, f.now).is_err());
+    maintenance::restore(&mut f.j, &id, f.now).unwrap();
+    assert_eq!(
+        fs::read_to_string(f.tree.path.join(".env")).unwrap(),
+        "late edit"
+    );
 }
 
 #[test]
@@ -3649,4 +3834,10 @@ fn scripted_clean_requires_scope_method_and_explicit_consent() {
     let result: serde_json::Value = serde_json::from_slice(&apply.stdout).unwrap();
     assert!(result["events"].is_array(), "{result}");
     assert!(f.tree.path.join("dist").exists() && !state.exists());
+    fs::rename(&f.tree.path, f.tree.path.with_extension("gone")).unwrap();
+    let partial = cmd(&["clean", "--delete", "--yes", "--repo", repo, "--json"]);
+    assert!(!partial.status.success(), "{partial:?}");
+    let result: serde_json::Value = serde_json::from_slice(&partial.stdout).unwrap();
+    assert!(!result["warnings"].as_array().unwrap().is_empty());
+    assert!(!state.exists());
 }

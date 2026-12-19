@@ -84,9 +84,10 @@
       <h2 id="review">Review what will change</h2>
       <p>Run <code>botmop --repo .</code> to browse worktrees. Press <kbd>Enter</kbd> to inspect one. Local changes, Git locks, open sessions and running apps can protect a checkout. Check for remote jobs yourself.</p>
       <p>Press <kbd>c</kbd> on the card to review this worktree’s folders. Press <kbd>i</kbd> to include verified installs. Check unfamiliar entries individually with <kbd>Space</kbd>, then press <kbd>Enter</kbd> to review the selection.</p>
-      <p>Press <kbd>w</kbd> on the card to review removing the entire idle worktree. Git must confirm that its commit is in the base branch. This keeps the branch and permanently deletes the listed ignored files and folders, including any local data in them.</p>
+      <p>To remove entire worktrees, press <kbd>w</kbd> in the list. Botmop groups finished worktrees and shows the combined estimate. It checks for complete merges, including squash merges, using local Git history. Omit a row with <kbd>Space</kbd> before review, or open a card first to remove only that worktree.</p>
+      <p><strong>Press <kbd>y</kbd> to confirm.</strong> Git keeps the branches. Everything in the listed worktrees, including ignored files, is permanently deleted and bypasses Trash.</p>
 
-      <h2 id="recovery">Choose Trash or permanent deletion</h2>
+      <h2 id="recovery">Folder cleanup with Trash or permanent deletion</h2>
       <p>Check the full paths before you confirm. A hand edit inside a build folder can look like generated code.</p>
       <p><strong>Type TRASH</strong> to move the selected folders to macOS Trash. You get the space back when you empty it. Before rebuilding, use <code>botmop history</code> to find the receipt and <a href="https://github.com/czekaj/botmop/blob/main/docs/safety.md#recovery">restore the folder</a> while it’s still in Trash.</p>
       <p><strong>Type CLEAN</strong> for permanent deletion, the only method on Linux. Botmop keeps no backup. The receipt shows the change in free space measured after cleanup.</p>

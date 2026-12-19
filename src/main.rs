@@ -371,19 +371,31 @@ fn show(cli: &Cli) -> Result<()> {
             ui::Outcome::Clean(approved) => {
                 return execute_batch(approved, options.at, options.days, cli);
             }
-            ui::Outcome::Remove(plan) => {
-                let now = botmop::now();
-                ensure!(
-                    (options.at..=options.at + 900).contains(&now),
-                    "Preview expired. Start a new scan."
-                );
+            ui::Outcome::Remove(plans) => {
                 let mut j = Journal::open(dir)?;
                 let host = maintenance::WithoutApps(&System);
-                println!("Rechecking and removing worktree…");
-                let id = maintenance::remove_checkout(&mut j, *plan, &host, now)
-                    .context("Removal stopped. Check botmop history for recovery details")?;
-                println!(
-                    "Removed worktree · {id} · Recover committed files with botmop restore {id}"
+                let count = plans.len();
+                let mut failures = 0;
+                for (i, plan) in plans.into_iter().enumerate() {
+                    let now = botmop::now();
+                    ensure!(
+                        (options.at..=options.at + 900).contains(&now),
+                        "Preview expired. Start a new scan for the remaining worktrees."
+                    );
+                    println!("[{}/{}] {}", i + 1, count, console::human_path(plan.path()));
+                    match maintenance::remove_checkout(&mut j, plan, &host, now) {
+                        Ok(id) => {
+                            println!("Removed · Recover committed files with botmop restore {id}")
+                        }
+                        Err(e) => {
+                            failures += 1;
+                            eprintln!("{}", safe(&format!("{e:#}")));
+                        }
+                    }
+                }
+                ensure!(
+                    failures == 0,
+                    "{failures} of {count} had errors. See botmop history."
                 );
                 return Ok(());
             }
@@ -506,8 +518,15 @@ fn show(cli: &Cli) -> Result<()> {
             } else {
                 vec![]
             };
-            for warning in &report.warnings {
-                eprintln!("Skipped check · {}", safe(warning));
+            if !report.warnings.is_empty() {
+                if cli.json {
+                    json(&serde_json::json!({"schema":1,"events":[],"warnings":report.warnings}))?;
+                } else {
+                    for warning in &report.warnings {
+                        eprintln!("{}", safe(warning));
+                    }
+                }
+                anyhow::bail!("Scan incomplete. No folders were cleaned.");
             }
             if ready.is_empty() && waiting.is_empty() {
                 return write_log(&["No eligible folders.".into()], cli.json);

@@ -60,6 +60,9 @@ pub struct Row {
     pub tree: Tree,
     pub usage: Usage,
     pub reasons: Vec<String>,
+    /// Metadata observed during the size scan, for a whole-checkout review.
+    #[serde(skip)]
+    pub stamp: Option<String>,
     pub outputs: Vec<Output>,
     /// The space outside the folders Botmop cleans: the project's own files
     /// and any folder of a kind it doesn't know. A cleanup leaves it alone.
@@ -150,6 +153,9 @@ pub const OFFERED: &str = "downloads_off";
 /// The reason on a row that stands in for a worktree until its check ends.
 pub const CHECKING: &str = "checking";
 impl Row {
+    pub fn finished(&self, history: &History) -> bool {
+        self.reasons.is_empty() && self.stamp.is_some() && history.integrated()
+    }
     pub fn bytes(&self, code: &str) -> u64 {
         freed([self], &[code])
     }
@@ -160,6 +166,7 @@ impl Row {
             tree: tree.clone(),
             usage: Usage::default(),
             reasons: vec![CHECKING.into()],
+            stamp: None,
             outputs: vec![],
             other_bytes: 0,
             other_folders: vec![],
@@ -232,13 +239,14 @@ pub fn reviewable<'a>(rows: impl IntoIterator<Item = &'a Row>) -> u64 {
             .map(|o| &o.usage),
     )
 }
-/// The space that the installs which only wait to be asked for would add to
-/// a cleanup of everything else that can be cleaned.
 pub fn offered(rows: &[&Row]) -> u64 {
+    optional_space(rows).0
+}
+
+/// Additional space from installs, then from manual review. Each step
+/// counts blocks that are freed only when their last copy is selected.
+pub fn optional_space(rows: &[&Row]) -> (u64, u64) {
     let offers: Vec<Offer> = rows.iter().flat_map(|r| r.offers()).collect();
-    if offers.is_empty() {
-        return 0;
-    }
     let mut without = vec![];
     let mut with = vec![];
     for row in rows {
@@ -255,7 +263,17 @@ pub fn offered(rows: &[&Row]) -> u64 {
         }
     }
     with.extend(outermost(&offers).into_iter().map(|o| &o.usage));
-    Usage::together(with).saturating_sub(Usage::together(without))
+    let installs = Usage::together(with.iter().copied());
+    let reviewed = rows
+        .iter()
+        .flat_map(|r| &r.outputs)
+        .filter(|o| o.review.is_some())
+        .map(|o| &o.usage);
+    let all = Usage::together(with.into_iter().chain(reviewed));
+    (
+        installs.saturating_sub(Usage::together(without)),
+        all.saturating_sub(installs),
+    )
 }
 #[derive(Debug, Serialize)]
 pub struct Report {
@@ -616,7 +634,7 @@ pub(crate) fn worktree(
     activity: &Activity,
     stop: &AtomicBool,
     mut visit: impl FnMut(&Path, &Path, &std::fs::Metadata, u64),
-) -> Result<(Vec<String>, u64)> {
+) -> Result<(Vec<String>, u64, Option<String>)> {
     let mut latest = 0;
     let mut reasons = vec![];
     if let Some(r) = state.held(t) {
@@ -625,7 +643,11 @@ pub(crate) fn worktree(
     if let Err(e) = t.check() {
         reasons.push(policy::code(&e));
     }
+    let mut hash = blake3::Hasher::new();
+    let uid = disk::uid();
+    let mut owned = true;
     let mut walk = walkdir::WalkDir::new(&t.path)
+        .sort_by_file_name()
         .follow_root_links(false)
         .into_iter();
     while let Some(item) = walk.next() {
@@ -650,6 +672,8 @@ pub(crate) fn worktree(
             disk::latest(&m)
         };
         latest = latest.max(changed);
+        owned &= m.uid() == uid;
+        disk::stamp_entry(&mut hash, rel, &m);
         visit(p, rel, &m, changed);
     }
     for name in ["HEAD", "index", "logs/HEAD", "gitdir"] {
@@ -670,7 +694,11 @@ pub(crate) fn worktree(
         reasons.push(code.into());
     }
     reasons.dedup();
-    Ok((reasons, latest))
+    Ok((
+        reasons,
+        latest,
+        owned.then(|| hash.finalize().to_hex().to_string()),
+    ))
 }
 
 fn examine(
@@ -685,43 +713,44 @@ fn examine(
     let mut sizes: BTreeMap<PathBuf, u64> = BTreeMap::new();
     let mut groups: BTreeMap<PathBuf, (Kind, Usage)> = BTreeMap::new();
     let mut stack: Vec<PathBuf> = vec![];
-    let (reasons, latest) = worktree(t, options, state, activity, stop, |p, rel, m, changed| {
-        while stack.last().is_some_and(|dir| !rel.starts_with(dir)) {
-            stack.pop();
-        }
-        if m.is_dir()
-            && (stack.is_empty() || (stack.len() == 1 && stack[0].ends_with("node_modules")))
-            && let Some(k) = Kind::at(rel)
-        {
-            groups.insert(rel.into(), (k, Usage::default()));
-            stack.push(rel.into());
-        }
-        let space = if m.is_file() && m.nlink() == 1 {
-            disk::space(p)
-        } else {
-            None
-        };
-        let before = usage.exclusive + usage.unknown;
-        usage.add(m, space, changed);
-        match stack.last() {
-            Some(parent) => groups.get_mut(parent).unwrap().1.add(m, space, changed),
-            // Outside every folder Botmop cleans. What deleting this file
-            // alone would free is its part of the space that stays.
-            None => {
-                let own = usage.exclusive + usage.unknown - before;
-                other_bytes += own;
-                // A file at the top is in no folder to name.
-                let mut parts = rel.components();
-                if let (Some(top), Some(_)) = (parts.next(), parts.next()) {
-                    let top = Path::new(top.as_os_str());
-                    match sizes.get_mut(top) {
-                        Some(bytes) => *bytes += own,
-                        None => drop(sizes.insert(top.into(), own)),
+    let (reasons, latest, stamp) =
+        worktree(t, options, state, activity, stop, |p, rel, m, changed| {
+            while stack.last().is_some_and(|dir| !rel.starts_with(dir)) {
+                stack.pop();
+            }
+            if m.is_dir()
+                && (stack.is_empty() || (stack.len() == 1 && stack[0].ends_with("node_modules")))
+                && let Some(k) = Kind::at(rel)
+            {
+                groups.insert(rel.into(), (k, Usage::default()));
+                stack.push(rel.into());
+            }
+            let space = if m.is_file() && m.nlink() == 1 {
+                disk::space(p)
+            } else {
+                None
+            };
+            let before = usage.exclusive + usage.unknown;
+            usage.add(m, space, changed);
+            match stack.last() {
+                Some(parent) => groups.get_mut(parent).unwrap().1.add(m, space, changed),
+                // Outside every folder Botmop cleans. What deleting this file
+                // alone would free is its part of the space that stays.
+                None => {
+                    let own = usage.exclusive + usage.unknown - before;
+                    other_bytes += own;
+                    // A file at the top is in no folder to name.
+                    let mut parts = rel.components();
+                    if let (Some(top), Some(_)) = (parts.next(), parts.next()) {
+                        let top = Path::new(top.as_os_str());
+                        match sizes.get_mut(top) {
+                            Some(bytes) => *bytes += own,
+                            None => drop(sizes.insert(top.into(), own)),
+                        }
                     }
                 }
             }
-        }
-    })?;
+        })?;
     usage.latest = latest;
     let mut outputs = vec![];
     // A node_modules folder comes before the caches inside it.
@@ -815,6 +844,7 @@ fn examine(
         tree: t.clone(),
         usage,
         reasons,
+        stamp,
         outputs,
         other_bytes,
         other_folders,
@@ -930,6 +960,22 @@ mod tests {
         // Finalizing the report preserves those same estimates.
         let ready = Report::new(vec![r], vec![], &Options::default());
         assert_eq!((ready.ready_bytes, ready.offered_bytes), (2, 15));
+
+        let mut r = row(&t, 17);
+        let mut review = folder("dist", Kind::Build, "unknown_build", 10, 1);
+        review.review = Some(Target {
+            tree: t.clone(),
+            rel: "dist".into(),
+            kind: Kind::Build,
+            bytes: 10,
+            digest: String::new(),
+            review: Some("Extra file".into()),
+            root_id: Default::default(),
+            parent_id: Default::default(),
+            copies: review.usage.copies.clone(),
+        });
+        r.outputs = vec![review, folder("dist-test", Kind::Build, "ready", 2, 2)];
+        assert_eq!(optional_space(&[&r]), (0, 15));
     }
     #[test]
     fn checks_can_end_in_any_order() {

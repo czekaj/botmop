@@ -297,7 +297,9 @@ impl Folders {
             } else {
                 Style::default()
             };
-            let title = if wide && target.review.is_none() {
+            let title = if !wide && target.review.is_some() {
+                format!("Review · {}", target.rel.display())
+            } else if wide && target.review.is_none() {
                 format!("{repo} / {branch}")
             } else {
                 target.rel.display().to_string()
@@ -347,6 +349,9 @@ impl Folders {
             return;
         };
         let target = &item.target;
+        if !large && let Some(reason) = &target.review {
+            f.render_widget(span(fit(reason, note.width as usize), t.wait), note);
+        }
         f.render_widget(
             panel(t, false).title(span(format!(" {} ", target.kind.label()), t.accent)),
             info,
@@ -511,7 +516,7 @@ pub(super) fn outline(
         let id = folder.tree.id();
         if let Some(line) = unmerged.get(&id).filter(|_| named.insert(id.clone())) {
             if lines.is_empty() {
-                lines.push("Commits not in the main branch".to_owned());
+                lines.push("Commits not in the main branch at scan time".to_owned());
             }
             lines.push(format!("  {line}"));
         }

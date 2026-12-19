@@ -3,13 +3,13 @@
 use super::*;
 use crate::console::{self, app_name, blocker, brief, cleanable, held, label, unmerged};
 use botmop::{
-    git::{History, Tree},
+    git::{Comparisons, History, Tree},
     inventory::{self, OFFERED, Report, Row},
     policy::{self, DAY},
 };
 use std::{
     collections::{BTreeMap, VecDeque, btree_map::Entry},
-    sync::mpsc,
+    sync::{Arc, mpsc},
 };
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
@@ -22,6 +22,12 @@ pub(super) enum Commits {
     Failed,
 }
 impl Commits {
+    pub(super) fn finished(&self, row: &Row) -> Option<&History> {
+        match self {
+            Self::Read(h) if row.finished(h) => Some(h),
+            _ => None,
+        }
+    }
     /// The commits, when they are read and the main branch lacks them.
     pub(super) fn unmerged(&self) -> Option<&History> {
         match self {
@@ -33,6 +39,7 @@ impl Commits {
 /// Reads each worktree's commits. Git answers on its own threads, so a large
 /// project can't hold up keys, and only a few run at a time.
 pub(super) struct Reader {
+    pub(super) cache: Arc<Comparisons>,
     known: BTreeMap<String, Commits>,
     queue: VecDeque<Tree>,
     running: usize,
@@ -46,6 +53,7 @@ impl Default for Reader {
     fn default() -> Self {
         let (tx, rx) = mpsc::channel();
         Self {
+            cache: Arc::default(),
             known: BTreeMap::new(),
             queue: VecDeque::new(),
             running: 0,
@@ -79,8 +87,9 @@ impl Reader {
         {
             let tx = self.tx.clone();
             self.running += 1;
+            let cache = Arc::clone(&self.cache);
             std::thread::spawn(move || {
-                let answer = match tree.history() {
+                let answer = match cache.history(&tree) {
                     Ok(Some(h)) => Commits::Read(h),
                     Ok(None) => Commits::NoBase,
                     Err(_) => Commits::Failed,
@@ -231,8 +240,7 @@ impl Card<'_> {
         }
         let r = self.row;
         let size = bytes(r.usage.estimate());
-        let whole =
-            r.reasons.is_empty() && matches!(self.commits, Some(Commits::Read(h)) if h.ahead == 0);
+        let whole = self.commits.is_some_and(|c| c.finished(r).is_some());
         let amount = if whole && w >= 64 {
             format!("Whole worktree  {size}")
         } else {
@@ -291,7 +299,9 @@ impl Card<'_> {
         let first_folder = lines.len();
         for o in &r.outputs {
             let size = o.usage.estimate();
-            if size == 0 || (o.reason == OFFERED && !offers.iter().any(|a| a.path == o.path)) {
+            if (size == 0 && o.review.is_none())
+                || (o.reason == OFFERED && !offers.iter().any(|a| a.path == o.path))
+            {
                 continue;
             }
             let (icon, style, note) =
@@ -397,7 +407,7 @@ impl Card<'_> {
         if self.folders {
             actions.push(("c", "folders"));
         }
-        if r.reasons.is_empty() {
+        if self.commits.is_some_and(|c| c.finished(r).is_some()) {
             actions.push(("w", "remove tree"));
         }
         actions.push(("esc", "back"));

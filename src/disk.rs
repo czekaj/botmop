@@ -405,6 +405,24 @@ fn file_digest(mut file: File, expected: &Metadata) -> Result<String> {
 
 /// Detect edits across review and staging without opening ignored files.
 /// Git rewrites the worktree's .git pointer and touches its root on move.
+pub(crate) fn stamp_entry(hash: &mut blake3::Hasher, rel: &Path, m: &Metadata) {
+    if rel.as_os_str().is_empty() || rel == Path::new(".git") {
+        return;
+    }
+    hash.update(rel.as_os_str().as_encoded_bytes()).update(&[0]);
+    for n in [
+        m.dev(),
+        m.ino(),
+        m.len(),
+        m.mtime() as u64,
+        m.mtime_nsec() as u64,
+        m.ctime() as u64,
+        m.ctime_nsec() as u64,
+    ] {
+        hash.update(&n.to_le_bytes());
+    }
+}
+
 pub(crate) fn checkout_stamp(root: &Path) -> Result<String> {
     let mut hash = blake3::Hasher::new();
     let volume = identity(root)?.dev;
@@ -427,12 +445,7 @@ pub(crate) fn checkout_stamp(root: &Path) -> Result<String> {
             "Cannot verify {}",
             rel.display()
         );
-        hash.update(&serde_json::to_vec(&(
-            rel,
-            Identity::from(&meta),
-            Stamp::from(&meta),
-            meta.len(),
-        ))?);
+        stamp_entry(&mut hash, rel, &meta);
     }
     Ok(hash.finalize().to_hex().to_string())
 }
