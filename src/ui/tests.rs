@@ -84,9 +84,11 @@ fn motion_is_optional_and_independent_of_the_gauge() {
         .position(|l| l.contains("Checking worktrees"))
         .unwrap();
     let indent = |l: &String| l.chars().take_while(|c| *c == ' ').count();
-    assert_eq!(indent(&still[at]), indent(&still[at + 1]), "{still:#?}");
-    let bar = gauge(0.375, 8, Theme::palette(true, true, false));
-    assert_eq!(bar.to_string(), "━━━─────");
+    assert_eq!(indent(&still[at]) + 1, indent(&still[at + 1]), "{still:#?}");
+    let bar = render(9, 1, |f| {
+        f.render_widget(gauge(0.375, Theme::palette(true, true, false)), f.area());
+    });
+    assert_eq!(bar, " ━━━─────");
 }
 
 /// A rendered screen, one string per row.
@@ -364,8 +366,9 @@ fn the_list_opens_before_every_worktree_is_checked() {
     ] {
         assert!(early.contains(text), "lost {text}");
     }
-    assert!(early.contains(" c Choose folders"));
+    assert!(early.contains(" c Choose folders") && early.contains("━━──"));
     let done = view(None);
+    assert!(!done.contains("━━"));
     assert!(done.contains(" c Choose folders") && done.contains("2 worktrees"));
 }
 #[test]
@@ -1616,6 +1619,13 @@ fn responsive_browser_uses_the_window_and_keeps_primary_actions() {
         .filter_map(|o| o.target.clone().or_else(|| o.review.clone()))
         .collect();
     let picker = cleanup::Folders::new(&targets, &[], vec![], false);
+    let short = viewport(Rect::new(0, 0, 80, 10)).unwrap();
+    let first_page = render(80, 10, |f| list.draw(f, short, theme, &report, &rows));
+    list.index = rows.len() - 1;
+    let last_page = render(80, 10, |f| list.draw(f, short, theme, &report, &rows));
+    assert!(first_page.contains('│') && !first_page.contains("long-end"));
+    assert!(last_page.contains("long-end") && !last_page.contains("450fb8"));
+    list.index = 0;
     assert!(viewport(Rect::new(0, 0, 35, 10)).is_none());
     assert!(viewport(Rect::new(0, 0, 80, 9)).is_none());
     for (w, h) in [(36, 10), (48, 14), (86, 22), (190, 42)] {
@@ -1664,4 +1674,119 @@ fn responsive_browser_uses_the_window_and_keeps_primary_actions() {
             );
         }
     }
+}
+
+#[test]
+fn sorting_follows_the_selected_worktree_while_checks_finish() {
+    let make = |id: &str, reason: &str, size, time| {
+        let mut r = sample(reason, Owner::Git);
+        r.id = id.into();
+        r.usage.exclusive = size;
+        r.usage.latest = time;
+        r
+    };
+    let mut report = Report::new(
+        vec![
+            make("changed", "local_changes", 90, 1),
+            make("small", "ready", 10, 2),
+            make("large", "ready", 20, 3),
+            make("folders", "ready", 40, 4),
+            make("pending", "checking", 0, 0),
+        ],
+        vec![],
+        &Options::default(),
+    );
+    let mut list = browser::Browser::default();
+    list.checking = Some((4, 5));
+    list.commits
+        .know("small", card::Commits::Read(history(0, 0)));
+    let ids = |rows: Vec<&Row>| rows.iter().map(|r| r.id.clone()).collect::<Vec<_>>();
+    let rows = list.rows(&report);
+    list.index = 3;
+    list.follow(&rows);
+    assert_eq!(
+        ids(rows),
+        ["changed", "folders", "large", "small", "pending"]
+    );
+    list.cycle_order();
+    assert_eq!(
+        ids(list.rows(&report)),
+        ["small", "folders", "large", "changed", "pending"]
+    );
+    assert_eq!(list.index, 0);
+    list.commits
+        .know("large", card::Commits::Read(history(0, 1)));
+    let rows = list.rows(&report);
+    assert_eq!(rows[list.index].id, "small");
+    assert_eq!(rows[0].id, "large");
+    list.excluded.insert("large".into());
+    list.cycle_order();
+    assert_eq!(
+        ids(list.rows(&report)),
+        ["changed", "small", "large", "folders", "pending"]
+    );
+    *report.rows.iter_mut().find(|r| r.id == "pending").unwrap() = make("pending", "ready", 100, 5);
+    list.cycle_order();
+    let rows = list.rows(&report);
+    assert_eq!(rows[0].id, "pending");
+    assert_eq!(rows[list.index].id, "small");
+    let batch = list.finished(&rows);
+    assert_eq!(batch.len(), 1);
+    assert_eq!(batch[0].0.id, "small");
+}
+
+#[test]
+fn projects_compare_space_by_state_and_filter_by_exact_repository() {
+    use std::path::Path;
+    let mut list = browser::Browser::default();
+    let mut rows = vec![];
+    for (repo, id, reason, mb) in [
+        ("/dev/myplate.food", "done", "ready", 2240),
+        ("/dev/myplate.food", "edit", "local_changes", 640),
+        ("/dev/myplate.food", "busy", "in_use", 320),
+        ("/dev/myplate.food", "files", "ready", 800),
+        ("/dev/myplate.food", "pending", "checking", 0),
+        ("/dev/shop", "store", "recent", 750),
+        ("/other/shop", "fork", "local_changes", 250),
+    ] {
+        let mut r = sample(reason, Owner::Git);
+        r.tree.repo = repo.into();
+        r.id = id.into();
+        r.usage.exclusive = mb * 1_000_000;
+        rows.push(r);
+    }
+    list.commits
+        .know("done", card::Commits::Read(history(0, 3)));
+    let projects = projects::Chart::new(&rows, &list, None);
+    for (w, h) in [(36, 10), (86, 22), (144, 30)] {
+        let area = viewport(Rect::new(0, 0, w, h)).unwrap();
+        let chart = render(w, h, |f| {
+            projects.draw(f, area, Theme::palette(true, true, false))
+        });
+        for text in [
+            "80.0%",
+            "56.0%",
+            "2.24 GB",
+            "16.0%",
+            "8.0%",
+            "20.0%",
+            "Checking",
+            "↵ filter",
+        ] {
+            assert!(chart.contains(text), "lost {text}: {chart}");
+        }
+        if w > 36 {
+            assert!(chart.contains("/dev/shop") && chart.contains("/other/shop"));
+            assert!(chart.contains("15.0%") && chart.contains("5.0%") && chart.contains("█▓"));
+        }
+    }
+    let selected = projects.step(Key::Down);
+    assert_eq!(selected.as_deref(), Some(Path::new("/dev/shop")));
+    rows[6].usage.exclusive = 6_000_000_000;
+    list.project = projects::Chart::new(&rows, &list, selected.as_deref()).selected();
+    let report = Report::new(rows, vec![], &Options::default());
+    let filtered = list.rows(&report);
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(filtered[0].id, "store");
+    assert!(list.finished(&filtered).is_empty());
 }

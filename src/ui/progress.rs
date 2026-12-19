@@ -235,7 +235,7 @@ pub(super) fn draw(
         );
     }
     if let Some((ratio, latest)) = &status.gauge {
-        f.render_widget(gauge(*ratio, r.width, t), row(r, y + 2));
+        f.render_widget(gauge(*ratio, t), row(r, y + 2));
         f.render_widget(span(latest.clone(), t.muted), row(r, y + 3));
     }
     if let Some(note) = status.note {

@@ -14,12 +14,15 @@ With no command, Botmop opens the worktree browser in a terminal and prints a sc
 | Enter | Open the selected worktree’s status card |
 | ← / → | Move to another worktree’s card |
 | `/` | Filter the list |
-| `s` | Sort by size or age |
+| `s` | Cycle through largest first, grouped by state, and oldest first, including during a scan |
+| `p` | Compare all projects. Use ↑ / ↓ to see each breakdown. Enter filters the list to that repository. Esc returns without changing the list |
 | Space | Omit a worktree from this selection or include it again |
 | `c` | Review folders in the open worktree or, from the list, all checked rows in the filter except omitted worktrees |
 | `w` | [Review finished worktrees](first-run.md#remove-a-finished-worktree) in the filtered list, or just the open card. Press `y` to remove the displayed batch. |
 | `d` | Toggle detailed checks, sizes and commit history on the card |
 | Esc / `q` | Go back or quit |
+
+In Projects, each row shows the project’s share of the measured worktree space. Each segment is a cleanup state. Below the chart, the highlighted project’s breakdown shows the number of worktrees, size and share for each state. These are whole worktree sizes, including worktrees you omitted from cleanup. Unmeasured worktrees count as checking. Press Esc in the list to clear a search, then the project filter.
 
 **↑2** after a worktree’s name means two of its commits aren’t in the main branch. The mark appears whatever the cleanup status is. The card and the line below the list say whether only this computer has those commits or a branch on the remote has them, as of your last fetch.
 

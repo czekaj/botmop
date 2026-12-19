@@ -4,6 +4,7 @@
 
 - Run `botmop` to see the count and estimated space of finished worktrees. Press `w` to review them together and `y` to remove them. Filter with `/`, omit with Space or open one with Enter. Git branches stay. Ignored files are permanently deleted.
 - Botmop recognizes complete squash merges and rebased changes against the last fetched base. A partial match or uncertain result keeps the worktree out of the batch.
+- Press `p` to compare space by project and worktree state. Enter narrows the list to one project. Press `s` to sort by size, state or age while checks continue.
 - The list adapts to your terminal width. A worktree opens with its available actions and savings. Folder details and commit messages are a keypress away.
 - Repeat visits reuse Git comparisons when neither side has moved. Botmop checks again before removal.
 - Press `c` to clean folders while keeping the checkout. You can select unfamiliar build outputs and Vitest cache entries individually. Press `d` on a card for the full report.

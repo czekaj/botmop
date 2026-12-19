@@ -3586,13 +3586,9 @@ fn a_finished_agent_worktree_can_be_removed_and_its_commit_recovered() {
         &f.tree.repo,
         &["rev-parse", "--verify", "refs/heads/agent/fix"],
     );
-    let mut j = Journal::open({
-        let dir = f.j.dir.clone();
-        drop(f.j);
-        dir
-    })
-    .unwrap();
-    maintenance::restore(&mut j, &id, f.now).unwrap();
+    // Exercise recovery from the saved receipt without racing a new writer.
+    f.j.data = journal::load(&f.j.dir).unwrap();
+    maintenance::restore(&mut f.j, &id, f.now).unwrap();
     assert!(path.join("package.json").is_file());
     assert!(!path.join("dist").exists());
 }

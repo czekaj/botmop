@@ -36,6 +36,12 @@ Add any other folder yourself.
 botmop config folders ~/Clients
 ```
 
+## Compare projects
+
+Press `p` while Botmop scans. Longer bars mean more space. Use ↑ / ↓ to see which worktrees are finished, which have folders you can clean and what’s holding the others back. Press Enter to focus on that project or Esc to return.
+
+Press `s` in the worktree list to group by state, again for oldest first and once more for largest first. New results keep your chosen worktree in focus.
+
 ## Read the estimate
 
 Each row shows the worktree’s [estimated size](safety.md#estimates). The action above the list shows the combined savings for finished worktrees, or the space in ready folders when there are no finished worktrees.

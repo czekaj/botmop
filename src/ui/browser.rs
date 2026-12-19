@@ -8,9 +8,22 @@ use botmop::{
     journal::{self, Target},
     maintenance::Checkout,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use projects::Group;
+use std::{
+    cmp::Reverse,
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+};
 use throbber_widgets_tui::ThrobberState;
 use unicode_width::UnicodeWidthStr;
+
+#[derive(Default)]
+enum Order {
+    #[default]
+    Size,
+    State,
+    Age,
+}
 
 #[derive(Default)]
 pub(super) struct Browser {
@@ -23,20 +36,99 @@ pub(super) struct Browser {
     pub(super) commits: card::Reader,
     /// Also offer the folders that wait for an app to quit.
     pub(super) when_quiet: bool,
-    oldest: bool,
+    order: Order,
+    pub(super) project: Option<PathBuf>,
     pub(super) index: usize,
     offset: usize,
     pub(super) excluded: BTreeSet<String>,
     /// How many worktrees are checked, and how many there are, until all are.
     pub(super) checking: Option<(usize, usize)>,
-    /// The rows as last drawn, to keep the same one selected when they move.
-    shown: Vec<String>,
-    /// The person chose a row, so stay on it when the rows move. Until then
-    /// the list stays at the top, where the largest worktrees are.
-    follow: bool,
+    /// Follow the selected checkout as results arrive. Until the first
+    /// selection, show the top of the list.
+    anchor: Option<String>,
 }
 
 impl Browser {
+    pub(super) fn cycle_order(&mut self) {
+        self.order = match self.order {
+            Order::Size => Order::State,
+            Order::State => Order::Age,
+            Order::Age => Order::Size,
+        };
+    }
+
+    pub(super) fn follow(&mut self, rows: &[&Row]) {
+        self.anchor = rows.get(self.index).map(|row| row.id.clone());
+    }
+
+    pub(super) fn group(&self, row: &Row) -> Group {
+        let commits = self.commits.get(&row.id);
+        if row.is_waiting() {
+            Group::Checking
+        } else if commits.and_then(|c| c.finished(row)).is_some() {
+            Group::Finished
+        } else if self.cleanable(&[row]) {
+            Group::Folders
+        } else if row
+            .reasons
+            .iter()
+            .any(|s| matches!(s.as_str(), "in_use" | "session_open" | "app_open"))
+        {
+            Group::Active
+        } else if row.reasons.iter().any(|s| s == "local_changes")
+            || commits.and_then(card::Commits::unmerged).is_some()
+        {
+            Group::Changes
+        } else if row.reasons.iter().any(|s| s == "recent") {
+            Group::Recent
+        } else if matches!(commits, Some(card::Commits::Reading)) {
+            Group::Checking
+        } else {
+            Group::Other
+        }
+    }
+
+    pub(super) fn rows<'a>(&mut self, report: &'a Report) -> Vec<&'a Row> {
+        let needle = self.search.to_lowercase();
+        let mut rows = report
+            .rows
+            .iter()
+            .filter(|r| {
+                self.project
+                    .as_ref()
+                    .is_none_or(|path| path == &r.tree.repo)
+            })
+            .filter(|r| {
+                needle.is_empty()
+                    || format!(
+                        "{} {} {} {}",
+                        label(r),
+                        r.id,
+                        r.tree.owner.label(),
+                        r.tree.path.display()
+                    )
+                    .to_lowercase()
+                    .contains(&needle)
+            })
+            .collect::<Vec<_>>();
+        match self.order {
+            Order::Size => rows.sort_by_key(|r| (r.is_waiting(), Reverse(r.usage.estimate()))),
+            Order::Age => rows.sort_by_key(|r| (r.is_waiting(), r.usage.latest)),
+            Order::State => {
+                rows.sort_by_cached_key(|r| (self.group(r), Reverse(r.usage.estimate())))
+            }
+        }
+        if let Some(id) = &self.anchor {
+            if let Some(at) = rows.iter().position(|r| r.id == *id) {
+                self.index = at;
+            } else {
+                self.anchor = None;
+            }
+        }
+        self.index = self.index.min(rows.len().saturating_sub(1));
+        rows
+    }
+
     pub(super) fn draw(
         &mut self,
         f: &mut Frame,
@@ -71,7 +163,22 @@ impl Browser {
             None if rows.len() == 1 => "1 worktree".into(),
             None => format!("{} worktrees", rows.len()),
         };
-        header(f, area, t, "Worktrees", Line::from(span(checking, t.muted)));
+        let title = match self.order {
+            Order::Size => "Worktrees",
+            Order::State => "By state",
+            Order::Age => "Oldest first",
+        };
+        let progress = span(checking, t.muted);
+        if let Some((done, total)) = self.checking
+            && total > 0
+            && area.width >= 64
+        {
+            header(f, area, t, title, Line::default());
+            let [_, meter] = Layout::horizontal([Min(0), Length(38)]).areas(row(area, 0));
+            f.render_widget(gauge(done as f64 / total as f64, t).label(progress), meter);
+        } else {
+            header(f, area, t, title, Line::from(progress));
+        }
 
         let included: Vec<_> = rows
             .iter()
@@ -126,8 +233,8 @@ impl Browser {
             } else {
                 Style::default()
             };
-            let narrow_finished =
-                status_width == 0 && !skipped && commits.and_then(|c| c.finished(r)).is_some();
+            let finished = !skipped && commits.and_then(|c| c.finished(r)).is_some();
+            let narrow_finished = status_width == 0 && finished;
             let size = if r.is_waiting() {
                 " ".repeat(12)
             } else {
@@ -169,6 +276,8 @@ impl Browser {
             String::new()
         } else if !self.search.is_empty() {
             format!("Filter   {}    esc clears", self.search)
+        } else if let Some(path) = &self.project {
+            format!("esc all   {}", human_path(path))
         } else if let Some(warning) = report.warnings.first() {
             safe(warning)
         } else if let Some(r) = rows.get(self.index) {
@@ -181,8 +290,6 @@ impl Browser {
                 }
             } else if status_width == 0 {
                 self.status(r, report).2
-            } else if self.oldest {
-                "Oldest first".into()
             } else {
                 String::new()
             }
@@ -216,8 +323,9 @@ impl Browser {
                         },
                     ),
                     ("q", "quit"),
-                    ("/", "find"),
                     ("s", "sort"),
+                    ("p", "projects"),
+                    ("/", "find"),
                 ],
             )
         }
@@ -384,11 +492,6 @@ fn checkout_review(
     }
 }
 
-/// Sizes first, with the worktrees still being checked at the end.
-fn arrange(rows: &mut [Row]) {
-    rows.sort_by_key(|r| (r.is_waiting(), std::cmp::Reverse(r.usage.estimate())));
-}
-
 /// Open the list as soon as the worktrees are known, and fill each row in when
 /// its check ends. Only completed rows can enter review.
 pub fn browse(scan: Scan, motion: bool, start: Start) -> Result<Outcome> {
@@ -415,10 +518,10 @@ fn show(
     let mut frame = 0;
     let mut view = Report::new(vec![], vec![], &scan.options);
     let mut listed = false;
+    let mut overview = false;
+    let mut selected_project: Option<PathBuf> = None;
     let mut scan = Some(scan);
     loop {
-        let anchor = b.shown.get(b.index).filter(|_| b.follow).cloned();
-        let mut changed = false;
         if let Some(live) = &mut scan {
             let checked = live.poll()?;
             let tally = &mut live.tally;
@@ -441,22 +544,17 @@ fn show(
                     }
                 }
                 view.warnings = tally.warnings();
-                changed = true;
             }
             if tally.finished() {
                 view = Report::new(view.rows, tally.warnings(), &live.options);
                 scan = None;
                 b.checking = None;
                 b.commits.limit = 6;
-                changed = true;
                 if view.rows.is_empty() {
                     return Ok(Outcome::Empty(view));
                 }
             } else {
                 b.checking = tally.trees.as_ref().map(|t| (tally.checked, t.len()));
-                if changed {
-                    arrange(&mut view.rows);
-                }
             }
         }
         let report = &view;
@@ -471,41 +569,33 @@ fn show(
             }
             continue;
         }
-        let needle = b.search.to_lowercase();
-        let mut rows = report
-            .rows
-            .iter()
-            .filter(|r| {
-                needle.is_empty()
-                    || format!(
-                        "{} {} {} {}",
-                        label(r),
-                        r.id,
-                        r.tree.owner.label(),
-                        r.tree.path.display()
-                    )
-                    .to_lowercase()
-                    .contains(&needle)
-            })
-            .collect::<Vec<_>>();
-        if b.oldest {
-            rows.sort_by_key(|r| (r.is_waiting(), r.usage.latest))
+        let reading = b.commits.poll();
+        let wait = (scan.is_some() || reading).then(|| progress::tick(motion));
+        if overview {
+            let projects = projects::Chart::new(&report.rows, &b, selected_project.as_deref());
+            let Some(key) = ui.turn(wait, &mut |f, area, t| projects.draw(f, area, t))? else {
+                continue;
+            };
+            match key {
+                Key::Null | Key::Char('q') => break,
+                Key::Esc | Key::Char('p') => overview = false,
+                Key::Enter => {
+                    b.project = projects.selected();
+                    b.search.clear();
+                    b.index = 0;
+                    b.anchor = None;
+                    overview = false;
+                }
+                _ => selected_project = projects.step(key),
+            }
+            continue;
         }
-        if changed
-            && let Some(id) = anchor
-            && let Some(at) = rows.iter().position(|r| r.id == id)
-        {
-            b.index = at;
-        }
-        b.index = b.index.min(rows.len().saturating_sub(1));
-        b.shown = rows.iter().map(|r| r.id.clone()).collect();
+        let rows = b.rows(report);
         if b.details
             && let Some(r) = rows.get(b.index)
         {
             b.commits.want(&r.tree, true);
         }
-        let reading = b.commits.poll();
-        let wait = (scan.is_some() || reading).then(|| progress::tick(motion));
         let Some(key) = ui.turn(wait, &mut |f, r, t| b.draw(f, r, t, report, &rows))? else {
             continue;
         };
@@ -526,7 +616,7 @@ fn show(
                 _ => {}
             }
             b.index = 0;
-            b.follow = false;
+            b.anchor = None;
             continue;
         }
         if b.details && matches!(key, Key::Left | Key::Right | Key::Char('h' | 'l')) {
@@ -540,6 +630,7 @@ fn show(
             };
             if let Some(next) = next {
                 b.index = next;
+                b.follow(&rows);
                 b.offset = 0;
             }
             continue;
@@ -551,18 +642,23 @@ fn show(
         };
         if moved {
             if !b.details {
-                b.follow = b.index != 0;
+                b.follow(&rows);
             }
             continue;
         }
         match key {
             Key::Char('q') => break,
             Key::Esc if b.details => b.details = false,
-            Key::Esc => b.search.clear(),
+            Key::Esc if !b.search.is_empty() => b.search.clear(),
+            Key::Esc => b.project = None,
+            Key::Char('p') if !b.details => {
+                selected_project = b.project.clone();
+                overview = true;
+            }
             Key::Enter if rows.get(b.index).is_some_and(|r| !r.is_waiting()) => {
                 b.details = !b.details;
                 b.expanded = false;
-                b.follow = true;
+                b.follow(&rows);
                 b.offset = 0
             }
             Key::Char('w') => {
@@ -634,17 +730,13 @@ fn show(
                 }
             }
             Key::Char('/') if !b.details => b.editing = true,
-            Key::Char('s') if !b.details => {
-                b.oldest = !b.oldest;
-                b.index = 0;
-                b.follow = false
-            }
+            Key::Char('s') if !b.details => b.cycle_order(),
             Key::Char(' ') if !b.details && !rows.is_empty() => {
                 let id = &rows[b.index].id;
                 if !b.excluded.remove(id) {
                     b.excluded.insert(id.clone());
                 }
-                b.follow = true;
+                b.follow(&rows);
             }
             _ => {}
         }

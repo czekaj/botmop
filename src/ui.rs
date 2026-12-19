@@ -8,6 +8,7 @@ pub use receipts::receipts;
 mod cleanup;
 mod form;
 pub mod progress;
+mod projects;
 
 use super::console::{SHARED, bytes, fit, fit_path, human_path};
 use anyhow::Result;
@@ -208,15 +209,14 @@ fn tabs(t: Theme, steps: &[&str], active: usize) -> Line<'static> {
         t.muted,
     ))
 }
-/// A bar that fills from the left and starts in the same column as the text
-/// above it.
-fn gauge(ratio: f64, width: u16, t: Theme) -> Line<'static> {
-    let width = usize::from(width);
-    let filled = ((ratio.clamp(0., 1.) * width as f64).round() as usize).min(width);
-    Line::from(vec![
-        span("━".repeat(filled), t.accent),
-        span("─".repeat(width - filled), t.edge),
-    ])
+fn gauge(ratio: f64, t: Theme) -> ratatui::widgets::LineGauge<'static> {
+    ratatui::widgets::LineGauge::default()
+        .label("")
+        .ratio(ratio.clamp(0., 1.))
+        .filled_symbol("━")
+        .unfilled_symbol("─")
+        .filled_style(t.accent)
+        .unfilled_style(t.edge)
 }
 fn header(f: &mut Frame, area: Rect, t: Theme, title: &str, right: Line) {
     let mut left = Line::default();
@@ -241,6 +241,10 @@ fn choices(
     let start = index
         .saturating_sub(count / 2)
         .min(items.len().saturating_sub(count));
+    if items.len() > count && area.right() < f.area().right() {
+        let rail = Rect::new(area.right(), area.top(), 1, area.height);
+        scrollbar(f, rail, t, start, items.len() - count);
+    }
     for (i, line) in items.skip(start).take(count).enumerate() {
         let line = if start + i == index {
             line.style(t.focus)
@@ -283,18 +287,22 @@ fn scroll(f: &mut Frame, area: Rect, t: Theme, lines: Vec<Line>, offset: &mut us
         body,
     );
     if max > 0 {
-        use ratatui::widgets::{Scrollbar, ScrollbarState};
-        let mut state = ScrollbarState::new(max + 1).position(*offset);
-        f.render_stateful_widget(
-            Scrollbar::default()
-                .begin_symbol(None)
-                .end_symbol(None)
-                .track_symbol(Some("│"))
-                .track_style(t.edge)
-                .thumb_style(t.accent),
-            gutter,
-            &mut state,
-        )
+        scrollbar(f, gutter, t, *offset, max);
     }
     max
+}
+
+fn scrollbar(f: &mut Frame, gutter: Rect, t: Theme, offset: usize, max: usize) {
+    use ratatui::widgets::{Scrollbar, ScrollbarState};
+    let mut state = ScrollbarState::new(max + 1).position(offset);
+    f.render_stateful_widget(
+        Scrollbar::default()
+            .begin_symbol(None)
+            .end_symbol(None)
+            .track_symbol(Some("│"))
+            .track_style(t.edge)
+            .thumb_style(t.accent),
+        gutter,
+        &mut state,
+    )
 }
