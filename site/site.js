@@ -1,11 +1,11 @@
-// These examples mirror the terminal recording. No filesystem access is needed.
+// Sample folder cleanup for the Atlas project in the terminal demo.
 const folders = [
-  { branch: 'codex/search', path: 'dist', mb: 1040 },
-  { branch: 'codex/sidebar', path: 'node_modules/.vite', mb: 220 },
-  { branch: 'codex/docs', path: 'dist', mb: 164 },
-  { branch: 'claude/mobile', path: 'dist', mb: 386, reason: '2 of 3 days idle', waiting: true },
-  { branch: 'codex/profile', path: 'dist', mb: 131, reason: 'Local changes' },
-  { branch: 'codex/onboarding', path: 'dist', mb: 85, reason: 'Locked in Git' }
+  { branch: 'claude/checkout', path: 'dist', mb: 1040 },
+  { branch: 'claude/checkout', path: 'node_modules/.vite', mb: 220 },
+  { branch: 'claude/coupons', path: 'dist', mb: 550 },
+  { branch: 'claude/coupons', path: 'node_modules/.vite', mb: 220 },
+  { branch: 'codex/order-history', path: 'dist', mb: 131, reason: 'Local changes' },
+  { branch: 'claude/login', path: 'dist', mb: 85, reason: 'In use', waiting: true }
 ]
 const formatSize = mb => mb === 0 ? '0 B' : mb < 1000 ? `${mb} MB` : `${(mb / 1000).toFixed(2)} GB`
 const sum = items => items.reduce((total, item) => total + item.mb, 0)

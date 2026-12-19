@@ -7,12 +7,11 @@ use std::{
     env,
     ffi::{OsStr, OsString},
     fs,
-    hash::{DefaultHasher, Hash, Hasher},
     io::{Read, Write},
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::{OnceLock, mpsc},
+    sync::{Arc, Mutex, OnceLock, mpsc},
     time::{Duration, Instant},
 };
 
@@ -55,95 +54,92 @@ fn command(dir: &Path) -> Command {
         ]);
     c
 }
-/// The file that lists what this person ignores in every project, such as
-/// `.DS_Store`. Reading it doesn't apply any other personal setting.
-fn personal_ignores() -> &'static OsStr {
-    static FILE: OnceLock<OsString> = OnceLock::new();
-    FILE.get_or_init(|| {
-        let mut c = Command::new("git");
-        for (k, _) in env::vars_os() {
-            let name = k.to_string_lossy();
-            if name.starts_with("GIT_")
-                && !matches!(
-                    name.as_ref(),
-                    "GIT_CONFIG_GLOBAL" | "GIT_CONFIG_SYSTEM" | "GIT_CONFIG_NOSYSTEM"
-                )
-            {
-                c.env_remove(k);
-            }
+/// Only read the effective excludes path for this checkout. A local or
+/// worktree setting takes precedence over the user's personal list.
+fn excludes_file(dir: &Path) -> Result<OsString> {
+    let mut c = Command::new("git");
+    for (k, _) in env::vars_os() {
+        let name = k.to_string_lossy();
+        if name.starts_with("GIT_")
+            && !matches!(
+                name.as_ref(),
+                "GIT_CONFIG_GLOBAL" | "GIT_CONFIG_SYSTEM" | "GIT_CONFIG_NOSYSTEM"
+            )
+        {
+            c.env_remove(k);
         }
-        // No repository starts at the root folder, so this skips theirs.
-        let answer = c
-            .current_dir("/")
-            .stdin(Stdio::null())
-            .args(["config", "--includes", "--type=path", "--get"])
-            .arg("core.excludesFile")
-            .output();
-        match answer {
-            Ok(r) if r.status.success() => {
-                OsStr::from_bytes(r.stdout.strip_suffix(b"\n").unwrap_or(&r.stdout)).into()
-            }
-            // Git uses this file when the setting is missing.
-            Ok(r) if r.status.code() == Some(1) => env::var_os("XDG_CONFIG_HOME")
-                .filter(|p| !p.is_empty())
-                .map(PathBuf::from)
-                .or_else(|| Some(env::home_dir()?.join(".config")))
-                .map_or("/dev/null".into(), |p| p.join("git/ignore").into()),
-            _ => "/dev/null".into(),
+    }
+    let answer = c
+        .current_dir(dir)
+        .stdin(Stdio::null())
+        .args(["config", "--includes", "--type=path", "--get"])
+        .arg("core.excludesFile")
+        .output()?;
+    Ok(match answer {
+        r if r.status.success() => {
+            OsStr::from_bytes(r.stdout.strip_suffix(b"\n").unwrap_or(&r.stdout)).into()
         }
+        // Git uses this file when the setting is missing.
+        r if r.status.code() == Some(1) => env::var_os("XDG_CONFIG_HOME")
+            .filter(|p| !p.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| Some(env::home_dir()?.join(".config")))
+            .map_or("/dev/null".into(), |p| p.join("git/ignore").into()),
+        _ => anyhow::bail!("cannot read Git ignore settings"),
     })
 }
-/// What a comparison with a project's main branch rests on, one to a line:
-/// each branch here and on a remote with its full name, the commit it names
-/// now and, for a name that stands for another branch, that branch. The last
-/// line is `HEAD` with the branch the main checkout is on.
+/// Snapshot the refs once. An unfetched origin still rules out local main.
 pub fn tips(repo: &Path) -> Result<String> {
     let format = "--format=%(refname) %(objectname) %(symref)";
-    let places = ["refs/heads", "refs/remotes"];
-    let mut listed = run(repo, &["for-each-ref", format, places[0], places[1]])?;
-    let checked_out = run(repo, &["symbolic-ref", "--short", "-q", "HEAD"]);
-    listed.push_str("HEAD ");
-    listed.push_str(checked_out.as_deref().map_or("", str::trim));
-    listed.push('\n');
+    let mut listed = run(
+        repo,
+        &["for-each-ref", format, "refs/heads", "refs/remotes"],
+    )?;
+    // for-each-ref silently omits a dangling symbolic ref.
+    if let Ok(target) = run(repo, &["symbolic-ref", "-q", "refs/remotes/origin/HEAD"]) {
+        ensure!(
+            origin_head(&listed)
+                .is_some_and(|name| target.trim() == format!("refs/remotes/origin/{name}")),
+            "Missing or changed origin default branch"
+        );
+    }
+    if !listed
+        .lines()
+        .any(|l| l.starts_with("refs/remotes/origin/"))
+        && run(repo, &["remote"])?.lines().any(|r| r == "origin")
+    {
+        listed.push_str("origin unfetched\n");
+    }
     Ok(listed)
 }
-/// The names a project's main branch can have, the likeliest first: the one
-/// its remote names, `main`, `master` and the branch of the main checkout.
-fn mains(listed: &str) -> Vec<&str> {
-    let mut names = vec![];
-    let mut checked_out = None;
-    for line in listed.lines() {
-        let mut parts = line.splitn(3, ' ');
-        match (parts.next(), parts.next(), parts.next()) {
-            (Some("refs/remotes/origin/HEAD"), _, Some(target)) => {
-                names.extend(target.strip_prefix("refs/remotes/origin/"))
-            }
-            (Some("HEAD"), Some(branch), _) if !branch.is_empty() => checked_out = Some(branch),
-            _ => {}
-        }
-    }
-    names.extend(["main", "master"]);
-    names.extend(checked_out);
-    names
+fn branches(listed: &str) -> BTreeMap<&str, &str> {
+    listed
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split(' ');
+            Some((fields.next()?, fields.next()?))
+        })
+        .collect()
 }
-/// A number that changes when a comparison read from what [`tips`] printed
-/// could come out differently: a branch that can be the main one appears,
-/// moves or goes, a branch on a remote does, or the main checkout changes
-/// branch. Another worktree's own branch moves without changing it.
-pub fn basis(listed: &str) -> u64 {
-    let names = mains(listed);
-    let mut hash = DefaultHasher::new();
-    for line in listed.lines() {
-        let name = line.split(' ').next().unwrap_or("");
-        let local = name.strip_prefix("refs/heads/");
-        if local.is_none_or(|branch| names.contains(&branch)) {
-            line.hash(&mut hash);
-        }
-    }
-    hash.finish()
+fn origin_head(listed: &str) -> Option<&str> {
+    listed.lines().find_map(|line| {
+        line.strip_prefix("refs/remotes/origin/HEAD ")?
+            .split_once(' ')?
+            .1
+            .strip_prefix("refs/remotes/origin/")
+    })
 }
 pub(crate) fn run(dir: &Path, args: &[&str]) -> Result<String> {
     finish(command(dir), dir, args)
+}
+/// Match the user's Git status for interactive checkout removal. Folder
+/// cleanup and scheduled removal still require the project's own rules.
+pub(crate) fn with_ignores(dir: &Path, checkout: &Path, args: &[&str]) -> Result<String> {
+    let mut c = command(dir);
+    let mut ignores = OsString::from("core.excludesFile=");
+    ignores.push(excludes_file(checkout)?);
+    c.arg("-c").arg(ignores);
+    finish(c, dir, args)
 }
 fn finish(mut c: Command, dir: &Path, args: &[&str]) -> Result<String> {
     let r = c
@@ -315,25 +311,6 @@ fn records(repo: &Path) -> Result<Vec<String>> {
     );
     Ok(records.map(str::to_owned).collect())
 }
-/// The commit each linked worktree is at now and the branch it is on, by its
-/// folder.
-pub type Heads = BTreeMap<PathBuf, (String, Option<String>)>;
-/// Where a project's worktrees are now. One listing answers for all of them,
-/// and for one on no branch nothing else says which commit it is at.
-pub fn heads(repo: &Path) -> Result<Heads> {
-    let field = |record: &str, key: &str| {
-        let mut lines = record.split('\0');
-        lines.find_map(|line| line.strip_prefix(key).map(str::to_owned))
-    };
-    let commit = |head: &String| head.len() >= 40 && head.bytes().all(|b| b.is_ascii_hexdigit());
-    let found = records(repo)?;
-    let found = found.iter().filter_map(|record| {
-        let head = field(record, "HEAD ").filter(commit)?;
-        let path = PathBuf::from(field(record, "worktree ")?);
-        Some((path, (head, field(record, "branch refs/heads/"))))
-    });
-    Ok(found.collect())
-}
 /// Each worktree is read when the caller asks for it, so a scan can count
 /// them as it goes.
 pub fn list(repo: &Path) -> Result<impl Iterator<Item = Result<Tree>> + '_> {
@@ -408,7 +385,10 @@ impl Tree {
         lookup(&self.repo, &self.path)
     }
     pub fn check(&self) -> Result<()> {
-        ensure!(!self.locked, "locked");
+        ensure!(
+            !self.locked && disk::vacant(&self.admin.join("locked")),
+            "locked"
+        );
         for p in [
             "MERGE_HEAD",
             "REVERT_HEAD",
@@ -426,14 +406,8 @@ impl Tree {
         plain_settings(command(&self.path), &self.path)?;
         ensure!(disk::vacant(&self.path.join(".gitmodules")), "submodule");
         nothing_hidden(command(&self.path), &self.path)?;
-        // Generated folders still have to be ignored by the project itself,
-        // and removing a whole worktree still refuses every extra file.
-        let mut c = command(&self.path);
-        let mut ignores = OsString::from("core.excludesFile=");
-        ignores.push(personal_ignores());
-        c.arg("-c").arg(ignores);
-        let status = finish(
-            c,
+        let status = with_ignores(
+            &self.path,
             &self.path,
             &[
                 "status",
@@ -512,16 +486,48 @@ impl Tree {
         let list = run(&self.path, &["ls-files", "-z", "--", scope])?;
         Ok(list.split_terminator('\0').map(PathBuf::from).collect())
     }
+    /// The same base for the list, confirmation and final check. A local
+    /// branch can include work that hasn't reached the remote yet.
+    pub(crate) fn base(&self, listed: &str) -> Option<(String, String)> {
+        let tips = branches(listed);
+        let remote = origin_head(listed);
+        if tips.contains_key("origin")
+            || (remote.is_none() && tips.contains_key("refs/remotes/origin/HEAD"))
+        {
+            return None;
+        }
+        let has_origin = tips.keys().any(|r| r.starts_with("refs/remotes/origin/"));
+        let prefix = if has_origin {
+            "refs/remotes/origin/"
+        } else {
+            "refs/heads/"
+        };
+        let choices = remote.map_or(&["main", "master"][..], |_| remote.as_slice());
+        let (name, tip) = choices.iter().find_map(|&name| {
+            tips.get(format!("{prefix}{name}").as_str())
+                .map(|&tip| (name, tip))
+        })?;
+        if self.branch.as_deref() == Some(name) {
+            return None;
+        }
+        let base = if has_origin {
+            format!("origin/{name}")
+        } else {
+            name.to_owned()
+        };
+        Some((base, tip.to_owned()))
+    }
+
     /// A clean status alone can hide ignored data, empty directories, or
     /// files whose bytes differ from the index after Git normalization.
     /// `generated` lists the only extra folders allowed, with their digests.
     pub fn pristine(&self, generated: &BTreeMap<PathBuf, String>) -> Result<String> {
-        use sha1::{Digest, Sha1};
-        self.check()?;
         ensure!(
             self.owner == Owner::Git && self.branch.is_some(),
             "owner_or_branch"
         );
+        use sha1::{Digest, Sha1};
+        self.check()?;
         let expected = run(&self.path, &["ls-tree", "-r", "-z", "HEAD"])?;
         let mut files = BTreeSet::new();
         let mut dirs = BTreeSet::new();
@@ -578,6 +584,9 @@ pub struct Commit {
 pub struct History {
     /// The branch it is compared with, such as `main` or `origin/main`.
     pub base: String,
+    /// Pin the comparison to this commit while the review is open.
+    #[serde(skip)]
+    pub tip: String,
     /// How many commits it has that the base doesn't.
     pub ahead: usize,
     /// How many commits the base has that it doesn't.
@@ -594,7 +603,7 @@ pub struct History {
     pub held: Option<Held>,
 }
 /// Where a worktree's own commits stand on its base branch.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Landed {
     /// The base holds the same files, so nothing here is missing from it.
@@ -624,6 +633,10 @@ impl History {
     const NAMED: usize = 64 * 1024;
     /// The most commits that are compared with their twins on the base.
     const TWINS: usize = 512;
+    /// Unknown history must never count as a successful comparison.
+    pub fn integrated(&self) -> bool {
+        self.ahead == 0 || matches!(self.landed, Some(Landed::Same | Landed::Merged))
+    }
     /// The worktree has commits that Botmop didn't find on the base.
     pub fn unmerged(&self) -> bool {
         self.ahead > 0 && self.landed == Some(Landed::Missing)
@@ -641,7 +654,7 @@ impl History {
     }
     /// Where the worktree's own commits stand, in a sentence.
     pub fn standing(&self) -> Option<String> {
-        let base = &self.base;
+        let base = crate::safe(&self.base);
         Some(match self.landed {
             _ if self.ahead == 0 => format!("Every commit here is already in {base}."),
             Some(Landed::Same) => format!("Nothing here is missing from {base}."),
@@ -654,55 +667,73 @@ impl History {
         })
     }
 }
+type Refs = Arc<OnceLock<Option<String>>>;
+type Comparison = (usize, usize, Option<Landed>);
+
+/// A single private file for interactive scans. Only the comparison of two
+/// immutable commits is reusable. Re-read branch names and remote copies.
+#[derive(Default)]
+pub struct Comparisons {
+    refs: Mutex<BTreeMap<PathBuf, Refs>>,
+    previous: BTreeMap<String, Comparison>,
+    seen: Mutex<BTreeMap<String, Comparison>>,
+}
+
+impl Comparisons {
+    const FILE: &str = "comparisons.json";
+
+    pub fn load(dir: &Path) -> Self {
+        let previous = disk::read(&dir.join(Self::FILE), 1024 * 1024)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
+        Self {
+            previous,
+            ..Default::default()
+        }
+    }
+
+    /// Save only comparisons seen this run, bounding the cache to one scan.
+    pub fn save(&self, dir: &Path) {
+        if let Ok(seen) = self.seen.lock()
+            && !seen.is_empty()
+            && *seen != self.previous
+        {
+            let _ = crate::journal::store(dir, Self::FILE, &*seen);
+        }
+    }
+
+    pub fn history(&self, tree: &Tree) -> Result<Option<History>> {
+        // Resolve a repository once per scan, outside the map lock so
+        // unrelated repositories can still be read in parallel.
+        let refs = self
+            .refs
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Git scan interrupted"))?
+            .entry(tree.repo.clone())
+            .or_default()
+            .clone();
+        let listed = refs
+            .get_or_init(|| tips(&tree.repo).ok())
+            .as_deref()
+            .context("Cannot read Git branches")?;
+        tree.compare(listed, Some(self))
+    }
+}
+
 impl Tree {
-    /// Compare this worktree with the project's main branch: the one its
-    /// remote names, or `main`, `master` or the branch of the main checkout.
-    /// Where a branch exists both here and on the remote, the closer one
-    /// counts. Returns nothing when there is no such branch.
-    ///
     /// Git runs in the main checkout and never in the worktree, where a
     /// running program would make the worktree look in use.
     pub fn history(&self) -> Result<Option<History>> {
         self.history_from(&tips(&self.repo)?)
     }
-    /// This worktree at the commit and on the branch that [`heads`] found
-    /// it. One that the listing lacks stays as it was.
-    pub fn now(&self, heads: &Heads) -> Self {
-        let Some((head, branch)) = heads.get(&self.path) else {
-            return self.clone();
-        };
-        Self {
-            head: head.clone(),
-            branch: branch.clone(),
-            ..self.clone()
-        }
-    }
-    /// A number that changes when this worktree's comparison, read from what
-    /// [`tips`] printed, could come out differently: what [`basis`] numbers,
-    /// the worktree's own branch and the commit that branch names. A worktree
-    /// on no branch is at a commit of its own, which counts in its place.
-    pub fn basis(&self, listed: &str) -> u64 {
-        let own = self.branch.as_ref().map(|b| format!("refs/heads/{b} "));
-        let own = own.and_then(|own| listed.lines().find(|line| line.starts_with(&own)));
-        let detached = self.branch.is_none().then_some(&self.head);
-        let mut hash = DefaultHasher::new();
-        (basis(listed), &self.branch, own, detached).hash(&mut hash);
-        hash.finish()
-    }
-    /// The same, from what [`tips`] printed. Whoever keeps the answer can
-    /// then tell with [`Tree::basis`] whether it still holds.
     pub fn history_from(&self, listed: &str) -> Result<Option<History>> {
+        self.compare(listed, None)
+    }
+    fn compare(&self, listed: &str, cache: Option<&Comparisons>) -> Result<Option<History>> {
         // Each branch with the commit it names now. Everything below compares
         // with that commit, so a branch that moves meanwhile changes nothing.
-        let mut known = BTreeMap::new();
-        for line in listed.lines() {
-            let mut parts = line.splitn(3, ' ');
-            let (name, commit) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
-            if name != "refs/remotes/origin/HEAD" && name != "HEAD" {
-                known.insert(name, commit);
-            }
-        }
-        let names = mains(listed);
+        let known = branches(listed);
         let own = self.branch.as_ref().map(|b| format!("refs/heads/{b}"));
         // The worktree's own branch may have a commit that was made after
         // the worktree was listed. Its commits are the branch's as it is now.
@@ -712,41 +743,81 @@ impl Tree {
                 head: tip.into(),
                 ..self.clone()
             };
-            return moved.history_from(listed);
+            return moved.compare(listed, cache);
         }
-        let mut best: Option<(usize, usize, String, &str)> = None;
-        for name in names {
-            for base in [
-                format!("refs/remotes/origin/{name}"),
-                format!("refs/heads/{name}"),
-            ] {
-                let Some(&tip) = known
-                    .get(base.as_str())
-                    .filter(|_| own.as_ref() != Some(&base))
-                else {
-                    continue;
-                };
-                let range = format!("{tip}...{}", self.head);
-                let counts = run(
-                    &self.repo,
-                    &["rev-list", "--left-right", "--count", &range, "--"],
-                )?;
-                let (behind, ahead) = counts
-                    .trim()
-                    .split_once('\t')
-                    .context("unexpected commit count")?;
-                let (behind, ahead) = (behind.parse()?, ahead.parse()?);
-                if best.as_ref().is_none_or(|(least, ..)| ahead < *least) {
-                    best = Some((ahead, behind, base, tip));
-                }
-            }
-            if best.is_some() {
-                break;
-            }
-        }
-        let Some((ahead, behind, base, tip)) = best else {
+        let Some((base, tip)) = self.base(listed) else {
             return Ok(None);
         };
+        let cached = cache
+            .filter(|_| {
+                disk::vacant(&self.repo.join(".git/shallow"))
+                    && disk::vacant(&self.repo.join(".git/info/grafts"))
+            })
+            .map(|cache| {
+                let key = format!(
+                    "{}:{}:{}:{}:{}",
+                    env!("CARGO_PKG_VERSION"),
+                    self.repo_id.dev,
+                    self.repo_id.ino,
+                    self.head,
+                    tip
+                );
+                (cache, blake3::hash(key.as_bytes()).to_hex().to_string())
+            });
+        let (ahead, behind, landed) = match cached
+            .as_ref()
+            .and_then(|(cache, key)| cache.previous.get(key))
+        {
+            Some(&answer) => answer,
+            None => self.compare_commits(&tip)?,
+        };
+        if let Some((cache, key)) = cached
+            && (ahead == 0 || landed.is_some())
+            && let Ok(mut seen) = cache.seen.lock()
+        {
+            seen.insert(key, (ahead, behind, landed));
+        }
+        let commits = if ahead == 0 {
+            vec![]
+        } else {
+            self.commits(&tip)?
+        };
+        let held = match landed {
+            Some(Landed::Missing) => self.held(&tip, listed),
+            _ => None,
+        };
+        let remote = base.starts_with("origin/");
+        Ok(Some(History {
+            base,
+            tip,
+            ahead,
+            behind,
+            commits,
+            remote,
+            landed,
+            held,
+        }))
+    }
+    fn compare_commits(&self, tip: &str) -> Result<Comparison> {
+        let range = format!("{tip}...{}", self.head);
+        let counts = run(
+            &self.repo,
+            &["rev-list", "--left-right", "--count", &range, "--"],
+        )?;
+        let (behind, ahead) = counts
+            .trim()
+            .split_once('\t')
+            .context("unexpected commit count")?;
+        let (behind, ahead) = (behind.parse()?, ahead.parse()?);
+        let landed = if ahead == 0 {
+            None
+        } else {
+            self.landed(tip, behind, ahead).unwrap_or(None)
+        };
+        Ok((ahead, behind, landed))
+    }
+
+    fn commits(&self, tip: &str) -> Result<Vec<Commit>> {
         // A project's own settings could make Git start a signature checker.
         let log = command(&self.repo)
             .args(["--literal-pathspecs", "log", "-z", "--no-show-signature"])
@@ -769,29 +840,7 @@ impl Tree {
                 })
             })
             .collect();
-        let landed = match ahead {
-            0 => None,
-            // What the commits are is known either way.
-            _ => self.landed(tip, behind, &commits).unwrap_or(None),
-        };
-        let held = match landed {
-            Some(Landed::Missing) => self.held(tip, listed),
-            _ => None,
-        };
-        let remote = base.starts_with("refs/remotes/");
-        let short = base
-            .strip_prefix("refs/heads/")
-            .or_else(|| base.strip_prefix("refs/remotes/"))
-            .unwrap_or(&base);
-        Ok(Some(History {
-            base: crate::safe(short),
-            ahead,
-            behind,
-            commits,
-            remote,
-            landed,
-            held,
-        }))
+        Ok(commits)
     }
     /// Look for a branch on a remote that holds every commit here that
     /// `base` lacks. Without one, count the commits that no remote holds.
@@ -840,14 +889,22 @@ impl Tree {
     }
     /// Where this worktree's own commits stand on `base`. Like `history`,
     /// this only reads and stays out of the worktree. Nothing when it can't
-    /// tell in the time it has. `own` lists the worktree's commits.
-    fn landed(&self, base: &str, behind: usize, own: &[Commit]) -> Result<Option<Landed>> {
+    /// tell in the time it has.
+    fn landed(&self, base: &str, behind: usize, ahead: usize) -> Result<Option<Landed>> {
         let until = Instant::now() + History::PATIENCE;
         let git = |args: &[&str]| {
             let mut c = command(&self.repo);
             c.arg("--literal-pathspecs").args(args);
             c
         };
+        // A three-dot diff needs one unambiguous common starting point.
+        let forks = within(git(&["merge-base", "--all", base, &self.head]), until)?;
+        let forks = String::from_utf8_lossy(&forks);
+        let mut forks = forks.lines();
+        let fork = forks.next().context("no commit in common")?;
+        if forks.next().is_some() {
+            return Ok(None);
+        }
         let trees = [
             format!("{base}^{{tree}}"),
             format!("{}^{{tree}}", self.head),
@@ -879,11 +936,14 @@ impl Tree {
         // After a rebase or a cherry-pick each commit has a twin on the base.
         // A single commit is its own whole change, so the search below finds
         // its twin too.
-        if own.len() > 1 {
+        let mut unplaced = false;
+        if ahead > 1 {
             match self.twins(&ours, &plain, until)? {
                 Some(true) => return Ok(Some(Landed::Merged)),
                 Some(false) => {}
-                None => return Ok(None),
+                // An ambiguous individual edit doesn't rule out a clear
+                // squash of the complete change.
+                None => unplaced = true,
             }
         }
         // A squash puts all of them in one commit. Compare what they change
@@ -927,22 +987,19 @@ impl Tree {
             .filter(|(id, _)| *id == whole)
             .map(|(_, commit)| commit)
             .collect();
+
         if found.is_empty() {
-            return Ok(Some(Landed::Missing));
+            return Ok((!unplaced).then_some(Landed::Missing));
         }
         // Such a name fits every commit that makes edits which look the same
         // anywhere in those files, such as the same number raised in a second
         // place. The squash makes the worktree's own edits: the same text to
         // the letter, at the same lines once the lines the base added and
         // removed above them are counted.
-        let fork = within(git(&["merge-base", base, &self.head]), until)?;
-        let fork = String::from_utf8_lossy(&fork);
-        let fork = fork.lines().next().context("no commit in common")?;
         let places = |from: &str, to: &str| self.patch(&plain, from, to, &paths, until);
         let ours = places(fork, &self.head)?;
         // Whether a commit makes the same edits where nothing says at which
         // lines: the base moved or rewrote those very lines first.
-        let mut unplaced = false;
         for commit in &found {
             let before = format!("{commit}^");
             // A commit that can't be read this way, such as a project's

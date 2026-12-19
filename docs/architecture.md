@@ -1,6 +1,6 @@
 # Architecture
 
-The terminal and JSON reports share one Rust library. The same checks run during previews, one-time cleanup and scheduled jobs.
+The terminal and JSON reports share one Rust library. A scan identifies candidates. Each cleanup runs fresh checks against the selection and the rules for that operation.
 
 ```text
 Git registration ──┐
@@ -18,9 +18,9 @@ GitHub PR evidence ─── merged rule only ───────────�
 | Module | Responsibility |
 | --- | --- |
 | [projects](../src/projects.rs) | Find repositories in the current folder, agent storage and project folders |
-| [git](../src/git.rs) | Verify both ends of a registration, inspect Git state and compare tracked bytes to the commit |
+| [git](../src/git.rs) | Verify worktree registration and Git state, compare changes against the base and cache comparisons |
 | [disk](../src/disk.rs) | Account for private storage, record outlines and manifests, anchor filesystem operations to directory handles and rename without overwriting |
-| [artifact](../src/artifact.rs) | Check supported output formats and reject unfamiliar layouts |
+| [artifact](../src/artifact.rs) | Check supported output formats and identify entries that require individual review |
 | [activity](../src/activity.rs) | Capture local process and open-path evidence from `ps` and `lsof` on macOS or `/proc` on Linux |
 | [inventory](../src/inventory.rs) | Combine checks into a report and prevent overlapping output estimates |
 | [policy](../src/policy.rs) | Apply observation windows and explain reason codes |
@@ -31,11 +31,17 @@ GitHub PR evidence ─── merged rule only ───────────�
 | [report](../src/report.rs) | Describe what a scheduled check changed and post it to a chat webhook |
 | [setup](../src/setup.rs) | Collect and confirm cleanup preferences and repository rules |
 | [console](../src/console.rs) | Format plain reports, sizes and status explanations |
-| [ui](../src/ui.rs) | Render keyboard controls, progress, method selection and review with Ratatui |
+| [ui](../src/ui.rs) | Render live results, the project chart, folder selection and worktree review with Ratatui |
+
+## Live results
+
+The browser combines disk measurements with Git comparisons as they arrive. Each repository gets one snapshot of its branch tips per scan. The browser can reuse comparisons from `comparisons.json` when the version, repository and both commits match. The file stores counts and merge results. It cannot authorize a deletion.
+
+The list and [Projects chart](../src/ui/projects.rs) use the same state for each worktree. Shared blocks count once in the smallest group that contains all copies. Reviewing a batch freezes the selection while background checks continue.
 
 ## From preview to removal
 
-A scan reads local data without creating a journal. It checks several worktrees at a time and reports each one when its check ends, so the browser can list them before the scan is over. An approved folder is tied to the checkout, relative path, parent and directory identities, and an outline of the folder. The outline is a BLAKE3 hash of every entry’s name, inode, mode, size and times, including the change time that no program can set back. A scan doesn’t read the files themselves. Cleanup does, once before it moves the folder and once after, and the two readings have to agree. Rules identify the repository and worktree root by device and inode. A changed fingerprint restarts observation.
+The read-only scan uses local data. It checks several worktrees at a time and reports each one when its check ends, so the browser can list them before the scan is over. An approved folder is tied to the checkout, relative path, parent and directory identities, and an outline of the folder. The outline is a BLAKE3 hash of every entry’s name, inode, mode, size and times, including the change time that no program can set back. Building the outline uses metadata. Cleanup does, once before it moves the folder and once after, and the two readings have to agree. Rules identify the repository and worktree root by device and inode. A changed fingerprint restarts observation.
 
 Only one process can write the journal at a time. It syncs a temporary snapshot, replaces the journal atomically and syncs the directory. Recording intent before each move lets later commands detect interruptions without repeating a deletion.
 
@@ -43,10 +49,11 @@ Queued jobs and rules keep the method approved at setup.
 
 - **Trash** records the destination returned by [FileManager](https://developer.apple.com/documentation/foundation/filemanager/trashitem%28at%3Aresultingitemurl%3A%29). A failed move stops cleanup.
 - **Permanent deletion** reads every file in the staged folder into a fresh manifest, then walks it in reverse. Botmop compares each file’s contents with the manifest before unlinking it. New entries prevent removal of their parent directory.
-- **Worktree retirement** uses Git and keeps a recovery reference. Botmop never falls back to recursive force deletion.
+- **Interactive worktree removal** rechecks inactivity, local changes, the checkout stamp and the current base. Git removes the checkout, including ignored files. The branch and recovery reference remain.
+- **Scheduled worktree removal** uses a verified GitHub merge and an undo window. It rejects extra ignored files. Both paths use Git’s worktree commands.
 
 ## Trust boundary
 
-Botmop assumes a trusted machine, Git installation, executable search path, repository and state directory. Its Git commands ignore inherited Git variables and disable hooks, filesystem monitors and lazy fetching. The only personal setting they use is the global ignore list, and only to look for local changes. Botmop rejects unsupported filters and submodules. A process with the same user privileges can still change state or race the final filesystem check.
+Botmop assumes a trusted machine, Git installation, executable search path, repository and state directory. Its Git commands ignore inherited Git variables and disable hooks, filesystem monitors and lazy fetching. Status and interactive worktree removal use Git’s effective excludes file for the checkout. Folder eligibility uses project rules. Botmop rejects unsupported filters and submodules. A process with the same user privileges can still change state or race the final filesystem check.
 
 The [integration tests](../tests/safety.rs) use temporary repositories, simulated GitHub responses, process snapshots and clocks to reproduce failures and waiting periods offline.

@@ -1,5 +1,5 @@
 //! A path is a hint for discovery. Every candidate also needs repository
-//! evidence, a recognized file set, and an explicit disposal grant.
+//! evidence. A layout we can’t verify needs a separate choice in the browser.
 use crate::{
     disk::{self, Entry, Manifest},
     git::{self, Tree},
@@ -136,7 +136,22 @@ fn package(output: &Path, kind: Kind) -> Option<&Path> {
     output.ancestors().nth(up)
 }
 
+/// Only these layout mismatches can become an explicit manual choice.
+/// Other errors remain blockers, as do failures inside a larger install.
+#[derive(Debug)]
+pub(crate) struct Review {
+    pub code: &'static str,
+    pub detail: String,
+}
 pub fn verify(t: &Tree, rel: &Path, kind: Kind) -> Result<Manifest> {
+    let (manifest, review) = assess(t, rel, kind)?;
+    if let Some(reason) = review {
+        bail!(reason.code)
+    }
+    Ok(manifest)
+}
+
+pub(crate) fn assess(t: &Tree, rel: &Path, kind: Kind) -> Result<(Manifest, Option<Review>)> {
     ensure!(
         Kind::at(rel) == Some(kind) && !rel.is_absolute() && disk::valid_path(rel),
         "unexpected_path"
@@ -184,8 +199,8 @@ pub fn verify(t: &Tree, rel: &Path, kind: Kind) -> Result<Manifest> {
         kind == Kind::Swift || !m.entries.iter().any(|e| suspect(&e.relative)),
         "sensitive_file"
     );
-    contents(t, pkg, &root, kind, &meta, &m)?;
-    Ok(m)
+    let review = contents(t, pkg, &root, kind, &meta, &m)?;
+    Ok((m, review))
 }
 fn contents(
     t: &Tree,
@@ -194,26 +209,27 @@ fn contents(
     kind: Kind,
     meta: &Value,
     m: &Manifest,
-) -> Result<()> {
+) -> Result<Option<Review>> {
     ensure!(
         kind.links() || !m.entries.iter().any(|e| e.link.is_some() || e.shared),
         "unsafe_entry"
     );
     match kind {
-        Kind::Build => build(t, pkg, root, meta, m),
+        Kind::Build => return build(t, pkg, root, meta, m),
         Kind::Vite => {
             // Vitest and VitePress bring their own Vite.
             declared(t, pkg, meta, &["vite", "vitest", "vitepress"])?;
-            vite(root, m)
+            vite(root, m)?
         }
         Kind::Vitest => {
             declared(t, pkg, meta, &["vitest"])?;
-            vitest(root, m)
+            return vitest(root, m);
         }
-        Kind::Npm => npm(t, pkg, root, meta, m),
-        Kind::Browsers => browsers(root, pkg, m),
-        Kind::Swift => swift(root, m),
+        Kind::Npm => npm(t, pkg, root, meta, m)?,
+        Kind::Browsers => browsers(root, pkg, m)?,
+        Kind::Swift => swift(root, m)?,
     }
+    Ok(None)
 }
 fn producer(meta: &Value, names: &[&str]) -> Result<()> {
     ensure!(
@@ -254,31 +270,58 @@ fn runs(pkg: &Value, command: &str) -> bool {
             .any(|s| s.contains(command))
     })
 }
-fn build(t: &Tree, pkg: &Path, root: &Path, meta: &Value, m: &Manifest) -> Result<()> {
+fn build(t: &Tree, pkg: &Path, root: &Path, meta: &Value, m: &Manifest) -> Result<Option<Review>> {
     let scripts = meta["scripts"].as_object().context("no_build_script")?;
     let test = root.ends_with("dist-test");
-    ensure!(
-        scripts
-            .values()
-            .filter_map(Value::as_str)
-            .any(
-                |s| (s.contains("vite build") || s.contains("vitepress build"))
-                    && (!test || s.contains("dist-test"))
-            ),
-        "unknown_build"
-    );
+    let named = scripts.values().filter_map(Value::as_str).any(|s| {
+        (s.contains("vite build") || s.contains("vitepress build"))
+            && (!test || s.contains("dist-test"))
+    });
+    // A wrapper script or configured outDir can hide the output name.
+    // Still require the package and a compiled site.
+    if !named {
+        ensure!(
+            runs(meta, "vite build")
+                || runs(meta, "vitepress build")
+                || producer(meta, &["vite", "vitepress"]).is_ok(),
+            "unknown_build"
+        );
+    }
     let indexed = m
         .entries
         .iter()
         .any(|e| e.relative == Path::new("hashmap.json"));
-    if indexed && runs(meta, "vitepress build") {
-        let unknown = originals(t, pkg, root, m, vitepress_site(root, m)?, None)?;
-        ensure!(unknown.is_empty(), "unexpected_build_entry");
-        Ok(())
+    let docs = indexed && runs(meta, "vitepress build");
+    let mut unclear = BTreeSet::new();
+    let (unknown, run) = if docs {
+        (vitepress_site(root, m, &mut unclear)?, None)
     } else {
-        let (unknown, run) = vite_site(root, m)?;
-        offline(root, meta, m, &originals(t, pkg, root, m, unknown, run)?)
+        vite_site(root, m, &mut unclear)?
+    };
+    let unknown = originals(t, pkg, root, m, unknown, run)?;
+    if let Some(first) = unknown.first()
+        && (docs || !offline(root, meta, m, &unknown)?)
+    {
+        let more = match unknown.len() - 1 {
+            0 => String::new(),
+            n => format!(" + {n} more"),
+        };
+        return Ok(Some(Review {
+            code: "unexpected_build_entry",
+            detail: format!("Extra file · {}{more}", first.relative.display()),
+        }));
     }
+    loaded(root, m, &mut unclear)?;
+    if let Some(file) = unclear.first() {
+        return Ok(Some(Review {
+            code: "unexpected_build_entry",
+            detail: format!("Unreferenced asset · {file}"),
+        }));
+    }
+    Ok((!named).then(|| Review {
+        code: "unknown_build",
+        detail: "Build script does not name this output".into(),
+    }))
 }
 
 /// Vite and VitePress copy the `public` folder unchanged. An identical tracked
@@ -367,21 +410,21 @@ fn originals<'a>(
 /// Accept the service worker that vite-plugin-pwa adds. It lists the build's
 /// own files and is written after them, so a handwritten one or one from an
 /// earlier build doesn't fit.
-fn offline(root: &Path, meta: &Value, m: &Manifest, unknown: &[&Entry]) -> Result<()> {
-    const UNEXPECTED: &str = "unexpected_build_entry";
-    if unknown.is_empty() {
-        return Ok(());
+fn offline(root: &Path, meta: &Value, m: &Manifest, unknown: &[&Entry]) -> Result<bool> {
+    if producer(meta, &["vite-plugin-pwa"]).is_err() {
+        return Ok(false);
     }
-    ensure!(producer(meta, &["vite-plugin-pwa"]).is_ok(), UNEXPECTED);
-    let read = |rel: &Path| {
-        let text = disk::read(&root.join(rel), 64 * 1024 * 1024)?;
-        String::from_utf8(text).ok().context(UNEXPECTED)
-    };
+    let read = |rel: &Path| disk::read(&root.join(rel), 64 * 1024 * 1024);
     let mut added = BTreeMap::new();
     for e in unknown {
         let name = e.relative.to_str().unwrap();
-        ensure!(!e.directory && !name.contains('/'), UNEXPECTED);
-        added.insert(name, (read(&e.relative)?, e.mtime));
+        if e.directory || name.contains('/') {
+            continue;
+        }
+        let Ok(text) = String::from_utf8(read(&e.relative)?) else {
+            continue;
+        };
+        added.insert(name, (text, e.mtime));
     }
     let files: BTreeMap<_, _> = m
         .entries
@@ -389,24 +432,28 @@ fn offline(root: &Path, meta: &Value, m: &Manifest, unknown: &[&Entry]) -> Resul
         .filter(|e| !e.directory)
         .map(|e| (e.relative.to_str().unwrap(), e.mtime))
         .collect();
-    let index = read(Path::new("index.html"))?;
-    let (worker, (code, end)) = added
-        .iter()
-        .find(|(name, (code, _))| {
-            let listed = precached(code);
-            name.ends_with(".js")
-                && listed.iter().all(|f| files.contains_key(f))
-                && listed
-                    .iter()
-                    .any(|f| f.starts_with("assets/") && f.ends_with("js") && index.contains(f))
-        })
-        .context(UNEXPECTED)?;
+    let index = String::from_utf8(read(Path::new("index.html"))?)?;
+    let Some((worker, (code, end))) = added.iter().find(|(name, (code, _))| {
+        let listed = precached(code);
+        name.ends_with(".js")
+            && listed.iter().all(|f| files.contains_key(f))
+            && listed
+                .iter()
+                .any(|f| f.starts_with("assets/") && f.ends_with("js") && index.contains(f))
+    }) else {
+        return Ok(false);
+    };
     ensure!(
         files
             .iter()
             .all(|(name, mtime)| added.contains_key(name) || mtime <= end),
         "later_writes"
     );
+    // Extras can require review, but never excuse a later write to a
+    // recognized build file.
+    if added.len() != unknown.len() {
+        return Ok(false);
+    }
     for (name, (text, _)) in &added {
         let known = if let Some(file) = name.strip_suffix(".map") {
             let link = format!("//# sourceMappingURL={name}");
@@ -420,9 +467,11 @@ fn offline(root: &Path, meta: &Value, m: &Manifest, unknown: &[&Entry]) -> Resul
         } else {
             name == worker || (runtime(name, text) && code.contains(&format!("./{}", &name[..16])))
         };
-        ensure!(known, UNEXPECTED);
+        if !known {
+            return Ok(false);
+        }
     }
-    Ok(())
+    Ok(true)
 }
 /// The files in a Workbox list, such as `{url:"index.html",revision:null}`.
 fn precached(code: &str) -> Vec<&str> {
@@ -564,12 +613,15 @@ fn vite_record(root: &Path, m: &Manifest) -> Option<i64> {
 /// list places them in, when the folder holds that list.
 type Unexplained<'a> = (Vec<&'a Entry>, Option<(i64, i64)>);
 /// Sort a Vite build's files into the ones its layout explains and the rest.
-fn vite_site<'a>(root: &Path, m: &'a Manifest) -> Result<Unexplained<'a>> {
+fn vite_site<'a>(
+    root: &Path,
+    m: &'a Manifest,
+    unclear: &mut BTreeSet<String>,
+) -> Result<Unexplained<'a>> {
     let index = String::from_utf8(disk::read(&root.join("index.html"), 16 * 1024 * 1024)?)?;
     let mut bundle = false;
     let mut completed = None;
     let mut unknown = vec![];
-    let mut unclear = BTreeSet::new();
     let pages = json(&root.join("indexnow-manifest.json"))
         .ok()
         .and_then(|v| v["urls"].as_object().cloned())
@@ -636,8 +688,6 @@ fn vite_site<'a>(root: &Path, m: &'a Manifest) -> Result<Unexplained<'a>> {
         }
     }
     ensure!(bundle, "missing_bundle");
-    loaded(root, m, &mut unclear)?;
-    ensure!(unclear.is_empty(), "unexpected_build_entry");
     // Nothing is written once the build has ended. With Vite's list that is
     // the end of the run around it, and every other record has to fall inside
     // the same run. Without the list there is no run to go by, so the record
@@ -657,7 +707,11 @@ fn vite_site<'a>(root: &Path, m: &'a Manifest) -> Result<Unexplained<'a>> {
 
 /// VitePress names files `name.hash` and records every page in hashmap.json,
 /// which it writes after the pages. Only the sitemap comes later.
-fn vitepress_site<'a>(root: &Path, m: &'a Manifest) -> Result<Vec<&'a Entry>> {
+fn vitepress_site<'a>(
+    root: &Path,
+    m: &'a Manifest,
+    unclear: &mut BTreeSet<String>,
+) -> Result<Vec<&'a Entry>> {
     let record = json(&root.join("hashmap.json"))?;
     let pages = record
         .as_object()
@@ -666,7 +720,6 @@ fn vitepress_site<'a>(root: &Path, m: &'a Manifest) -> Result<Vec<&'a Entry>> {
     let shell = String::from_utf8(disk::read(&root.join("404.html"), 16 * 1024 * 1024)?)?;
     let mut bundle = false;
     let mut unknown = vec![];
-    let mut unclear = BTreeSet::new();
     let mut end = 0;
     for e in m.entries.iter().skip(1) {
         let p = e.relative.to_str().unwrap();
@@ -706,8 +759,6 @@ fn vitepress_site<'a>(root: &Path, m: &'a Manifest) -> Result<Vec<&'a Entry>> {
         }
     }
     ensure!(bundle, "missing_bundle");
-    loaded(root, m, &mut unclear)?;
-    ensure!(unclear.is_empty(), "unexpected_build_entry");
     ensure!(
         m.entries
             .iter()
@@ -731,7 +782,7 @@ fn cache_tag(path: &Path) -> Result<()> {
 /// project. Return whether this entry is a results file.
 fn vitest_results(root: &Path, e: &Entry, rel: &Path) -> Result<bool> {
     let parts: Vec<_> = rel.iter().filter_map(|s| s.to_str()).collect();
-    let project = |s: &str| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit());
+    let project = |s: &str| hex(s, 40);
     match parts[..] {
         [] if e.directory => Ok(false),
         [dir] if e.directory && project(dir) => Ok(false),
@@ -750,7 +801,7 @@ fn results(root: &Path, e: &Entry) -> Result<bool> {
     Ok(true)
 }
 
-fn vitest(root: &Path, m: &Manifest) -> Result<()> {
+fn vitest(root: &Path, m: &Manifest) -> Result<Option<Review>> {
     cache_tag(&root.join("CACHEDIR.TAG"))?;
     ensure!(
         json(&root.join("_metadata.json"))?["lockfileHash"]
@@ -758,19 +809,27 @@ fn vitest(root: &Path, m: &Manifest) -> Result<()> {
             .is_some_and(|s| !s.is_empty()),
         "cache_metadata"
     );
+    let mut extra = None;
     for e in m.entries.iter().skip(1) {
         let s = e.relative.to_str().unwrap();
-        ensure!(
-            !e.directory
-                && (matches!(s, "CACHEDIR.TAG" | "_metadata.json")
-                    || (s.starts_with("_manifest-")
-                        && s.ends_with(".json")
-                        && json(&root.join(s))?.is_object())
-                    || (s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit()))),
-            "unknown_cache_file"
-        );
+        ensure!(!s.ends_with(".lock") && s != "lock", "cache_locked");
+        if e.directory {
+            extra.get_or_insert(s);
+            continue;
+        }
+        let known = matches!(s, "CACHEDIR.TAG" | "_metadata.json")
+            || hex(s, 40)
+            || (s.starts_with("_manifest-")
+                && s.ends_with(".json")
+                && json(&root.join(s))?.is_object());
+        if !known {
+            extra.get_or_insert(s);
+        }
     }
-    Ok(())
+    Ok(extra.map(|name| Review {
+        code: "unknown_cache_file",
+        detail: format!("Extra cache entry · {name}"),
+    }))
 }
 
 fn vite(root: &Path, m: &Manifest) -> Result<()> {
@@ -888,7 +947,10 @@ fn caches<'a>(
                 })
                 .collect(),
         };
-        contents(t, pkg, &path, kind, meta, &part)?;
+        if let Some(review) = contents(t, pkg, &path, kind, meta, &part)? {
+            // Selecting the install must never approve the cache inside it.
+            bail!(review.code)
+        }
         found.push(dir.relative.as_path());
     }
     Ok(found)

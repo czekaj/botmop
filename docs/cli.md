@@ -4,7 +4,7 @@
 botmop [--repo DIR] [--plain] [--no-motion] [--json] [COMMAND]
 ```
 
-Run `botmop help <command>` for flags. With no command, Botmop opens the worktree browser in a terminal and prints a scan when redirected. `botmop clean` opens the same browser with the [filters](#inventory-and-one-time-cleanup) you give it.
+With no command, Botmop opens the worktree browser in a terminal and prints a scan when redirected. Use `botmop --days 7` to change the idle period. `botmop clean` is for scripts and never prompts.
 
 ## Worktree browser
 
@@ -14,20 +14,29 @@ Run `botmop help <command>` for flags. With no command, Botmop opens the worktre
 | Enter | Open the selected worktree’s status card |
 | ← / → | Move to another worktree’s card |
 | `/` | Filter the list |
-| `s` | Sort by size or age |
+| `s` | Cycle through largest first, grouped by state, and oldest first, including during a scan |
+| `p` | Compare all projects. Use ↑ / ↓ to see each breakdown. Enter filters the list to that repository. Esc returns without changing the list |
 | Space | Omit a worktree from this selection or include it again |
-| `c` | Review eligible folders in the filtered list, excluding omitted worktrees |
+| `c` | Review folders in the open worktree or, from the list, all checked rows in the filter except omitted worktrees |
+| `w` | [Review finished worktrees](first-run.md#remove-a-finished-worktree) in the filtered list, or just the open card. Press `y` to remove the displayed batch. |
+| `d` | Toggle detailed checks, sizes and commit history on the card |
 | Esc / `q` | Go back or quit |
 
-**↑2** after a worktree’s name means two of its commits aren’t in the main branch. The mark appears whatever the cleanup status is. The card and the panel under the list say whether only this computer has those commits or a branch on the remote has them, as of your last fetch.
+In Projects, each row shows the project’s share of the measured worktree space. Each segment is a cleanup state. Below the chart, the highlighted project’s breakdown shows the number of worktrees, size and share for each state. These are whole worktree sizes, including worktrees you omitted from cleanup. Unmeasured worktrees count as checking. Shared blocks count once. Space shared across states appears as Shared for that project. Space shared across projects appears beside the overall total. Press Esc in the list to clear a search, then the project filter.
 
-The status card says whether the worktree can be cleaned now, has to wait or stays as it is, and shows each check behind that answer. It lists the build and package folders with their sizes and the reason for each one Botmop leaves in place. Under **Other files** it names the largest folders outside them, such as a build folder of a kind Botmop doesn’t clean. It ends with the messages of the worktree’s own commits. When Botmop can tell, a line above the commits says whether the same changes were merged into the project’s main branch, for example as a squash, or that it didn’t find them there. A commit on the main branch counts as a squash of the worktree’s changes when it makes the same edits, to the letter, at the same lines. The same goes for the copy of each commit that a rebase or a cherry-pick leaves there. When the main branch moved or rewrote those lines first, Botmop says it couldn’t tell. Botmop compares with the remote’s main branch as you last fetched it. It compares with your local main branch instead when the project has no remote one, or when the local one already holds more of the worktree’s commits. It looks for at most five seconds.
+**↑2** after a worktree’s name means two of its commits aren’t in the main branch. The mark appears whatever the cleanup status is. The card and the line below the list say whether only this computer has those commits or a branch on the remote has them, as of your last fetch.
 
-The list opens as soon as Botmop has found your worktrees. Each row shows its size and status when that worktree’s check ends, and `c` becomes available after the last one. On the cleanup screen, `i` checks the npm packages and Playwright browsers Botmop found and adds the ones that pass. Press `q` or Ctrl-C to quit at any time, including while Botmop is still looking.
+The card shows the available actions and estimated savings. Press `d` for folder names, checks and commit messages. The list and removal check use the same base. A complete match after a squash or rebase counts even when the commit IDs differ. Unknown results stay out of the batch.
 
-While Botmop cleans, the screen names the folder it is on and counts them. Press `q` or Ctrl-C to stop. Botmop finishes a folder it has already moved and leaves the others as they were. The summary says how many it left.
+The interactive browser reuses Git comparisons from the last run when both commits match. Botmop keeps counts and merge results in `comparisons.json` beside the journal. A missing or unreadable cache just means another comparison. File changes, activity and the final removal check are always checked live.
 
-The browser needs at least 48 columns and 14 rows. Use `--no-motion` for static progress, `NO_COLOR` for monochrome or `--plain` for scrollback.
+Press `c` as soon as the rows you want have finished. New results stay outside the review. On the folder screen, Space toggles a row. Folders marked **Check contents** start unchecked and need individual selection. Press `i` to check npm installations and Playwright browsers. Enter reviews the paths and method before anything moves.
+
+Press `q` or Ctrl-C to quit. During folder cleanup Botmop finishes a folder it has already moved and leaves the rest in place.
+
+Use `botmop --when-quiet` to include folders that have to wait for an app to quit. `--trash` or `--delete` sets the method for folder cleanup. You still review the selection and confirm.
+
+The browser adapts to windows as small as 36 columns by 10 rows. In narrow windows a check mark identifies finished worktrees and the selected row’s status appears below the list. Wider windows show longer names and a status for each row. Use `--no-motion` for static progress, `NO_COLOR` for monochrome or `--plain` for scrollback.
 
 ## Inventory and one-time cleanup
 
@@ -37,17 +46,18 @@ The browser needs at least 48 columns and 14 rows. Use `--no-motion` for static 
 | `plan` | Eligible folders, folders that wait for an app to quit and the reasons other folders aren’t cleaned |
 | `plan --free 500MB` | A forecast for one volume and any shortfall |
 | `explain <ID>` | Path, branch, activity, sizes, reasons for skipping a worktree, its own commits and whether their changes were merged into the main branch |
-| `clean --preview` | Read-only report with the selected cleanup method |
-| `clean` | Open the worktree browser with the filters below, then [select folders and confirm once](first-run.md#choose-folders) |
-| `clean --trash` | Move the selected folders to macOS Trash. Unavailable on Linux. |
-| `clean --delete` | Delete the selected folders permanently |
-| `clean --when-quiet` | On Linux, also [queue folders](first-run.md#finish-once-the-apps-quit) held by an app that hides its open files, for up to 24 hours |
+| `clean` or `clean --preview` | Read-only report of the scripted cleanup |
+| `clean --yes --repo DIR --trash` | Move verified outputs to macOS Trash without prompting |
+| `clean --yes --repo DIR --delete` | Permanently delete verified outputs without prompting |
+| `clean --when-quiet` | With `--yes` and a method, also [queue folders](first-run.md#finish-once-the-apps-quit) held by an open app for up to 24 hours |
+
+An open agent app holds its worktrees during scripted cleanup. Use `--when-quiet` to queue eligible folders until it quits. Applying a scripted cleanup requires `--yes`, at least one `--repo` and an explicit method. `--preview` conflicts with `--yes`. An incomplete scan stops the run before any deletion and returns a nonzero exit status. With `--json`, the result includes `warnings`. This command never removes whole worktrees or folders that need individual review. If an approved folder fails the final check or removal, the command reports the result and exits with status 1.
 
 Without `--repo`, Botmop checks the current repository, worktrees under `$CODEX_HOME/worktrees` (usually `~/.codex/worktrees`) and projects up to two levels under `~/dev` and your [project folders](#preferences-and-recovery). It scans linked worktrees for each repository, including siblings outside those directories. Repeat `--repo DIR` to limit the scan to specific repositories.
 
 If Botmop can’t read a folder or repository, it skips it, prints a warning and scans the rest.
 
-These filters apply to `scan`, `plan` and `clean`.
+Put filters after the command. They also work directly on the browser. The commands that accept them are `scan`, `plan` and `clean`.
 
 | Flag | Meaning |
 | --- | --- |
@@ -111,12 +121,12 @@ botmop scan --json | jq '.rows[] | {id, path: .tree.path, bytes: (.usage.exclusi
 botmop plan --json | jq '[.rows[].outputs[] | select(.reason == "ready")]'
 ```
 
-**`clean --json` only previews. `run --json` executes approved actions.** A cleanup approval requires a terminal. Botmop doesn’t accept a saved report as authorization.
+`clean --json` previews. With `--yes`, a repository and a method, it applies the cleanup and returns `events`. `run --json` processes approved rules and queued work. Botmop never takes a saved report as permission.
 
 - `scan` and `plan` use `schema: 1`. Reports include `scanned_at` in Unix seconds, `ready_bytes`, `waiting_bytes`, `estimated_bytes`, `allocated_bytes`, `unknown_bytes`, `warnings` and `rows`.
 - Each row separates `exclusive`, `unknown`, `shared_links` and `shared_copies` in `usage`. `shared_copies` is the space that files share with other full copies on APFS. The report’s totals count it when every copy can be cleaned. Each output has a path, type, size and reason. `other_bytes` is the space outside the folders Botmop cleans, and `other_folders` lists the largest folders at the top of the worktree in that space, each with its `path`, its `bytes` and whether Git ignores it (`ignored`). Check `warnings` for incomplete scans.
 - `clean` adds `method`. Values are `trash`, `permanent` or `null` if you haven’t specified a method. `config deletion --json` reports `default_method`. `config folders --json` reports `folders` and `suggested`.
-- `status --json` and `history --json` return the full local journal (`version: 1`). `status` adds `last_check` with the time (`at`), `failure` and `events` of the last `botmop run`, or `null` before the first one. Reports and journals can contain private paths.
+- `status --json` and `history --json` return the full local journal. Expect `version: 1` until the first interactive worktree removal records its intent, then `version: 2`. In version 2, a worktree receipt’s `retirement` can also have a null `grant` and an `evidence` object with `base`, `tip` and `days`. Update JSON readers to handle both forms. `status` adds `last_check` with the time (`at`), `failure` and `events` of the last `botmop run`, or `null` before the first one. Reports and journals can contain private paths.
 
 Only `ready` means a folder can be cleaned now. Other reasons include `recent`, `locked`, `local_changes`, `app_open`, `in_use`, `kept`, `unverified` and `activity_unavailable`. Treat unknown codes as not cleanable.
 

@@ -86,6 +86,19 @@ pub(super) fn fit(s: &str, n: usize) -> String {
     }
     out
 }
+/// Keep the end of a long branch or path visible. Generated worktree names
+/// often differ only in their last few characters.
+pub(super) fn fit_path(s: &str, width: usize) -> String {
+    if s.width() > width
+        && let Some((at, _)) = s.char_indices().rev().nth(width / 3)
+    {
+        let tail = &s[at..];
+        if tail.width() < width {
+            return fit(&s[..at], width - tail.width()) + tail;
+        }
+    }
+    fit(s, width)
+}
 pub(super) fn label(r: &Row) -> String {
     let name = r
         .tree
@@ -127,15 +140,6 @@ pub(super) fn none(row: &Row) -> &'static str {
 /// What the rest of a worktree is.
 pub(super) const OTHER: &str = "The project’s own files, and folders of a kind Botmop doesn’t \
     clean. A cleanup leaves them in place.";
-/// The largest folders outside the ones Botmop cleans, with their sizes.
-pub(super) fn other_folders(row: &Row) -> Option<String> {
-    let named = |f: &botmop::inventory::Folder| {
-        let path = safe(&f.path.display().to_string());
-        format!("{path} {}", bytes(f.bytes))
-    };
-    let all: Vec<_> = row.other_folders.iter().map(named).collect();
-    (!all.is_empty()).then(|| all.join("  ·  "))
-}
 /// What a cleanup frees here now, when that is what the worktree should lead
 /// with. One whose space is almost all protected leads with what protects it.
 pub(super) fn cleanable(row: &Row) -> Option<u64> {
@@ -179,7 +183,7 @@ pub(super) fn commits(n: usize) -> String {
 /// What a worktree holds that its main branch lacks, in a sentence or two.
 pub(super) fn unmerged(h: &History) -> String {
     let verb = if h.ahead == 1 { "isn't" } else { "aren't" };
-    let mut text = format!("{} here {verb} in {}.", commits(h.ahead), h.base);
+    let mut text = format!("{} here {verb} in {}.", commits(h.ahead), safe(&h.base));
     if let Some(place) = h.elsewhere() {
         text = format!("{text} {place}");
     }
@@ -199,7 +203,7 @@ fn place(h: &History) -> String {
 /// What a worktree holds that its main branch lacks, short enough for one
 /// line of a panel.
 pub(super) fn unmerged_brief(h: &History) -> String {
-    format!("{} not in {}{}", commits(h.ahead), h.base, place(h))
+    format!("{} not in {}{}", commits(h.ahead), safe(&h.base), place(h))
 }
 /// A worktree and its unmerged commits, for a list under a heading that
 /// already says what the commits lack.
@@ -248,6 +252,7 @@ pub(super) fn lines(r: &Row, now: u64) -> Vec<String> {
     let mut out = vec![
         label(r),
         human_path(&r.tree.path),
+        String::new(),
         format!("{}  {}  {}", r.id, r.tree.owner.label(), &r.tree.head[..12]),
         format!(
             "{} estimated  ·  {} allocated  ·  {} files",
@@ -260,6 +265,7 @@ pub(super) fn lines(r: &Row, now: u64) -> Vec<String> {
             date(r.usage.latest),
             now.saturating_sub(r.usage.latest) / DAY
         ),
+        String::new(),
     ];
     for code in &r.reasons {
         out.push(policy::describe(code).into())
@@ -268,17 +274,23 @@ pub(super) fn lines(r: &Row, now: u64) -> Vec<String> {
         out.push(none(r).into())
     }
     for o in &r.outputs {
+        let size = o.usage.estimate();
         out.push(format!(
-            "\n{:>10}  {}",
-            bytes(o.usage.estimate()),
-            o.path.display()
+            "{:>10}  {}",
+            bytes(size),
+            safe(&o.path.display().to_string())
         ));
-        out.push(format!("            {} · {}", o.kind.label(), r.why(o)));
+        let why = match &o.review {
+            Some(choice) => format!("Review · {}", choice.review.as_deref().unwrap_or_default()),
+            None if size == 0 && o.reason == "ready" => policy::describe("shared_space").into(),
+            None => r.why(o).to_owned(),
+        };
+        out.push(format!("            {} · {why}", o.kind.label()));
     }
     // The total stands without a folder to name, as when one file at the
     // top holds the space.
     if r.other_bytes > 0 {
-        out.push(format!("\n{:>10}  Other files", bytes(r.other_bytes)));
+        out.push(format!("{:>10}  Other files", bytes(r.other_bytes)));
         out.push(format!("            {OTHER}"));
         for f in &r.other_folders {
             let path = safe(&f.path.display().to_string());
@@ -296,26 +308,35 @@ pub(super) fn commits_title(row: &Row) -> &'static str {
         "Commits here"
     }
 }
-pub fn detail(row: &Row, now: u64) {
-    for l in lines(row, now) {
-        println!("{l}");
-    }
-    let Some(history) = &row.history else {
-        return;
-    };
-    println!("\n{}  ·  {}", commits_title(row), history.ahead);
-    if let Some(standing) = history.standing() {
-        println!("{standing}");
-    }
-    if let Some(place) = history.elsewhere() {
-        println!("{place}");
-    }
+pub(super) fn commit_lines(row: &Row, history: &History) -> Vec<String> {
+    let mut out = vec![format!("{}  ·  {}", commits_title(row), history.ahead)];
+    out.extend(history.standing());
+    out.extend(history.elsewhere());
     for commit in &history.commits {
-        println!("{}  {}", commit.id, commit.subject);
+        out.push(format!("{}  {}", commit.id, commit.subject));
     }
     if history.ahead > history.commits.len() {
-        println!("and {} older", history.ahead - history.commits.len());
+        out.push(format!(
+            "and {} older",
+            history.ahead - history.commits.len()
+        ));
     }
+    if history.behind > 0 {
+        let plural = if history.behind == 1 { "" } else { "s" };
+        out.push(format!(
+            "{} has {} newer commit{plural}.",
+            safe(&history.base),
+            history.behind
+        ));
+    }
+    out
+}
+pub fn detail(row: &Row, now: u64) {
+    let mut out = lines(row, now);
+    if let Some(history) = &row.history {
+        out.extend(commit_lines(row, history));
+    }
+    println!("{}", out.join("\n"));
 }
 /// The totals that head the plain report. Few scans find anything that waits
 /// for an app, so that total is named only when one does.
@@ -371,13 +392,11 @@ pub fn report(r: &Report, plan: bool, width: usize, color: bool) {
                     "{}  {:>10}  {}  {status}",
                     &row.id[..9],
                     bytes(row.usage.estimate()),
-                    fit(&label(row), width.saturating_sub(50).min(44)),
+                    fit_path(&label(row), width.saturating_sub(50).min(44)),
                 );
             }
         }
-        println!(
-            "\nInspect with botmop explain <ID>  ·  Review a one-time cleanup with botmop clean"
-        );
+        println!("\nInspect with botmop explain <ID>  ·  Open botmop to choose what to clean");
     } else {
         for (code, label) in [("ready", "Can clean now"), ("app_open", "After apps quit")] {
             let items = r.targets(code);
