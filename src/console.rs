@@ -183,7 +183,7 @@ pub(super) fn commits(n: usize) -> String {
 /// What a worktree holds that its main branch lacks, in a sentence or two.
 pub(super) fn unmerged(h: &History) -> String {
     let verb = if h.ahead == 1 { "isn't" } else { "aren't" };
-    let mut text = format!("{} here {verb} in {}.", commits(h.ahead), h.base);
+    let mut text = format!("{} here {verb} in {}.", commits(h.ahead), safe(&h.base));
     if let Some(place) = h.elsewhere() {
         text = format!("{text} {place}");
     }
@@ -203,7 +203,7 @@ fn place(h: &History) -> String {
 /// What a worktree holds that its main branch lacks, short enough for one
 /// line of a panel.
 pub(super) fn unmerged_brief(h: &History) -> String {
-    format!("{} not in {}{}", commits(h.ahead), h.base, place(h))
+    format!("{} not in {}{}", commits(h.ahead), safe(&h.base), place(h))
 }
 /// A worktree and its unmerged commits, for a list under a heading that
 /// already says what the commits lack.
@@ -322,7 +322,8 @@ pub(super) fn commit_lines(row: &Row, history: &History) -> Vec<String> {
         let plural = if history.behind == 1 { "" } else { "s" };
         out.push(format!(
             "{} has {} newer commit{plural}.",
-            history.base, history.behind
+            safe(&history.base),
+            history.behind
         ));
     }
     out

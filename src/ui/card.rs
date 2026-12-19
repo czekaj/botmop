@@ -207,7 +207,7 @@ impl Card<'_> {
         }
         let idle = self.report.scanned_at.saturating_sub(r.usage.latest) / DAY;
         let git = match self.commits {
-            Some(Commits::Read(h)) if h.integrated() => format!("Merged into {}", h.base),
+            Some(Commits::Read(h)) if h.integrated() => format!("Merged into {}", safe(&h.base)),
             Some(Commits::Read(h)) if h.unmerged() => unmerged(h),
             Some(Commits::Read(h)) => h.standing().unwrap_or_else(|| "Merge uncertain".into()),
             Some(Commits::NoBase | Commits::Failed) => "Base unknown".into(),

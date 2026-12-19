@@ -489,7 +489,7 @@ pub(super) fn outline(
         let id = folder.tree.id();
         if let Some(line) = unmerged.get(&id).filter(|_| named.insert(id.clone())) {
             if lines.is_empty() {
-                lines.push("Commits not in the main branch at scan time".to_owned());
+                lines.push("Branch checks at review time".to_owned());
             }
             lines.push(format!("  {line}"));
         }

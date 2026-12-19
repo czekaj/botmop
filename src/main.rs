@@ -336,6 +336,7 @@ fn show(cli: &Cli) -> Result<()> {
     };
     let options = Options {
         days: scope.days.unwrap_or(3),
+        unattended: matches!(cli.cmd, Some(Cmd::Clean { .. })),
         downloads: scope.downloads,
         kinds: scope.kind.clone(),
         paths: scope.path.clone(),
@@ -518,6 +519,13 @@ fn show(cli: &Cli) -> Result<()> {
             } else {
                 vec![]
             };
+            for row in &report.rows {
+                if row.reasons.iter().any(|reason| reason == "incomplete") {
+                    report
+                        .warnings
+                        .push(format!("{} · incomplete worktree scan", row.id));
+                }
+            }
             if !report.warnings.is_empty() {
                 if cli.json {
                     json(&serde_json::json!({"schema":1,"events":[],"warnings":report.warnings}))?;
@@ -592,8 +600,9 @@ fn execute_batch(approved: ui::Approved, scanned_at: u64, days: u64, cli: &Cli) 
                 stop,
                 each: &mut |i, target| place(i, &target.path()),
             };
-            let host = maintenance::WithoutApps(&System);
-            maintenance::clean_with(&mut j, &ready, method, days, &host, now, control)
+            let reviewed = maintenance::WithoutApps(&System);
+            let host: &dyn maintenance::Host = if interactive { &reviewed } else { &System };
+            maintenance::clean_with(&mut j, &ready, method, days, host, now, control)
         },
     )?;
     let new = &j.data.receipts[start..];

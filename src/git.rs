@@ -11,7 +11,7 @@ use std::{
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::{Mutex, OnceLock, mpsc},
+    sync::{Arc, Mutex, OnceLock, mpsc},
     time::{Duration, Instant},
 };
 
@@ -54,42 +54,38 @@ fn command(dir: &Path) -> Command {
         ]);
     c
 }
-/// The file that lists what this person ignores in every project, such as
-/// `.DS_Store`. Reading it doesn't apply any other personal setting.
-fn personal_ignores() -> &'static OsStr {
-    static FILE: OnceLock<OsString> = OnceLock::new();
-    FILE.get_or_init(|| {
-        let mut c = Command::new("git");
-        for (k, _) in env::vars_os() {
-            let name = k.to_string_lossy();
-            if name.starts_with("GIT_")
-                && !matches!(
-                    name.as_ref(),
-                    "GIT_CONFIG_GLOBAL" | "GIT_CONFIG_SYSTEM" | "GIT_CONFIG_NOSYSTEM"
-                )
-            {
-                c.env_remove(k);
-            }
+/// Only read the effective excludes path for this checkout. A local or
+/// worktree setting takes precedence over the user's personal list.
+fn excludes_file(dir: &Path) -> Result<OsString> {
+    let mut c = Command::new("git");
+    for (k, _) in env::vars_os() {
+        let name = k.to_string_lossy();
+        if name.starts_with("GIT_")
+            && !matches!(
+                name.as_ref(),
+                "GIT_CONFIG_GLOBAL" | "GIT_CONFIG_SYSTEM" | "GIT_CONFIG_NOSYSTEM"
+            )
+        {
+            c.env_remove(k);
         }
-        // No repository starts at the root folder, so this skips theirs.
-        let answer = c
-            .current_dir("/")
-            .stdin(Stdio::null())
-            .args(["config", "--includes", "--type=path", "--get"])
-            .arg("core.excludesFile")
-            .output();
-        match answer {
-            Ok(r) if r.status.success() => {
-                OsStr::from_bytes(r.stdout.strip_suffix(b"\n").unwrap_or(&r.stdout)).into()
-            }
-            // Git uses this file when the setting is missing.
-            Ok(r) if r.status.code() == Some(1) => env::var_os("XDG_CONFIG_HOME")
-                .filter(|p| !p.is_empty())
-                .map(PathBuf::from)
-                .or_else(|| Some(env::home_dir()?.join(".config")))
-                .map_or("/dev/null".into(), |p| p.join("git/ignore").into()),
-            _ => "/dev/null".into(),
+    }
+    let answer = c
+        .current_dir(dir)
+        .stdin(Stdio::null())
+        .args(["config", "--includes", "--type=path", "--get"])
+        .arg("core.excludesFile")
+        .output()?;
+    Ok(match answer {
+        r if r.status.success() => {
+            OsStr::from_bytes(r.stdout.strip_suffix(b"\n").unwrap_or(&r.stdout)).into()
         }
+        // Git uses this file when the setting is missing.
+        r if r.status.code() == Some(1) => env::var_os("XDG_CONFIG_HOME")
+            .filter(|p| !p.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| Some(env::home_dir()?.join(".config")))
+            .map_or("/dev/null".into(), |p| p.join("git/ignore").into()),
+        _ => anyhow::bail!("cannot read Git ignore settings"),
     })
 }
 /// Snapshot the refs once. An unfetched origin still rules out local main.
@@ -138,10 +134,10 @@ pub(crate) fn run(dir: &Path, args: &[&str]) -> Result<String> {
 }
 /// Match the user's Git status for interactive checkout removal. Folder
 /// cleanup and scheduled removal still require the project's own rules.
-pub(crate) fn with_ignores(dir: &Path, args: &[&str]) -> Result<String> {
+pub(crate) fn with_ignores(dir: &Path, checkout: &Path, args: &[&str]) -> Result<String> {
     let mut c = command(dir);
     let mut ignores = OsString::from("core.excludesFile=");
-    ignores.push(personal_ignores());
+    ignores.push(excludes_file(checkout)?);
     c.arg("-c").arg(ignores);
     finish(c, dir, args)
 }
@@ -355,6 +351,7 @@ impl Tree {
             "hidden_index"
         );
         let status = with_ignores(
+            &self.path,
             &self.path,
             &[
                 "status",
@@ -601,7 +598,7 @@ impl History {
     }
     /// Where the worktree's own commits stand, in a sentence.
     pub fn standing(&self) -> Option<String> {
-        let base = &self.base;
+        let base = crate::safe(&self.base);
         Some(match self.landed {
             _ if self.ahead == 0 => format!("Every commit here is already in {base}."),
             Some(Landed::Same) => format!("Nothing here is missing from {base}."),
@@ -614,12 +611,14 @@ impl History {
         })
     }
 }
+type Refs = Arc<OnceLock<Option<String>>>;
 type Comparison = (usize, usize, Option<Landed>);
 
 /// A single private file for interactive scans. Only the comparison of two
 /// immutable commits is reusable. Re-read branch names and remote copies.
 #[derive(Default)]
 pub struct Comparisons {
+    refs: Mutex<BTreeMap<PathBuf, Refs>>,
     previous: BTreeMap<String, Comparison>,
     seen: Mutex<BTreeMap<String, Comparison>>,
 }
@@ -649,7 +648,20 @@ impl Comparisons {
     }
 
     pub fn history(&self, tree: &Tree) -> Result<Option<History>> {
-        tree.compare(&tips(&tree.repo)?, Some(self))
+        // Resolve a repository once per scan, outside the map lock so
+        // unrelated repositories can still be read in parallel.
+        let refs = self
+            .refs
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Git scan interrupted"))?
+            .entry(tree.repo.clone())
+            .or_default()
+            .clone();
+        let listed = refs
+            .get_or_init(|| tips(&tree.repo).ok())
+            .as_deref()
+            .context("Cannot read Git branches")?;
+        tree.compare(listed, Some(self))
     }
 }
 
@@ -720,7 +732,7 @@ impl Tree {
         };
         let remote = base.starts_with("origin/");
         Ok(Some(History {
-            base: crate::safe(&base),
+            base,
             tip,
             ahead,
             behind,

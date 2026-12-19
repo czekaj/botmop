@@ -1,7 +1,7 @@
 //! One view of the measured space across all projects. A worktree counts
 //! once, including when both the whole checkout and a folder are removable.
 use super::*;
-use botmop::inventory::Row;
+use botmop::{disk::Usage, inventory::Row};
 use std::{
     cmp::Reverse,
     collections::BTreeMap,
@@ -16,6 +16,7 @@ pub(super) enum Group {
     Active,
     Recent,
     Other,
+    Shared,
     Checking,
 }
 
@@ -28,12 +29,12 @@ impl Group {
             Self::Active => ("In use", "▥", t.title),
             Self::Recent => ("Recent", "░", t.muted),
             Self::Other => ("Other", "▤", t.muted),
+            Self::Shared => ("Shared", "▧", t.muted),
             Self::Checking => ("Checking", "·", t.muted),
         }
     }
 }
 
-#[derive(Default)]
 struct Space {
     label: String,
     bytes: u64,
@@ -44,6 +45,7 @@ pub(super) struct Chart<'a> {
     projects: Vec<(&'a Path, Space)>,
     index: usize,
     total: u64,
+    shared: u64,
     pending: usize,
 }
 
@@ -65,32 +67,57 @@ impl<'a> Chart<'a> {
         browser: &browser::Browser,
         selected: Option<&Path>,
     ) -> Self {
-        let mut by_repo = BTreeMap::<&Path, Space>::new();
-        let mut total = 0;
+        let mut by_repo = BTreeMap::<&Path, BTreeMap<Group, Vec<&Usage>>>::new();
         let mut pending = 0;
         for row in rows {
             let group = browser.group(row);
-            let size = row.usage.estimate();
-            let project = by_repo.entry(&row.tree.repo).or_default();
-            let (count, subtotal) = project.groups.entry(group).or_default();
-            *count += 1;
-            *subtotal += size;
-            project.bytes += size;
-            total += size;
+            by_repo
+                .entry(&row.tree.repo)
+                .or_default()
+                .entry(group)
+                .or_default()
+                .push(&row.usage);
             pending += usize::from(group == Group::Checking);
         }
         let mut names = BTreeMap::new();
         for path in by_repo.keys() {
             *names.entry(path.file_name()).or_insert(0) += 1;
         }
-        for (path, space) in &mut by_repo {
-            space.label = if names[&path.file_name()] > 1 {
+        let total = Usage::together(rows.iter().map(|r| &r.usage));
+        let mut shared = total;
+        // Attribute shared blocks once, at the narrowest level that
+        // contains every copy: state, project, or across projects.
+        let by_repo = by_repo.into_iter().map(|(path, groups)| {
+            let label = if names[&path.file_name()] > 1 {
                 human_path(path)
             } else {
                 safe(&path.file_name().unwrap_or_default().to_string_lossy())
             };
-        }
-        let mut projects: Vec<_> = by_repo.into_iter().collect();
+            let bytes = Usage::together(groups.values().flatten().copied());
+            shared = shared.saturating_sub(bytes);
+            let mut rest = bytes;
+            let mut groups: BTreeMap<_, _> = groups
+                .into_iter()
+                .map(|(group, usage)| {
+                    let count = usage.len();
+                    let size = Usage::together(usage);
+                    rest = rest.saturating_sub(size);
+                    (group, (count, size))
+                })
+                .collect();
+            if rest > 0 {
+                groups.insert(Group::Shared, (0, rest));
+            }
+            (
+                path,
+                Space {
+                    label,
+                    bytes,
+                    groups,
+                },
+            )
+        });
+        let mut projects: Vec<_> = by_repo.collect();
         projects.sort_by_key(|(_, space)| Reverse(space.bytes));
         let index = projects
             .iter()
@@ -100,6 +127,7 @@ impl<'a> Chart<'a> {
             projects,
             index,
             total,
+            shared,
             pending,
         }
     }
@@ -121,7 +149,9 @@ impl<'a> Chart<'a> {
         };
         let width = area.width as usize;
         let mut title = bytes(self.total);
-        if self.pending > 0 {
+        if self.shared > 0 {
+            title.push_str(&format!(" · {} shared", bytes(self.shared)));
+        } else if self.pending > 0 {
             title.push_str(&format!(" · {} checking", self.pending));
         }
         header(f, area, t, "Projects", Line::from(span(title, t.muted)));
@@ -130,7 +160,7 @@ impl<'a> Chart<'a> {
         let gap = u16::from(area.height >= 16);
         let show_path = u16::from(area.height >= 12);
         let [_, list, _, mut detail, _] = Layout::vertical([
-            Length(1 + gap),
+            Length((1 + gap).min(area.height - rows - 2)),
             Min(1),
             Length(gap),
             Length(rows + show_path + gap),
@@ -190,10 +220,15 @@ impl<'a> Chart<'a> {
             } else {
                 (bytes(size), share(size, current.bytes))
             };
+            let count = if count > 0 {
+                format!("×{count}")
+            } else {
+                String::new()
+            };
             f.render_widget(
                 Line::from(vec![
                     span(format!("{symbol} {label:<8}"), style),
-                    span(format!(" ×{count:<3} {number:>10} {percent:>6}"), t.muted),
+                    span(format!(" {count:<4} {number:>10} {percent:>6}"), t.muted),
                 ]),
                 rect,
             );

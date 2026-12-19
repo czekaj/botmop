@@ -301,6 +301,16 @@ fn shared_space_counts_only_when_every_copy_is_selected() {
         Report::new(rows, vec![], &Options::default())
     };
 
+    let mut peers = [copy("Cargo.toml", "ready"), copy("Cargo.lock", "recent")];
+    for r in &mut peers {
+        r.usage = r.outputs[0].usage.clone();
+    }
+    let chart = |rows: &[Row]| {
+        let chart = projects::Chart::new(rows, &browser::Browser::default(), None);
+        render(86, 22, |f| {
+            chart.draw(f, f.area(), Theme::palette(true, true, false))
+        })
+    };
     let both = report("ready");
     let targets = both.targets("ready");
     let shared = targets[0].copies.waiting();
@@ -313,6 +323,9 @@ fn shared_space_counts_only_when_every_copy_is_selected() {
         })
     };
     let size = bytes(shared);
+    assert!(chart(&peers).contains("Shared") && chart(&peers).contains("100.0%"));
+    peers[1].tree.repo = "/another/app".into();
+    assert!(chart(&peers).contains(&format!("{size} shared")));
     let all = view(&folders);
     // This cleanup has one method, so the steps don't name one.
     assert!(all.contains("Folders   1 of 2"), "{all}");
@@ -587,7 +600,7 @@ fn the_card_says_where_its_commits_stand() {
     let wide = (100, 30);
     let merged = stands(Some(Landed::Merged), true, wide);
     assert!(merged.contains("The same changes were merged into origin/main."));
-    assert!(!merged.contains("Not found") && !merged.contains("Commits not in"));
+    assert!(!merged.contains("Not found") && !merged.contains("Branch checks"));
     let same = stands(Some(Landed::Same), true, wide);
     assert!(same.contains("Nothing here is missing from origin/main."));
     let fetched = stands(Some(Landed::Missing), true, wide);
@@ -821,20 +834,20 @@ fn the_review_names_unmerged_work_before_the_folders() {
     assert_eq!(phrase, "CLEAN");
     // Each worktree is named once, ahead of everything else, and only when
     // one of its folders is in the cleanup.
-    assert_eq!(lines[0], "Commits not in the main branch at scan time");
+    assert_eq!(lines[0], "Branch checks at review time");
     assert_eq!(lines[1], format!("  {line}"));
     assert_eq!(lines[2], crate::console::STAYS);
     assert_eq!(lines.iter().filter(|l| l.contains("2 commits")).count(), 1);
     assert!(!lines.iter().any(|l| l.contains("another worktree")));
     let at = |text: &str| lines.iter().position(|l| l.contains(text)).unwrap();
-    assert!(at("Commits not in") < at("Can clean now"));
+    assert!(at("Branch checks") < at("Can clean now"));
     assert!(at("Can clean now") < at("No undo."));
 
     // With the work merged, the review starts with the folders.
     let none = Default::default();
     let (phrase, lines) = cleanup::outline(&ready[2..], &ready[..1], &none, Method::Trash, true);
     assert_eq!((phrase, lines[0].as_str()), ("TRASH", "Can clean now"));
-    assert!(!lines.iter().any(|l| l.contains("Commits not in")));
+    assert!(!lines.iter().any(|l| l.contains("Branch checks")));
     assert!(
         lines
             .iter()

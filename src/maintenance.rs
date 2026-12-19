@@ -57,7 +57,9 @@ impl Host for WithoutApps<'_> {
 
 /// Sessions can start while Botmop works, so look for new ones each time.
 fn check_idle(j: &mut Journal, p: &dyn Host, t: &Tree, additional: &Path) -> Result<()> {
+    j.receive()?;
     let a = p.snapshot();
+    // Also catch sessions that ran during the process snapshot.
     j.receive()?;
     ensure!(
         !j.data.active(&t.path) && !j.data.active(additional),
@@ -679,7 +681,6 @@ fn purge(j: &mut Journal, i: usize, ctx: &Contexts<'_>) -> Result<()> {
         check_idle(j, ctx.processes, &current, &t.path)?;
         disk::discard(&folder, &frozen)?;
     }
-    current.pristine(&BTreeMap::new())?;
     finish_checkout(j, i, &current, ctx.processes, before, ctx.now)
 }
 
@@ -700,7 +701,13 @@ fn finish_checkout(
         "checkout changed"
     );
     check_idle(j, host, current, &t.path)?;
-    let remove = match retire.evidence {
+    let remove = [
+        "worktree",
+        "remove",
+        "--",
+        staged.to_str().context("invalid worktree path")?,
+    ];
+    match retire.evidence {
         Evidence::Integrated { base, tip, days } => {
             check_quiet(j, t, days, now)?;
             ensure!(
@@ -709,14 +716,13 @@ fn finish_checkout(
                 "Staged worktree or base changed. Recover with botmop restore {}",
                 r.id
             );
-            git::with_ignores
+            git::with_ignores(&t.repo, &staged, &remove)?;
         }
-        Evidence::PullRequest(_) => git::run,
-    };
-    remove(
-        &t.repo,
-        &["worktree", "remove", "--", staged.to_str().unwrap()],
-    )?;
+        Evidence::PullRequest(_) => {
+            current.pristine(&BTreeMap::new())?;
+            git::run(&t.repo, &remove)?;
+        }
+    }
     ensure!(disk::vacant(&staged), "removal incomplete");
     reference(t, &retire.recovery_ref)
         .and_then(|_| commit_delta(j, i, before, now))

@@ -9,7 +9,7 @@
 - Repeat visits reuse Git comparisons when neither side has moved. Botmop checks again before removal.
 - Press `c` to clean folders while keeping the checkout. You can select unfamiliar build outputs and Vitest cache entries individually. Press `d` on a card for the full report.
 - `botmop clean` now runs without prompts. It previews unless you pass `--yes`, `--repo` and a removal method. An incomplete scan stops an unattended cleanup.
-- Upgrade scheduled jobs before removing a whole worktree interactively. The first such removal upgrades the journal to version 2. Botmop 0.3.0 reads both versions.
+- Upgrade scheduled jobs and the executables for Codex and Claude Code session hooks before removing a whole worktree interactively. The first such removal upgrades the journal to version 2. Botmop 0.3.0 reads both versions.
 
 ## 0.2.7
 

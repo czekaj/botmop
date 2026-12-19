@@ -4,7 +4,7 @@
 
 [Whole-worktree removal](first-run.md#remove-a-finished-worktree) uses Git’s own removal command. Botmop checks the idle period, sessions, locks and local changes. A complete squash or rebase can qualify even when the original commit is absent. Botmop rechecks each checkout and its base before deletion. One confirmation covers the listed worktrees, including ignored files. Git keeps the branches and recovery references to the commits. It cannot recover ignored files.
 
-**Upgrade scheduled jobs to 0.3.0 or later before your first interactive worktree removal.** That operation upgrades the journal to version 2. Older versions cannot read the new receipts. Version 0.3.0 reads both journal versions.
+**Upgrade the executables used by scheduled jobs and both agent session hooks to 0.3.0 or later before your first interactive worktree removal.** That operation upgrades the journal to version 2. Older versions cannot read the new receipts or record session events. Version 0.3.0 reads both journal versions.
 
 ## Clean folders and keep the worktree
 
@@ -43,7 +43,7 @@ Botmop checks ignored, untracked directories in registered Git worktrees. Each p
 - **Something changed** after review, such as the checkout, folder, parent directory, permissions, contents or PR.
 - **Staging failed.** Botmop needs private storage on the same volume. It won’t copy files across devices and delete the originals.
 
-**Codex and Claude Code can stay open during a one-time cleanup.** A worktree that has been idle long enough is eligible unless a program is using it or a session recorded there is still open. [Scheduled cleanup](automation.md#agent-sessions) of an agent’s worktree also needs a record that every session there ended. Botmop checks local processes, open files, working directories and recorded session events. It can’t see an agent that waits in a worktree without an open file there, so read the list before you confirm. It can also miss custom app locations, other users and remote jobs. On Linux, it also finds your own programs in a container that shares the worktree. If Codex or Claude Code hides its open files on Linux, Botmop holds every worktree until it quits. Other programs that hide their files can go unnoticed. Avoid automation on shared machines, network mounts and untrusted repositories.
+**Codex and Claude Code can stay open during interactive cleanup.** Scripted `botmop clean` runs skip worktrees held by an open agent app or queue eligible folders with `--when-quiet`. A worktree that has been idle long enough is eligible unless a program is using it or a session recorded there is still open. [Scheduled cleanup](automation.md#agent-sessions) of an agent’s worktree also needs a record that every session there ended. Botmop checks local processes, open files, working directories and recorded session events. It can’t see an agent that waits in a worktree without an open file there, so read the list before you confirm. It can also miss custom app locations, other users and remote jobs. On Linux, it also finds your own programs in a container that shares the worktree. If Codex or Claude Code hides its open files on Linux, Botmop holds every worktree until it quits. Other programs that hide their files can go unnoticed. Avoid automation on shared machines, network mounts and untrusted repositories.
 
 ## Estimates
 

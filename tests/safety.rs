@@ -611,6 +611,26 @@ fn extra_file_before_purge_freezes_worktree() {
     assert_eq!(f.j.data.receipts[0].phase, Phase::Held);
 }
 #[test]
+fn a_late_ignored_write_during_scheduled_removal_keeps_the_checkout() {
+    struct Writer(PathBuf, Cell<usize>);
+    impl Host for Writer {
+        fn snapshot(&self) -> Activity {
+            self.1.set(self.1.get() + 1);
+            // Initial observation, staged check, then the final check.
+            if self.1.get() == 3 {
+                fs::write(&self.0, "keep").unwrap();
+            }
+            Activity::default()
+        }
+    }
+    let mut f = Fixture::new();
+    let provider = f.retire();
+    let writer = Writer(f.j.stage("R000001").join(".env"), Cell::new(0));
+    maintenance::run(&mut f.j, &writer, &provider, f.now + DAY + HOUR).unwrap();
+    assert_eq!(fs::read_to_string(&writer.0).unwrap(), "keep");
+    assert_ne!(f.j.data.receipts[0].phase, Phase::Removed);
+}
+#[test]
 fn paused_undo_window_never_silently_restarts() {
     let mut f = Fixture::new();
     let provider = f.retire();
@@ -1813,9 +1833,15 @@ fn personally_ignored_files_are_not_local_changes() {
     assert!(blocked("local_changes"));
     fs::write(home.1.join("mine"), ".DS_Store\n").unwrap();
     assert!(!blocked("local_changes"));
+    // The repository's setting replaces the personal file in both directions.
+    git(&tree, &["config", "core.excludesFile", "/dev/null"]);
+    assert!(blocked("local_changes"));
+    fs::write(home.1.join("project"), ".DS_Store\nnotes.txt\n").unwrap();
+    git(&tree, &["config", "core.excludesFile", "~/project"]);
+    fs::write(tree.join("notes.txt"), "project cache").unwrap();
+    assert!(!blocked("local_changes"));
 }
-/// Botmop reads the personal list once, so this starts again in a new process
-/// with its own home folder.
+/// Run in a separate process with its own home and personal ignore file.
 #[test]
 fn personal_ignores_never_allow_a_deletion() {
     let name = "personal_ignores_never_allow_a_deletion";
@@ -3594,6 +3620,24 @@ fn a_finished_agent_worktree_can_be_removed_and_its_commit_recovered() {
 }
 
 #[test]
+fn display_escaping_never_changes_the_base_used_by_git() {
+    let mut f = Fixture::new();
+    let name = "origin/ma\u{202e}in";
+    let base = format!("refs/remotes/{name}");
+    git(&f.tree.repo, &["update-ref", &base, "HEAD"]);
+    git(
+        &f.tree.repo,
+        &["symbolic-ref", "refs/remotes/origin/HEAD", &base],
+    );
+    let h = f.tree.history().unwrap().unwrap();
+    assert_eq!(h.base, name);
+    assert!(!h.standing().unwrap().contains('\u{202e}'));
+    let plan = f.review().unwrap();
+    maintenance::remove_checkout(&mut f.j, plan, &Idle, f.now).unwrap();
+    assert!(!f.tree.path.exists());
+}
+
+#[test]
 fn whole_worktree_review_rejects_unfinished_and_changed_work() {
     let mut f = Fixture::new();
     let now = f.now;
@@ -3702,12 +3746,24 @@ fn repeat_scans_reuse_comparisons_but_deletion_never_trusts_them() {
         &f.tree.repo,
         &["commit", "--allow-empty", "-m", "Base moved"],
     );
-    assert!(next.history(&f.tree).unwrap().unwrap().unmerged());
+    // A fetch or commit doesn't move the base partway through one scan.
+    assert_eq!(next.history(&f.tree).unwrap().unwrap().tip, cached.tip);
+    let fresh = git::Comparisons::load(&dir);
+    let moved = fresh.history(&f.tree).unwrap().unwrap();
+    assert_ne!(moved.tip, cached.tip);
+    assert!(moved.unmerged());
     git(
         &f.tree.path,
         &["commit", "--allow-empty", "-m", "Branch moved"],
     );
-    assert_eq!(next.history(&f.tree).unwrap().unwrap().ahead, 2);
+    assert_eq!(
+        git::Comparisons::load(&dir)
+            .history(&f.tree)
+            .unwrap()
+            .unwrap()
+            .ahead,
+        2
+    );
 }
 
 #[test]
@@ -3830,6 +3886,16 @@ fn scripted_clean_requires_scope_method_and_explicit_consent() {
     let result: serde_json::Value = serde_json::from_slice(&apply.stdout).unwrap();
     assert!(result["events"].is_array(), "{result}");
     assert!(f.tree.path.join("dist").exists() && !state.exists());
+    fs::create_dir_all(f.tree.path.join("dist/nested/.git")).unwrap();
+    let nested = cmd(&["clean", "--delete", "--yes", "--repo", repo, "--json"]);
+    assert!(!nested.status.success(), "{nested:?}");
+    let reasons: serde_json::Value = serde_json::from_slice(&nested.stdout).unwrap();
+    assert!(
+        reasons["warnings"]
+            .to_string()
+            .contains("incomplete worktree scan")
+    );
+    assert!(!state.exists());
     fs::rename(&f.tree.path, f.tree.path.with_extension("gone")).unwrap();
     let partial = cmd(&["clean", "--delete", "--yes", "--repo", repo, "--json"]);
     assert!(!partial.status.success(), "{partial:?}");

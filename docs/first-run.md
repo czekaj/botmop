@@ -60,7 +60,7 @@ Open a row with Enter and press `d` for all folder sizes, checks and commit mess
 
 **1 of 3 days idle** means one full day has passed since the last change. Botmop needs three by default. File and directory changes, Git activity and recorded session endings can restart the clock. Botmop’s own cleanup doesn’t. Age alone can’t tell you whether an agent has finished.
 
-**Codex and Claude Code can stay open.** Botmop holds a worktree while a program is using it or a session recorded there is still open. A running app alone doesn’t hold it.
+**Codex and Claude Code can stay open during interactive cleanup.** Botmop holds a worktree while a program is using it or a session recorded there is still open. A running app alone doesn’t hold it.
 
 ## Choose folders
 
@@ -116,7 +116,7 @@ Use the receipt ID from `botmop history` to [restore a folder from Trash](safety
 botmop clean --repo . --yes --delete --when-quiet
 ```
 
-On Linux, an agent app can hide its open files, and Botmop then holds every worktree until the app quits. With `--when-quiet`, Botmop cleans eligible folders without prompting and queues the held ones for up to 24 hours. It cancels an entry if the checkout or files change, a check fails or approval expires.
+Scripted cleanup holds worktrees owned by an open agent app. On Linux, an agent app can hide its open files, and Botmop then holds every worktree until the app quits. With `--when-quiet`, Botmop cleans eligible folders without prompting and queues the held ones for up to 24 hours. It cancels an entry if the checkout or files change, a check fails or approval expires.
 
 Check the queue with `botmop status`. After quitting the app, run `botmop run` or wait for your next scheduled check on [macOS](automation.md#schedule-on-macos) or [Linux](automation.md#schedule-on-linux). **This processes all queued folders and enabled rules.** The queue doesn’t start a timer. Use `botmop pause` to cancel the whole queue and pause automation.
 

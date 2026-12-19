@@ -1,5 +1,5 @@
 use super::*;
-use crate::console::{label, unmerged_brief, unmerged_entry, unmerged_short};
+use crate::console::{label, unmerged_brief, unmerged_short};
 use anyhow::Context;
 use botmop::{
     disk::Usage,
@@ -455,7 +455,7 @@ fn checkout_review(
                     Line::from(vec![
                         span(human_path(&r.tree.path), Style::default()),
                         span(
-                            format!("  ·  {}  ·  {}", h.base, bytes(r.usage.estimate())),
+                            format!("  ·  {}  ·  {}", safe(&h.base), bytes(r.usage.estimate())),
                             t.muted,
                         ),
                     ])
@@ -711,8 +711,13 @@ fn show(
                 let unmerged: BTreeMap<String, String> = included
                     .iter()
                     .filter_map(|r| {
-                        let h = b.commits.get(&r.id)?.unmerged()?;
-                        Some((r.tree.id(), unmerged_entry(r, h)))
+                        let status = match b.commits.get(&r.id)? {
+                            card::Commits::Reading => format!("{}  ·  Checking commits…", label(r)),
+                            commits => {
+                                format!("{}  ·  {}", label(r), unmerged_brief(commits.unmerged()?))
+                            }
+                        };
+                        Some((r.tree.id(), status))
                     })
                     .collect();
                 let batch = cleanup::Batch {

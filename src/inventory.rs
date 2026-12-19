@@ -22,6 +22,7 @@ use std::{
 #[derive(Clone, Debug)]
 pub struct Options {
     pub days: u64,
+    pub unattended: bool,
     pub downloads: bool,
     pub kinds: Vec<Kind>,
     pub paths: Vec<PathBuf>,
@@ -31,6 +32,7 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             days: 3,
+            unattended: false,
             downloads: false,
             kinds: vec![],
             paths: vec![],
@@ -345,15 +347,16 @@ impl Report {
         let next = AtomicUsize::new(0);
         let trees: Vec<&Tree> = self.rows.iter().map(|r| &r.tree).collect();
         let workers = trees.len().min(8);
+        let comparisons = git::Comparisons::default();
         let (tx, rx) = mpsc::channel();
         std::thread::scope(|scope| {
             for _ in 0..workers {
-                let (tx, next, trees) = (tx.clone(), &next, &trees);
+                let (tx, next, trees, comparisons) = (tx.clone(), &next, &trees, &comparisons);
                 scope.spawn(move || {
                     loop {
                         let i = next.fetch_add(1, Relaxed);
                         let Some(tree) = trees.get(i) else { break };
-                        let _ = tx.send((i, tree.history().ok().flatten()));
+                        let _ = tx.send((i, comparisons.history(tree).ok().flatten()));
                     }
                 });
             }
@@ -406,9 +409,10 @@ pub fn stream(
 ) -> Result<Vec<String>> {
     // Look at what is running before Botmop starts Git in each worktree, or
     // it would find its own helpers there and call those worktrees in use.
-    // An agent app that is merely open holds nothing back here: the idle
-    // period and the person's review cover it.
-    let activity = Activity::observe().without_apps();
+    let mut activity = Activity::observe();
+    if !options.unattended {
+        activity = activity.without_apps();
+    }
     ensure!(!stop.load(Relaxed), "stopped");
     let found = find(&mut |n| tell(Event::Repos(n)))?;
     let mut warnings = vec![];
