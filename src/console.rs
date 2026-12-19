@@ -156,6 +156,10 @@ pub(super) fn blocker(row: &Row) -> &str {
         .map(String::as_str)
         .or(folder)
         .unwrap_or(match (row.outputs.is_empty(), row.filtered) {
+            // A folder Git ignores is one a tool generated, and Botmop
+            // doesn't clean its kind.
+            (true, 0) if row.other_folders.iter().any(|f| f.ignored) => "unsupported_kind",
+            // Only the project's own files, as after a cleanup.
             (true, 0) => "no_outputs",
             // It has folders Botmop cleans, and this run was told to skip them.
             (true, _) => "filtered_out",
@@ -217,7 +221,8 @@ pub(super) fn brief(code: &str, row: &Row, report: &Report) -> String {
         "session_open" => "Open session",
         OFFERED => "Install, unselected",
         "empty" => "Nothing to clean",
-        "no_outputs" => "Nothing supported",
+        "no_outputs" => "Nothing to clean",
+        "unsupported_kind" => "Nothing supported",
         "filtered_out" => "Filtered out",
         "unverified" => "Unverified files",
         "unsupported_git_config" => "Custom Git settings",

@@ -49,7 +49,7 @@ The numbers show [estimated space](safety.md#estimates). Nothing has moved.
 
 A worktree where almost nothing can be cleaned shows the reason for its largest folder that stays instead of **Can clean now**. Open its card to read the reason for every folder.
 
-**Nothing supported** means the worktree holds none of the [folders Botmop cleans](safety.md#supported-outputs). Its card lists the largest folders it does hold under **Other files**, with their sizes, so you can see where the space is. With `--kind` or `--path`, a worktree whose folders are all left out reads **Filtered out** instead.
+**Nothing to clean** means the worktree holds none of the [folders Botmop cleans](safety.md#supported-outputs), or only empty ones. It reads **Nothing supported** instead when it also holds a folder of 1 MB or more that Git ignores, which another tool most likely generated, such as a Swift or Rust build folder. Either way its card lists the largest folders it holds under **Other files**, with their sizes, so you can see where the space is. With `--kind` or `--path`, a worktree whose folders are all left out reads **Filtered out** instead.
 
 **1 of 3 days idle** means one full day has passed since the last change. Botmop needs three by default. File and directory changes, Git activity and recorded session endings can restart the clock. Botmop’s own cleanup doesn’t. Age alone can’t tell you whether an agent has finished.
 

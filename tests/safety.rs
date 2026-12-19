@@ -2910,11 +2910,16 @@ fn a_scan_names_the_largest_folders_it_leaves_alone() {
     f.site();
     f.put("node_modules/pkg/index.js", &filled(5));
     f.put("build/web/node_modules/pkg/index.js", &filled(5));
+    // The project ignores one of the two, as it would a build tool's folder.
+    f.put(".gitignore", "dist/\nnode_modules/\n.env\n.build/\n");
 
     let row = f.inspect();
     let named: Vec<_> = row.other_folders.iter().collect();
     let paths: Vec<_> = named.iter().map(|o| o.path.to_str().unwrap()).collect();
     assert_eq!(paths, [".build", "build"], "{named:?}");
+    // Holding an ignored folder doesn't make the other one ignored.
+    let ignored: Vec<_> = named.iter().map(|o| o.ignored).collect();
+    assert_eq!(ignored, [true, false], "{named:?}");
     let megabytes = |bytes: u64| (bytes as f64 / 1e6).round() as u64;
     assert_eq!(megabytes(named[0].bytes), 4, "{named:?}");
     assert_eq!(megabytes(named[1].bytes), 2, "{named:?}");

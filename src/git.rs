@@ -394,6 +394,33 @@ impl Tree {
         );
         Ok(())
     }
+    /// Which of these paths Git ignores here, in their order. One that Git
+    /// can't be asked about counts as not ignored.
+    pub fn ignores(&self, rels: &[&Path]) -> Vec<bool> {
+        let names: Vec<_> = rels
+            .iter()
+            .map(|p| p.to_str().filter(|s| !s.starts_with(':')))
+            .collect();
+        let asked: Vec<&str> = names.iter().flatten().copied().collect();
+        if asked.is_empty() {
+            return vec![false; rels.len()];
+        }
+        // Git reads the names and prints the ones it ignores. It ends with
+        // an error when it ignores none of them.
+        let mut ask = command(&self.path);
+        ask.args(["check-ignore", "--stdin", "-z"]);
+        let input: String = asked.iter().map(|name| format!("{name}\0")).collect();
+        let until = Instant::now() + History::PATIENCE;
+        let listed = fed(ask, input.into_bytes(), until)
+            .ok()
+            .and_then(|printed| String::from_utf8(printed).ok())
+            .unwrap_or_default();
+        let ignored: Vec<&str> = listed.split('\0').collect();
+        names
+            .iter()
+            .map(|name| name.is_some_and(|name| ignored.contains(&name)))
+            .collect()
+    }
     pub fn ignored(&self, rel: &Path) -> Result<()> {
         let s = rel.to_str().context("unsupported name")?;
         ensure!(
