@@ -312,6 +312,17 @@ fn rewrite(path: &Path, content: &str) {
     fs::write(path, content).unwrap();
     age(path);
 }
+/// Make every file in a folder look old.
+fn age_all(dir: &Path) {
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            age_all(&path)
+        } else {
+            age(&path)
+        }
+    }
+}
 /// Copy or move a folder with its timestamps as they are.
 fn shell(program: &str, args: &[&Path]) {
     let status = Command::new(program).args(args).status().unwrap();
@@ -1372,6 +1383,32 @@ fn swift_build_folder_takes_only_cache_files_in_a_cache() {
         let reason = f.reason_with(".build", &file, "kept");
         assert_eq!(reason, "unexpected_build_entry", "{file}");
     }
+    // It has the name of the copy the dependency uses, and the name alone
+    // doesn't make it that dependency's. It has to match the other, file for
+    // file: no file of its own, none with other contents, and no file of
+    // commits of another size.
+    let commit = git_output(&build.join("checkouts/swift-dep"), &["rev-parse", "HEAD"]);
+    let packs = fs::read_dir(copy.join(&name).join("objects/pack")).unwrap();
+    let packs = packs.map(|pack| pack.unwrap().file_name().into_string().unwrap());
+    let pack = { packs }.find(|pack| pack.ends_with(".pack")).unwrap();
+    for (file, content) in [
+        ("description", "Notes that someone keeps here.\n"),
+        ("refs/heads/extra", commit.as_str()),
+        (&*format!("objects/pack/{pack}"), "kept"),
+    ] {
+        let file = format!(".build/PackageCache/repositories/{name}/{file}");
+        let reason = f.reason_with(".build", &file, content);
+        assert_eq!(reason, "unexpected_build_entry", "{file}");
+    }
+    // Another repository under that name is not the dependency's either.
+    let (cached, aside) = (copy.join(&name), f.tree.repo.join("cached"));
+    shell("mv", &[&cached, &aside]);
+    git(&copy, &["init", "--quiet", "--bare", &name]);
+    age_all(&cached);
+    assert_eq!(f.reason(".build"), "unexpected_build_entry");
+    fs::remove_dir_all(&cached).unwrap();
+    shell("mv", &[&aside, &cached]);
+    assert_eq!(f.reason(".build"), "ready");
     // A second copy with a name of the same kind is no dependency's, and
     // neither is a repository that the record doesn't name.
     let twin = copy.join("swift-dep-deadbeef");
@@ -1407,15 +1444,23 @@ fn swift_dependency_repositories_hold_only_what_git_keeps() {
         format!("{repository}/notes.txt"),
         format!("{repository}/secrets.json"),
         format!("{repository}/objects/pack/notes.txt"),
-        // A hook that is switched on, and settings Git reads from there.
+        // A hook that is switched on, a file that is named like one that is
+        // switched off, and settings Git reads from there.
         format!("{checkout}/hooks/pre-commit"),
+        format!("{checkout}/hooks/secrets.json.sample"),
+        format!("{repository}/hooks/notes.sample"),
         format!("{checkout}/info/attributes"),
+        // Git's own note of the commit that is checked out holds its name.
+        format!("{checkout}/HEAD"),
+        format!("{repository}/HEAD"),
         // Not a branch or its log: the file holds no commit's name.
         format!("{checkout}/refs/heads/notes"),
         format!("{checkout}/logs/refs/heads/notes"),
         format!("{repository}/refs/heads/notes"),
-        // A copy has no files checked out, so no list of them.
+        // A copy has no files checked out, so no list of them, and it
+        // borrows no commits.
         format!("{repository}/index"),
+        format!("{repository}/objects/info/alternates"),
     ] {
         let reason = f.reason_with(".build", &file, "kept");
         assert_eq!(reason, "unexpected_build_entry", "{file}");

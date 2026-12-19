@@ -1055,14 +1055,33 @@ fn fetched(root: &Path) -> Result<Fetched> {
     }
     Ok(found)
 }
+/// The hooks Git puts in every repository, each switched off by a name that
+/// ends in `.sample`. A Git that brings a new one keeps the folder until it is
+/// named here.
+const SAMPLE_HOOKS: [&str; 14] = [
+    "applypatch-msg",
+    "commit-msg",
+    "fsmonitor-watchman",
+    "post-update",
+    "pre-applypatch",
+    "pre-commit",
+    "pre-merge-commit",
+    "pre-push",
+    "pre-rebase",
+    "pre-receive",
+    "prepare-commit-msg",
+    "push-to-checkout",
+    "sendemail-validate",
+    "update",
+];
 /// Whether Git itself keeps this entry in a repository it cloned and that
 /// nobody worked in, at `below` its folder. `bare` is a copy with no files
 /// checked out, which has no list of them and no log.
 ///
-/// Most of what Git keeps has a fixed name and place. A branch or a tag is a
-/// file with any name that holds the name of a commit, and its log holds a
-/// line for each commit it has named. Those are read, so a file that someone
-/// left among them doesn't pass as one.
+/// What Git keeps has a fixed name and place, and that is what is checked. A
+/// branch or a tag is a file with any name that holds the name of a commit,
+/// and its log holds a line for each commit it has named. Those are read, so
+/// a file that someone left among them doesn't pass as one.
 fn git_keeps(root: &Path, e: &Entry, below: &[&str], bare: bool) -> bool {
     let plain = !e.directory && e.link.is_none();
     let commit = |s: &str| hex(s, 40) || hex(s, 64);
@@ -1092,14 +1111,20 @@ fn git_keeps(root: &Path, e: &Entry, below: &[&str], bare: bool) -> bool {
     };
     match below {
         [] => e.directory,
-        ["HEAD" | "config" | "description" | "packed-refs" | "FETCH_HEAD"] => plain,
-        ["index" | "ORIG_HEAD"] => plain && !bare,
+        ["HEAD"] => plain && text(256).is_some_and(named),
+        ["ORIG_HEAD"] => plain && !bare && text(256).is_some_and(named),
+        ["config" | "description" | "packed-refs" | "FETCH_HEAD"] => plain,
+        ["index"] => plain && !bare,
         ["branches" | "hooks" | "info" | "objects" | "refs"] => e.directory,
-        // Git installs each hook switched off, under a name that ends so.
-        ["hooks", name] => plain && name.ends_with(".sample"),
+        ["hooks", name] => {
+            let hook = name.strip_suffix(".sample");
+            plain && hook.is_some_and(|hook| SAMPLE_HOOKS.contains(&hook))
+        }
         ["info", "exclude" | "refs"] => plain,
         ["objects", "info" | "pack"] => e.directory,
-        ["objects", "info", "alternates" | "packs" | "commit-graph"] => plain,
+        // Only a checkout borrows its commits from another folder.
+        ["objects", "info", "alternates"] => plain && !bare,
+        ["objects", "info", "packs" | "commit-graph"] => plain,
         ["objects", "pack", name] => plain && pack(name),
         ["objects", dir] => e.directory && hex(dir, 2),
         ["objects", dir, name] => plain && hex(dir, 2) && (hex(name, 38) || hex(name, 62)),
@@ -1210,6 +1235,31 @@ fn swift(root: &Path, m: &Manifest) -> Result<()> {
         let kept = below.is_some_and(|below| git_keeps(root, e, &below, true));
         copies.contains(name) && whole && kept
     };
+    // SwiftPM fills the copy under `repositories` by copying, file for file,
+    // the one in its cache. A copy in a cache kept here has that name too,
+    // and the name alone doesn't make it the dependency's. So each entry in
+    // it has to be in the other copy as well, the same. Git names a file of
+    // commits after what is in it, and for those the size is compared. Every
+    // other file is read.
+    let twin = |name: &str, below: &[&str], e: &Entry| {
+        let other = Path::new("repositories").join(name);
+        let other = other.join(below.iter().collect::<PathBuf>());
+        let Some(other) = entries.get(&*other) else {
+            return false;
+        };
+        if e.directory || other.directory {
+            return e.directory && other.directory;
+        }
+        let (here, there) = (root.join(&e.relative), root.join(&other.relative));
+        let same = if below.first() == Some(&"objects") {
+            let size = |file: &Path| file.symlink_metadata().ok().map(|m| m.len());
+            size(&here).zip(size(&there)).map(|(a, b)| a == b)
+        } else {
+            let read = |file: &Path| disk::read(file, 16 << 20).ok();
+            read(&here).zip(read(&there)).map(|(a, b)| a == b)
+        };
+        plain(e) && plain(other) && same == Some(true)
+    };
 
     // Some folders at the top have no fixed name, so they are known by what
     // every entry in them is. The build system before Swift 6.4 keeps a
@@ -1242,8 +1292,9 @@ fn swift(root: &Path, m: &Manifest) -> Result<()> {
             ["manifests", name] => {
                 plain(e) && matches!(*name, "manifest.db" | "manifest.db-shm" | "manifest.db-wal")
             }
-            ["repositories", name, ..] => {
+            ["repositories", name, inside @ ..] => {
                 repository(&Path::new(top).join("repositories").join(name), name, e)
+                    && twin(name, inside, e)
             }
             _ => false,
         };
