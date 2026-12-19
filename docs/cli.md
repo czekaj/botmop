@@ -52,7 +52,7 @@ These filters apply to `scan`, `plan` and `clean`.
 | Flag | Meaning |
 | --- | --- |
 | `--days N` | Minimum idle time in 24-hour periods, from 1 to 3650. Default 3. |
-| `--kind build,vite,vitest` | Filter by output type. Also `npm` and `browsers`. |
+| `--kind build,vite,vitest` | Filter by output type. Also `swift`, `npm` and `browsers`. |
 | `--path apps/web/dist` | Match an exact path relative to each checkout. Repeat for more paths. |
 | `--downloads` | Check supported npm installations and Playwright browsers during the scan and select them from the start. Without it, they wait on the cleanup screen until you press `i`. An eligible `node_modules` folder replaces the caches inside it in the list. |
 
