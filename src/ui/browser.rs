@@ -1,5 +1,7 @@
 use super::*;
-use crate::console::{cleanable, label, unmerged_brief, unmerged_entry, unmerged_short};
+use crate::console::{
+    cleanable, label, other_folders, unmerged_brief, unmerged_entry, unmerged_short,
+};
 use botmop::{
     disk::Usage,
     inventory::{self, Report, Row, Scan},
@@ -39,7 +41,7 @@ fn totals(f: &mut Frame, r: Rect, t: Theme, rows: &[&Row]) {
     if installs > 0 {
         parts.push(("↻ ", "Installs", installs, t.offer));
     }
-    parts.push(("◇ ", "Protected", kept, t.muted));
+    parts.push(("◇ ", "Not cleaned", kept, t.muted));
     let inline = r.width >= 76;
     let areas = Layout::horizontal(vec![Fill(1); parts.len()]).split(r);
     for (i, &(icon, label, amount, color)) in parts.iter().enumerate() {
@@ -298,8 +300,11 @@ impl Browser {
             } else {
                 // The same mark and color as this row's status in the list.
                 let (tone, icon, _) = card::state(r, report);
+                // A worktree with nothing Botmop cleans names what is there.
+                let large = other_folders(r).filter(|_| r.outputs.is_empty());
                 let tip = card::kept(r)
                     .or_else(|| card::advice(r, report))
+                    .or_else(|| large.map(|named| format!("{named}  ·  Not folders Botmop cleans")))
                     .unwrap_or_else(|| botmop::policy::describe(crate::console::blocker(r)).into());
                 span(format!("{icon} {tip}"), tone.style(t))
             };

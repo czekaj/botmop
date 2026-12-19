@@ -2897,6 +2897,37 @@ fn a_squash_is_found_after_main_changed_the_lines_around_it() {
 }
 
 #[test]
+fn a_scan_names_the_largest_folders_it_leaves_alone() {
+    let f = Fixture::new();
+    let filled = |megabytes: usize| "x".repeat(megabytes * 1_000_000);
+    f.put(".build/debug/app", &filled(3));
+    f.put(".build/release/app", &filled(1));
+    f.put("build/App.app/binary", &filled(2));
+    f.put("docs/guide.md", "A short page");
+    // A file at the top is in no folder to name.
+    f.put("notes.txt", &filled(1));
+    // The folders Botmop cleans are counted apart, wherever they are.
+    f.site();
+    f.put("node_modules/pkg/index.js", &filled(5));
+    f.put("build/web/node_modules/pkg/index.js", &filled(5));
+
+    let row = f.inspect();
+    let named: Vec<_> = row.other_folders.iter().collect();
+    let paths: Vec<_> = named.iter().map(|o| o.path.to_str().unwrap()).collect();
+    assert_eq!(paths, [".build", "build"], "{named:?}");
+    let megabytes = |bytes: u64| (bytes as f64 / 1e6).round() as u64;
+    assert_eq!(megabytes(named[0].bytes), 4, "{named:?}");
+    assert_eq!(megabytes(named[1].bytes), 2, "{named:?}");
+    // With the file at the top and the small ones, and without the ten
+    // megabytes of packages.
+    assert_eq!(megabytes(row.other_bytes), 7, "{}", row.other_bytes);
+    let listed: Vec<_> = row.outputs.iter().map(|o| o.path.clone()).collect();
+    for path in ["dist", "node_modules", "build/web/node_modules"] {
+        assert!(listed.contains(&path.into()), "{listed:?}");
+    }
+}
+
+#[test]
 fn a_worktree_says_where_else_its_unmerged_commits_are() {
     let f = Fixture::new();
     let main = &f.tree.repo;

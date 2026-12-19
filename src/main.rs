@@ -69,7 +69,7 @@ enum Cmd {
     },
     /// Report storage by linked checkout. No changes.
     Scan(Scope),
-    /// Show what can be cleaned now and why other folders are protected.
+    /// Show what can be cleaned now and why other folders stay.
     Plan {
         #[command(flatten)]
         scope: Scope,

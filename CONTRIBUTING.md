@@ -77,6 +77,8 @@ docs: explain how to verify a download
 - **Scope:** the part of Botmop the change touches, in parentheses, such as `(ui)` or `(clean)`. Leave it out when it adds nothing.
 - **Breaking change:** put `!` before the colon when a command, flag, report field or saved rule stops working as before, as in `feat(report)!: rename ready_bytes`.
 
+Pull requests are squashed when they merge, so `main` gets one commit per pull request, titled with the pull request’s title.
+
 A check on every pull request reads the title and each commit subject. It skips merge commits. It accepts the `Revert "…"` and `Reapply "…"` subjects that Git and GitHub write for a revert.
 
 GitHub proposes subjects such as `Update README.md` when you commit in the browser or accept a review suggestion. Replace them before you commit.

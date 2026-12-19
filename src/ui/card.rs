@@ -2,7 +2,8 @@
 //! commits it adds to the main branch.
 use super::*;
 use crate::console::{
-    app_name, blocker, brief, cleanable, commits_title, date, held, idle_label, label, unmerged,
+    LITTLE, NONE, OTHER, app_name, blocker, brief, cleanable, commits_title, date, held,
+    idle_label, label, unmerged,
 };
 use botmop::{
     git::{self, History, Landed, Tree},
@@ -414,11 +415,25 @@ fn ago(seconds: u64) -> String {
         s => format!("{}m ago", s / 60),
     }
 }
+/// A sentence or two in one style, wrapped to the card.
+fn prose(text: &str, style: Style, w: usize) -> Vec<Line<'static>> {
+    let words = text
+        .split(' ')
+        .map(|word| vec![span(word.to_owned(), style)]);
+    flow(words.collect(), &Span::raw(" "), w)
+}
+/// Whether a worktree's other files are worth a section of the card: when
+/// Botmop cleans nothing here, or when they are a large part of it.
+fn other(r: &Row) -> bool {
+    let large = r.other_bytes.saturating_mul(4) >= r.usage.estimate();
+    r.other_bytes >= LITTLE && (r.outputs.is_empty() || large)
+}
 /// A section's title, with a rule that runs to the card's edge.
-fn heading(title: String, count: Option<usize>, w: usize, t: Theme) -> Line<'static> {
-    let mut line = Line::from(span(clip(&title, w.saturating_sub(8)), t.title));
-    if let Some(count) = count {
-        line.push_span(span(format!("  ·  {count}"), t.muted));
+fn heading(title: String, note: Option<String>, w: usize, t: Theme) -> Line<'static> {
+    let room = note.as_ref().map_or(0, |n| n.width() + 5);
+    let mut line = Line::from(span(clip(&title, w.saturating_sub(room + 3)), t.title));
+    if let Some(note) = note {
+        line.push_span(span(format!("  ·  {note}"), t.muted));
     }
     let rule = w.saturating_sub(line.width() + 2);
     line.push_span(span(format!("  {}", "─".repeat(rule)), t.edge));
@@ -475,25 +490,34 @@ pub(super) fn lines(
     if installs > 0 {
         parts.push((installs, t.offer, "↻", "Installs"));
     }
-    parts.push((kept, t.muted, "◇", "Protected"));
-    let mut legend = Line::default();
-    for &(amount, style, icon, name) in &parts {
-        if legend.width() > 0 {
-            legend.push_span("    ");
+    parts.push((kept, t.muted, "◇", "Not cleaned"));
+    let legend = |named: bool| {
+        let mut legend = Line::default();
+        for &(amount, style, icon, name) in &parts {
+            if legend.width() > 0 {
+                legend.push_span("    ");
+            }
+            // A part with nothing in it steps back.
+            let (style, figure) = if amount == 0 {
+                (t.edge, t.muted)
+            } else {
+                (style, t.title)
+            };
+            legend.push_span(span(format!("{icon} "), style));
+            if named {
+                legend.push_span(span(format!("{name}  "), t.muted));
+            }
+            legend.push_span(span(bytes(amount), figure));
         }
-        // A part with nothing in it steps back.
-        let (style, figure) = if amount == 0 {
-            (t.edge, t.muted)
-        } else {
-            (style, t.title)
-        };
-        legend.push_span(span(format!("{icon} "), style));
-        if w >= 76 {
-            legend.push_span(span(format!("{name}  "), t.muted));
-        }
-        legend.push_span(span(bytes(amount), figure));
-    }
-    out.push(legend);
+        legend
+    };
+    // The names go only when the line has no room for all of them.
+    let named = legend(true);
+    out.push(if named.width() <= w {
+        named
+    } else {
+        legend(false)
+    });
     let bar = parts.iter().map(|p| (p.0, p.1)).collect::<Vec<_>>();
     out.push(meter(&bar, total, w));
     out.push(Line::default());
@@ -513,9 +537,10 @@ pub(super) fn lines(
     out.extend(advice(r, report).map(muted));
 
     out.push(Line::default());
-    out.push(heading("Folders".into(), Some(r.outputs.len()), w, t));
+    let count = Some(r.outputs.len().to_string());
+    out.push(heading("Folders".into(), count, w, t));
     if r.outputs.is_empty() {
-        out.push(muted("No build or package folders found.".into()));
+        out.extend(prose(NONE, t.muted, w));
     }
     let biggest = r.outputs.iter().map(|o| o.usage.estimate()).max();
     for o in r.outputs.iter().take(FOLDERS) {
@@ -585,11 +610,31 @@ pub(super) fn lines(
             r.id.get(..9).unwrap_or(&r.id)
         )));
     }
+    // The rest of the worktree, named when it is where the space is.
+    if other(r) {
+        out.push(Line::default());
+        let size = Some(bytes(r.other_bytes));
+        out.push(heading("Other files".into(), size, w, t));
+        out.extend(prose(OTHER, t.muted, w));
+        let name_w = w.saturating_sub(24).min(40);
+        for f in &r.other_folders {
+            let path = safe(&f.path.display().to_string());
+            let mut line = Line::from(span("◇ ", t.muted));
+            line.push_span(tail(&path, name_w));
+            line.push_span(span(format!("{:>10}  ", bytes(f.bytes)), t.title));
+            let share = f.bytes as f64 / r.other_bytes.max(1) as f64;
+            let n = ((share * 10.).round() as usize).clamp(1, 10);
+            line.push_span(span("━".repeat(n), t.muted));
+            line.push_span(span("─".repeat(10 - n), t.edge));
+            out.push(line);
+        }
+    }
 
     out.push(Line::default());
     match commits {
         Some(Commits::Read(h)) => {
-            out.push(heading(commits_title(r).into(), Some(h.ahead), w, t));
+            let count = Some(h.ahead.to_string());
+            out.push(heading(commits_title(r).into(), count, w, t));
             if let Some(mut standing) = h.standing() {
                 let style = match h.landed {
                     Some(Landed::Same | Landed::Merged) => Tone::Go.style(t),

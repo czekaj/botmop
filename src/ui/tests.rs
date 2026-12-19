@@ -137,7 +137,7 @@ fn statuses_and_warnings_use_plain_words() {
     let report = Report::new(vec![], vec![], &Options::default());
     let brief = |code| crate::console::brief(code, &row, &report);
     assert_eq!(brief("downloads_off"), "Install, unselected");
-    assert_eq!(brief("no_outputs"), "Nothing to clean");
+    assert_eq!(brief("no_outputs"), "Nothing supported");
     let explained = crate::console::lines(&row, 2 * DAY).join("\n");
     // The words stand alone, without the program's own name for the reason.
     let words = "An install. Choose it on the cleanup screen or add --downloads";
@@ -184,6 +184,8 @@ fn sample(reason: &str, owner: Owner) -> Row {
             target: None,
             hidden: None,
         }],
+        other_bytes: 0,
+        other_folders: vec![],
         history: None,
     }
 }
@@ -230,7 +232,7 @@ fn preview_explains_eligibility_and_names_the_blocker() {
             "Can clean now",
             "Claude Code open",
             "1 of 3 days idle",
-            "Protected",
+            "Not cleaned",
             waits,
         ] {
             assert!(view.contains(text), "width {w} lost {text}");
@@ -243,7 +245,7 @@ fn preview_explains_eligibility_and_names_the_blocker() {
         }
         // With nothing waiting for an app, that total has no place.
         let rest = draw(w, &[rows[0], rows[2]]);
-        for text in ["Can clean now", "1 of 3 days idle", "Protected"] {
+        for text in ["Can clean now", "1 of 3 days idle", "Not cleaned"] {
             assert!(rest.contains(text), "width {w} lost {text}");
         }
         assert!(
@@ -973,7 +975,7 @@ fn installs_are_offered_on_the_cleanup_screen_and_join_it_when_asked_for() {
     assert!(draw(&folders, 60).contains("↻ 1 install  ·  up to 82.0 MB  ·  i adds them"));
 
     // One that passes its check joins the list, selected, in place of the
-    // cache inside it. One that fails stays protected.
+    // cache inside it. One that fails a check stays.
     let passed = folder(&row, "node_modules", Kind::Npm, 82_000_000, "ready");
     let other = Offer {
         path: "packages/ui/node_modules".into(),
@@ -987,7 +989,7 @@ fn installs_are_offered_on_the_cleanup_screen_and_join_it_when_asked_for() {
     let after = draw(&both, 100);
     for text in [
         "85.0 MB selected   ·   2 of 2 folders",
-        "↻ 1 install added  ·  1 stays protected",
+        "↻ 1 install added  ·  1 failed a check",
         "npm install",
     ] {
         assert!(after.contains(text), "lost {text} in {after}");
@@ -1085,7 +1087,7 @@ fn installs_are_offered_on_the_cleanup_screen_and_join_it_when_asked_for() {
     let failed = draw(&none, 100);
     for text in [
         "No install passed the check. Esc goes back.",
-        "↻ 1 install stays protected",
+        "↻ 1 install failed a check",
     ] {
         assert!(failed.contains(text), "lost {text} in {failed}");
     }
@@ -1143,7 +1145,7 @@ fn an_install_inside_another_is_counted_and_chosen_once() {
     let view = draw(&child);
     for text in [
         "53.0 MB selected   ·   2 of 2 folders",
-        "↻ 1 install added  ·  1 stays protected",
+        "↻ 1 install added  ·  1 failed a check",
     ] {
         assert!(view.contains(text), "lost {text} in {view}");
     }
@@ -1306,6 +1308,85 @@ fn a_worktree_with_almost_nothing_to_clean_leads_with_what_is_protected() {
     small.outputs.remove(0);
     small.usage.exclusive = 4_100;
     assert_eq!(card::state(&small, &report).2, "Can clean now");
+}
+
+#[test]
+fn a_worktree_with_nothing_botmop_cleans_names_what_is_there() {
+    use botmop::inventory::Folder;
+    let folder = |path: &str, bytes| Folder {
+        path: path.into(),
+        bytes,
+    };
+    let mut row = sample("ready", Owner::Git);
+    row.outputs.clear();
+    row.usage.exclusive = 768_000_000;
+    row.other_bytes = 768_000_000;
+    row.other_folders = vec![folder("build", 383_000_000), folder(".build", 344_000_000)];
+    let report = Report::new(vec![row.clone()], vec![], &Options::default());
+    assert_eq!(crate::console::verdict(&row, &report), "Nothing supported");
+    let old = ["Protected", "Nothing to clean", "No build or package"];
+
+    // The list says the space isn't cleaned, and the panel under it names
+    // the folders that hold it.
+    let rows = report.rows.iter().collect::<Vec<_>>();
+    let theme = Theme::palette(true, true, false);
+    let mut list = browser::Browser::default();
+    for w in [80, 100] {
+        let view = render(w, 21, |f| list.draw(f, f.area(), theme, &report, &rows));
+        for text in [
+            "◇ Nothing supported",
+            "Not cleaned",
+            "◇ build 383 MB  ·  .build 344 MB  ·  Not folders Botmop cleans",
+        ] {
+            assert!(view.contains(text), "width {w} lost {text} in {view}");
+        }
+        for text in old {
+            assert!(!view.contains(text), "width {w} says {text}: {view}");
+        }
+    }
+
+    // The card says which folders Botmop cleans and where the space is.
+    for size in [(80, 40), (100, 40)] {
+        let view = card(size, row.clone(), card::Commits::NoBase, true);
+        for text in [
+            " ◇ Nothing supported ",
+            "Not cleaned",
+            "Botmop cleans Vite and VitePress builds",
+            "Other files  ·  768 MB",
+            "The project’s own files",
+            "◇ build",
+            "383 MB",
+            "◇ .build",
+            "344 MB",
+        ] {
+            assert!(view.contains(text), "{size:?} lost {text} in {view}");
+        }
+        for text in old {
+            assert!(!view.contains(text), "{size:?} says {text}: {view}");
+        }
+    }
+    let explained = crate::console::lines(&row, 2 * DAY).join("\n");
+    for text in [
+        "This worktree has none.",
+        "    768 MB  Other files",
+        "    383 MB  build",
+        "    344 MB  .build",
+    ] {
+        assert!(explained.contains(text), "{explained}");
+    }
+
+    // Beside folders Botmop cleans, the rest has a section only when it is
+    // a large part of the worktree.
+    let mut mixed = sample("ready", Owner::Git);
+    mixed.other_folders = vec![folder("assets", 2_000_000)];
+    mixed.other_bytes = 2_000_000;
+    mixed.usage.exclusive = 3_000_000;
+    let view = card((80, 40), mixed.clone(), card::Commits::NoBase, true);
+    assert!(view.contains("Other files  ·  2.00 MB"), "{view}");
+    assert!(view.contains("◇ assets"), "{view}");
+    mixed.usage.exclusive = 300_000_000;
+    let view = card((80, 40), mixed, card::Commits::NoBase, true);
+    assert!(!view.contains("Other files"), "{view}");
 }
 
 #[test]
