@@ -263,20 +263,6 @@ impl Usage {
             self.unknown += blocks;
         }
     }
-    /// The same numbers with nothing left to combine: the copies it shares
-    /// count only where all of them are inside it.
-    pub fn alone(&self) -> Self {
-        Self {
-            allocated: self.allocated,
-            exclusive: self.exclusive + self.copies.freed(),
-            unknown: self.unknown,
-            files: self.files,
-            shared_links: self.shared_links,
-            shared_copies: self.shared_copies,
-            latest: self.latest,
-            copies: Copies::default(),
-        }
-    }
     pub fn merge(&mut self, other: &Self) {
         self.allocated += other.allocated;
         self.exclusive += other.exclusive;
@@ -414,6 +400,53 @@ fn file_digest(mut file: File, expected: &Metadata) -> Result<String> {
     let mut hash = blake3::Hasher::new();
     std::io::copy(&mut file, &mut hash)?;
     ensure!(same(&file.metadata()?), "file changed while hashing");
+    Ok(hash.finalize().to_hex().to_string())
+}
+
+/// Detect edits across review and staging without opening ignored files.
+/// Git rewrites the worktree's .git pointer and touches its root on move.
+pub(crate) fn stamp_entry(hash: &mut blake3::Hasher, rel: &Path, m: &Metadata) {
+    if rel.as_os_str().is_empty() || rel == Path::new(".git") {
+        return;
+    }
+    hash.update(rel.as_os_str().as_encoded_bytes()).update(&[0]);
+    for n in [
+        m.dev(),
+        m.ino(),
+        m.len(),
+        m.mtime() as u64,
+        m.mtime_nsec() as u64,
+        m.ctime() as u64,
+        m.ctime_nsec() as u64,
+    ] {
+        hash.update(&n.to_le_bytes());
+    }
+}
+
+pub(crate) fn checkout_stamp(root: &Path) -> Result<String> {
+    let mut hash = blake3::Hasher::new();
+    let volume = identity(root)?.dev;
+    for item in walkdir::WalkDir::new(root)
+        .min_depth(1)
+        .follow_root_links(false)
+        .sort_by_file_name()
+    {
+        let item = item?;
+        let rel = item.path().strip_prefix(root)?;
+        if rel == Path::new(".git") {
+            continue;
+        }
+        let meta = item.metadata()?;
+        ensure!(
+            valid_path(rel)
+                && meta.dev() == volume
+                && meta.uid() == uid()
+                && !rel.ends_with(".git"),
+            "Cannot verify {}",
+            rel.display()
+        );
+        stamp_entry(&mut hash, rel, &meta);
+    }
     Ok(hash.finalize().to_hex().to_string())
 }
 

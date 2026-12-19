@@ -1,17 +1,12 @@
 name: Release
 
-# Merging a new version into main publishes it. A pull request that changes the
-# version or this file builds the same downloads without publishing them.
+# Each PR carries its own version and release notes. The same downloads
+# are checked on the PR and published only from main.
 on:
   push:
     branches: [main]
-    paths: [Cargo.toml]
   pull_request:
-    paths:
-      - Cargo.toml
-      - .github/workflows/release.yml
-      - scripts/formula.sh
-      - scripts/release-notes.sh
+    branches: [main]
   # Run this by hand to point Homebrew to the published version again.
   workflow_dispatch:
 
@@ -38,11 +33,16 @@ jobs:
           read_version() { sed -n 's/^version = "\(.*\)"$/\1/p' | head -n 1; }
           new=$(read_version < Cargo.toml)
           old=$new
+          publish=false
           if [ "$GITHUB_EVENT_NAME" != workflow_dispatch ]; then
             old=$(git show "$BEFORE:Cargo.toml" | read_version)
-          fi
-          publish=false
-          if [ "$new" != "$old" ]; then
+            IFS=. read -r major minor patch <<< "$old"
+            case "$new" in
+              "$major.$minor.$((patch + 1))"|"$major.$((minor + 1)).0"|"$((major + 1)).0.0") ;;
+              *)
+                echo "::error::Bump Botmop $old to $major.$minor.$((patch + 1)) or the next minor or major version. Update Cargo.lock and CHANGELOG.md too."
+                exit 1 ;;
+            esac
             scripts/release-notes.sh "$new"
             if git rev-parse --quiet --verify "refs/tags/v$new"; then
               echo "::error::Version $new is already published"

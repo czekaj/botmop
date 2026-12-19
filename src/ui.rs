@@ -8,8 +8,9 @@ pub use receipts::receipts;
 mod cleanup;
 mod form;
 pub mod progress;
+mod projects;
 
-use super::console::{SHARED, bytes, fit, human_path};
+use super::console::{SHARED, bytes, fit, fit_path, human_path};
 use anyhow::Result;
 use botmop::{removal::Method, safe};
 pub use browser::{Outcome, Start, browse};
@@ -23,7 +24,7 @@ use ratatui::{
     layout::{Constraint::*, Layout, Margin, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, BorderType, List, ListItem, ListState, Paragraph, Wrap},
+    widgets::{List, ListItem, ListState, Paragraph, Wrap},
 };
 
 pub fn enabled(cli: &super::Cli) -> bool {
@@ -84,6 +85,22 @@ impl Theme {
     }
 }
 
+/// Keep a margin without wasting wide terminals. Each view adapts its own
+/// secondary information to the space inside.
+fn viewport(screen: Rect) -> Option<Rect> {
+    if screen.width < 36 || screen.height < 10 {
+        return None;
+    }
+    Some(screen.inner(Margin {
+        horizontal: if screen.width < 44 {
+            0
+        } else {
+            screen.width / 24
+        },
+        vertical: screen.height / 20,
+    }))
+}
+
 struct Ui {
     terminal: ratatui::DefaultTerminal,
     theme: Theme,
@@ -120,19 +137,15 @@ impl Ui {
         let mut small = false;
         self.terminal.draw(|f| {
             let screen = f.area();
-            small = screen.width < 48 || screen.height < 14;
-            if small {
+            let Some(area) = viewport(screen) else {
+                small = true;
                 f.render_widget(
-                    Paragraph::new("Resize to 48 × 14 or larger. Press q to quit.")
+                    Paragraph::new("Resize to 36 × 10 or larger. Press q to quit.")
                         .wrap(Wrap { trim: true }),
                     screen,
                 );
                 return;
-            }
-            let width = screen.width.saturating_sub(4).min(112);
-            let x = (screen.width - width) / 2;
-            let y = if screen.height >= 20 { 1 } else { 0 };
-            let area = Rect::new(x, y, width, screen.height - y * 2);
+            };
             render(f, area, self.theme);
         })?;
         if let Some(wait) = wait
@@ -191,73 +204,78 @@ const STEPS: [&str; 3] = ["Folders", "Method", "Review"];
 /// The steps where only one method exists, so nothing is left to choose.
 const FIXED_STEPS: [&str; 2] = ["Folders", "Review"];
 fn tabs(t: Theme, steps: &[&str], active: usize) -> Line<'static> {
-    let mut parts = vec![];
-    for (i, name) in steps.iter().enumerate() {
-        if i != 0 {
-            parts.push(span(" ── ", if i <= active { t.accent } else { t.edge }))
-        }
-        let icon = if i < active {
-            "✓"
-        } else if i == active {
-            "◉"
-        } else {
-            "○"
-        };
-        parts.push(span(
-            format!("{icon} {name}"),
-            if i <= active { t.accent } else { t.muted },
-        ));
-    }
-    Line::from(parts)
+    Line::from(span(
+        format!("{}   {} of {}", steps[active], active + 1, steps.len()),
+        t.muted,
+    ))
 }
-/// A bar that fills from the left and starts in the same column as the text
-/// above it.
-fn gauge(ratio: f64, width: u16, t: Theme) -> Line<'static> {
-    let width = usize::from(width);
-    let filled = ((ratio.clamp(0., 1.) * width as f64).round() as usize).min(width);
-    Line::from(vec![
-        span("━".repeat(filled), t.accent),
-        span("─".repeat(width - filled), t.edge),
-    ])
+fn gauge(ratio: f64, t: Theme) -> ratatui::widgets::LineGauge<'static> {
+    ratatui::widgets::LineGauge::default()
+        .label("")
+        .ratio(ratio.clamp(0., 1.))
+        .filled_symbol("━")
+        .unfilled_symbol("─")
+        .filled_style(t.accent)
+        .unfilled_style(t.edge)
 }
 fn header(f: &mut Frame, area: Rect, t: Theme, title: &str, right: Line) {
-    let left = Line::from(vec![
-        span("◈ botmop", t.accent),
-        span("  /  ", t.edge),
-        span(title, t.title),
-    ]);
+    let mut left = Line::default();
+    if area.width >= 64 {
+        left.push_span(span("◆ botmop    ", t.accent));
+    }
+    left.push_span(span(title, t.title));
     pair(f, row(area, 0), left, right);
-    f.render_widget(span("─".repeat(area.width as usize), t.edge), row(area, 1));
 }
+
+/// Room for a gap between choices on tall screens. The cursor highlights
+/// only the text row, leaving the gap clear.
+fn choices(
+    f: &mut Frame,
+    area: Rect,
+    t: Theme,
+    index: usize,
+    items: impl ExactSizeIterator<Item = Line<'static>>,
+) {
+    let stride = if area.height >= 10 { 2 } else { 1 };
+    let count = usize::from(area.height.div_ceil(stride));
+    let start = index
+        .saturating_sub(count / 2)
+        .min(items.len().saturating_sub(count));
+    if items.len() > count && area.right() < f.area().right() {
+        let rail = Rect::new(area.right(), area.top(), 1, area.height);
+        scrollbar(f, rail, t, start, items.len() - count);
+    }
+    for (i, line) in items.skip(start).take(count).enumerate() {
+        let line = if start + i == index {
+            line.style(t.focus)
+        } else {
+            line
+        };
+        f.render_widget(line, row(area, i as u16 * stride));
+    }
+}
+
 fn keys(f: &mut Frame, area: Rect, t: Theme, items: &[(&str, &str)]) {
     let mut out = Line::default();
     for &(key, action) in items {
         if action.is_empty() {
             continue;
         }
+        let gap = if out.width() == 0 || area.width < 50 {
+            " "
+        } else {
+            "   "
+        };
         let entry = Line::from(vec![
-            span(format!(" {key} "), t.accent),
-            span(format!("{action}  "), t.muted),
+            span(format!("{gap}{key} "), t.accent),
+            span(action, t.muted),
         ]);
-        if out.width() + entry.width().saturating_sub(2) <= area.width as usize {
+        if out.width() + entry.width() <= area.width as usize {
             out.spans.extend(entry.spans)
         }
     }
     f.render_widget(out, row(area, area.height - 1))
 }
-fn panel(t: Theme, focus: bool) -> Block<'static> {
-    let b = Block::bordered()
-        .border_type(BorderType::Rounded)
-        .border_style(if focus { t.accent } else { t.edge });
-    if focus { b.style(t.focus) } else { b }
-}
-fn inner(r: Rect) -> Rect {
-    r.inner(Margin {
-        horizontal: 2,
-        vertical: 1,
-    })
-}
-
 fn scroll(f: &mut Frame, area: Rect, t: Theme, lines: Vec<Line>, offset: &mut usize) -> usize {
     let [body, gutter] = Layout::horizontal([Min(0), Length(1)]).areas(area);
     let text = Paragraph::new(lines).wrap(Wrap { trim: false });
@@ -269,18 +287,22 @@ fn scroll(f: &mut Frame, area: Rect, t: Theme, lines: Vec<Line>, offset: &mut us
         body,
     );
     if max > 0 {
-        use ratatui::widgets::{Scrollbar, ScrollbarState};
-        let mut state = ScrollbarState::new(max + 1).position(*offset);
-        f.render_stateful_widget(
-            Scrollbar::default()
-                .begin_symbol(None)
-                .end_symbol(None)
-                .track_symbol(Some("│"))
-                .track_style(t.edge)
-                .thumb_style(t.accent),
-            gutter,
-            &mut state,
-        )
+        scrollbar(f, gutter, t, *offset, max);
     }
     max
+}
+
+fn scrollbar(f: &mut Frame, gutter: Rect, t: Theme, offset: usize, max: usize) {
+    use ratatui::widgets::{Scrollbar, ScrollbarState};
+    let mut state = ScrollbarState::new(max + 1).position(offset);
+    f.render_stateful_widget(
+        Scrollbar::default()
+            .begin_symbol(None)
+            .end_symbol(None)
+            .track_symbol(Some("│"))
+            .track_style(t.edge)
+            .thumb_style(t.accent),
+        gutter,
+        &mut state,
+    )
 }

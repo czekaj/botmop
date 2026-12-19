@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.3.0
+
+- Run `botmop` to see the count and estimated space of finished worktrees. Press `w` to review them together and `y` to remove them. Filter with `/`, omit with Space or open one with Enter. Git branches stay. Ignored files are permanently deleted.
+- Botmop recognizes complete squash merges and rebased changes against the last fetched base. A partial match or uncertain result keeps the worktree out of the batch.
+- Press `p` to compare space by project and worktree state. Enter narrows the list to one project. Press `s` to sort by size, state or age while checks continue.
+- The list adapts to your terminal width. A worktree opens with its available actions and savings. Folder details and commit messages are a keypress away.
+- Repeat visits reuse Git comparisons when neither side has moved. Botmop checks again before removal.
+- Press `c` to clean folders while keeping the checkout. You can select unfamiliar build outputs and Vitest cache entries individually. Press `d` on a card for the full report.
+- `botmop clean` now runs without prompts. It previews unless you pass `--yes`, `--repo` and a removal method. An incomplete scan stops an unattended cleanup.
+- Upgrade scheduled jobs and the executables for Codex and Claude Code session hooks before removing a whole worktree interactively. The first such removal upgrades the journal to version 2. Botmop 0.3.0 reads both versions.
+
 ## 0.2.7
 
 - Say “Nothing to clean” again for a worktree that holds only the project’s own files, such as one Botmop has just cleaned. 0.2.6 called every worktree with none of the folders Botmop cleans “Nothing supported”. That now shows only where the worktree holds a folder of 1 MB or more that Git ignores, which another tool most likely generated.

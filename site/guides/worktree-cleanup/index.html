@@ -68,7 +68,7 @@
   <main class="wrap" id="main">
     <article>
       <h1>Clean up Codex and Claude Code worktrees</h1>
-      <p>Each Git worktree can have its own npm packages, builds and caches. Botmop can clear those folders while keeping the checkout and branch, even if the agent finished before you installed Botmop.</p>
+      <p>Each Git worktree can have its own npm packages, builds and caches. Remove finished worktrees together or clear just those folders. Both choices keep your Git branches.</p>
 
       <h2 id="preview">Check one repository</h2>
       <p><a href="../../#install">Install Botmop</a>, open the main checkout and run this read-only preview.</p>
@@ -82,10 +82,13 @@
       <p>Botmop compares the tracked lockfile with npm’s installation record and checks package versions and integrity metadata. Cleaning <code>node_modules</code> also removes the Vite and Vitest caches inside it. Workspace links or later edits can block removal. Keep private packages and local patches you can’t replace. <a href="https://github.com/czekaj/botmop/blob/main/docs/safety.md#supported-outputs">See all supported folders</a>.</p>
 
       <h2 id="review">Review what will change</h2>
-      <p>Run <code>botmop --repo .</code> to browse worktrees. Press <kbd>Enter</kbd> to inspect one. Local changes, Git locks, open sessions and running apps can protect a checkout. Check for remote jobs yourself.</p>
-      <p>Press <kbd>c</kbd> to review folders. To include downloads, start with <code>botmop clean --repo . --downloads</code> instead. Eligible folders start selected. Press <kbd>Space</kbd> to exclude anything you need, then <kbd>Enter</kbd> to continue.</p>
+      <p>Run <code>botmop</code> and press <kbd>p</kbd> to compare projects. Press <kbd>Enter</kbd> to focus on one project or run <code>botmop --repo .</code> for the current project. In the list, press <kbd>s</kbd> to group by state or <kbd>Enter</kbd> to inspect a worktree. Local changes, Git locks, open sessions and running apps can protect a checkout. Check for remote jobs yourself.</p>
+      <p>Press <kbd>c</kbd> on the card to review this worktree’s folders. Press <kbd>i</kbd> to include verified installs. Check unfamiliar entries individually with <kbd>Space</kbd>, then press <kbd>Enter</kbd> to review the selection.</p>
+      <p>To remove entire worktrees, press <kbd>w</kbd> in the list. Botmop groups finished worktrees and shows the combined estimate. It checks for complete merges, including squash merges, using local Git history. Omit a row with <kbd>Space</kbd> before review, or open a card first to remove only that worktree.</p>
+      <p>Before your first whole-worktree removal, update any scheduled jobs and agent session hooks to Botmop 0.3.0 or later.</p>
+      <p><strong>Press <kbd>y</kbd> to confirm.</strong> Git keeps the branches. Everything in the listed worktrees, including ignored files, is permanently deleted and bypasses Trash.</p>
 
-      <h2 id="recovery">Choose Trash or permanent deletion</h2>
+      <h2 id="recovery">Folder cleanup with Trash or permanent deletion</h2>
       <p>Check the full paths before you confirm. A hand edit inside a build folder can look like generated code.</p>
       <p><strong>Type TRASH</strong> to move the selected folders to macOS Trash. You get the space back when you empty it. Before rebuilding, use <code>botmop history</code> to find the receipt and <a href="https://github.com/czekaj/botmop/blob/main/docs/safety.md#recovery">restore the folder</a> while it’s still in Trash.</p>
       <p><strong>Type CLEAN</strong> for permanent deletion, the only method on Linux. Botmop keeps no backup. The receipt shows the change in free space measured after cleanup.</p>
