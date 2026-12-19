@@ -1,8 +1,18 @@
 # Safety and recovery
 
-**Only approve folders you can replace.** A hand edit that looks like generated code can pass Botmop’s checks. Keep source files, credentials, test results and unique assets outside these folders.
+## Remove a worktree
+
+[Whole-worktree removal](first-run.md#remove-a-finished-worktree) uses Git’s own removal command. Botmop checks the idle period, sessions, locks and local changes. A complete squash or rebase can qualify even when the original commit is absent. Botmop rechecks each checkout and its base before deletion. One confirmation covers the listed worktrees, including ignored files. Git keeps the branches and recovery references to the commits. It cannot recover ignored files.
+
+**Upgrade scheduled jobs to 0.3.0 or later before your first interactive worktree removal.** That operation upgrades the journal to version 2. Older versions cannot read the new receipts. Version 0.3.0 reads both journal versions.
+
+## Clean folders and keep the worktree
+
+Verified folders start selected. A compiled Vite site with extra files or a custom output script and a tagged Vitest cache with extra entries start unchecked. Space selects the whole folder. Bulk selection, scripts, queues and scheduled rules cannot choose these exceptions. A later edit cancels cleanup.
 
 ## Supported outputs
+
+These checks apply to individual folders. A hand edit can look like generated code.
 
 Botmop checks ignored, untracked directories in registered Git worktrees. Each package needs a tracked `package.json`.
 
@@ -11,21 +21,21 @@ Botmop checks ignored, untracked directories in registered Git worktrees. Each p
 | Vite build | `dist`, `dist-test` | Build script, HTML entry, hashed bundle and known file layout. Extra pages need indexed routes or [Vite’s own list of the build](#files-your-build-adds). When the folder holds a build record, writes after it block cleanup: after the build run that Vite’s list is in, or else after `indexnow-manifest.json`. |
 | VitePress build | `.vitepress/dist`, `dist` | Build script, the page record in `hashmap.json`, and a page or loaded file behind every name. Writes after that record block cleanup, except the sitemap. |
 | Vite cache | `node_modules/.vite`, `.vite-cache/deps` | Dependency declared by the package or a package below it, cache index and matching optimized files. Vitest results can sit beside them. Unknown entries and the record a running Vite server keeps block cleanup. |
-| Vitest cache | `node_modules/.vitest-cache` | Dependency declared by the package or a package below it, cache signature, lockfile hash and known entries. Temporary files block cleanup. |
+| Vitest cache | `node_modules/.vitest-cache` | Dependency declared by the package or a package below it, cache signature, lockfile hash and known entries. Extra entries need review. Locks block cleanup. |
 | npm packages | `node_modules` | Tracked `package-lock.json` and matching version 3 installation record, package versions, integrity metadata and command links. Vite, Vitest and Playwright folders inside must pass their own checks. Other later writes block cleanup. |
 | Playwright browsers | `node_modules/.cache/*playwright` | Known browser revisions and installation markers. Cleanup stops if Playwright’s `.links` folder names another checkout. |
 
 **Files copied from `public` are fine when Git tracks an identical original.** Botmop compares the contents of every file in the build that has an original in a tracked `public` folder, whatever its name. An edited copy blocks the whole build folder, and so does a copy that a build step rewrites.
 
-<a id="files-your-build-adds"></a>**Files your build adds under any name are fine when Vite lists the build.** Turn on [`build.manifest`](https://vite.dev/config/build-options#build-manifest) so Vite writes `.vite/manifest.json` into the folder. Every file the list names has to be in the folder: each chunk, its styles and the other files it loads. Botmop then accepts every file written in the same build run as that list, including files from your own plugins and from steps that follow `vite build`. A run is the stretch of file writes around the list, and it ends when a minute passes without one. Removing or renaming a file in that last minute is part of the run, and doesn’t keep it going. Botmop goes by when each file was written. It can’t tell which program wrote it, so a file you add by hand during the run counts as the build’s. A script is the exception, because a browser can run one as a service worker: a `.js` or `.mjs` file needs a name Botmop knows or has to pass the check for `vite-plugin-pwa` below, whenever it was written. A file from before the run under a name Botmop doesn’t know blocks the whole build folder, and so does any change after the run ended, including a second record such as `indexnow-manifest.json` from a later run. An edited copy of a tracked `public` file blocks the folder whenever it was written. Without the list, a file under an unknown name blocks the folder.
+<a id="files-your-build-adds"></a>**Vite’s manifest helps identify extra files.** Enable [`build.manifest`](https://vite.dev/config/build-options#build-manifest) to record the output. Botmop checks the listed files exist and groups writes around the manifest until a minute passes without a write. Extra files from that run can qualify automatically. Scripts need a known name or a verified service worker. Unexplained entries can require manual selection. Edited public copies and writes after the build block folder cleanup.
 
 **A cache belongs to the project when one of its packages lists the tool.** In a project of several packages, the cache sits in the first package while another one lists Vite or Vitest. Botmop reads the `package.json` files Git tracks below the cache’s package. It never runs them.
 
-**Service workers from `vite-plugin-pwa` are fine.** The package must declare the plugin, and the service worker must list this build’s own files and be at least as new as them. A handwritten `sw.js` blocks the build folder unless Git tracks the original in `public`, also when it was written during the build run. So does a service worker that differs from a tracked original in `public`, whatever it lists.
+**Service workers from `vite-plugin-pwa` are fine.** The package must declare the plugin, and the service worker must list this build’s own files and be at least as new as them. Other service workers can require review. An edited copy of a tracked original still blocks folder cleanup.
 
 **npm and Playwright are cleaned only when you choose them.** They start unselected on the cleanup screen, where `i` checks them and adds the ones that pass. `--downloads` checks and selects them from the start, and a [scheduled rule](automation.md#generated-files) needs it. Botmop can’t verify that a package is still available or compare every installed file with its original archive. The command links npm creates in `.bin` are fine. A link to anything else, such as a workspace package, blocks the whole folder. **Cleaning `node_modules` also removes the caches inside it.** Shared package stores and global browser caches stay in place.
 
-## What blocks cleanup
+## What blocks folder cleanup
 
 - **Git** reports local changes, untracked work, a lock, an operation in progress, hidden index flags, submodules or unsupported settings. Files on your [global ignore list](https://git-scm.com/docs/gitignore), such as `.DS_Store`, don’t count as untracked work. They still keep the [merged PR rule](automation.md#merged-pull-requests) from removing the worktree, and only the project’s own rules can mark a folder as generated.
 - **Activity** includes a recorded open session and a program using the worktree, such as a running agent. Botmop also skips pinned worktrees and those it can’t inspect.
@@ -57,7 +67,7 @@ botmop history
 | Receipt | What you can do |
 | --- | --- |
 | `Intent` | Check the original and staging paths. Restore can recognize an unchanged original if the move never happened. |
-| `Staged` | Restore the worktree during the one-hour undo window. |
+| `Staged` | Restore a worktree staged by a scheduled merge rule during its one-hour undo window. |
 | `Held` | Inspect the staging path in history, then restore the folder or [finish the cleanup](#finish-an-interrupted-cleanup). |
 | `Trashed` | Restore the folder while it remains in Trash. |
 | `Removing` | Restore what remains, which may be only part of the folder, or [finish the cleanup](#finish-an-interrupted-cleanup). |

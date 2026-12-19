@@ -5,7 +5,7 @@ use crate::{
     disk,
     git::{self, Owner, Tree},
     inventory::{self, Options},
-    journal::{Action, Journal, Left, Pending, Phase, Receipt, Retirement, Rule, Target},
+    journal::{Action, Evidence, Journal, Left, Pending, Phase, Receipt, Retirement, Rule, Target},
     policy::{self, DAY, MERGE_WAIT, OUTPUT_WAIT, UNDO, Watch},
     provider::{Merge, Provider},
 };
@@ -57,12 +57,12 @@ impl Host for WithoutApps<'_> {
 
 /// Sessions can start while Botmop works, so look for new ones each time.
 fn check_idle(j: &mut Journal, p: &dyn Host, t: &Tree, additional: &Path) -> Result<()> {
+    let a = p.snapshot();
     j.receive()?;
     ensure!(
         !j.data.active(&t.path) && !j.data.active(additional),
         "session_open"
     );
-    let a = p.snapshot();
     if let Some(code) = a.reason(&t.path, t.owner) {
         bail!("{code}")
     }
@@ -85,7 +85,7 @@ fn check_target(j: &mut Journal, target: &Target, p: &dyn Host) -> Result<()> {
     );
     t.check()?;
     ensure!(
-        inventory::verify(t, &target.rel, target.kind, target.bytes)? == *target,
+        inventory::assess(t, &target.rel, target.kind, target.bytes)?.0 == *target,
         "target changed"
     );
     check_idle(j, p, t, &target.path())
@@ -230,9 +230,10 @@ pub fn clean_with(
                 inventory::inspect(&t.tree, &options, &j.data, &p.snapshot())
             });
             if !checked.as_ref().is_ok_and(|row| {
-                row.outputs
-                    .iter()
-                    .any(|o| o.reason == "ready" && o.target.as_ref() == Some(t))
+                row.outputs.iter().any(|o| {
+                    (o.reason == "ready" && o.target.as_ref() == Some(t))
+                        || o.review.as_ref() == Some(t)
+                })
             }) {
                 messages.push(format!(
                     "Skipped {} · activity or inventory changed",
@@ -288,6 +289,10 @@ pub fn queue(
     now: u64,
 ) -> Result<()> {
     ensure!(!j.data.paused, "cleanup paused");
+    ensure!(
+        targets.iter().all(|t| t.review.is_none()),
+        "Manual choices cannot be queued"
+    );
     for target in targets {
         if let Some(code) = j.data.held(&target.tree) {
             bail!("{}", policy::describe(code));
@@ -444,20 +449,166 @@ fn stage_checkout(
         "merge or files changed"
     );
     check_idle(j, ctx.processes, t, &t.path)?;
+    let i = move_checkout(
+        j,
+        t,
+        Retirement {
+            grant: Some(rule.id.clone()),
+            evidence: Evidence::PullRequest(proof),
+            digest: digest.clone(),
+            generated: generated.clone(),
+            recovery_ref: String::new(),
+        },
+        now,
+    )?;
+    let id = j.data.receipts[i].id.clone();
+    let current = git::lookup(&t.repo, &j.stage(&id))?;
+    ensure!(
+        moved_matches(t, &current)
+            && current.pristine(&generated)? == digest
+            && disk::vacant(&t.path),
+        "staged checkout changed"
+    );
+    check_idle(j, ctx.processes, &current, &t.path)?;
+    j.mark(i, Phase::Staged, now)?;
+    Ok(id)
+}
+
+/// An interactive removal never enters the scheduled queue. If interrupted,
+/// the receipt is recoverable, but a later scheduled run cannot complete it.
+#[derive(Debug, PartialEq)]
+pub struct Checkout {
+    tree: Tree,
+    base: String,
+    tip: String,
+    days: u64,
+    digest: String,
+}
+impl Checkout {
+    /// Freeze the files and base already displayed. Opening the confirmation
+    /// needs no second scan, even for a large batch.
+    pub fn review(row: &inventory::Row, history: &git::History, days: u64) -> Option<Self> {
+        if !row.finished(history) {
+            return None;
+        }
+        Some(Self {
+            tree: row.tree.clone(),
+            base: history.base.clone(),
+            tip: history.tip.clone(),
+            days,
+            digest: row.stamp.clone()?,
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.tree.path
+    }
+    pub fn base(&self) -> &str {
+        &self.base
+    }
+}
+
+fn check_quiet(j: &Journal, tree: &Tree, days: u64, now: u64) -> Result<()> {
+    ensure!(
+        j.data
+            .release_time(tree)
+            .is_none_or(|end| now.saturating_sub(end) >= days * DAY),
+        "A session recently ended"
+    );
+    Ok(())
+}
+
+pub fn remove_checkout(
+    j: &mut Journal,
+    plan: Checkout,
+    host: &dyn Host,
+    now: u64,
+) -> Result<String> {
+    let t = &plan.tree;
+    j.receive()?;
+    ensure!(
+        !j.dir.starts_with(&t.path)
+            && !t.path.starts_with(&j.dir)
+            && disk::identity(&j.dir)?.dev == t.root_id.dev,
+        "Cannot stage this worktree"
+    );
+    ensure!(
+        (1..=3650).contains(&plan.days) && t.refresh()? == *t,
+        "Worktree changed since review"
+    );
+    let options = Options {
+        days: plan.days,
+        at: now,
+        ..Default::default()
+    };
+    let (reasons, _, stamp) = inventory::worktree(
+        t,
+        &options,
+        &j.data,
+        &host.snapshot(),
+        &AtomicBool::new(false),
+        |_, _, _, _| {},
+    )?;
+    if let Some(reason) = reasons.first() {
+        bail!("{}", policy::describe(reason))
+    }
+    ensure!(
+        stamp.as_ref() == Some(&plan.digest),
+        "Files changed since review"
+    );
+    let history = t.history()?.context("No base branch available")?;
+    ensure!(
+        history.integrated() && history.base == plan.base && history.tip == plan.tip,
+        "Worktree or base changed since review"
+    );
+    check_idle(j, host, t, &t.path)?;
+    check_quiet(j, t, plan.days, now)?;
+    let i = move_checkout(
+        j,
+        t,
+        Retirement {
+            grant: None,
+            evidence: Evidence::Integrated {
+                base: plan.base,
+                tip: plan.tip,
+                days: plan.days,
+            },
+            digest: plan.digest,
+            generated: BTreeMap::new(),
+            recovery_ref: String::new(),
+        },
+        now,
+    )?;
+    let id = j.data.receipts[i].id.clone();
+    j.mark(i, Phase::Held, now)?;
+    let staged = j.stage(&id);
+    let current = git::lookup(&t.repo, &staged)?;
+    // Moving out of .claude or .codex can change only the owner label.
+    let mut expected = t.clone();
+    expected.owner = current.owner;
+    ensure!(
+        moved_matches(&expected, &current) && disk::vacant(&t.path),
+        "Staged worktree changed"
+    );
+    current.check()?;
+    reference(t, &format!("refs/botmop/recovery/{id}"))?;
+    let before = disk::settled(&j.dir)?;
+    j.mark(i, Phase::Removing, now)?;
+    finish_checkout(j, i, &current, host, before, now)?;
+    Ok(id)
+}
+
+fn move_checkout(j: &mut Journal, t: &Tree, mut retirement: Retirement, now: u64) -> Result<usize> {
     let id = j.new_id();
     let staged = j.stage(&id);
+    ensure!(disk::vacant(&staged), "staging path occupied");
     let name = format!("refs/botmop/recovery/{id}");
+    retirement.recovery_ref.clone_from(&name);
     let i = j.intent(Receipt {
         id: id.clone(),
         tree: t.clone(),
         output: None,
-        retirement: Some(Retirement {
-            grant: rule.id.clone(),
-            evidence: proof,
-            digest: digest.clone(),
-            generated: generated.clone(),
-            recovery_ref: name.clone(),
-        }),
+        retirement: Some(retirement),
         phase: Phase::Intent,
         created: now,
         changed: now,
@@ -477,16 +628,7 @@ fn stage_checkout(
             staged.to_str().unwrap(),
         ],
     )?;
-    let current = git::lookup(&t.repo, &staged)?;
-    ensure!(
-        moved_matches(t, &current)
-            && current.pristine(&generated)? == digest
-            && disk::vacant(&t.path),
-        "staged checkout changed"
-    );
-    check_idle(j, ctx.processes, &current, &t.path)?;
-    j.mark(i, Phase::Staged, now)?;
-    Ok(id)
+    Ok(i)
 }
 fn purge(j: &mut Journal, i: usize, ctx: &Contexts<'_>) -> Result<()> {
     let r = j.data.receipts[i].clone();
@@ -496,7 +638,7 @@ fn purge(j: &mut Journal, i: usize, ctx: &Contexts<'_>) -> Result<()> {
         .data
         .rules
         .iter()
-        .find(|x| x.id == retire.grant)
+        .find(|x| Some(&x.id) == retire.grant.as_ref())
         .cloned()
         .context("rule revoked")?;
     ensure!(
@@ -514,7 +656,7 @@ fn purge(j: &mut Journal, i: usize, ctx: &Contexts<'_>) -> Result<()> {
         "staged checkout changed"
     );
     ensure!(
-        merge_proof(&current, &rule, ctx.provider, ctx.now)? == retire.evidence,
+        matches!(retire.evidence, Evidence::PullRequest(ref proof) if merge_proof(&current, &rule, ctx.provider, ctx.now)? == *proof),
         "PR changed"
     );
     reference(&current, &retire.recovery_ref)?;
@@ -527,23 +669,63 @@ fn purge(j: &mut Journal, i: usize, ctx: &Contexts<'_>) -> Result<()> {
         j.data.receipts[i].phase == Phase::Staged && disk::vacant(&t.path),
         "original path reused"
     );
+    // Scheduled removal covers only the generated folders in the rule.
     let before = disk::settled(&j.dir)?;
     j.mark(i, Phase::Removing, ctx.now)?;
     for (rel, digest) in &retire.generated {
         let folder = staged.join(rel);
         let frozen = disk::manifest(&folder)?;
         ensure!(frozen.matches(digest), "generated_files_changed");
+        check_idle(j, ctx.processes, &current, &t.path)?;
         disk::discard(&folder, &frozen)?;
     }
-    // Git deletes ignored files without asking, so leave it only tracked ones.
     current.pristine(&BTreeMap::new())?;
-    git::run(
+    finish_checkout(j, i, &current, ctx.processes, before, ctx.now)
+}
+
+fn finish_checkout(
+    j: &mut Journal,
+    i: usize,
+    current: &Tree,
+    host: &dyn Host,
+    before: u64,
+    now: u64,
+) -> Result<()> {
+    let r = j.data.receipts[i].clone();
+    let t = &r.tree;
+    let staged = j.stage(&r.id);
+    let retire = r.retirement.context("missing evidence")?;
+    ensure!(
+        current.refresh()? == *current && disk::vacant(&t.path),
+        "checkout changed"
+    );
+    check_idle(j, host, current, &t.path)?;
+    let remove = match retire.evidence {
+        Evidence::Integrated { base, tip, days } => {
+            check_quiet(j, t, days, now)?;
+            ensure!(
+                disk::checkout_stamp(&current.path)? == retire.digest
+                    && current.base(&git::tips(&t.repo)?) == Some((base, tip)),
+                "Staged worktree or base changed. Recover with botmop restore {}",
+                r.id
+            );
+            git::with_ignores
+        }
+        Evidence::PullRequest(_) => git::run,
+    };
+    remove(
         &t.repo,
         &["worktree", "remove", "--", staged.to_str().unwrap()],
     )?;
     ensure!(disk::vacant(&staged), "removal incomplete");
-    reference(t, &retire.recovery_ref)?;
-    commit_delta(j, i, before, ctx.now)
+    reference(t, &retire.recovery_ref)
+        .and_then(|_| commit_delta(j, i, before, now))
+        .with_context(|| {
+            format!(
+                "Removed worktree, but could not finalize receipt {}. Check botmop history",
+                r.id
+            )
+        })
 }
 fn observe(
     watches: &mut BTreeMap<String, Watch>,

@@ -27,7 +27,7 @@ use std::{
 #[command(
     version,
     about = "Reclaim space from idle Git worktrees",
-    after_help = "botmop              Open the list of worktrees. Press c to choose what to clean.\nbotmop clean        Open the same list with options, such as --days 14 or --kind build.\nbotmop init         Set up automatic cleanup for this repository."
+    after_help = "botmop              Browse worktrees. Enter opens one, c reviews folders, w reviews removal.\nbotmop clean        Preview a batch. Add --yes, --repo and --trash or --delete to apply it.\nbotmop init         Set up automatic cleanup for this repository."
 )]
 struct Cli {
     /// Limit discovery to this repository. Repeat for multiple repositories.
@@ -42,14 +42,21 @@ struct Cli {
     /// Keep live status and progress without animated frames.
     #[arg(long, global = true)]
     no_motion: bool,
+    #[command(flatten)]
+    browse: Scope,
+    #[command(flatten)]
+    removal: Removal,
+    /// Include folders that need to wait for an app to quit in the review.
+    #[arg(long)]
+    when_quiet: bool,
     #[command(subcommand)]
     cmd: Option<Cmd>,
 }
-#[derive(Args, Debug, Default)]
+#[derive(Args, Debug, Default, PartialEq)]
 struct Scope {
-    /// Minimum age in days, measured from the latest local activity.
-    #[arg(long,default_value="3",value_parser=clap::value_parser!(u64).range(1..=3650))]
-    days: u64,
+    /// Minimum days since the last local activity (default 3).
+    #[arg(long, value_parser=clap::value_parser!(u64).range(1..=3650))]
+    days: Option<u64>,
     /// Include verified installations that may require a download to rebuild.
     #[arg(long)]
     downloads: bool,
@@ -80,7 +87,7 @@ enum Cmd {
         #[arg(long,value_name="SIZE",value_parser=parse_size)]
         free: Option<u64>,
     },
-    /// Review and remove generated files once. Requires confirmation.
+    /// Unattended output cleanup. Preview unless --yes is given.
     Clean {
         #[command(flatten)]
         removal: Removal,
@@ -89,6 +96,9 @@ enum Cmd {
         /// Show the report only.
         #[arg(long)]
         preview: bool,
+        /// Apply once without prompting. Requires --repo and --trash or --delete.
+        #[arg(long, conflicts_with = "preview")]
+        yes: bool,
         /// Also queue folders that wait for an app to quit, for up to 24 hours.
         #[arg(long)]
         when_quiet: bool,
@@ -309,16 +319,23 @@ fn worktrees(repo: &Path) -> Result<Vec<git::Tree>> {
     Ok(trees)
 }
 fn show(cli: &Cli) -> Result<()> {
-    let fallback = Scope {
-        days: 3,
-        ..Default::default()
-    };
+    let apply = matches!(cli.cmd, Some(Cmd::Clean { yes: true, .. }));
+    if let Some(Cmd::Clean {
+        yes: true, removal, ..
+    }) = &cli.cmd
+    {
+        ensure!(!cli.repo.is_empty(), "clean --yes requires --repo DIR");
+        removal
+            .explicit()
+            .context("clean --yes requires --trash or --delete")?
+            .supported()?;
+    }
     let scope = match &cli.cmd {
         Some(Cmd::Scan(s) | Cmd::Clean { scope: s, .. } | Cmd::Plan { scope: s, .. }) => s,
-        _ => &fallback,
+        _ => &cli.browse,
     };
     let options = Options {
-        days: scope.days,
+        days: scope.days.unwrap_or(3),
         downloads: scope.downloads,
         kinds: scope.kind.clone(),
         paths: scope.path.clone(),
@@ -326,7 +343,7 @@ fn show(cli: &Cli) -> Result<()> {
     };
     let dir = journal::location()?;
     let state = journal::load(&dir)?;
-    let interactive = ui::enabled(cli);
+    let interactive = ui::enabled(cli) && !matches!(cli.cmd, Some(Cmd::Clean { .. }));
     if interactive && cli.cmd.is_none() && cli.repo.is_empty() {
         setup::offer_folders(&dir)?;
     }
@@ -340,30 +357,47 @@ fn show(cli: &Cli) -> Result<()> {
         options.clone(),
         state.clone(),
     );
-    // A cleanup starts on the same live list as a look around does, with its
-    // own options applied. Only a preview waits for the whole scan.
-    let start = match &cli.cmd {
-        None => Some(ui::Start {
+    let mut report = if interactive && cli.cmd.is_none() {
+        if let Some(method) = cli.removal.explicit() {
+            method.supported()?;
+        }
+        let start = ui::Start {
             saved: state.default_method,
-            ..Default::default()
-        }),
-        Some(Cmd::Clean {
-            preview: false,
-            when_quiet,
-            removal,
-            ..
-        }) => Some(ui::Start {
-            saved: state.default_method,
-            explicit: removal.explicit(),
-            when_quiet: *when_quiet,
-        }),
-        _ => None,
-    };
-    let mut report = if let Some(start) = start.filter(|_| interactive) {
+            explicit: cli.removal.explicit(),
+            when_quiet: cli.when_quiet,
+        };
         match ui::browse(scan, !cli.no_motion, start)? {
             ui::Outcome::Quit => return Ok(()),
             ui::Outcome::Clean(approved) => {
-                return execute_batch(approved, options.at, scope.days, cli);
+                return execute_batch(approved, options.at, options.days, cli);
+            }
+            ui::Outcome::Remove(plans) => {
+                let mut j = Journal::open(dir)?;
+                let host = maintenance::WithoutApps(&System);
+                let count = plans.len();
+                let mut failures = 0;
+                for (i, plan) in plans.into_iter().enumerate() {
+                    let now = botmop::now();
+                    ensure!(
+                        (options.at..=options.at + 900).contains(&now),
+                        "Preview expired. Start a new scan for the remaining worktrees."
+                    );
+                    println!("[{}/{}] {}", i + 1, count, console::human_path(plan.path()));
+                    match maintenance::remove_checkout(&mut j, plan, &host, now) {
+                        Ok(id) => {
+                            println!("Removed · Recover committed files with botmop restore {id}")
+                        }
+                        Err(e) => {
+                            failures += 1;
+                            eprintln!("{}", safe(&format!("{e:#}")));
+                        }
+                    }
+                }
+                ensure!(
+                    failures == 0,
+                    "{failures} of {count} had errors. See botmop history."
+                );
+                return Ok(());
             }
             ui::Outcome::Empty(report) => report,
         }
@@ -389,6 +423,7 @@ fn show(cli: &Cli) -> Result<()> {
             return Ok(());
         }
         Some(Cmd::Keep { .. } | Cmd::Unkeep { .. } | Cmd::ClearSessions { .. }) => {}
+        _ if apply => {}
         _ => report.read_commits(),
     }
     match &cli.cmd {
@@ -470,128 +505,58 @@ fn show(cli: &Cli) -> Result<()> {
         _ => {}
     }
     if let Some(Cmd::Clean {
-        removal, preview, ..
+        removal,
+        yes,
+        when_quiet,
+        ..
     }) = &cli.cmd
     {
-        let method = removal.explicit().or(state.default_method);
-        if cli.json {
-            let mut value = serde_json::to_value(&report)?;
-            value["method"] = serde_json::to_value(method)?;
-            return json(&value);
-        }
-        if *preview || !tty() {
-            println!(
-                "{}",
-                match method {
-                    Some(Method::Trash) =>
-                        "macOS Trash  ·  No space reclaimed until Trash is emptied.",
-                    Some(Method::Permanent) => "Permanent deletion  ·  No undo.",
-                    None if cfg!(target_os = "macos") =>
-                        "Choose Trash or permanent deletion at your first cleanup.",
-                    None => "Permanent deletion  ·  No undo.",
+        if *yes {
+            let ready = report.targets("ready");
+            let waiting = if *when_quiet {
+                report.targets("app_open")
+            } else {
+                vec![]
+            };
+            if !report.warnings.is_empty() {
+                if cli.json {
+                    json(&serde_json::json!({"schema":1,"events":[],"warnings":report.warnings}))?;
+                } else {
+                    for warning in &report.warnings {
+                        eprintln!("{}", safe(warning));
+                    }
                 }
+                anyhow::bail!("Scan incomplete. No folders were cleaned.");
+            }
+            if ready.is_empty() && waiting.is_empty() {
+                return write_log(&["No eligible folders.".into()], cli.json);
+            }
+            let method = removal.explicit().context("choose --trash or --delete")?;
+            return execute_batch(
+                ui::Approved {
+                    ready,
+                    waiting,
+                    method,
+                    remember: false,
+                },
+                report.scanned_at,
+                options.days,
+                cli,
             );
         }
+        if cli.json {
+            let mut value = serde_json::to_value(&report)?;
+            value["method"] = serde_json::to_value(removal.explicit())?;
+            return json(&value);
+        }
+        println!("Preview only. Use --yes with --repo and --trash or --delete to apply.");
     }
     if cli.json {
         return json(&report);
     }
-    if !matches!(cli.cmd, Some(Cmd::Clean { preview: false, .. }))
-        || report.ready_bytes + report.waiting_bytes == 0
-        || !tty()
-    {
-        console::report(&report, plan, width, color);
-        if cli.repo.is_empty() && projects::saved(&dir).is_ok_and(|s| s.is_none()) {
-            setup::mention_folders(&projects::suggest(&dir));
-        }
-    }
-    if let Some(Cmd::Clean {
-        preview: false,
-        when_quiet,
-        ref removal,
-        ..
-    }) = cli.cmd
-    {
-        let ready = report.targets("ready");
-        let waiting = if when_quiet {
-            report.targets("app_open")
-        } else {
-            vec![]
-        };
-        if ready.is_empty() && waiting.is_empty() {
-            if report.waiting_bytes > 0 && tty() {
-                console::report(&report, true, width, color);
-            }
-            if report.waiting_bytes > 0 {
-                println!("\nUse --when-quiet to queue folders that wait for an app to quit.")
-            }
-            return Ok(());
-        }
-        if !tty() {
-            println!("\nPreview only. Run in a terminal to approve.");
-            return Ok(());
-        }
-        // The screens have their own review. This one is for a terminal
-        // that asked for plain text.
-        let (method, remember) = {
-            let Some((method, remember)) = setup::choice(removal, state.default_method, false)?
-            else {
-                return Ok(());
-            };
-            if !ready.is_empty() {
-                println!("Can clean now");
-                console::print_targets(&ready);
-            }
-            if !waiting.is_empty() {
-                println!("After apps quit");
-                console::print_targets(&waiting);
-            }
-            let folders: Vec<Target> = ready.iter().chain(&waiting).cloned().collect();
-            console::print_unmerged(&report.unmerged(&folders));
-            let count = ready.len() + waiting.len();
-            let noun = if count == 1 { "folder" } else { "folders" };
-            match method {
-                Method::Permanent => {
-                    println!("\nPermanently delete {count} {noun}, including any edits.")
-                }
-                Method::Trash => println!(
-                    "\nMove {count} {noun} to macOS Trash. Space returns when Trash is emptied."
-                ),
-            }
-            if remember {
-                println!("Save as my default  ·  {}", method.label());
-            }
-            if !waiting.is_empty() {
-                println!(
-                    "Queue {} folders that wait for an app to quit, for up to 24 hours. Run botmop run after quitting the apps.",
-                    waiting.len()
-                )
-            }
-            println!("{}", console::UNSEEN);
-            if scope.downloads {
-                println!("Reinstallation may require downloads and install scripts.")
-            }
-            if !confirm(if method == Method::Trash {
-                "TRASH"
-            } else {
-                "CLEAN"
-            })? {
-                return Ok(());
-            }
-            (method, remember)
-        };
-
-        return execute_batch(
-            ui::Approved {
-                ready,
-                waiting,
-                method,
-                remember,
-            },
-            report.scanned_at,
-            scope.days,
-            cli,
-        );
+    console::report(&report, plan, width, color);
+    if cli.repo.is_empty() && projects::saved(&dir).is_ok_and(|s| s.is_none()) {
+        setup::mention_folders(&projects::suggest(&dir));
     }
     Ok(())
 }
@@ -606,7 +571,7 @@ fn execute_batch(approved: ui::Approved, scanned_at: u64, days: u64, cli: &Cli) 
     let now = botmop::now();
     ensure!(
         (scanned_at..=scanned_at + 900).contains(&now),
-        "preview expired, run botmop clean again"
+        "Preview expired. Start a new scan."
     );
     let mut j = Journal::open(journal::location()?)?;
     if !waiting.is_empty() {
@@ -617,8 +582,9 @@ fn execute_batch(approved: ui::Approved, scanned_at: u64, days: u64, cli: &Cli) 
         j.data.default_method = Some(method);
         j.save()?;
     }
-    let log = ui::progress::clean(
-        ui::enabled(cli) && io::stderr().is_terminal() && !ready.is_empty(),
+    let interactive = cli.cmd.is_none() && ui::enabled(cli);
+    let mut log = ui::progress::clean(
+        interactive && io::stderr().is_terminal() && !ready.is_empty(),
         !cli.no_motion,
         ready.len(),
         |stop, place| {
@@ -630,39 +596,45 @@ fn execute_batch(approved: ui::Approved, scanned_at: u64, days: u64, cli: &Cli) 
             maintenance::clean_with(&mut j, &ready, method, days, &host, now, control)
         },
     )?;
-    if ui::enabled(cli) {
-        return ui::receipts(&log, &j.data.receipts[start..], method, queued, remember);
-    }
-    write_log(&log, false)?;
-    if method == Method::Trash {
-        let moved = Target::together(
-            j.data.receipts[start..]
-                .iter()
-                .filter(|r| r.phase == journal::Phase::Trashed)
-                .filter_map(|r| r.output.as_ref()),
-        );
-        println!(
-            "\n{} moved to Trash  ·  0 B reclaimed",
-            console::bytes(moved)
-        );
-        if moved > 0 {
-            println!("Find receipt IDs with botmop history. Undo with botmop restore <ID>.");
-        }
-        return Ok(());
-    }
     let new = &j.data.receipts[start..];
-    let removed = || {
-        new.iter()
-            .filter(|r| r.phase == journal::Phase::Removed)
-            .filter_map(|r| r.output.as_ref())
-    };
-    let seen = new.iter().filter_map(|r| r.observed_delta);
-    let observed = (seen.clone().count() > 0).then(|| seen.sum());
-    let (summary, note) = console::freed(removed().count(), Target::together(removed()), observed);
-    println!("\n{summary}");
-    if let Some(note) = note {
-        println!("{note}")
+    if interactive {
+        return ui::receipts(&log, new, method, queued, remember);
     }
+    if queued > 0 {
+        log.push(format!(
+            "Queued {queued} folders. Run botmop run after quitting apps."
+        ));
+    }
+    let completed = new
+        .iter()
+        .filter(|r| matches!(r.phase, journal::Phase::Removed | journal::Phase::Trashed))
+        .filter_map(|r| r.output.as_ref());
+    let count = completed.clone().count();
+    let bytes = Target::together(completed);
+    write_log(&log, cli.json)?;
+    if !cli.json {
+        if method == Method::Trash {
+            println!(
+                "\n{} moved to Trash  ·  0 B reclaimed",
+                console::bytes(bytes)
+            );
+            if count > 0 {
+                println!("Find receipt IDs with botmop history. Undo with botmop restore <ID>.");
+            }
+        } else {
+            let seen = new.iter().filter_map(|r| r.observed_delta);
+            let observed = (seen.clone().count() > 0).then(|| seen.sum());
+            let (summary, note) = console::freed(count, bytes, observed);
+            println!("\n{summary}");
+            if let Some(note) = note {
+                println!("{note}");
+            }
+        }
+    }
+    ensure!(
+        count == ready.len(),
+        "Some selected folders could not be cleaned"
+    );
     Ok(())
 }
 fn auto(cli: &Cli, auto: &Auto, mut form: Option<ui::Wizard>) -> Result<()> {
@@ -672,7 +644,9 @@ fn auto(cli: &Cli, auto: &Auto, mut form: Option<ui::Wizard>) -> Result<()> {
         j.data.rules.retain(|r| r.id != *id);
         j.data.watches.retain(|k, _| !k.starts_with(id));
         for r in &mut j.data.receipts {
-            if r.retirement.as_ref().is_some_and(|a| a.grant == *id)
+            if r.retirement
+                .as_ref()
+                .is_some_and(|a| a.grant.as_ref() == Some(id))
                 && r.phase == journal::Phase::Staged
             {
                 r.phase = journal::Phase::Held;
@@ -1165,6 +1139,13 @@ fn last_run(state: &journal::State, check: Option<&Check>) {
     }
 }
 fn execute(cli: Cli) -> Result<()> {
+    ensure!(
+        cli.cmd.is_none()
+            || (cli.browse == Scope::default()
+                && cli.removal.explicit().is_none()
+                && !cli.when_quiet),
+        "put cleanup options after the subcommand"
+    );
     ensure!(
         cli.repo.is_empty()
             || matches!(

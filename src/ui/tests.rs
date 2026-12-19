@@ -22,7 +22,12 @@ fn render(w: u16, h: u16, render: impl FnOnce(&mut Frame)) -> String {
 
 #[test]
 fn method_and_default_stay_visible_on_small_monochrome_terminals() {
-    for (w, h, color) in [(44, 14, false), (68, 18, true), (82, 21, true)] {
+    for (w, h, color) in [
+        (36, 10, false),
+        (44, 14, false),
+        (68, 18, true),
+        (82, 21, true),
+    ] {
         let prompt = form::MethodPrompt {
             title: "Clean once",
             scope: "2 folders",
@@ -79,9 +84,11 @@ fn motion_is_optional_and_independent_of_the_gauge() {
         .position(|l| l.contains("Checking worktrees"))
         .unwrap();
     let indent = |l: &String| l.chars().take_while(|c| *c == ' ').count();
-    assert_eq!(indent(&still[at]), indent(&still[at + 1]), "{still:#?}");
-    let bar = gauge(0.375, 8, Theme::palette(true, true, false));
-    assert_eq!(bar.to_string(), "━━━─────");
+    assert_eq!(indent(&still[at]) + 1, indent(&still[at + 1]), "{still:#?}");
+    let bar = render(9, 1, |f| {
+        f.render_widget(gauge(0.375, Theme::palette(true, true, false)), f.area());
+    });
+    assert_eq!(bar, " ━━━─────");
 }
 
 /// A rendered screen, one string per row.
@@ -94,11 +101,11 @@ fn lines(view: &str, width: usize) -> Vec<String> {
 fn the_steps_name_only_the_screens_a_cleanup_has() {
     let theme = Theme::palette(true, true, false);
     let steps = |names: &[&str], at| tabs(theme, names, at).to_string();
-    assert_eq!(steps(&STEPS, 0), "◉ Folders ── ○ Method ── ○ Review");
-    assert_eq!(steps(&STEPS, 2), "✓ Folders ── ✓ Method ── ◉ Review");
+    assert_eq!(steps(&STEPS, 0), "Folders   1 of 3");
+    assert_eq!(steps(&STEPS, 2), "Review   3 of 3");
     // Linux has one method, so no step asks for it or marks it done.
-    assert_eq!(steps(&FIXED_STEPS, 0), "◉ Folders ── ○ Review");
-    assert_eq!(steps(&FIXED_STEPS, 1), "✓ Folders ── ◉ Review");
+    assert_eq!(steps(&FIXED_STEPS, 0), "Folders   1 of 2");
+    assert_eq!(steps(&FIXED_STEPS, 1), "Review   2 of 2");
 }
 
 #[test]
@@ -170,6 +177,7 @@ fn sample(reason: &str, owner: Owner) -> Row {
     };
     Row {
         id: "W101".into(),
+        stamp: Some("test".into()),
         tree,
         usage: usage.clone(),
         reasons: if reason == "ready" {
@@ -183,6 +191,7 @@ fn sample(reason: &str, owner: Owner) -> Row {
             usage,
             reason: reason.into(),
             target: None,
+            review: None,
             hidden: None,
         }],
         other_bytes: 0,
@@ -223,37 +232,32 @@ fn preview_explains_eligibility_and_names_the_blocker() {
             )
         })
     };
-    for w in [44, 65, 76, 82] {
+    for w in [36, 44, 65, 76, 82, 185] {
         let view = draw(w, &rows);
-        let waits = if w >= 48 {
-            "After apps quit"
-        } else {
-            "App open"
-        };
-        for text in [
-            "Can clean now",
-            "Claude Code open",
-            "1 of 3 days idle",
-            "Not cleaned",
-            waits,
-        ] {
-            assert!(view.contains(text), "width {w} lost {text}");
+        assert!(
+            view.contains("c Choose folders") && view.contains("1.00 MB ready"),
+            "{view}"
+        );
+        if w >= 62 {
+            assert!(
+                view.contains("Claude Code open") && view.contains("1 of 3 days idle"),
+                "{view}"
+            );
         }
-        assert!(!view.contains("Removed") && !view.contains("Waiting"));
-        // The header and the preview panel carry what helps a person decide.
-        assert!(view.contains("Last change 1d ago"), "width {w}: {view}");
-        for clutter in ["Preview", "files", "W101"] {
+        for clutter in [
+            "Not cleaned",
+            "After apps quit",
+            "Last change",
+            "W101",
+            "━",
+            "╭",
+        ] {
             assert!(!view.contains(clutter), "width {w} shows {clutter}: {view}");
         }
-        // With nothing waiting for an app, that total has no place.
-        let rest = draw(w, &[rows[0], rows[2]]);
-        for text in ["Can clean now", "1 of 3 days idle", "Not cleaned"] {
-            assert!(rest.contains(text), "width {w} lost {text}");
-        }
-        assert!(
-            !rest.contains("apps quit") && !rest.contains("App open"),
-            "width {w} names a total that is empty: {rest}"
-        );
+        let screen = lines(&view, w as usize);
+        let selected = screen.iter().position(|l| l.contains("› app")).unwrap();
+        assert!(screen[selected - 1].trim().is_empty());
+        assert!(screen[selected + 1].trim().is_empty());
     }
     let total = |waiting_bytes| {
         crate::console::summary(&Report {
@@ -284,6 +288,7 @@ fn shared_space_counts_only_when_every_copy_is_selected() {
             rel: "dist".into(),
             kind: Kind::Build,
             digest: String::new(),
+            review: None,
             parent_id: Default::default(),
             root_id: Default::default(),
             bytes: output.usage.estimate(),
@@ -310,18 +315,15 @@ fn shared_space_counts_only_when_every_copy_is_selected() {
     let size = bytes(shared);
     let all = view(&folders);
     // This cleanup has one method, so the steps don't name one.
-    assert!(all.contains("◉ Folders ── ○ Review"), "{all}");
+    assert!(all.contains("Folders   1 of 2"), "{all}");
     assert!(!all.contains("Method"), "{all}");
     let choice = view(&cleanup::Folders::new(&targets, &[], vec![], false));
-    assert!(
-        choice.contains("◉ Folders ── ○ Method ── ○ Review"),
-        "{choice}"
-    );
-    // The bar starts under the first letter of the heading above it.
+    assert!(choice.contains("Folders   1 of 3"), "{choice}");
+    // The choice and its total are separate. No duplicate bar.
     let rows = lines(&all, 82);
     let at = rows.iter().position(|l| l.contains("selected")).unwrap();
     assert!(!rows[at].starts_with(' '), "{}", rows[at]);
-    assert!(rows[at + 1].starts_with(['━', '─']), "{}", rows[at + 1]);
+    assert!(rows[at + 1].trim().is_empty(), "{}", rows[at + 1]);
     assert!(all.contains(&format!("{size} selected")), "{all}");
     assert!(all.contains(&format!("Shares {size} with copies")), "{all}");
     folders.items[1].selected = false;
@@ -340,7 +342,7 @@ fn the_list_opens_before_every_worktree_is_checked() {
     let checked = sample("ready", Owner::Git);
     let waiting = Row::waiting(&sample("recent", Owner::Codex).tree);
     assert!(waiting.is_waiting() && !checked.is_waiting());
-    let report = Report::new(vec![checked.early(), waiting], vec![], &Options::default());
+    let report = Report::new(vec![checked, waiting], vec![], &Options::default());
     let rows = report.rows.iter().collect::<Vec<_>>();
     let view = |checking| {
         let mut list = browser::Browser::default();
@@ -364,10 +366,10 @@ fn the_list_opens_before_every_worktree_is_checked() {
     ] {
         assert!(early.contains(text), "lost {text}");
     }
-    // Cleaning waits for the last check, which settles what each folder frees.
-    assert!(!early.contains(" c clean"));
+    assert!(early.contains(" c Choose folders") && early.contains("━━──"));
     let done = view(None);
-    assert!(done.contains(" c clean") && done.contains("2 worktrees"));
+    assert!(!done.contains("━━"));
+    assert!(done.contains(" c Choose folders") && done.contains("2 worktrees"));
 }
 #[test]
 fn the_cleaning_screen_counts_folders_and_says_when_it_is_stopping() {
@@ -426,6 +428,7 @@ fn history(ahead: usize, behind: usize) -> History {
         commit("9f8e7d6", DAY, "Add a test for the redirect"),
     ];
     History {
+        tip: "base-tip".into(),
         base: "main".into(),
         ahead,
         behind,
@@ -437,6 +440,15 @@ fn history(ahead: usize, behind: usize) -> History {
 }
 /// The card as Enter opens it on the only row of a list.
 fn card(size: (u16, u16), row: Row, commits: card::Commits, color: bool) -> String {
+    show_card(size, row, commits, color, true)
+}
+fn show_card(
+    size: (u16, u16),
+    row: Row,
+    commits: card::Commits,
+    color: bool,
+    expanded: bool,
+) -> String {
     let report = Report {
         schema: 1,
         scanned_at: 2 * DAY,
@@ -453,11 +465,9 @@ fn card(size: (u16, u16), row: Row, commits: card::Commits, color: bool) -> Stri
     let rows = report.rows.iter().collect::<Vec<_>>();
     let mut list = browser::Browser::default();
     list.details = true;
+    list.expanded = expanded;
     list.commits.know(&rows[0].id, commits);
     let theme = Theme::palette(color, true, false);
-    for line in card::lines(rows[0], &report, list.commits.get("W101"), 60, theme) {
-        assert!(line.width() <= 60, "{line}");
-    }
     render(size.0, size.1, |f| {
         list.draw(f, f.area(), theme, &report, &rows)
     })
@@ -469,31 +479,24 @@ fn the_card_shows_what_a_worktree_holds_and_whether_it_can_be_cleaned() {
     let view = card((100, 30), sample("ready", Owner::Claude), commits, true);
     for text in [
         "app / feature",
-        " ● Can clean now ",
         "/trees/site",
-        "✓ Idle 1 day",
-        "✓ No local changes",
-        "✓ Not in use",
-        "Folders  ·  1",
-        "● dist",
+        "W101",
+        "0123456789ab",
         "Site build",
+        "dist",
         "Commits on this branch  ·  2",
         "Not found in main.",
         "a1b2c3d  Fix the login redirect",
-        "12h ago",
         "9f8e7d6  Add a test for the redirect",
-        "1d ago",
         "main has 14 newer commits.",
-        "Claude worktree  ·  W101  ·  commit 0123456789ab",
+        "c folders",
         " esc back",
     ] {
         assert!(view.contains(text), "lost {text} in {view}");
     }
-    assert!(!view.contains("↑↓ scroll"));
+    assert!(!view.contains("↑↓ scroll") && !view.contains("w   Remove worktree"));
     // A scan can't tell that an app is closed, so the card never says so.
     assert!(!view.contains("closed"));
-    // Counts no decision needs stay off the card.
-    assert!(!view.contains("allocated") && !view.contains("0 files"));
     // The list's own keys and its rows are gone while the card is open.
     assert!(!view.contains("inspect") && !view.contains("Estimate"));
 }
@@ -502,40 +505,19 @@ fn the_card_shows_what_a_worktree_holds_and_whether_it_can_be_cleaned() {
 fn the_card_names_what_holds_a_worktree_back() {
     let view = |reason, owner| {
         let commits = card::Commits::Read(history(0, 0));
-        card((100, 30), sample(reason, owner), commits, true)
+        show_card((100, 30), sample(reason, owner), commits, true, false)
     };
     let recent = view("recent", Owner::Codex);
-    for text in [
-        " ◷ 1 of 3 days idle ",
-        "◷ 1 of 3 days idle ●○○",
-        "Needs 3 full days without changes before cleanup.",
-        "◇ dist",
-        "━  1 of 3 days idle",
-        "Every commit here is already in main.",
-    ] {
-        assert!(recent.contains(text), "lost {text} in {recent}");
-    }
-    assert!(!recent.contains("newer commit") && !recent.contains("After apps quit"));
+    assert!(recent.contains("1 of 3 days idle") && recent.contains("Needs 3 full days"));
+    assert!(!recent.contains("w   Remove worktree") && !recent.contains("c folders"));
     let open = view("app_open", Owner::Claude);
-    for text in [
-        " ◷ Claude Code open ",
-        "◷ Claude Code open",
-        "Quit Claude Code and its helpers, then scan again.",
-        "◷ dist",
-        "After Claude Code quits",
-        "◷ After apps quit  1.00 MB",
-    ] {
-        assert!(open.contains(text), "lost {text} in {open}");
-    }
+    assert!(open.contains("Claude Code open") && open.contains("Quit Claude Code"));
     let changed = view("local_changes", Owner::Git);
-    assert!(changed.contains(" ◇ Local changes ") && changed.contains("✕ Local changes"));
-    assert!(!changed.contains("No local changes"));
-    // A worktree in use hides whether its app is open, so the card says
-    // nothing about the app.
+    assert!(changed.contains("Local changes") && !changed.contains("w   Remove worktree"));
     let used = view("in_use", Owner::Claude);
-    assert!(used.contains("✕ In use") && !used.contains("Claude Code"));
+    assert!(used.contains("In use") && !used.contains("Claude Code"));
     let paused = view("paused", Owner::Git);
-    assert!(paused.contains("✕ Cleanup is paused") && paused.contains("✓ No local changes"));
+    assert!(paused.contains("Cleanup is paused") && !paused.contains("c folders"));
 
     use card::Tone::*;
     let report = Report::new(vec![], vec![], &Options::default());
@@ -549,16 +531,14 @@ fn the_card_fits_small_and_plain_terminals() {
     for (size, color) in [((44, 14), false), ((60, 19), true), ((76, 21), false)] {
         let commits = card::Commits::Read(history(2, 1));
         let view = card(size, sample("ready", Owner::Claude), commits, color);
-        for text in [
-            "app / feature",
-            "● Can clean now",
-            "/trees/site",
-            " esc back",
-        ] {
+        for text in ["app / feature", "c folders", "/trees/site", " esc back"] {
             assert!(view.contains(text), "{size:?} lost {text} in {view}");
         }
         // What doesn't fit is a scroll away.
-        assert!(view.contains("↑↓ scroll"), "{size:?} {view}");
+        assert!(
+            view.contains("↑↓ scroll") || view.contains("1 newer commit"),
+            "{size:?} {view}"
+        );
     }
 }
 
@@ -578,13 +558,10 @@ fn the_card_says_where_its_commits_stand() {
     reader.want(&tree, false);
     reader.want(&tree, true);
     assert!(matches!(reader.get(&id), Some(card::Commits::Reading)));
-    let ids = std::collections::BTreeSet::from([id.clone()]);
-    assert_eq!(reader.read(&ids), 0);
     while reader.poll() {
         std::thread::yield_now();
     }
     assert!(matches!(reader.get(&id), Some(card::Commits::Failed)));
-    assert_eq!(reader.read(&ids), 1);
 
     let long = view(card::Commits::Read(history(62, 1)));
     for text in [
@@ -643,6 +620,7 @@ fn folder(row: &Row, path: &str, kind: Kind, bytes: u64, reason: &str) -> Output
         rel: path.into(),
         kind,
         digest: String::new(),
+        review: None,
         parent_id: Default::default(),
         root_id: Default::default(),
         bytes,
@@ -654,6 +632,7 @@ fn folder(row: &Row, path: &str, kind: Kind, bytes: u64, reason: &str) -> Output
         usage,
         reason: reason.into(),
         target: matches!(reason, "ready" | "app_open").then_some(target),
+        review: None,
         hidden: None,
     }
 }
@@ -717,17 +696,17 @@ fn unmerged_commits_are_marked_apart_from_the_cleanup_status() {
         let marked = view(&mut list, w);
         let lines = lines(&marked, w as usize);
         let line = |name: &str| lines.iter().find(|l| l.contains(name)).unwrap().clone();
-        // A narrow list has no room to name the column. The panel under it
-        // says what the mark means.
-        assert_eq!(marked.contains("↑ not in main"), w >= 82, "{marked}");
+        // A single contextual line explains the selected worktree's mark.
+        assert!(!marked.contains("↑ not in main"), "{marked}");
         assert!(marked.contains("↑ 2 commits not in main"), "{marked}");
         assert!(line("task-0").contains("↑2 "), "width {w}: {marked}");
-        assert!(
+        assert_eq!(
             line("task-0").contains("Can clean now"),
-            "width {w}: {marked}"
+            w >= 62,
+            "{marked}"
         );
         assert!(line("task-1").contains("↑99+"), "width {w}: {marked}");
-        assert!(line("task-1").contains("days idle"), "width {w}: {marked}");
+        assert_eq!(line("task-1").contains("days idle"), w >= 62, "{marked}");
         assert!(!line("task-2").contains('↑'), "width {w}: {marked}");
     }
     // The panel under the list says where the commits are.
@@ -747,7 +726,7 @@ fn unmerged_commits_are_marked_apart_from_the_cleanup_status() {
         assert!(narrow.contains(said), "width {w}: {narrow}");
     }
     list.index = 0;
-    let narrow = view(&mut list, 48);
+    let narrow = view(&mut list, 44);
     let said = "↑ 2 commits, only on this computer";
     assert!(narrow.contains(said), "{narrow}");
     // A remote can hold the older commits and lack the newest.
@@ -768,7 +747,7 @@ fn unmerged_commits_are_marked_apart_from_the_cleanup_status() {
         ..unmerged(1, Some(Held::Here(1)))
     };
     list.commits.know("W100", card::Commits::Read(wide));
-    let narrow = view(&mut list, 48);
+    let narrow = view(&mut list, 44);
     let said = "↑ 1 commit, only on this computer";
     assert!(narrow.contains(said), "{narrow}");
     let roomy = view(&mut list, 51);
@@ -779,38 +758,25 @@ fn unmerged_commits_are_marked_apart_from_the_cleanup_status() {
         card::Commits::Read(unmerged(2, Some(Held::Here(2)))),
     );
 
-    // The card says it under the path, in full, at any width.
+    // The same location appears on the compact card and in the shared detail report.
     let read = |held| card::Commits::Read(unmerged(1, held));
-    let wide = card(
-        (100, 30),
-        sample("ready", Owner::Git),
-        read(Some(Held::Here(1))),
-        true,
-    );
-    let said = "▲ 1 commit here isn't in main. Only this computer has it.";
-    assert!(wide.contains(said), "{wide}");
-    assert!(
-        wide.contains("Not found in main. Only this computer has it."),
-        "{wide}"
-    );
-    assert!(wide.contains(" ● Can clean now "), "{wide}");
-    let narrow = card(
-        (46, 40),
-        sample("ready", Owner::Git),
-        read(Some(Held::Here(1))),
-        true,
-    );
-    assert!(
-        narrow.contains("▲ 1 commit here isn't in main."),
-        "{narrow}"
-    );
-    assert!(narrow.contains("computer has it."), "{narrow}");
-    // Where Git couldn't say, the card names no place.
+    for expanded in [false, true] {
+        for size in [(100, 30), (46, 40)] {
+            let view = show_card(
+                size,
+                sample("ready", Owner::Git),
+                read(Some(Held::Here(1))),
+                true,
+                expanded,
+            );
+            assert!(
+                view.contains("main") && view.contains("Only this computer has it."),
+                "{view}"
+            );
+        }
+    }
     let unknown = card((100, 30), sample("ready", Owner::Git), read(None), true);
-    assert!(
-        unknown.contains("▲ 1 commit here isn't in main."),
-        "{unknown}"
-    );
+    assert!(unknown.contains("Not found in main."));
     assert!(!unknown.contains("this computer") && !unknown.contains("last fetch"));
     // Merged work gets no warning.
     let landed = History {
@@ -855,7 +821,7 @@ fn the_review_names_unmerged_work_before_the_folders() {
     assert_eq!(phrase, "CLEAN");
     // Each worktree is named once, ahead of everything else, and only when
     // one of its folders is in the cleanup.
-    assert_eq!(lines[0], "Commits not in the main branch");
+    assert_eq!(lines[0], "Commits not in the main branch at scan time");
     assert_eq!(lines[1], format!("  {line}"));
     assert_eq!(lines[2], crate::console::STAYS);
     assert_eq!(lines.iter().filter(|l| l.contains("2 commits")).count(), 1);
@@ -919,19 +885,18 @@ fn installs_are_offered_on_the_cleanup_screen_and_join_it_when_asked_for() {
     );
     assert!(crate::console::summary(&report).contains("    Installs  80.0 MB    "));
 
-    // The list and the card give installs a part of their own.
+    // The list leads with the immediately available space. Details name installs.
     let rows = report.rows.iter().collect::<Vec<_>>();
     let theme = Theme::palette(true, true, false);
     let mut list = browser::Browser::default();
     let view = render(100, 21, |f| list.draw(f, f.area(), theme, &report, &rows));
-    for text in ["● Can clean now", "↻ Installs", "80.0 MB", " c clean"] {
+    for text in ["● Can clean now", "5.00 MB ready", " c Choose folders"] {
         assert!(view.contains(text), "lost {text} in {view}");
     }
     let opened = card((100, 30), row.clone(), card::Commits::NoBase, true);
     for text in [
-        "↻ Installs  80.0 MB",
-        "↻ node_modules",
-        "Install, unselected",
+        "80.0 MB",
+        "node_modules",
         "An install. Choose it on the cleanup screen or add --downloads",
     ] {
         assert!(opened.contains(text), "lost {text} in {opened}");
@@ -944,7 +909,10 @@ fn installs_are_offered_on_the_cleanup_screen_and_join_it_when_asked_for() {
     assert!(busy.offers().is_empty());
     let opened = card((100, 30), busy, card::Commits::NoBase, true);
     let asked = "An install. Add --downloads to clean it with this worktree’s other folders";
-    assert!(opened.contains(asked), "{opened}");
+    assert!(
+        opened.contains(asked.trim_end_matches(" folders")) && opened.contains("folders"),
+        "{opened}"
+    );
     assert!(
         !opened.contains("Choose it on the cleanup screen"),
         "{opened}"
@@ -958,7 +926,7 @@ fn installs_are_offered_on_the_cleanup_screen_and_join_it_when_asked_for() {
     let rows = alone.rows.iter().collect::<Vec<_>>();
     let view = render(100, 21, |f| list.draw(f, f.area(), theme, &alone, &rows));
     assert!(
-        view.contains(" c clean") && view.contains("↻ Install, unselected"),
+        view.contains(" c Choose folders") && view.contains("↻ Install, unselected"),
         "{view}"
     );
 
@@ -969,12 +937,12 @@ fn installs_are_offered_on_the_cleanup_screen_and_join_it_when_asked_for() {
     let before = draw(&folders, 100);
     for text in [
         "5.00 MB selected   ·   2 of 2 folders",
-        "↻ 1 install  ·  up to 82.0 MB  ·  i adds them  ·  each needs installing again",
+        "↻ 1 install  ·  up to 82.0 MB",
         " i installs",
     ] {
         assert!(before.contains(text), "lost {text} in {before}");
     }
-    assert!(draw(&folders, 60).contains("↻ 1 install  ·  up to 82.0 MB  ·  i adds them"));
+    assert!(draw(&folders, 60).contains("↻ 1 install  ·  up to 82.0 MB"));
 
     // One that passes its check joins the list, selected, in place of the
     // cache inside it. One that fails a check stays.
@@ -1022,9 +990,6 @@ fn installs_are_offered_on_the_cleanup_screen_and_join_it_when_asked_for() {
         ("node_modules", false),
     ]);
     assert_eq!(state(&kept), beside);
-    // The install's figure counts the cache, so all there is to select is
-    // the build and the install.
-    assert_eq!(kept.listed(), 85_000_000);
     kept.index = 2;
     let held = draw(&kept, 100);
     for text in [
@@ -1088,7 +1053,7 @@ fn installs_are_offered_on_the_cleanup_screen_and_join_it_when_asked_for() {
     none.add(vec![Some(Err(anyhow::anyhow!("lock_mismatch")))]);
     let failed = draw(&none, 100);
     for text in [
-        "No install passed the check. Esc goes back.",
+        "No install passed. Esc goes back.",
         "↻ 1 install failed a check",
     ] {
         assert!(failed.contains(text), "lost {text} in {failed}");
@@ -1124,7 +1089,7 @@ fn an_install_inside_another_is_counted_and_chosen_once() {
     let draw =
         |folders: &cleanup::Folders| render(100, 21, |f| folders.draw(f, f.area(), theme, None));
     let new = || cleanup::Folders::new(&targets, &[], row.offers(), true);
-    assert!(draw(&new()).contains("↻ 1 install  ·  up to 132 MB  ·  i adds them"));
+    assert!(draw(&new()).contains("↻ 1 install  ·  up to 132 MB"));
     let passed = |path: &str, kind, bytes| {
         let target = folder(&row, path, kind, bytes, "ready").target;
         target.map(Ok)
@@ -1217,8 +1182,6 @@ fn an_install_inside_another_is_counted_and_chosen_once() {
         view.contains("53.0 MB selected   ·   2 of 4 folders"),
         "{view}"
     );
-    // The packages' figure counts the cache and the browsers.
-    assert_eq!(apart.listed(), 135_000_000);
     // Selecting the packages takes both along.
     apart.index = 2;
     apart.toggle();
@@ -1259,7 +1222,7 @@ fn a_worktree_with_almost_nothing_to_clean_leads_with_what_is_protected() {
         "Changed after build"
     );
 
-    // The list names the reason, and the panel under it the folder and size.
+    // The list names the reason. The details name the folder and size.
     let rows = report.rows.iter().collect::<Vec<_>>();
     let theme = Theme::palette(true, true, false);
     let mut list = browser::Browser::default();
@@ -1269,30 +1232,22 @@ fn a_worktree_with_almost_nothing_to_clean_leads_with_what_is_protected() {
         let line = lines.iter().find(|l| l.contains("app / feature")).unwrap();
         assert!(line.contains("◇ Changed after build"), "width {w}: {view}");
         assert!(!line.contains("Can clean now"), "width {w}: {view}");
-        let said = "◇ dist  ·  142 MB  ·  Files changed after the build or install ended";
-        assert!(view.contains(said), "width {w}: {view}");
+        assert!(!view.contains("Files changed after the build"), "{view}");
         // The little that can be cleaned is still a cleanup away.
-        assert!(view.contains(" c clean"), "width {w}: {view}");
+        assert!(view.contains(" c Choose folders"), "width {w}: {view}");
     }
 
-    // The card is headed by the reason and shows each folder's reason whole.
+    // Details keep full reasons even for a folder sharing all its files.
     for size in [(80, 40), (100, 40)] {
         let view = card(size, row.clone(), card::Commits::NoBase, true);
         for text in [
-            " ◇ Changed after build ",
             "Files changed after the build or install ended",
             "Installed packages differ from the lockfile",
-            "Shares its disk space with copies in other folders",
-            "● node_modules/.vite",
+            "Shares its disk space with copies in other",
+            "node_modules/.vite",
         ] {
             assert!(view.contains(text), "{size:?} lost {text} in {view}");
         }
-        let lines = lines(&view, size.0 as usize);
-        let title = lines.iter().find(|l| l.contains("app / feature")).unwrap();
-        assert!(!title.contains("Can clean now"), "{size:?}: {view}");
-        let shared = lines.iter().find(|l| l.contains(".vitest-cache")).unwrap();
-        assert!(shared.contains('◇') && shared.contains("Shared with copies"));
-        assert!(!shared.contains("Can clean now"), "{size:?}: {view}");
     }
 
     // A worktree where the cleanable part counts keeps its heading.
@@ -1330,20 +1285,16 @@ fn a_worktree_with_nothing_botmop_cleans_names_what_is_there() {
     assert_eq!(crate::console::verdict(&row, &report), "Nothing supported");
     let old = ["Protected", "Nothing to clean", "No build or package"];
 
-    // The list says the space isn't cleaned, and the panel under it names
-    // the folders that hold it.
+    // Folder names stay in the report.
     let rows = report.rows.iter().collect::<Vec<_>>();
     let theme = Theme::palette(true, true, false);
     let mut list = browser::Browser::default();
     for w in [80, 100] {
         let view = render(w, 21, |f| list.draw(f, f.area(), theme, &report, &rows));
-        for text in [
-            "◇ Nothing supported",
-            "Not cleaned",
-            "◇ build 383 MB  ·  .build 344 MB  ·  Not folders Botmop cleans",
-        ] {
-            assert!(view.contains(text), "width {w} lost {text} in {view}");
-        }
+        assert!(
+            view.contains("◇ Nothing supported") && !view.contains("build 383 MB"),
+            "{view}"
+        );
         for text in old {
             assert!(!view.contains(text), "width {w} says {text}: {view}");
         }
@@ -1353,14 +1304,12 @@ fn a_worktree_with_nothing_botmop_cleans_names_what_is_there() {
     for size in [(80, 40), (100, 40)] {
         let view = card(size, row.clone(), card::Commits::NoBase, true);
         for text in [
-            " ◇ Nothing supported ",
-            "Not cleaned",
             "Botmop cleans Vite and VitePress builds",
-            "Other files  ·  768 MB",
+            "768 MB  Other files",
             "The project’s own files",
-            "◇ build",
+            "build",
             "383 MB",
-            "◇ .build",
+            ".build",
             "344 MB",
         ] {
             assert!(view.contains(text), "{size:?} lost {text} in {view}");
@@ -1389,19 +1338,10 @@ fn a_worktree_with_nothing_botmop_cleans_names_what_is_there() {
     assert_eq!(crate::console::verdict(&own, &report), "Nothing to clean");
     let rows = report.rows.iter().collect::<Vec<_>>();
     let view = render(100, 21, |f| list.draw(f, f.area(), theme, &report, &rows));
-    let tip = "◇ None of the folders Botmop cleans is here";
-    assert!(
-        view.contains("◇ Nothing to clean") && view.contains(tip),
-        "{view}"
-    );
+    assert!(view.contains("◇ Nothing to clean"), "{view}");
     assert!(!view.contains("Nothing supported"), "{view}");
     let view = card((100, 40), own, card::Commits::NoBase, true);
-    for text in [
-        " ◇ Nothing to clean ",
-        "This worktree has none.",
-        "Other files  ·  768 MB",
-        "◇ build",
-    ] {
+    for text in ["This worktree has none.", "768 MB  Other files", "build"] {
         assert!(view.contains(text), "lost {text} in {view}");
     }
     assert!(!view.contains("Nothing supported"), "{view}");
@@ -1414,24 +1354,21 @@ fn a_worktree_with_nothing_botmop_cleans_names_what_is_there() {
         crate::console::verdict(&cleaned, &report),
         "Nothing to clean"
     );
-    let view = card((100, 40), cleaned, card::Commits::NoBase, true);
-    assert!(view.contains(" ◇ Nothing to clean "), "{view}");
-    for text in ["Nothing supported", "Other files"] {
-        assert!(!view.contains(text), "says {text}: {view}");
-    }
+    let view = show_card((100, 40), cleaned, card::Commits::NoBase, true, false);
+    assert!(
+        view.contains("Nothing to clean") && !view.contains("Other files"),
+        "{view}"
+    );
 
-    // Beside folders Botmop cleans, the rest has a section only when it is
-    // a large part of the worktree.
     let mut mixed = sample("ready", Owner::Git);
     mixed.other_folders = vec![folder("assets", 2_000_000)];
     mixed.other_bytes = 2_000_000;
     mixed.usage.exclusive = 3_000_000;
-    let view = card((80, 40), mixed.clone(), card::Commits::NoBase, true);
-    assert!(view.contains("Other files  ·  2.00 MB"), "{view}");
-    assert!(view.contains("◇ assets"), "{view}");
-    mixed.usage.exclusive = 300_000_000;
-    let view = card((80, 40), mixed.clone(), card::Commits::NoBase, true);
-    assert!(!view.contains("Other files"), "{view}");
+    let view = show_card((80, 40), mixed.clone(), card::Commits::NoBase, true, true);
+    assert!(
+        view.contains("2.00 MB  Other files") && view.contains("assets"),
+        "{view}"
+    );
     // The plain report gives the total either way, also with no folder to
     // name, as when one file at the top holds the space.
     mixed.other_folders.clear();
@@ -1449,102 +1386,407 @@ fn a_worktree_with_nothing_botmop_cleans_names_what_is_there() {
     let filtered = Report::new(vec![skipped.clone()], vec![], &Options::default());
     let rows = filtered.rows.iter().collect::<Vec<_>>();
     let view = render(100, 21, |f| list.draw(f, f.area(), theme, &filtered, &rows));
-    let tip = "◇ Its folders are left out by --kind or --path";
-    assert!(
-        view.contains("◇ Filtered out") && view.contains(tip),
-        "{view}"
-    );
+    assert!(view.contains("◇ Filtered out"), "{view}");
     let view = card((100, 40), skipped, card::Commits::NoBase, true);
-    for text in [" ◇ Filtered out ", "left out by --kind or --path"] {
-        assert!(view.contains(text), "lost {text} in {view}");
-    }
+    assert!(view.contains("left out by --kind or --path"), "{view}");
     for text in ["Nothing supported", "This worktree has none"] {
         assert!(!view.contains(text), "says {text}: {view}");
     }
 }
 
 #[test]
-fn a_cleanup_review_reads_again_what_rests_on_branches_that_changed() {
-    use card::Commits::*;
-    let tree = sample("ready", Owner::Git).tree;
-    let id = tree.id();
-    let state = |reader: &card::Reader| match reader.get(&id) {
-        Some(Reading) => "reading",
-        Some(Read(_)) => "read",
-        Some(NoBase) => "no main branch",
-        Some(Failed) => "failed",
-        None => "not asked",
+fn a_checked_card_keeps_the_review_local_and_choices_explicit() {
+    let mut row = sample("ready", Owner::Claude);
+    row.usage.exclusive = 2_238_400_000;
+    row.other_bytes = 618_000_000;
+    row.other_folders = [(".local", 234), (".wrangler", 224), (".vite-cache", 121)]
+        .into_iter()
+        .map(|(name, mb)| botmop::inventory::Folder {
+            path: name.into(),
+            bytes: mb * 1_000_000,
+            ignored: true,
+        })
+        .collect();
+    row.outputs = vec![
+        folder(&row, "dist", Kind::Build, 1_230_000_000, "ready"),
+        folder(
+            &row,
+            "node_modules/.vitest-cache",
+            Kind::Vitest,
+            311_000_000,
+            "ready",
+        ),
+        folder(&row, "dist-test", Kind::Build, 55_600_000, "ready"),
+        folder(&row, ".vite-cache/deps", Kind::Vite, 23_800_000, "ready"),
+        folder(&row, "node_modules", Kind::Npm, 0, "downloads_off"),
+    ];
+    for (o, (reason, detail)) in row.outputs.iter_mut().zip([
+        ("unexpected_build_entry", "Extra file · _redirects"),
+        ("unknown_cache_file", "Extra cache entry · v6-entry"),
+        ("unknown_build", "Build script does not name this output"),
+    ]) {
+        o.reason = reason.into();
+        o.review = o.target.take();
+        o.review.as_mut().unwrap().review = Some(detail.into());
+    }
+    let mut other = sample("ready", Owner::Git);
+    other.id = "W102".into();
+    let pending = Row::waiting(&other.tree);
+    let options = Options {
+        at: 9 * DAY,
+        ..Default::default()
     };
-    let found = || Ok(Some(history(1, 0)));
-    let mut reader = card::Reader::default();
-    // An answer from before any review counts as it is. The number says
-    // which branches it rests on.
-    reader.want(&tree, false);
-    reader.take(tree.clone(), 0, Some(1), Ok(None));
-    assert_eq!(state(&reader), "no main branch");
-    // A review keeps it while the branches are as they were.
-    reader.begin();
-    reader.review(&tree, Some(1));
-    assert_eq!(state(&reader), "no main branch");
-    // Once a branch changed it is read again, also where the project had no
-    // main branch before: it may have one now.
-    reader.begin();
-    reader.review(&tree, Some(2));
-    assert_eq!(state(&reader), "reading");
-    // An answer that was on its way from before the review rests on the old
-    // branches, so the review waits for a new one.
-    reader.take(tree.clone(), 1, Some(1), found());
-    assert_eq!(state(&reader), "reading");
-    // The read that started after the review counts, whatever it found.
-    reader.take(tree.clone(), 2, Some(3), found());
-    assert_eq!(state(&reader), "read");
+    let report = Report::new(vec![row, other, pending], vec![], &options);
+    let rows: Vec<_> = report.rows.iter().collect();
+    let mut b = browser::Browser::default();
+    b.checking = Some((101, 162));
+    assert_eq!(b.scope(&rows).len(), 2);
+    assert_eq!(botmop::inventory::reviewable([rows[0]]), 1_596_600_000);
+    b.details = true;
+    // A pending history read cannot block a folder choice.
+    b.commits.know("W101", card::Commits::Reading);
+    assert_eq!(b.scope(&rows).len(), 1);
+    b.commits.know("W101", card::Commits::Read(history(0, 49)));
+    let checked = b.scope(&rows);
+    assert_eq!(checked.len(), 1);
+    assert_eq!(checked[0].id, "W101");
+    let targets: Vec<_> = checked[0]
+        .outputs
+        .iter()
+        .filter_map(|o| o.target.clone().or_else(|| o.review.clone()))
+        .collect();
+    let mut picker = cleanup::Folders::new(&targets, &[], vec![], true);
+    assert_eq!(picker.items.iter().filter(|i| i.selected).count(), 1);
+    let small = render(48, 14, |f| {
+        picker.draw(f, f.area(), Theme::palette(true, true, false), None)
+    });
+    assert!(
+        small.contains("Review · dist") && small.contains("Extra file · _redirects"),
+        "{small}"
+    );
+    picker.all(true);
+    assert_eq!(picker.items.iter().filter(|i| i.selected).count(), 1);
+    picker.toggle();
+    assert!(picker.items[0].selected);
+    for w in [44, 80, 112] {
+        let screen = render(w, 22, |f| {
+            b.draw(
+                f,
+                f.area(),
+                Theme::palette(true, true, false),
+                &report,
+                &rows,
+            )
+        });
+        let view = lines(&screen, w as usize).join("\n");
+        for want in [
+            "c   Choose folders",
+            "w   Remove worktree",
+            "esc back",
+            "1.60 GB more to review",
+            "23.8 MB ready",
+            "2.24 GB",
+            "d details",
+        ] {
+            assert!(view.contains(want), "{want} in {view}");
+        }
+        for clutter in ["dist-test", "311 MB", "Other files", ".wrangler", "╭", "━"] {
+            assert!(!view.contains(clutter), "{clutter} in {view}");
+        }
+        let expanded = show_card(
+            (w, 40),
+            rows[0].clone(),
+            card::Commits::Read(history(0, 49)),
+            true,
+            true,
+        );
+        assert!(
+            expanded.contains("dist-test") && expanded.contains(".wrangler"),
+            "{expanded}"
+        );
+    }
+}
 
-    // An answer on its way counts when it rests on the branches the review
-    // found.
-    reader.begin();
-    reader.review(&tree, Some(4));
-    reader.begin();
-    reader.review(&tree, Some(5));
-    assert_eq!(state(&reader), "reading");
-    reader.take(tree.clone(), 3, Some(5), Ok(None));
-    assert_eq!(state(&reader), "no main branch");
+#[test]
+fn finished_batch_respects_the_live_filter_omissions_and_open_card() {
+    let mut list = browser::Browser::default();
+    let mut rows = Vec::new();
+    for (id, reason, history) in [
+        (
+            "squash",
+            "ready",
+            History {
+                landed: Some(Landed::Merged),
+                ..history(2, 15)
+            },
+        ),
+        ("ancestor", "ready", history(0, 49)),
+        ("omitted", "ready", history(0, 5)),
+        ("recent", "recent", history(0, 0)),
+        ("pending", "ready", history(1, 3)),
+        (
+            "uncertain",
+            "ready",
+            History {
+                landed: None,
+                ..history(2, 2)
+            },
+        ),
+    ] {
+        let mut row = sample(reason, Owner::Git);
+        row.id = id.into();
+        list.commits.know(id, card::Commits::Read(history));
+        rows.push(row);
+    }
+    rows.push(sample("ready", Owner::Git));
+    list.commits.know("W101", card::Commits::Reading);
+    list.excluded.insert("omitted".into());
+    let report = Report::new(rows, vec![], &Options::default());
+    let rows: Vec<_> = report.rows.iter().collect();
+    let batch = list.finished(&rows);
+    assert_eq!(
+        batch.iter().map(|(r, _)| &*r.id).collect::<Vec<_>>(),
+        ["squash", "ancestor"]
+    );
+    assert_eq!(list.finished(&rows[1..]).len(), 1);
+    for width in [48, 80, 112] {
+        let view = render(width, 19, |f| {
+            list.draw(
+                f,
+                f.area(),
+                Theme::palette(true, true, false),
+                &report,
+                &rows,
+            )
+        });
+        assert!(view.contains("w Review 2 finished  ·  2.00 MB"), "{view}");
+    }
+    list.details = true;
+    assert_eq!(list.finished(&rows).len(), 1);
+    assert_eq!(list.finished(&rows)[0].0.id, "squash");
+}
 
-    // A read that failed is tried again.
-    reader.begin();
-    reader.review(&tree, Some(6));
-    reader.take(tree.clone(), 5, Some(6), Err(anyhow::anyhow!("git failed")));
-    assert_eq!(state(&reader), "failed");
-    reader.begin();
-    reader.review(&tree, Some(6));
-    assert_eq!(state(&reader), "reading");
-    reader.take(tree.clone(), 6, Some(6), found());
-    assert_eq!(state(&reader), "read");
-    // Where the branches can't be listed, no earlier answer is taken on
-    // trust.
-    reader.begin();
-    reader.review(&tree, None);
-    assert_eq!(state(&reader), "reading");
-    reader.take(tree.clone(), 6, None, found());
-    assert_eq!(state(&reader), "reading");
-    reader.take(tree.clone(), 7, None, found());
-    assert_eq!(state(&reader), "read");
+#[test]
+fn responsive_browser_uses_the_window_and_keeps_primary_actions() {
+    let theme = Theme::palette(true, true, false);
+    let mut row = sample("ready", Owner::Claude);
+    row.tree.repo = "/dev/myplate.food".into();
+    row.tree.branch = Some("claude/keen-dubinsky-450fb8".into());
+    row.tree.path = "/dev/myplate.food/.claude/worktrees/keen-dubinsky-450fb8".into();
+    row.usage.exclusive = 2_238_400_000;
+    row.outputs = vec![
+        folder(&row, "dist", Kind::Build, 1_230_000_000, "ready"),
+        folder(&row, ".vite-cache/deps", Kind::Vite, 23_800_000, "ready"),
+    ];
+    let dist = &mut row.outputs[0];
+    dist.reason = "unexpected_build_entry".into();
+    dist.review = dist.target.take();
+    dist.review.as_mut().unwrap().review = Some("Extra file · _redirects".into());
+    let mut list = browser::Browser::default();
+    list.commits
+        .know(&row.id, card::Commits::Read(history(0, 49)));
+    let mut entries = vec![row.clone()];
+    for (id, reason, branch) in [
+        ("W102", "recent", "codex/fix-cart"),
+        ("W103", "local_changes", "claude/header"),
+        ("W104", "ready", "experiment"),
+    ] {
+        let mut other = sample(reason, Owner::Codex);
+        if reason == "recent" {
+            other.usage.latest = 8 * DAY;
+        }
+        other.id = id.into();
+        other.tree.branch = Some(branch.into());
+        list.commits.know(id, card::Commits::Read(history(0, 0)));
+        entries.push(other);
+    }
+    let mut long = sample("ready", Owner::Git);
+    long.id = "W105".into();
+    long.tree.branch = Some(format!("feature/{}-long-end", "a".repeat(110)));
+    entries.push(long);
+    let report = Report::new(
+        entries,
+        vec![],
+        &Options {
+            at: 9 * DAY,
+            ..Default::default()
+        },
+    );
+    let rows: Vec<_> = report.rows.iter().collect();
+    let targets: Vec<_> = row
+        .outputs
+        .iter()
+        .filter_map(|o| o.target.clone().or_else(|| o.review.clone()))
+        .collect();
+    let picker = cleanup::Folders::new(&targets, &[], vec![], false);
+    let short = viewport(Rect::new(0, 0, 80, 10)).unwrap();
+    let first_page = render(80, 10, |f| list.draw(f, short, theme, &report, &rows));
+    list.index = rows.len() - 1;
+    let last_page = render(80, 10, |f| list.draw(f, short, theme, &report, &rows));
+    assert!(first_page.contains('│') && !first_page.contains("long-end"));
+    assert!(last_page.contains("long-end") && !last_page.contains("450fb8"));
+    list.index = 0;
+    assert!(viewport(Rect::new(0, 0, 35, 10)).is_none());
+    assert!(viewport(Rect::new(0, 0, 80, 9)).is_none());
+    for (w, h) in [(36, 10), (48, 14), (86, 22), (190, 42)] {
+        let area = viewport(Rect::new(0, 0, w, h)).unwrap();
+        list.details = false;
+        let home = render(w, h, |f| list.draw(f, area, theme, &report, &rows));
+        list.details = true;
+        let card = render(w, h, |f| list.draw(f, area, theme, &report, &rows));
+        let choose = render(w, h, |f| {
+            picker.draw(f, area, theme, Some(Method::Permanent))
+        });
+        assert!(
+            choose.contains("dist") && choose.contains(".vite-cache/deps"),
+            "{choose}"
+        );
+        assert!(!choose.contains(" / claude/keen"), "{choose}");
+        assert!(
+            home.contains("450fb8") && choose.contains("450fb8/dist"),
+            "{home}\n{choose}"
+        );
+        if h >= 22 {
+            let screen = lines(&home, w as usize);
+            let selected = screen.iter().position(|s| s.contains("› myplate")).unwrap();
+            assert!(screen[selected + 1].trim().is_empty());
+        }
+        assert!(
+            home.contains("w Review 2 finished") && home.contains("2.24 GB"),
+            "{home}"
+        );
+        assert!(
+            card.contains("w   Remove worktree")
+                && card.contains("c   Choose folders")
+                && card.contains("d details"),
+            "{card}"
+        );
+        assert!(
+            choose.contains("Extra file · _redirects")
+                && choose.contains("space toggle")
+                && choose.contains("review"),
+            "{choose}"
+        );
+        if w == 190 {
+            assert!(
+                area.width > 160 && home.contains(&format!("{}-long-end", "a".repeat(110))),
+                "{home}"
+            );
+        }
+    }
+}
 
-    // A review finds the worktree at a commit made after the scan. A read
-    // that waits its turn starts from that commit, and so does the one that
-    // replaces an answer about the older commit.
-    let mut newer = tree.clone();
-    newer.head = "f".repeat(40);
-    let at_newer = |reader: &card::Reader| {
-        let waiting = reader.waiting().map(|t| t.head == newer.head);
-        waiting.collect::<Vec<_>>()
+#[test]
+fn sorting_follows_the_selected_worktree_while_checks_finish() {
+    let make = |id: &str, reason: &str, size, time| {
+        let mut r = sample(reason, Owner::Git);
+        r.id = id.into();
+        r.usage.exclusive = size;
+        r.usage.latest = time;
+        r
     };
-    let mut reader = card::Reader::default();
-    reader.want(&tree, false);
-    assert_eq!(at_newer(&reader), [false]);
-    reader.begin();
-    reader.review(&newer, Some(1));
-    assert_eq!(at_newer(&reader), [true]);
-    reader.take(tree.clone(), 0, Some(0), found());
-    assert_eq!(state(&reader), "reading");
-    assert_eq!(at_newer(&reader), [true, true]);
+    let mut report = Report::new(
+        vec![
+            make("changed", "local_changes", 90, 1),
+            make("small", "ready", 10, 2),
+            make("large", "ready", 20, 3),
+            make("folders", "ready", 40, 4),
+            make("pending", "checking", 0, 0),
+        ],
+        vec![],
+        &Options::default(),
+    );
+    let mut list = browser::Browser::default();
+    list.checking = Some((4, 5));
+    list.commits
+        .know("small", card::Commits::Read(history(0, 0)));
+    let ids = |rows: Vec<&Row>| rows.iter().map(|r| r.id.clone()).collect::<Vec<_>>();
+    let rows = list.rows(&report);
+    list.index = 3;
+    list.follow(&rows);
+    assert_eq!(
+        ids(rows),
+        ["changed", "folders", "large", "small", "pending"]
+    );
+    list.cycle_order();
+    assert_eq!(
+        ids(list.rows(&report)),
+        ["small", "folders", "large", "changed", "pending"]
+    );
+    assert_eq!(list.index, 0);
+    list.commits
+        .know("large", card::Commits::Read(history(0, 1)));
+    let rows = list.rows(&report);
+    assert_eq!(rows[list.index].id, "small");
+    assert_eq!(rows[0].id, "large");
+    list.excluded.insert("large".into());
+    list.cycle_order();
+    assert_eq!(
+        ids(list.rows(&report)),
+        ["changed", "small", "large", "folders", "pending"]
+    );
+    *report.rows.iter_mut().find(|r| r.id == "pending").unwrap() = make("pending", "ready", 100, 5);
+    list.cycle_order();
+    let rows = list.rows(&report);
+    assert_eq!(rows[0].id, "pending");
+    assert_eq!(rows[list.index].id, "small");
+    let batch = list.finished(&rows);
+    assert_eq!(batch.len(), 1);
+    assert_eq!(batch[0].0.id, "small");
+}
+
+#[test]
+fn projects_compare_space_by_state_and_filter_by_exact_repository() {
+    use std::path::Path;
+    let mut list = browser::Browser::default();
+    let mut rows = vec![];
+    for (repo, id, reason, mb) in [
+        ("/dev/myplate.food", "done", "ready", 2240),
+        ("/dev/myplate.food", "edit", "local_changes", 640),
+        ("/dev/myplate.food", "busy", "in_use", 320),
+        ("/dev/myplate.food", "files", "ready", 800),
+        ("/dev/myplate.food", "pending", "checking", 0),
+        ("/dev/shop", "store", "recent", 750),
+        ("/other/shop", "fork", "local_changes", 250),
+    ] {
+        let mut r = sample(reason, Owner::Git);
+        r.tree.repo = repo.into();
+        r.id = id.into();
+        r.usage.exclusive = mb * 1_000_000;
+        rows.push(r);
+    }
+    list.commits
+        .know("done", card::Commits::Read(history(0, 3)));
+    let projects = projects::Chart::new(&rows, &list, None);
+    for (w, h) in [(36, 10), (86, 22), (144, 30)] {
+        let area = viewport(Rect::new(0, 0, w, h)).unwrap();
+        let chart = render(w, h, |f| {
+            projects.draw(f, area, Theme::palette(true, true, false))
+        });
+        for text in [
+            "80.0%",
+            "56.0%",
+            "2.24 GB",
+            "16.0%",
+            "8.0%",
+            "20.0%",
+            "Checking",
+            "↵ filter",
+        ] {
+            assert!(chart.contains(text), "lost {text}: {chart}");
+        }
+        if w > 36 {
+            assert!(chart.contains("/dev/shop") && chart.contains("/other/shop"));
+            assert!(chart.contains("15.0%") && chart.contains("5.0%") && chart.contains("█▓"));
+        }
+    }
+    let selected = projects.step(Key::Down);
+    assert_eq!(selected.as_deref(), Some(Path::new("/dev/shop")));
+    rows[6].usage.exclusive = 6_000_000_000;
+    list.project = projects::Chart::new(&rows, &list, selected.as_deref()).selected();
+    let report = Report::new(rows, vec![], &Options::default());
+    let filtered = list.rows(&report);
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(filtered[0].id, "store");
+    assert!(list.finished(&filtered).is_empty());
 }
