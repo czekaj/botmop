@@ -5,6 +5,11 @@
 - Clean the `.build` folder SwiftPM writes beside a `Package.swift`. It is listed as a Swift build and starts selected, like a Vite build. Botmop checks SwiftPM’s marker and its record of what it fetched, and asks Git whether each dependency is still the commit in that record. A name SwiftPM doesn’t use, a file named like local data, a change inside a dependency or a write after SwiftPM’s last run keeps the folder. Inside the folders the build system fills, an older file under an ordinary name passes, so keep your own files out of `.build`. A module cache or a SwiftPM cache that a build keeps inside `.build` goes with it. The next build starts from nothing and fetches the dependencies again. Filter with `--kind swift`.
 - Stop holding back a worktree’s other folders because a Swift dependency’s checkout has a Git repository of its own, once its `.build` folder passes as SwiftPM’s. Such a worktree read “Incomplete inventory” before, and still does while that folder doesn’t pass.
 
+## 0.2.7
+
+- Say “Nothing to clean” again for a worktree that holds only the project’s own files, such as one Botmop has just cleaned. 0.2.6 called every worktree with none of the folders Botmop cleans “Nothing supported”. That now shows only where the worktree holds a folder of 1 MB or more that Git ignores, which another tool most likely generated.
+- In `--json`, each entry of `other_folders` gains `ignored`.
+
 ## 0.2.6
 
 - Say what the space a cleanup leaves in place is. The list and the card call it “Not cleaned” instead of “Protected”. A worktree with none of the folders Botmop cleans reads “Nothing supported” instead of “Nothing to clean”, and its card says which folders Botmop cleans. One whose folders `--kind` or `--path` leaves out reads “Filtered out”.

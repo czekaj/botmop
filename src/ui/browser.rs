@@ -300,8 +300,10 @@ impl Browser {
             } else {
                 // The same mark and color as this row's status in the list.
                 let (tone, icon, _) = card::state(r, report);
-                // A worktree with nothing Botmop cleans names what is there.
-                let large = other_folders(r).filter(|_| r.outputs.is_empty() && r.filtered == 0);
+                // A worktree whose generated folders Botmop doesn't clean
+                // names what is there.
+                let unsupported = crate::console::blocker(r) == "unsupported_kind";
+                let large = other_folders(r).filter(|_| unsupported);
                 let tip = card::kept(r)
                     .or_else(|| card::advice(r, report))
                     .or_else(|| large.map(|named| format!("{named}  ·  Not folders Botmop cleans")))

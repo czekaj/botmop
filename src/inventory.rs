@@ -78,6 +78,9 @@ pub struct Row {
 pub struct Folder {
     pub path: PathBuf,
     pub bytes: u64,
+    /// Whether Git ignores it, as it does what a tool generated. The
+    /// project's own folders are tracked.
+    pub ignored: bool,
 }
 /// How many of those folders a row names.
 const NAMED: usize = 3;
@@ -90,7 +93,11 @@ fn largest(sizes: BTreeMap<PathBuf, u64>) -> Vec<Folder> {
         .into_iter()
         // Git's own folder is nothing a person would look for here.
         .filter(|(path, bytes)| path != Path::new(".git") && *bytes >= NOTABLE)
-        .map(|(path, bytes)| Folder { path, bytes })
+        .map(|(path, bytes)| Folder {
+            path,
+            bytes,
+            ignored: false,
+        })
         .collect();
     found.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.path.cmp(&b.path)));
     found.truncate(NAMED);
@@ -841,6 +848,13 @@ fn examine(
         o.hidden = (hidden.files > 0).then_some(hidden);
     }
     outputs.sort_by_key(|o| std::cmp::Reverse(o.usage.estimate()));
+    let mut other_folders = largest(sizes);
+    // One question to Git for the few folders a row names.
+    let named: Vec<&Path> = other_folders.iter().map(|f| f.path.as_path()).collect();
+    let ignored = t.ignores(&named);
+    for (folder, ignored) in other_folders.iter_mut().zip(ignored) {
+        folder.ignored = ignored;
+    }
     Ok(Row {
         id: t.id(),
         tree: t.clone(),
@@ -848,7 +862,7 @@ fn examine(
         reasons,
         outputs,
         other_bytes,
-        other_folders: largest(sizes),
+        other_folders,
         filtered,
         history: None,
     })

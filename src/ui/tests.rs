@@ -137,7 +137,8 @@ fn statuses_and_warnings_use_plain_words() {
     let report = Report::new(vec![], vec![], &Options::default());
     let brief = |code| crate::console::brief(code, &row, &report);
     assert_eq!(brief("downloads_off"), "Install, unselected");
-    assert_eq!(brief("no_outputs"), "Nothing supported");
+    assert_eq!(brief("no_outputs"), "Nothing to clean");
+    assert_eq!(brief("unsupported_kind"), "Nothing supported");
     let explained = crate::console::lines(&row, 2 * DAY).join("\n");
     // The words stand alone, without the program's own name for the reason.
     let words = "An install. Choose it on the cleanup screen or add --downloads";
@@ -1314,9 +1315,11 @@ fn a_worktree_with_almost_nothing_to_clean_leads_with_what_is_protected() {
 #[test]
 fn a_worktree_with_nothing_botmop_cleans_names_what_is_there() {
     use botmop::inventory::Folder;
+    // Git ignores them, as it does what a build tool wrote.
     let folder = |path: &str, bytes| Folder {
         path: path.into(),
         bytes,
+        ignored: true,
     };
     let mut row = sample("ready", Owner::Git);
     row.outputs.clear();
@@ -1374,6 +1377,47 @@ fn a_worktree_with_nothing_botmop_cleans_names_what_is_there() {
         "    344 MB  target",
     ] {
         assert!(explained.contains(text), "{explained}");
+    }
+
+    // With only the project's own folders, there is nothing a tool
+    // generated, so nothing Botmop lacks support for.
+    let mut own = row.clone();
+    for f in &mut own.other_folders {
+        f.ignored = false;
+    }
+    let report = Report::new(vec![own.clone()], vec![], &Options::default());
+    assert_eq!(crate::console::verdict(&own, &report), "Nothing to clean");
+    let rows = report.rows.iter().collect::<Vec<_>>();
+    let view = render(100, 21, |f| list.draw(f, f.area(), theme, &report, &rows));
+    let tip = "◇ None of the folders Botmop cleans is here";
+    assert!(
+        view.contains("◇ Nothing to clean") && view.contains(tip),
+        "{view}"
+    );
+    assert!(!view.contains("Nothing supported"), "{view}");
+    let view = card((100, 40), own, card::Commits::NoBase, true);
+    for text in [
+        " ◇ Nothing to clean ",
+        "This worktree has none.",
+        "Other files  ·  768 MB",
+        "◇ build",
+    ] {
+        assert!(view.contains(text), "lost {text} in {view}");
+    }
+    assert!(!view.contains("Nothing supported"), "{view}");
+    // So it is where a cleanup left only the source files.
+    let mut cleaned = row.clone();
+    cleaned.usage.exclusive = 28_700;
+    cleaned.other_bytes = 28_700;
+    cleaned.other_folders.clear();
+    assert_eq!(
+        crate::console::verdict(&cleaned, &report),
+        "Nothing to clean"
+    );
+    let view = card((100, 40), cleaned, card::Commits::NoBase, true);
+    assert!(view.contains(" ◇ Nothing to clean "), "{view}");
+    for text in ["Nothing supported", "Other files"] {
+        assert!(!view.contains(text), "says {text}: {view}");
     }
 
     // Beside folders Botmop cleans, the rest has a section only when it is
