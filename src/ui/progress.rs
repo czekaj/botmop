@@ -190,7 +190,7 @@ pub(super) fn draw(
     motion: bool,
 ) {
     let a = f.area();
-    let width = a.width.saturating_sub(4).min(68);
+    let width = viewport(a).map_or(a.width.saturating_sub(4), |view| view.width);
     let animated = motion && a.height >= 17 && width >= 40;
     let detailed = animated && a.height >= 22 && width >= 43 && t.accent.fg.is_some();
     let height = if detailed {

@@ -38,15 +38,17 @@ botmop config folders ~/Clients
 
 ## Read the estimate
 
-The numbers show [estimated space](safety.md#estimates). Nothing has moved.
+Each row shows the worktree’s [estimated size](safety.md#estimates). The action above the list shows the combined savings for finished worktrees, or the space in ready folders when there are no finished worktrees.
 
-| Status | What to do |
+| Status | What you can do |
 | --- | --- |
-| Can clean now | Review the eligible folders. Check whether a pending job or another user still needs them. |
-| After apps quit | Appears only when something waits for an app. On Linux, Codex or Claude Code can hide its open files, so Botmop can’t tell which worktrees it is using. Quit the app and its helpers, then scan again or [queue the folders](#finish-once-the-apps-quit). |
-| Review | A build or cache needs individual selection. Press `c`, then Space on each folder you want to include. |
-| Installs | npm packages and Playwright browsers you can install again. They stay out of a cleanup until you [add them](#installs). |
-| Not cleaned | Space outside this folder cleanup. Press `d` on the card for details or `w` to review removal of the entire worktree. |
+| Finished ✓ | Press `w` to review removal of the whole checkout. On narrow screens, look for the check mark beside the size. |
+| Can clean now | Press `c` to choose folders and keep the worktree. |
+| Review | Select a build or cache individually with Space in the folder list. |
+| Install, unselected | Press `i` in the folder list to [add verified installs](#installs). |
+| App open | Quit the app and its helpers, then scan again or [queue the folders](#finish-once-the-apps-quit). |
+
+Open a row with Enter and press `d` for all folder sizes, checks and commit messages.
 
 **Nothing supported** means the checkout has ignored folders outside Botmop’s supported types. **Filtered out** means the current filters excluded every matching folder. Either way, you can still review the whole worktree.
 

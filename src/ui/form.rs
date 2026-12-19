@@ -26,99 +26,75 @@ impl MethodPrompt<'_> {
             Line::from(span("Generated files", t.muted))
         };
         header(f, r, t, self.title, head);
-        let y = if roomy { 3 } else { 2 };
         let amount = self
             .total
             .map(|n| format!("{} selected", bytes(n)))
             .unwrap_or_default();
         pair(
             f,
-            row(r, y),
-            Line::from(span("How should Botmop clean up?", t.title)),
-            Line::from(span(amount, t.accent)),
+            row(r, 2),
+            Line::from(span(self.scope, t.title)),
+            Line::from(span(amount, t.muted)),
         );
-        f.render_widget(span(self.scope, t.muted), row(r, y + 1));
-        let top = y + if roomy { 3 } else { 2 };
-        let h = if roomy { 4 } else { 3 };
-        for (i, m) in [Method::Trash, Method::Permanent].into_iter().enumerate() {
-            let active = self.current == m;
-            let trash = m == Method::Trash;
-            let a = Rect::new(
-                r.x,
-                r.y + top + i as u16 * (h + u16::from(roomy)),
-                r.width,
-                h,
-            );
-            f.render_widget(panel(t, active), a);
-            let body = inner(a);
-            let mut name = Line::from(vec![
-                span(
-                    if active { "◉  " } else { "○  " },
-                    if active { t.accent } else { t.muted },
-                ),
-                span(m.label(), t.title),
+        let start = if roomy { 5 } else { 4 };
+        for (i, method) in [Method::Trash, Method::Permanent].into_iter().enumerate() {
+            let y = start + i as u16 * if roomy { 4 } else { 2 };
+            let active = self.current == method;
+            let style = if active { t.accent } else { t.muted };
+            let mut choice = Line::from(vec![
+                span(if active { "◉  " } else { "○  " }, style),
+                span(method.label(), if active { t.title } else { t.muted }),
             ]);
-            if self.saved == Some(m) {
-                name.push_span(span("  ·  default", t.muted))
+            if self.saved == Some(method) {
+                choice.push_span(span("   default", t.muted));
             }
-            let impact = if trash {
-                String::from("↶ Recoverable")
-            } else if let Some(n) = self.total {
-                format!("≈ {} now", bytes(n))
-            } else {
-                "No undo".into()
+            let (impact, detail) = match method {
+                Method::Trash => ("Recoverable", "Space stays in use until you empty Trash."),
+                Method::Permanent => (
+                    "No undo",
+                    "Free space immediately. Any edits inside are lost.",
+                ),
             };
             pair(
                 f,
-                row(body, 0),
-                name,
-                Line::from(span(impact, if trash { t.accent } else { t.danger })),
+                row(r, y),
+                choice,
+                Line::from(span(
+                    impact,
+                    if method == Method::Trash {
+                        t.muted
+                    } else {
+                        t.danger
+                    },
+                )),
             );
             if roomy {
-                let detail = match (trash, r.width >= 65) {
-                    (true, true) => "   Restore until emptied. Disk space stays in use.",
-                    (true, false) => "   Uses space until Trash is emptied.",
-                    (false, true) => "   Free space now. Any edits inside will be lost.",
-                    (false, false) => "   Free space now. No undo.",
+                let text = match (method, r.width >= 55) {
+                    (_, true) => detail,
+                    (Method::Trash, false) => "Uses space until emptied.",
+                    (Method::Permanent, false) => "Free space now. No undo.",
                 };
-                f.render_widget(span(detail, t.muted), row(body, 1));
+                f.render_widget(span(format!("   {text}"), t.muted), row(r, y + 1));
             }
         }
-        let note_y = top + h * 2 + u16::from(roomy);
-        let note = if self.can_save {
-            Line::from(vec![
-                span(if self.remember { "◆ " } else { "◇ " }, t.accent),
-                span("Save as my default", t.title),
-                span("   space to toggle", t.muted),
-            ])
-        } else {
-            Line::from(span(
-                if batch {
-                    "This choice applies to this cleanup."
-                } else {
-                    "Existing rules and queued jobs stay unchanged."
-                },
-                t.muted,
-            ))
-        };
-        if !roomy {
-            let hint = if self.current == Method::Trash {
-                "Space stays in use until Trash is emptied."
-            } else {
-                "Permanent removal includes any edits."
-            };
-            f.render_widget(span(hint, t.muted), row(r, note_y));
+        if self.can_save {
+            f.render_widget(
+                Line::from(vec![
+                    span(if self.remember { "✓  " } else { "□  " }, t.accent),
+                    span("Save as my default", t.title),
+                ]),
+                row(r, if roomy { 13 } else { 8 }),
+            );
         }
-        f.render_widget(note, row(r, note_y + 1));
         keys(
             f,
             r,
             t,
             &[
-                ("↑↓", "choose"),
                 ("↵", "review"),
                 ("esc", if batch { "back" } else { "cancel" }),
-                ("q", "quit"),
+                ("space", if self.can_save { "save" } else { "" }),
+                ("↑↓", "choose"),
             ],
         );
     }
@@ -198,11 +174,14 @@ pub(super) fn review(
                 Length(if r.height >= 18 { 3 } else { 2 }),
                 Length(2),
                 Min(2),
-                Length(3),
-                Length(2),
+                Length(if r.height >= 14 { 3 } else { 2 }),
+                Length(1),
             ])
             .areas(r);
-            f.render_widget(span(summary, tone), label);
+            f.render_widget(
+                Paragraph::new(span(summary, tone)).wrap(Wrap { trim: false }),
+                label,
+            );
             let lines = body
                 .iter()
                 .map(|s| {
@@ -220,18 +199,17 @@ pub(super) fn review(
             let prompt = if last > usize::from(u16::MAX) {
                 Line::from(span("Too many paths. Select a smaller batch.", t.wait))
             } else if last > offset {
-                Line::from(span("↓  Scroll to review the remaining details", t.wait))
+                Line::from(span("↓  Scroll for more", t.wait))
             } else {
                 Line::from(vec![
                     span(if invalid { "Expected " } else { "Type " }, t.muted),
                     span(phrase, tone),
-                    span(" to confirm   ›  ", t.muted),
+                    span("   ›  ", t.muted),
                     span(&input, t.title),
                     span("▏", t.accent),
                 ])
             };
-            f.render_widget(panel(t, false), entry);
-            f.render_widget(prompt, inner(entry));
+            f.render_widget(prompt, row(entry, 1));
             keys(
                 f,
                 r,
@@ -239,8 +217,7 @@ pub(super) fn review(
                 &[
                     ("↵", "confirm"),
                     ("esc", if batch { "back" } else { "cancel" }),
-                    ("↑↓", "scroll"),
-                    ("q", "quit"),
+                    ("↑↓", if last > 0 { "scroll" } else { "" }),
                 ],
             )
         })?;
@@ -315,8 +292,13 @@ impl Wizard {
                 );
                 f.render_widget(span(&self.scope, t.muted), row(r, 2));
                 f.render_widget(span(title, t.title), row(r, 4));
-                let [_, area, preview, _] =
-                    Layout::vertical([Length(6), Min(1), Length(4), Length(2)]).areas(r);
+                let [_, area, preview, _] = Layout::vertical([
+                    Length(6),
+                    Min(1),
+                    Length(if r.height >= 15 { 3 } else { 2 }),
+                    Length(1),
+                ])
+                .areas(r);
                 let items = choices.iter().enumerate().map(|(i, c)| {
                     let checked = if multiple {
                         selected.contains(&i)
@@ -345,7 +327,6 @@ impl Wizard {
                     area,
                     &mut state,
                 );
-                f.render_widget(panel(t, false), preview);
                 f.render_widget(
                     Paragraph::new(if choices[index].len() + 6 >= r.width as usize {
                         choices[index].as_str()
@@ -354,7 +335,7 @@ impl Wizard {
                     })
                     .style(t.muted)
                     .wrap(Wrap { trim: false }),
-                    inner(preview),
+                    preview,
                 );
                 keys(
                     f,
@@ -405,15 +386,13 @@ impl Wizard {
                 );
                 f.render_widget(span(&self.scope, t.muted), row(r, 2));
                 f.render_widget(span(title, t.title), row(r, 4));
-                let input = Rect::new(r.x, r.y + 6, r.width, r.height.saturating_sub(9).min(6));
-                f.render_widget(panel(t, true), input);
+                let body = Rect::new(r.x, r.y + 6, r.width, r.height.saturating_sub(7));
                 let content = if value.is_empty() {
                     span(format!("▏{default}"), t.muted)
                 } else {
                     span(format!("{value}▏"), t.title)
                 };
                 let widget = Paragraph::new(Line::from(content)).wrap(Wrap { trim: false });
-                let body = inner(input);
                 let offset = widget
                     .line_count(body.width)
                     .saturating_sub(body.height as usize);

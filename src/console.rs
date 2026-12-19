@@ -86,6 +86,19 @@ pub(super) fn fit(s: &str, n: usize) -> String {
     }
     out
 }
+/// Keep the end of a long branch or path visible. Generated worktree names
+/// often differ only in their last few characters.
+pub(super) fn fit_path(s: &str, width: usize) -> String {
+    if s.width() > width
+        && let Some((at, _)) = s.char_indices().rev().nth(width / 3)
+    {
+        let tail = &s[at..];
+        if tail.width() < width {
+            return fit(&s[..at], width - tail.width()) + tail;
+        }
+    }
+    fit(s, width)
+}
 pub(super) fn label(r: &Row) -> String {
     let name = r
         .tree
@@ -127,15 +140,6 @@ pub(super) fn none(row: &Row) -> &'static str {
 /// What the rest of a worktree is.
 pub(super) const OTHER: &str = "The project’s own files, and folders of a kind Botmop doesn’t \
     clean. A cleanup leaves them in place.";
-/// The largest folders outside the ones Botmop cleans, with their sizes.
-pub(super) fn other_folders(row: &Row) -> Option<String> {
-    let named = |f: &botmop::inventory::Folder| {
-        let path = safe(&f.path.display().to_string());
-        format!("{path} {}", bytes(f.bytes))
-    };
-    let all: Vec<_> = row.other_folders.iter().map(named).collect();
-    (!all.is_empty()).then(|| all.join("  ·  "))
-}
 /// What a cleanup frees here now, when that is what the worktree should lead
 /// with. One whose space is almost all protected leads with what protects it.
 pub(super) fn cleanable(row: &Row) -> Option<u64> {
@@ -245,6 +249,7 @@ pub(super) fn lines(r: &Row, now: u64) -> Vec<String> {
     let mut out = vec![
         label(r),
         human_path(&r.tree.path),
+        String::new(),
         format!("{}  {}  {}", r.id, r.tree.owner.label(), &r.tree.head[..12]),
         format!(
             "{} estimated  ·  {} allocated  ·  {} files",
@@ -257,6 +262,7 @@ pub(super) fn lines(r: &Row, now: u64) -> Vec<String> {
             date(r.usage.latest),
             now.saturating_sub(r.usage.latest) / DAY
         ),
+        String::new(),
     ];
     for code in &r.reasons {
         out.push(policy::describe(code).into())
@@ -382,7 +388,7 @@ pub fn report(r: &Report, plan: bool, width: usize, color: bool) {
                     "{}  {:>10}  {}  {status}",
                     &row.id[..9],
                     bytes(row.usage.estimate()),
-                    fit(&label(row), width.saturating_sub(50).min(44)),
+                    fit_path(&label(row), width.saturating_sub(50).min(44)),
                 );
             }
         }

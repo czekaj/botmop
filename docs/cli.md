@@ -21,9 +21,9 @@ With no command, Botmop opens the worktree browser in a terminal and prints a sc
 | `d` | Toggle detailed checks, sizes and commit history on the card |
 | Esc / `q` | Go back or quit |
 
-**↑2** after a worktree’s name means two of its commits aren’t in the main branch. The mark appears whatever the cleanup status is. The card and the panel under the list say whether only this computer has those commits or a branch on the remote has them, as of your last fetch.
+**↑2** after a worktree’s name means two of its commits aren’t in the main branch. The mark appears whatever the cleanup status is. The card and the line below the list say whether only this computer has those commits or a branch on the remote has them, as of your last fetch.
 
-The card shows ready folders and folders that need your review. Press `d` for the checks, largest other folders and commit messages. The list and removal check use the same base. A complete match after a squash or rebase counts even when the commit IDs differ. Unknown results stay out of the batch.
+The card shows the available actions and estimated savings. Press `d` for folder names, checks and commit messages. The list and removal check use the same base. A complete match after a squash or rebase counts even when the commit IDs differ. Unknown results stay out of the batch.
 
 The interactive browser reuses Git comparisons from the last run when both commits match. Botmop keeps counts and merge results in `comparisons.json` beside the journal. A missing or unreadable cache just means another comparison. File changes, activity and the final removal check are always checked live.
 
@@ -33,7 +33,7 @@ Press `q` or Ctrl-C to quit. During folder cleanup Botmop finishes a folder it h
 
 Use `botmop --when-quiet` to include folders that have to wait for an app to quit. `--trash` or `--delete` sets the method for folder cleanup. You still review the selection and confirm.
 
-The browser needs at least 48 columns and 14 rows. Use `--no-motion` for static progress, `NO_COLOR` for monochrome or `--plain` for scrollback.
+The browser adapts to windows as small as 36 columns by 10 rows. In narrow windows a check mark identifies finished worktrees and the selected row’s status appears below the list. Wider windows show longer names and a status for each row. Use `--no-motion` for static progress, `NO_COLOR` for monochrome or `--plain` for scrollback.
 
 ## Inventory and one-time cleanup
 

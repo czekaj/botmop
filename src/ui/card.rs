@@ -1,17 +1,16 @@
 //! One worktree at a glance: what it is, whether it can be cleaned, and the
 //! commits it adds to the main branch.
 use super::*;
-use crate::console::{self, app_name, blocker, brief, cleanable, held, label, unmerged};
+use crate::console::{self, app_name, blocker, brief, cleanable, label, unmerged};
 use botmop::{
     git::{Comparisons, History, Tree},
     inventory::{self, OFFERED, Report, Row},
-    policy::{self, DAY},
+    policy::DAY,
 };
 use std::{
     collections::{BTreeMap, VecDeque, btree_map::Entry},
     sync::{Arc, mpsc},
 };
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 /// What is known about one worktree's commits.
 pub(super) enum Commits {
@@ -148,17 +147,6 @@ pub(super) fn state(r: &Row, report: &Report) -> (Tone, &'static str, String) {
     };
     (Tone::Hold, icon, name)
 }
-/// The largest folder a cleanup leaves behind in a worktree that nothing
-/// else holds back: what it is, and why it stays.
-pub(super) fn kept(r: &Row) -> Option<String> {
-    let o = held(r).filter(|_| r.reasons.is_empty())?;
-    Some(format!(
-        "{}  ·  {}  ·  {}",
-        safe(&o.path.display().to_string()),
-        bytes(o.usage.estimate()),
-        policy::describe(&o.reason)
-    ))
-}
 /// What to do about it, when there is something to do.
 pub(super) fn advice(r: &Row, report: &Report) -> Option<String> {
     match blocker(r) {
@@ -175,45 +163,6 @@ pub(super) fn advice(r: &Row, report: &Report) -> Option<String> {
     }
 }
 
-/// One bar split by share, with a gap between its parts.
-pub(super) fn meter(parts: &[(u64, Style)], total: u64, width: usize) -> Line<'static> {
-    let mut bar = Line::default();
-    let (mut end, mut used) = (0, 0);
-    for &(amount, style) in parts {
-        used += amount;
-        let frac = (used as f64 / total.max(1) as f64).min(1.0);
-        let boundary = (frac * width as f64).round() as usize;
-        if boundary > end {
-            let gap = usize::from(end > 0 && boundary > end + 1);
-            bar.push_span(" ".repeat(gap));
-            bar.push_span(span("━".repeat(boundary - end - gap), style));
-            end = boundary;
-        }
-    }
-    bar
-}
-
-fn clip(s: &str, n: usize) -> String {
-    fit(s, n).trim_end().to_owned()
-}
-/// Like `fit`, but keeps the end, where a path says the most.
-fn tail(s: &str, n: usize) -> String {
-    if s.width() <= n {
-        return format!("{s}{}", " ".repeat(n - s.width()));
-    }
-    let mut left = n.saturating_sub(1);
-    let mut kept = vec![];
-    for c in s.chars().rev() {
-        let width = c.width().unwrap_or(0);
-        if width > left {
-            break;
-        }
-        kept.push(c);
-        left -= width;
-    }
-    let end: String = kept.into_iter().rev().collect();
-    format!("{}{end}{}", if n > 0 { "…" } else { "" }, " ".repeat(left))
-}
 /// One worktree's card, drawn under the header.
 pub(super) struct Card<'a> {
     pub(super) report: &'a Report,
@@ -224,41 +173,41 @@ pub(super) struct Card<'a> {
     pub(super) commits: Option<&'a Commits>,
 }
 impl Card<'_> {
-    fn lines(&self, w: usize, t: Theme, expanded: bool) -> Vec<Line<'static>> {
+    fn lines(&self, t: Theme, expanded: bool, roomy: bool) -> Vec<Line<'static>> {
+        let r = self.row;
         if expanded {
-            let mut detail = console::lines(self.row, self.report.scanned_at);
+            let mut detail = console::lines(r, self.report.scanned_at);
+            detail.push(String::new());
             match self.commits {
-                Some(Commits::Read(h)) => detail.extend(console::commit_lines(self.row, h)),
+                Some(Commits::Read(h)) => detail.extend(console::commit_lines(r, h)),
                 Some(Commits::NoBase) => detail.push("No main branch to compare with.".into()),
                 Some(Commits::Failed) => detail.push("Could not read the commits.".into()),
                 _ => detail.push("◌ Reading the commits".into()),
             }
             return detail
                 .into_iter()
-                .map(|line| Line::from(span(line, t.title)))
+                .enumerate()
+                .map(|(i, line)| {
+                    let style = if i == 0 {
+                        t.title
+                    } else if i == 1 || line.starts_with("            ") {
+                        t.muted
+                    } else {
+                        Style::default()
+                    };
+                    Line::from(span(line, style))
+                })
                 .collect();
         }
-        let r = self.row;
-        let size = bytes(r.usage.estimate());
-        let whole = self.commits.is_some_and(|c| c.finished(r).is_some());
-        let amount = if whole && w >= 64 {
-            format!("Whole worktree  {size}")
-        } else {
-            size
-        };
-        let mut lines = vec![
-            Line::from(vec![
-                span(
-                    fit(&label(r), w.saturating_sub(amount.width() + 2)),
-                    t.title,
-                ),
-                span(format!("  {amount}"), t.title),
-            ]),
-            Line::from(span(tail(&human_path(&r.tree.path), w), t.muted)),
-        ];
+
+        let mut lines = vec![Line::from(span(label(r), t.title))];
+        if roomy {
+            lines.push(Line::from(span(human_path(&r.tree.path), t.muted)));
+            lines.push(Line::default());
+        }
         let idle = self.report.scanned_at.saturating_sub(r.usage.latest) / DAY;
         let git = match self.commits {
-            Some(Commits::Read(h)) if h.ahead == 0 => format!("All commits in {}", h.base),
+            Some(Commits::Read(h)) if h.integrated() => format!("Merged into {}", h.base),
             Some(Commits::Read(h)) if h.unmerged() => unmerged(h),
             Some(Commits::Read(h)) => h.standing().unwrap_or_else(|| "Merge uncertain".into()),
             Some(Commits::NoBase | Commits::Failed) => "Base unknown".into(),
@@ -279,74 +228,38 @@ impl Card<'_> {
             lines.extend(advice(r, self.report).map(|s| Line::from(span(s, t.muted))));
             return lines;
         }
-        let ready = r.bytes("ready");
-        let review = inventory::reviewable([r]);
-        lines.push(Line::default());
-        if ready > 0 || review > 0 {
-            let mut amounts = vec![];
-            if ready > 0 {
-                amounts.push(span(format!("✓ {} ready", bytes(ready)), t.accent));
-            }
-            if review > 0 {
-                if ready > 0 {
-                    amounts.push(Span::raw("    "));
-                }
-                amounts.push(span(format!("□ {} to review", bytes(review)), t.wait));
-            }
-            lines.push(Line::from(amounts));
-        }
-        let offers = r.offers();
-        let first_folder = lines.len();
-        for o in &r.outputs {
-            let size = o.usage.estimate();
-            if (size == 0 && o.review.is_none())
-                || (o.reason == OFFERED && !offers.iter().any(|a| a.path == o.path))
-            {
-                continue;
-            }
-            let (icon, style, note) =
-                if let Some(detail) = o.review.as_ref().and_then(|t| t.review.as_ref()) {
-                    ("□", t.wait, detail.clone())
-                } else if o.reason == "ready" {
-                    ("✓", t.accent, o.kind.label().to_string())
-                } else if o.reason == OFFERED {
-                    ("↻", t.offer, "Check install".into())
-                } else {
-                    ("·", t.muted, brief(&o.reason, r, self.report))
-                };
-            let path = safe(&o.path.display().to_string());
-            let name_w = if w >= 64 { 28 } else { w.saturating_sub(13) };
-            let mut line = Line::from(vec![
-                span(format!("{icon} "), style),
-                span(tail(&path, name_w), t.title),
-                span(format!("{:>10}", bytes(size)), style),
-            ]);
-            if w >= 64 {
-                line.push_span(span(format!("   {}", clip(&note, w - 43)), t.muted));
-            }
-            lines.push(line);
-            if w < 64 && o.reason != "ready" {
-                lines.push(Line::from(span(format!("  {note}"), t.muted)));
-            }
-        }
-        if lines.len() == first_folder {
-            let message = if r.outputs.is_empty() {
-                brief(blocker(r), r, self.report)
-            } else {
-                "No folders to clean separately.".to_owned()
-            };
-            lines.push(Line::from(span(message, t.muted)));
-        }
-        if !r.other_folders.is_empty() {
+        let whole = self.commits.is_some_and(|c| c.finished(r).is_some());
+        if whole {
             lines.push(Line::default());
-            lines.push(Line::from(span(
-                format!("Other files · {}", bytes(r.other_bytes)),
-                t.muted,
-            )));
-            lines.push(Line::from(span(
-                crate::console::other_folders(r).unwrap_or_default(),
-                t.muted,
-            )));
+            lines.push(Line::from(vec![
+                span(" w   ", t.accent),
+                span("Remove worktree   ", t.title),
+                span(bytes(r.usage.estimate()), t.accent),
+            ]));
+        }
+        if self.folders {
+            let ready = r.bytes("ready");
+            let (_, review) = inventory::optional_space(&[r]);
+            let mut action = Line::from(vec![
+                span(" c   ", t.accent),
+                span("Choose folders", t.title),
+            ]);
+            if ready > 0 {
+                action.push_span(span(format!("   {} ready", bytes(ready)), t.muted));
+            }
+            if roomy || !whole {
+                lines.push(Line::default());
+            }
+            lines.push(action);
+            if review > 0 && roomy {
+                lines.push(Line::from(span(
+                    format!("     {} more to review", bytes(review)),
+                    t.muted,
+                )));
+            }
+        } else if !whole {
+            lines.push(Line::default());
+            lines.push(Line::from(span(brief(blocker(r), r, self.report), t.muted)));
         }
         lines
     }
@@ -359,64 +272,35 @@ impl Card<'_> {
         offset: &mut usize,
         expanded: bool,
     ) {
-        let (r, report, place) = (self.row, self.report, self.place);
-        let framed = area.height >= 19 && area.width >= 60;
-        let [_, mut body, _] = Layout::vertical([
-            Length(2),
+        let (index, count) = self.place;
+        header(
+            f,
+            area,
+            t,
+            if expanded { "Details" } else { "Worktree" },
+            Line::from(span(format!("{} of {count}", index + 1), t.muted)),
+        );
+        let roomy = area.height >= 16;
+        let [_, page, _] = Layout::vertical([
+            Length(if roomy { 3 } else { 2 }),
             Min(1),
-            Length(if framed || area.width < 62 { 2 } else { 1 }),
+            Length(if roomy { 2 } else { 1 }),
         ])
         .areas(area);
-        // Text keeps two columns clear of the frame, or of the scrollbar.
-        let w = (body.width as usize).saturating_sub(if framed { 6 } else { 2 });
-        let text = self.lines(w, t, expanded);
-        let mut page = body;
-        if framed {
-            let needed = text
-                .iter()
-                .map(|l| l.width().max(1).div_ceil(w.max(1)))
-                .sum::<usize>();
-            body.height = body
-                .height
-                .min(u16::try_from(needed + 2).unwrap_or(u16::MAX));
-            let (tone, ..) = state(r, report);
-            let edge = if tone == Tone::Hold {
-                t.edge
-            } else {
-                tone.style(t)
-            };
-            let frame = Block::bordered()
-                .border_type(BorderType::Rounded)
-                .border_style(edge)
-                .title(span(format!(" {} ", r.tree.owner.label()), t.accent))
-                .title(
-                    Line::from(span(format!(" {} of {} ", place.0 + 1, place.1), t.muted))
-                        .right_aligned(),
-                );
-            f.render_widget(frame, body);
-            // The scrollbar rides on the frame's right edge.
-            page = Rect::new(body.x + 3, body.y + 1, body.width - 3, body.height - 2);
-        }
-        let max = scroll(f, page, t, text, offset);
-        let navigation = [
+        let max = scroll(f, page, t, self.lines(t, expanded, roomy), offset);
+        let mut actions = vec![
+            ("esc", "back"),
             ("d", if expanded { "less" } else { "details" }),
-            ("↑↓", if max > 0 { "scroll" } else { "" }),
-            ("←→", if place.1 > 1 { "worktrees" } else { "" }),
         ];
-        let mut actions = vec![];
-        if self.folders {
+        if max > 0 {
+            actions.push(("↑↓", "scroll"));
+        }
+        if expanded && self.folders {
             actions.push(("c", "folders"));
         }
-        if self.commits.is_some_and(|c| c.finished(r).is_some()) {
-            actions.push(("w", "remove tree"));
+        if count > 1 {
+            actions.push(("←→", "worktrees"));
         }
-        actions.push(("esc", "back"));
-        if area.width < 62 {
-            keys(f, row(area, area.height - 2), t, &navigation);
-        } else {
-            actions.extend(navigation);
-        }
-        actions.push(("q", "quit"));
         keys(f, area, t, &actions);
     }
 }

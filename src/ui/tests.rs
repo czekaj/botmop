@@ -22,7 +22,12 @@ fn render(w: u16, h: u16, render: impl FnOnce(&mut Frame)) -> String {
 
 #[test]
 fn method_and_default_stay_visible_on_small_monochrome_terminals() {
-    for (w, h, color) in [(44, 14, false), (68, 18, true), (82, 21, true)] {
+    for (w, h, color) in [
+        (36, 10, false),
+        (44, 14, false),
+        (68, 18, true),
+        (82, 21, true),
+    ] {
         let prompt = form::MethodPrompt {
             title: "Clean once",
             scope: "2 folders",
@@ -94,11 +99,11 @@ fn lines(view: &str, width: usize) -> Vec<String> {
 fn the_steps_name_only_the_screens_a_cleanup_has() {
     let theme = Theme::palette(true, true, false);
     let steps = |names: &[&str], at| tabs(theme, names, at).to_string();
-    assert_eq!(steps(&STEPS, 0), "◉ Folders ── ○ Method ── ○ Review");
-    assert_eq!(steps(&STEPS, 2), "✓ Folders ── ✓ Method ── ◉ Review");
+    assert_eq!(steps(&STEPS, 0), "Folders   1 of 3");
+    assert_eq!(steps(&STEPS, 2), "Review   3 of 3");
     // Linux has one method, so no step asks for it or marks it done.
-    assert_eq!(steps(&FIXED_STEPS, 0), "◉ Folders ── ○ Review");
-    assert_eq!(steps(&FIXED_STEPS, 1), "✓ Folders ── ◉ Review");
+    assert_eq!(steps(&FIXED_STEPS, 0), "Folders   1 of 2");
+    assert_eq!(steps(&FIXED_STEPS, 1), "Review   2 of 2");
 }
 
 #[test]
@@ -225,37 +230,32 @@ fn preview_explains_eligibility_and_names_the_blocker() {
             )
         })
     };
-    for w in [44, 65, 76, 82] {
+    for w in [36, 44, 65, 76, 82, 185] {
         let view = draw(w, &rows);
-        let waits = if w >= 48 {
-            "After apps quit"
-        } else {
-            "App open"
-        };
-        for text in [
-            "Can clean now",
-            "Claude Code open",
-            "1 of 3 days idle",
-            "Not cleaned",
-            waits,
-        ] {
-            assert!(view.contains(text), "width {w} lost {text}");
+        assert!(
+            view.contains("c Choose folders") && view.contains("1.00 MB ready"),
+            "{view}"
+        );
+        if w >= 62 {
+            assert!(
+                view.contains("Claude Code open") && view.contains("1 of 3 days idle"),
+                "{view}"
+            );
         }
-        assert!(!view.contains("Removed") && !view.contains("Waiting"));
-        // The header and the preview panel carry what helps a person decide.
-        assert!(view.contains("Last change 1d ago"), "width {w}: {view}");
-        for clutter in ["Preview", "files", "W101"] {
+        for clutter in [
+            "Not cleaned",
+            "After apps quit",
+            "Last change",
+            "W101",
+            "━",
+            "╭",
+        ] {
             assert!(!view.contains(clutter), "width {w} shows {clutter}: {view}");
         }
-        // With nothing waiting for an app, that total has no place.
-        let rest = draw(w, &[rows[0], rows[2]]);
-        for text in ["Can clean now", "1 of 3 days idle", "Not cleaned"] {
-            assert!(rest.contains(text), "width {w} lost {text}");
-        }
-        assert!(
-            !rest.contains("apps quit") && !rest.contains("App open"),
-            "width {w} names a total that is empty: {rest}"
-        );
+        let screen = lines(&view, w as usize);
+        let selected = screen.iter().position(|l| l.contains("› app")).unwrap();
+        assert!(screen[selected - 1].trim().is_empty());
+        assert!(screen[selected + 1].trim().is_empty());
     }
     let total = |waiting_bytes| {
         crate::console::summary(&Report {
@@ -313,18 +313,15 @@ fn shared_space_counts_only_when_every_copy_is_selected() {
     let size = bytes(shared);
     let all = view(&folders);
     // This cleanup has one method, so the steps don't name one.
-    assert!(all.contains("◉ Folders ── ○ Review"), "{all}");
+    assert!(all.contains("Folders   1 of 2"), "{all}");
     assert!(!all.contains("Method"), "{all}");
     let choice = view(&cleanup::Folders::new(&targets, &[], vec![], false));
-    assert!(
-        choice.contains("◉ Folders ── ○ Method ── ○ Review"),
-        "{choice}"
-    );
-    // The bar starts under the first letter of the heading above it.
+    assert!(choice.contains("Folders   1 of 3"), "{choice}");
+    // The choice and its total are separate. No duplicate bar.
     let rows = lines(&all, 82);
     let at = rows.iter().position(|l| l.contains("selected")).unwrap();
     assert!(!rows[at].starts_with(' '), "{}", rows[at]);
-    assert!(rows[at + 1].starts_with(['━', '─']), "{}", rows[at + 1]);
+    assert!(rows[at + 1].trim().is_empty(), "{}", rows[at + 1]);
     assert!(all.contains(&format!("{size} selected")), "{all}");
     assert!(all.contains(&format!("Shares {size} with copies")), "{all}");
     folders.items[1].selected = false;
@@ -367,9 +364,9 @@ fn the_list_opens_before_every_worktree_is_checked() {
     ] {
         assert!(early.contains(text), "lost {text}");
     }
-    assert!(early.contains(" c clean checked"));
+    assert!(early.contains(" c Choose folders"));
     let done = view(None);
-    assert!(done.contains(" c clean") && done.contains("2 worktrees"));
+    assert!(done.contains(" c Choose folders") && done.contains("2 worktrees"));
 }
 #[test]
 fn the_cleaning_screen_counts_folders_and_says_when_it_is_stopping() {
@@ -494,7 +491,7 @@ fn the_card_shows_what_a_worktree_holds_and_whether_it_can_be_cleaned() {
     ] {
         assert!(view.contains(text), "lost {text} in {view}");
     }
-    assert!(!view.contains("↑↓ scroll") && !view.contains("w remove tree"));
+    assert!(!view.contains("↑↓ scroll") && !view.contains("w   Remove worktree"));
     // A scan can't tell that an app is closed, so the card never says so.
     assert!(!view.contains("closed"));
     // The list's own keys and its rows are gone while the card is open.
@@ -509,11 +506,11 @@ fn the_card_names_what_holds_a_worktree_back() {
     };
     let recent = view("recent", Owner::Codex);
     assert!(recent.contains("1 of 3 days idle") && recent.contains("Needs 3 full days"));
-    assert!(!recent.contains("w remove tree") && !recent.contains("c folders"));
+    assert!(!recent.contains("w   Remove worktree") && !recent.contains("c folders"));
     let open = view("app_open", Owner::Claude);
     assert!(open.contains("Claude Code open") && open.contains("Quit Claude Code"));
     let changed = view("local_changes", Owner::Git);
-    assert!(changed.contains("Local changes") && !changed.contains("w remove tree"));
+    assert!(changed.contains("Local changes") && !changed.contains("w   Remove worktree"));
     let used = view("in_use", Owner::Claude);
     assert!(used.contains("In use") && !used.contains("Claude Code"));
     let paused = view("paused", Owner::Git);
@@ -696,17 +693,17 @@ fn unmerged_commits_are_marked_apart_from_the_cleanup_status() {
         let marked = view(&mut list, w);
         let lines = lines(&marked, w as usize);
         let line = |name: &str| lines.iter().find(|l| l.contains(name)).unwrap().clone();
-        // A narrow list has no room to name the column. The panel under it
-        // says what the mark means.
-        assert_eq!(marked.contains("↑ not in main"), w >= 82, "{marked}");
+        // A single contextual line explains the selected worktree's mark.
+        assert!(!marked.contains("↑ not in main"), "{marked}");
         assert!(marked.contains("↑ 2 commits not in main"), "{marked}");
         assert!(line("task-0").contains("↑2 "), "width {w}: {marked}");
-        assert!(
+        assert_eq!(
             line("task-0").contains("Can clean now"),
-            "width {w}: {marked}"
+            w >= 62,
+            "{marked}"
         );
         assert!(line("task-1").contains("↑99+"), "width {w}: {marked}");
-        assert!(line("task-1").contains("days idle"), "width {w}: {marked}");
+        assert_eq!(line("task-1").contains("days idle"), w >= 62, "{marked}");
         assert!(!line("task-2").contains('↑'), "width {w}: {marked}");
     }
     // The panel under the list says where the commits are.
@@ -726,7 +723,7 @@ fn unmerged_commits_are_marked_apart_from_the_cleanup_status() {
         assert!(narrow.contains(said), "width {w}: {narrow}");
     }
     list.index = 0;
-    let narrow = view(&mut list, 48);
+    let narrow = view(&mut list, 44);
     let said = "↑ 2 commits, only on this computer";
     assert!(narrow.contains(said), "{narrow}");
     // A remote can hold the older commits and lack the newest.
@@ -747,7 +744,7 @@ fn unmerged_commits_are_marked_apart_from_the_cleanup_status() {
         ..unmerged(1, Some(Held::Here(1)))
     };
     list.commits.know("W100", card::Commits::Read(wide));
-    let narrow = view(&mut list, 48);
+    let narrow = view(&mut list, 44);
     let said = "↑ 1 commit, only on this computer";
     assert!(narrow.contains(said), "{narrow}");
     let roomy = view(&mut list, 51);
@@ -885,12 +882,12 @@ fn installs_are_offered_on_the_cleanup_screen_and_join_it_when_asked_for() {
     );
     assert!(crate::console::summary(&report).contains("    Installs  80.0 MB    "));
 
-    // The list and the card give installs a part of their own.
+    // The list leads with the immediately available space. Details name installs.
     let rows = report.rows.iter().collect::<Vec<_>>();
     let theme = Theme::palette(true, true, false);
     let mut list = browser::Browser::default();
     let view = render(100, 21, |f| list.draw(f, f.area(), theme, &report, &rows));
-    for text in ["● Can clean now", "↻ Installs", "80.0 MB", " c clean"] {
+    for text in ["● Can clean now", "5.00 MB ready", " c Choose folders"] {
         assert!(view.contains(text), "lost {text} in {view}");
     }
     let opened = card((100, 30), row.clone(), card::Commits::NoBase, true);
@@ -926,7 +923,7 @@ fn installs_are_offered_on_the_cleanup_screen_and_join_it_when_asked_for() {
     let rows = alone.rows.iter().collect::<Vec<_>>();
     let view = render(100, 21, |f| list.draw(f, f.area(), theme, &alone, &rows));
     assert!(
-        view.contains(" c clean") && view.contains("↻ Install, unselected"),
+        view.contains(" c Choose folders") && view.contains("↻ Install, unselected"),
         "{view}"
     );
 
@@ -937,12 +934,12 @@ fn installs_are_offered_on_the_cleanup_screen_and_join_it_when_asked_for() {
     let before = draw(&folders, 100);
     for text in [
         "5.00 MB selected   ·   2 of 2 folders",
-        "↻ 1 install  ·  up to 82.0 MB  ·  i adds them  ·  each needs installing again",
+        "↻ 1 install  ·  up to 82.0 MB",
         " i installs",
     ] {
         assert!(before.contains(text), "lost {text} in {before}");
     }
-    assert!(draw(&folders, 60).contains("↻ 1 install  ·  up to 82.0 MB  ·  i adds them"));
+    assert!(draw(&folders, 60).contains("↻ 1 install  ·  up to 82.0 MB"));
 
     // One that passes its check joins the list, selected, in place of the
     // cache inside it. One that fails a check stays.
@@ -990,9 +987,6 @@ fn installs_are_offered_on_the_cleanup_screen_and_join_it_when_asked_for() {
         ("node_modules", false),
     ]);
     assert_eq!(state(&kept), beside);
-    // The install's figure counts the cache, so all there is to select is
-    // the build and the install.
-    assert_eq!(kept.listed(), 85_000_000);
     kept.index = 2;
     let held = draw(&kept, 100);
     for text in [
@@ -1056,7 +1050,7 @@ fn installs_are_offered_on_the_cleanup_screen_and_join_it_when_asked_for() {
     none.add(vec![Some(Err(anyhow::anyhow!("lock_mismatch")))]);
     let failed = draw(&none, 100);
     for text in [
-        "No install passed the check. Esc goes back.",
+        "No install passed. Esc goes back.",
         "↻ 1 install failed a check",
     ] {
         assert!(failed.contains(text), "lost {text} in {failed}");
@@ -1092,7 +1086,7 @@ fn an_install_inside_another_is_counted_and_chosen_once() {
     let draw =
         |folders: &cleanup::Folders| render(100, 21, |f| folders.draw(f, f.area(), theme, None));
     let new = || cleanup::Folders::new(&targets, &[], row.offers(), true);
-    assert!(draw(&new()).contains("↻ 1 install  ·  up to 132 MB  ·  i adds them"));
+    assert!(draw(&new()).contains("↻ 1 install  ·  up to 132 MB"));
     let passed = |path: &str, kind, bytes| {
         let target = folder(&row, path, kind, bytes, "ready").target;
         target.map(Ok)
@@ -1185,8 +1179,6 @@ fn an_install_inside_another_is_counted_and_chosen_once() {
         view.contains("53.0 MB selected   ·   2 of 4 folders"),
         "{view}"
     );
-    // The packages' figure counts the cache and the browsers.
-    assert_eq!(apart.listed(), 135_000_000);
     // Selecting the packages takes both along.
     apart.index = 2;
     apart.toggle();
@@ -1227,7 +1219,7 @@ fn a_worktree_with_almost_nothing_to_clean_leads_with_what_is_protected() {
         "Changed after build"
     );
 
-    // The list names the reason, and the panel under it the folder and size.
+    // The list names the reason. The details name the folder and size.
     let rows = report.rows.iter().collect::<Vec<_>>();
     let theme = Theme::palette(true, true, false);
     let mut list = browser::Browser::default();
@@ -1237,10 +1229,9 @@ fn a_worktree_with_almost_nothing_to_clean_leads_with_what_is_protected() {
         let line = lines.iter().find(|l| l.contains("app / feature")).unwrap();
         assert!(line.contains("◇ Changed after build"), "width {w}: {view}");
         assert!(!line.contains("Can clean now"), "width {w}: {view}");
-        let said = "◇ dist  ·  142 MB  ·  Files changed after the build or install ended";
-        assert!(view.contains(said), "width {w}: {view}");
+        assert!(!view.contains("Files changed after the build"), "{view}");
         // The little that can be cleaned is still a cleanup away.
-        assert!(view.contains(" c clean"), "width {w}: {view}");
+        assert!(view.contains(" c Choose folders"), "width {w}: {view}");
     }
 
     // Details keep full reasons even for a folder sharing all its files.
@@ -1291,20 +1282,16 @@ fn a_worktree_with_nothing_botmop_cleans_names_what_is_there() {
     assert_eq!(crate::console::verdict(&row, &report), "Nothing supported");
     let old = ["Protected", "Nothing to clean", "No build or package"];
 
-    // The list says the space isn't cleaned, and the panel under it names
-    // the folders that hold it.
+    // Folder names stay in the report.
     let rows = report.rows.iter().collect::<Vec<_>>();
     let theme = Theme::palette(true, true, false);
     let mut list = browser::Browser::default();
     for w in [80, 100] {
         let view = render(w, 21, |f| list.draw(f, f.area(), theme, &report, &rows));
-        for text in [
-            "◇ Nothing supported",
-            "Not cleaned",
-            "◇ build 383 MB  ·  .build 344 MB  ·  Not folders Botmop cleans",
-        ] {
-            assert!(view.contains(text), "width {w} lost {text} in {view}");
-        }
+        assert!(
+            view.contains("◇ Nothing supported") && !view.contains("build 383 MB"),
+            "{view}"
+        );
         for text in old {
             assert!(!view.contains(text), "width {w} says {text}: {view}");
         }
@@ -1348,11 +1335,7 @@ fn a_worktree_with_nothing_botmop_cleans_names_what_is_there() {
     assert_eq!(crate::console::verdict(&own, &report), "Nothing to clean");
     let rows = report.rows.iter().collect::<Vec<_>>();
     let view = render(100, 21, |f| list.draw(f, f.area(), theme, &report, &rows));
-    let tip = "◇ None of the folders Botmop cleans is here";
-    assert!(
-        view.contains("◇ Nothing to clean") && view.contains(tip),
-        "{view}"
-    );
+    assert!(view.contains("◇ Nothing to clean"), "{view}");
     assert!(!view.contains("Nothing supported"), "{view}");
     let view = card((100, 40), own, card::Commits::NoBase, true);
     for text in ["This worktree has none.", "768 MB  Other files", "build"] {
@@ -1378,9 +1361,9 @@ fn a_worktree_with_nothing_botmop_cleans_names_what_is_there() {
     mixed.other_folders = vec![folder("assets", 2_000_000)];
     mixed.other_bytes = 2_000_000;
     mixed.usage.exclusive = 3_000_000;
-    let view = show_card((80, 40), mixed.clone(), card::Commits::NoBase, true, false);
+    let view = show_card((80, 40), mixed.clone(), card::Commits::NoBase, true, true);
     assert!(
-        view.contains("Other files · 2.00 MB") && view.contains("assets"),
+        view.contains("2.00 MB  Other files") && view.contains("assets"),
         "{view}"
     );
     // The plain report gives the total either way, also with no folder to
@@ -1400,11 +1383,7 @@ fn a_worktree_with_nothing_botmop_cleans_names_what_is_there() {
     let filtered = Report::new(vec![skipped.clone()], vec![], &Options::default());
     let rows = filtered.rows.iter().collect::<Vec<_>>();
     let view = render(100, 21, |f| list.draw(f, f.area(), theme, &filtered, &rows));
-    let tip = "◇ Its folders are left out by --kind or --path";
-    assert!(
-        view.contains("◇ Filtered out") && view.contains(tip),
-        "{view}"
-    );
+    assert!(view.contains("◇ Filtered out"), "{view}");
     let view = card((100, 40), skipped, card::Commits::NoBase, true);
     assert!(view.contains("left out by --kind or --path"), "{view}");
     for text in ["Nothing supported", "This worktree has none"] {
@@ -1498,24 +1477,30 @@ fn a_checked_card_keeps_the_review_local_and_choices_explicit() {
         });
         let view = lines(&screen, w as usize).join("\n");
         for want in [
-            "c folders",
-            "w remove tree",
+            "c   Choose folders",
+            "w   Remove worktree",
             "esc back",
-            "1.60 GB to review",
+            "1.60 GB more to review",
             "23.8 MB ready",
-            "dist-test",
-            "311 MB",
+            "2.24 GB",
+            "d details",
         ] {
             assert!(view.contains(want), "{want} in {view}");
         }
-        assert!(!view.contains("unselected") && !view.contains("Not cleaned"));
-        if w == 112 {
-            assert!(view.contains("Whole worktree  2.24 GB"), "{view}");
-            assert!(
-                view.contains(".wrangler 224 MB") && view.contains("Other files · 618 MB"),
-                "{view}"
-            );
+        for clutter in ["dist-test", "311 MB", "Other files", ".wrangler", "╭", "━"] {
+            assert!(!view.contains(clutter), "{clutter} in {view}");
         }
+        let expanded = show_card(
+            (w, 40),
+            rows[0].clone(),
+            card::Commits::Read(history(0, 49)),
+            true,
+            true,
+        );
+        assert!(
+            expanded.contains("dist-test") && expanded.contains(".wrangler"),
+            "{expanded}"
+        );
     }
 }
 
@@ -1571,9 +1556,112 @@ fn finished_batch_respects_the_live_filter_omissions_and_open_card() {
                 &rows,
             )
         });
-        assert!(view.contains("w Remove 2 finished  ·  2.00 MB"), "{view}");
+        assert!(view.contains("w Review 2 finished  ·  2.00 MB"), "{view}");
     }
     list.details = true;
     assert_eq!(list.finished(&rows).len(), 1);
     assert_eq!(list.finished(&rows)[0].0.id, "squash");
+}
+
+#[test]
+fn responsive_browser_uses_the_window_and_keeps_primary_actions() {
+    let theme = Theme::palette(true, true, false);
+    let mut row = sample("ready", Owner::Claude);
+    row.tree.repo = "/dev/myplate.food".into();
+    row.tree.branch = Some("claude/keen-dubinsky-450fb8".into());
+    row.tree.path = "/dev/myplate.food/.claude/worktrees/keen-dubinsky-450fb8".into();
+    row.usage.exclusive = 2_238_400_000;
+    row.outputs = vec![
+        folder(&row, "dist", Kind::Build, 1_230_000_000, "ready"),
+        folder(&row, ".vite-cache/deps", Kind::Vite, 23_800_000, "ready"),
+    ];
+    let dist = &mut row.outputs[0];
+    dist.reason = "unexpected_build_entry".into();
+    dist.review = dist.target.take();
+    dist.review.as_mut().unwrap().review = Some("Extra file · _redirects".into());
+    let mut list = browser::Browser::default();
+    list.commits
+        .know(&row.id, card::Commits::Read(history(0, 49)));
+    let mut entries = vec![row.clone()];
+    for (id, reason, branch) in [
+        ("W102", "recent", "codex/fix-cart"),
+        ("W103", "local_changes", "claude/header"),
+        ("W104", "ready", "experiment"),
+    ] {
+        let mut other = sample(reason, Owner::Codex);
+        if reason == "recent" {
+            other.usage.latest = 8 * DAY;
+        }
+        other.id = id.into();
+        other.tree.branch = Some(branch.into());
+        list.commits.know(id, card::Commits::Read(history(0, 0)));
+        entries.push(other);
+    }
+    let mut long = sample("ready", Owner::Git);
+    long.id = "W105".into();
+    long.tree.branch = Some(format!("feature/{}-long-end", "a".repeat(110)));
+    entries.push(long);
+    let report = Report::new(
+        entries,
+        vec![],
+        &Options {
+            at: 9 * DAY,
+            ..Default::default()
+        },
+    );
+    let rows: Vec<_> = report.rows.iter().collect();
+    let targets: Vec<_> = row
+        .outputs
+        .iter()
+        .filter_map(|o| o.target.clone().or_else(|| o.review.clone()))
+        .collect();
+    let picker = cleanup::Folders::new(&targets, &[], vec![], false);
+    assert!(viewport(Rect::new(0, 0, 35, 10)).is_none());
+    assert!(viewport(Rect::new(0, 0, 80, 9)).is_none());
+    for (w, h) in [(36, 10), (48, 14), (86, 22), (190, 42)] {
+        let area = viewport(Rect::new(0, 0, w, h)).unwrap();
+        list.details = false;
+        let home = render(w, h, |f| list.draw(f, area, theme, &report, &rows));
+        list.details = true;
+        let card = render(w, h, |f| list.draw(f, area, theme, &report, &rows));
+        let choose = render(w, h, |f| {
+            picker.draw(f, area, theme, Some(Method::Permanent))
+        });
+        assert!(
+            choose.contains("dist") && choose.contains(".vite-cache/deps"),
+            "{choose}"
+        );
+        assert!(!choose.contains(" / claude/keen"), "{choose}");
+        assert!(
+            home.contains("450fb8") && choose.contains("450fb8/dist"),
+            "{home}\n{choose}"
+        );
+        if h >= 22 {
+            let screen = lines(&home, w as usize);
+            let selected = screen.iter().position(|s| s.contains("› myplate")).unwrap();
+            assert!(screen[selected + 1].trim().is_empty());
+        }
+        assert!(
+            home.contains("w Review 2 finished") && home.contains("2.24 GB"),
+            "{home}"
+        );
+        assert!(
+            card.contains("w   Remove worktree")
+                && card.contains("c   Choose folders")
+                && card.contains("d details"),
+            "{card}"
+        );
+        assert!(
+            choose.contains("Extra file · _redirects")
+                && choose.contains("space toggle")
+                && choose.contains("review"),
+            "{choose}"
+        );
+        if w == 190 {
+            assert!(
+                area.width > 160 && home.contains(&format!("{}-long-end", "a".repeat(110))),
+                "{home}"
+            );
+        }
+    }
 }

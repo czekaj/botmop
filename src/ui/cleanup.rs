@@ -113,14 +113,6 @@ impl Folders {
             .unwrap_or(self.index)
             .min(last);
     }
-    /// The space of everything in the list. An unselected install stands
-    /// beside the folders inside it, and its own figure counts them, so they
-    /// count once.
-    pub(super) fn listed(&self) -> u64 {
-        let installs = || self.items.iter().filter_map(|item| item.beside.as_ref());
-        let outer = |item: &&Item| !installs().any(|install| install.holds(&item.target));
-        Target::together(self.items.iter().filter(outer).map(|item| &item.target))
-    }
     fn chosen(&self) -> impl Iterator<Item = &Item> + Clone {
         self.items.iter().filter(|item| item.selected)
     }
@@ -202,15 +194,10 @@ impl Folders {
         let n = outer.len();
         if n > 0 {
             let more = botmop::disk::Usage::together(outer.iter().map(|o| &o.usage));
-            let mut note = vec![
+            let note = vec![
                 span(format!("↻ {n} {}", plural(n)), t.offer),
-                span(format!("  ·  up to {}  ·  ", bytes(more)), t.muted),
-                span("i", t.accent),
-                span(" adds them", t.muted),
+                span(format!("  ·  up to {}", bytes(more)), t.muted),
             ];
-            if width >= 76 {
-                note.push(span("  ·  each needs installing again", t.muted));
-            }
             return Some(Line::from(note));
         }
         let (added, failed) = self.added?;
@@ -238,148 +225,135 @@ impl Folders {
     }
     pub(super) fn draw(&self, f: &mut Frame, r: Rect, t: Theme, method: Option<Method>) {
         let (count, total) = self.total();
-        let all = self.listed();
-        let large = r.height >= 18;
+        let large = r.height >= 17;
         let wide = r.width >= 66;
         header(f, r, t, "Clean once", tabs(t, self.steps(), 0));
-        let y = if large { 3 } else { 2 };
-        let [_, heading, bar, note, list, info, _] = Layout::vertical([
-            Length(y),
+        let [_, heading, note, _, list, _, info, _] = Layout::vertical([
+            Length(if large { 3 } else { 2 }),
             Length(1),
             Length(1),
-            Length(1),
+            Length(u16::from(large)),
             Min(1),
-            Length(if large { 5 } else { 3 }),
-            Length(2),
+            Length(u16::from(large)),
+            Length(if large { 3 } else { 2 }),
+            Length(if large { 2 } else { 1 }),
         ])
         .areas(r);
+        let mut selected = Line::from(span(format!("{} selected", bytes(total)), t.accent));
+        if r.width >= 44 {
+            selected.push_span(span(
+                format!("   ·   {count} of {} folders", self.items.len()),
+                t.muted,
+            ));
+        }
         pair(
             f,
             heading,
-            Line::from(vec![
-                span(bytes(total), t.accent),
-                span(
-                    format!(" selected   ·   {count} of {} folders", self.items.len()),
-                    t.title,
-                ),
-            ]),
-            Line::from(span(
-                method.map_or("Choose method next", Method::label),
-                t.muted,
-            )),
+            selected,
+            Line::from(span(method.map_or("", Method::label), t.muted)),
         );
-        let ratio = if all == 0 {
-            0.
-        } else {
-            total as f64 / all as f64
-        };
-        f.render_widget(gauge(ratio, bar.width, t), bar);
         if let Some(line) = self.installs_note(t, r.width as usize) {
             f.render_widget(line, note);
         }
+        let multiple = self.items.first().is_some_and(|first| {
+            self.items
+                .iter()
+                .any(|i| i.target.tree.path != first.target.tree.path)
+        });
         let entries = self.items.iter().enumerate().map(|(i, item)| {
-            let (target, selected) = (&item.target, item.selected);
-            let repo = target
-                .tree
-                .repo
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy();
-            let branch = target
-                .tree
-                .branch
-                .as_deref()
-                .unwrap_or(&target.tree.head[..8]);
-            let style = if !selected {
-                t.muted
-            } else if i == self.index {
-                t.title
+            let target = &item.target;
+            let style = if item.selected { t.accent } else { t.muted };
+            let review = target.review.is_some();
+            let rel = target.rel.display();
+            let title = if wide && multiple {
+                let repo = target
+                    .tree
+                    .repo
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy();
+                let branch = target
+                    .tree
+                    .branch
+                    .as_deref()
+                    .unwrap_or(&target.tree.head[..8]);
+                format!("{rel}   {repo} / {branch}")
+            } else if review && !wide {
+                format!("Review · {rel}")
             } else {
-                Style::default()
+                rel.to_string()
             };
-            let title = if !wide && target.review.is_some() {
-                format!("Review · {}", target.rel.display())
-            } else if wide && target.review.is_none() {
-                format!("{repo} / {branch}")
-            } else {
-                target.rel.display().to_string()
-            };
-            let mut parts = vec![
+            let mut line = Line::from(vec![
+                span(if self.index == i { "› " } else { "  " }, t.accent),
+                span(if item.selected { "✓  " } else { "□  " }, style),
                 span(
-                    if selected { " ✓  " } else { " □  " },
-                    if selected { t.accent } else { t.muted },
+                    fit_path(&safe(&title), r.width as usize - if wide { 38 } else { 16 }),
+                    Style::default(),
                 ),
-                span(
-                    fit(&safe(&title), r.width as usize - if wide { 36 } else { 16 }),
-                    style,
-                ),
-            ];
+            ]);
             if wide {
-                let (kind, tone) = if target.review.is_some() {
+                let (kind, tone) = if review {
                     ("Check contents", t.wait)
                 } else if item.later {
-                    ("◷ After app quits", t.wait)
-                } else if target.kind.download() {
-                    (target.kind.label(), t.offer)
+                    ("After app quits", t.wait)
                 } else {
                     (target.kind.label(), t.muted)
                 };
-                parts.push(span(fit(kind, 20), tone));
+                line.push_span(span(format!("  {}", fit(kind, 20)), tone));
             }
-            parts.push(span(format!("{:>10}", bytes(target.bytes)), style));
-            ListItem::new(Line::from(parts))
+            line.push_span(span(format!("{:>10}", bytes(target.bytes)), style));
+            line
         });
-        let mut state = ListState::default().with_selected(Some(self.index));
-        f.render_stateful_widget(
-            List::new(entries)
-                .highlight_style(t.focus)
-                .highlight_symbol("▌"),
-            list,
-            &mut state,
-        );
+        choices(f, list, t, self.index, entries);
         let Some(item) = self.items.get(self.index) else {
             // Nothing but installs: none chosen yet, or none that passed.
             let empty = if self.installs.is_empty() {
-                "No install passed the check. Esc goes back."
+                "No install passed. Esc goes back."
             } else {
-                "Nothing is in the list yet. Press i to add the installs."
+                "Press i to add the installs."
             };
             f.render_widget(span(empty, t.muted), row(list, 0));
             self.keys(f, r, t, count, method);
             return;
         };
         let target = &item.target;
-        if !large && let Some(reason) = &target.review {
-            f.render_widget(span(fit(reason, note.width as usize), t.wait), note);
-        }
+        let hint = if let Some(why) = &target.review {
+            why.as_str()
+        } else if item.later {
+            "After the app quits. Approval lasts 24 hours."
+        } else if item.beside.is_some() {
+            "□ Holds a folder you unselected. Selecting this removes that folder too."
+        } else if target.kind.download() {
+            "↻ Reinstalling may require downloads and scripts."
+        } else {
+            ""
+        };
+        let w = info.width as usize;
         f.render_widget(
-            panel(t, false).title(span(format!(" {} ", target.kind.label()), t.accent)),
-            info,
+            span(fit_path(&human_path(&target.path()), w), t.muted),
+            row(info, 0),
         );
-        let inside = inner(info);
-        let mut lines = vec![Line::from(span(human_path(&target.path()), t.title))];
-        if large {
-            let hint = if let Some(why) = &target.review {
-                why.as_str()
-            } else if item.later {
-                "◷ After the app quits  ·  Approval expires in 24 hours."
-            } else if item.beside.is_some() {
-                "□ Holds a folder you unselected. Selecting this removes that folder too."
-            } else if target.kind.download() {
-                "↻ Reinstalling may require downloads and scripts."
-            } else {
-                "✓ Generated files only. The worktree and branch stay."
-            };
-            lines.push(Line::from(span(hint, t.muted)));
-            let shared = target.copies.waiting();
-            if shared > 0 {
-                lines.push(Line::from(span(
+        f.render_widget(
+            span(
+                fit(hint, w),
+                if target.review.is_some() {
+                    t.wait
+                } else {
+                    t.muted
+                },
+            ),
+            row(info, 1),
+        );
+        let shared = target.copies.waiting();
+        if large && shared > 0 {
+            f.render_widget(
+                span(
                     format!("Shares {} with copies in other folders.", bytes(shared)),
                     t.muted,
-                )))
-            }
+                ),
+                row(info, 2),
+            );
         }
-        f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inside);
         self.keys(f, r, t, count, method);
     }
     fn keys(&self, f: &mut Frame, r: Rect, t: Theme, count: usize, method: Option<Method>) {
@@ -388,7 +362,6 @@ impl Folders {
             r,
             t,
             &[
-                ("↑↓", "move"),
                 ("space", "toggle"),
                 (
                     "↵",
@@ -400,21 +373,21 @@ impl Folders {
                         "next"
                     },
                 ),
-                ("q", "quit"),
-                (
-                    "a",
-                    if self.items.iter().any(|i| i.target.review.is_some()) {
-                        "verified"
-                    } else {
-                        "all"
-                    },
-                ),
                 (
                     "i",
                     if self.installs.is_empty() {
                         ""
                     } else {
                         "installs"
+                    },
+                ),
+                ("esc", "back"),
+                (
+                    "a",
+                    if r.width >= 72 && self.items.iter().all(|i| i.target.review.is_none()) {
+                        "all"
+                    } else {
+                        ""
                     },
                 ),
                 (

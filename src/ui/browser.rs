@@ -1,7 +1,5 @@
 use super::*;
-use crate::console::{
-    cleanable, label, other_folders, unmerged_brief, unmerged_entry, unmerged_short,
-};
+use crate::console::{label, unmerged_brief, unmerged_entry, unmerged_short};
 use anyhow::Context;
 use botmop::{
     disk::Usage,
@@ -13,61 +11,6 @@ use botmop::{
 use std::collections::{BTreeMap, BTreeSet};
 use throbber_widgets_tui::ThrobberState;
 use unicode_width::UnicodeWidthStr;
-
-/// The width of the column that counts a worktree's unmerged commits.
-const MARK: usize = 5;
-
-fn status(r: &Row, t: Theme, report: &Report) -> Span<'static> {
-    let (tone, icon, text) = card::state(r, report);
-    span(format!("{icon} {text}"), tone.style(t))
-}
-
-fn totals(f: &mut Frame, r: Rect, t: Theme, rows: &[&Row]) {
-    let freed = |codes: &[&str]| inventory::freed(rows.iter().copied(), codes);
-    let ready = freed(&["ready"]);
-    let wait = freed(&["ready", "app_open"]).saturating_sub(ready);
-    let (installs, review) = inventory::optional_space(rows);
-    let total = Usage::together(rows.iter().map(|v| &v.usage));
-    let kept = total.saturating_sub(ready + wait + installs + review);
-    let mut parts = vec![("● ", "Can clean now", ready, t.accent)];
-    // Few scans find anything that waits for an app, so that total has a
-    // place only when one does.
-    if wait > 0 {
-        let label = if r.width >= 48 {
-            "After apps quit"
-        } else {
-            "App open"
-        };
-        parts.push(("◷ ", label, wait, t.wait));
-    }
-    // What choosing every install on the cleanup screen would add.
-    if installs > 0 {
-        parts.push(("↻ ", "Installs", installs, t.offer));
-    }
-    if review > 0 {
-        parts.push(("□ ", "Review", review, t.wait));
-    }
-    parts.push(("◇ ", "Not cleaned", kept, t.muted));
-    let inline = r.width as usize >= (parts.len() * 25).max(76);
-    let areas = Layout::horizontal(vec![Fill(1); parts.len()]).split(r);
-    for (i, &(icon, label, amount, color)) in parts.iter().enumerate() {
-        let line = if inline {
-            Line::from(vec![
-                span(icon, color),
-                span(format!("{label}  "), t.muted),
-                span(bytes(amount), t.title),
-            ])
-        } else {
-            f.render_widget(span(bytes(amount), color), row(areas[i], 1));
-            Line::from(span(label, t.muted))
-        };
-        f.render_widget(line, row(areas[i], 0));
-    }
-    if inline {
-        let bar = parts.iter().map(|p| (p.2, p.3)).collect::<Vec<_>>();
-        f.render_widget(card::meter(&bar, total, r.width as usize), row(r, 1));
-    }
-}
 
 #[derive(Default)]
 pub(super) struct Browser {
@@ -102,28 +45,6 @@ impl Browser {
         report: &Report,
         rows: &[&Row],
     ) {
-        let wide = area.width >= 70;
-        let room = area.height >= 19;
-        header(
-            f,
-            area,
-            t,
-            "Worktrees",
-            Line::from(span(
-                match self.checking {
-                    Some((done, total)) => format!("Checking {done} of {total}"),
-                    None if rows.iter().any(|r| {
-                        matches!(self.commits.get(&r.id), Some(card::Commits::Reading))
-                    }) =>
-                    {
-                        "Checking merges…".into()
-                    }
-                    None if rows.len() == 1 => "1 worktree".into(),
-                    None => format!("{} worktrees", rows.len()),
-                },
-                t.muted,
-            )),
-        );
         if self.details
             && let Some(r) = rows.get(self.index)
         {
@@ -137,233 +58,138 @@ impl Browser {
             card.draw(f, area, t, &mut self.offset, self.expanded);
             return;
         }
-        let top = if room { 3 } else { 2 };
-        let included = rows
+
+        let checking = match self.checking {
+            Some((done, total)) => format!("Checking {done} of {total}"),
+            None if rows
+                .iter()
+                .any(|r| matches!(self.commits.get(&r.id), Some(card::Commits::Reading))) =>
+            {
+                "Checking merges…".into()
+            }
+            None if rows.is_empty() => String::new(),
+            None if rows.len() == 1 => "1 worktree".into(),
+            None => format!("{} worktrees", rows.len()),
+        };
+        header(f, area, t, "Worktrees", Line::from(span(checking, t.muted)));
+
+        let included: Vec<_> = rows
             .iter()
             .copied()
             .filter(|r| !self.excluded.contains(&r.id))
-            .collect::<Vec<_>>();
+            .collect();
         let finished = self.finished(rows);
-        if finished.is_empty() {
-            totals(f, row(area, top).union(row(area, top + 1)), t, &included);
-        } else {
+        let folders = self.cleanable(&included);
+        let prompt = if self.editing {
+            Line::from(span(format!("Find   {}▏", self.search), t.accent))
+        } else if rows.is_empty() {
+            Line::from(span("No matches. Esc clears the filter.", t.wait))
+        } else if !finished.is_empty() {
             let size = Usage::together(finished.iter().map(|(r, _)| &r.usage));
-            f.render_widget(
-                Line::from(vec![
-                    span(" w ", t.accent),
-                    span(format!("Remove {} finished", finished.len()), t.title),
-                    span(format!("  ·  {}", bytes(size)), t.accent),
-                ]),
-                row(area, top),
-            );
-            f.render_widget(
-                span(" Space to omit  ·  Enter to inspect one", t.muted),
-                row(area, top + 1),
-            );
-        }
-        let table_y = top + if room { 3 } else { 2 };
-        let legend = if self.editing || !self.search.is_empty() {
-            span(
-                format!(" / {}{}", self.search, if self.editing { "▏" } else { "" }),
-                t.accent,
-            )
-        } else if let Some(warning) = report.warnings.first() {
-            span(safe(warning), t.wait)
+            Line::from(vec![
+                span(" w ", t.accent),
+                span(format!("Review {} finished", finished.len()), t.title),
+                span(format!("  ·  {}", bytes(size)), t.accent),
+            ])
+        } else if folders {
+            let ready = inventory::freed(included.iter().copied(), &["ready"]);
+            let mut line = Line::from(vec![span(" c ", t.accent), span("Choose folders", t.title)]);
+            if ready > 0 {
+                line.push_span(span(format!("  ·  {} ready", bytes(ready)), t.muted));
+            }
+            line
         } else {
-            span(
-                if self.oldest {
-                    "  Worktree  ↑ oldest"
-                } else {
-                    "  Worktree  ↓ size"
-                },
-                t.muted,
-            )
+            Line::from(span("No finished worktrees yet", t.muted))
         };
-        let info_w = 21;
-        let size_w = if wide { 25 } else { 12 };
-        let name_w = (area.width as usize).saturating_sub(info_w + size_w);
-        let [a, b, c] = Layout::horizontal([Fill(1), Length(size_w as u16), Length(info_w as u16)])
-            .areas(row(area, table_y));
-        let ahead = |r: &Row| {
-            let commits = self.commits.get(&r.id).and_then(card::Commits::unmerged);
-            commits.map(|h| h.ahead)
-        };
-        // The column is named once a worktree has something in it.
-        let named = if rows.iter().any(|r| ahead(r).is_some()) {
-            span("↑ not in main ", t.wait)
-        } else {
-            span("", t.wait)
-        };
-        pair(f, a, Line::from(legend), Line::from(named));
-        f.render_widget(span("  Estimate", t.muted), b);
-        f.render_widget(span("Status", t.muted), c);
-        let preview_h = if room { 5 } else { 0 };
-        let [_, list, preview, _] = Layout::vertical([
-            Length(table_y + 1),
-            Min(1),
-            Length(preview_h),
-            Length(if room { 2 } else { 1 }),
-        ])
-        .areas(area);
-        let biggest = rows
-            .iter()
-            .map(|r| r.usage.estimate())
-            .max()
-            .unwrap_or(1)
-            .max(1);
+        let tall = area.height >= 17;
+        let top = if tall { 3 } else { 2 };
+        let [_, list, foot] =
+            Layout::vertical([Length(top + 2), Min(1), Length(if tall { 4 } else { 2 })])
+                .areas(area);
+        f.render_widget(prompt, row(area, top));
+        let width = area.width as usize;
+        let status_width = if width >= 62 { 22 } else { 0 };
         let items = rows.iter().enumerate().map(|(i, r)| {
-            let active = self.index == i;
+            let focus = self.index == i;
             let skipped = self.excluded.contains(&r.id);
-            let marker = if skipped {
-                "− "
-            } else if active {
-                "▌ "
-            } else {
-                "  "
-            };
-            let mark = match ahead(r) {
-                Some(n) if n > 99 => " ↑99+".into(),
-                Some(n) => format!(" ↑{n}"),
+            let commits = self.commits.get(&r.id);
+            let mark = match commits.and_then(card::Commits::unmerged) {
+                Some(h) if h.ahead > 99 => " ↑99+".into(),
+                Some(h) => format!(" ↑{}", h.ahead),
                 None => String::new(),
             };
-            let mut line = Line::from(vec![
-                span(marker, t.accent),
-                span(
-                    fit(&label(r), name_w.saturating_sub(2 + MARK)),
-                    if skipped {
-                        t.muted
-                    } else if active {
-                        t.title
-                    } else {
-                        Style::default()
-                    },
-                ),
-                span(fit(&mark, MARK), t.wait),
-                span(
-                    if r.is_waiting() {
-                        " ".repeat(12)
-                    } else {
-                        format!("{:>10}  ", bytes(r.usage.estimate()))
-                    },
-                    t.title,
-                ),
-            ]);
-            if wide && r.is_waiting() {
-                line.push_span(span(format!("{}   ", "─".repeat(10)), t.edge));
-            } else if wide {
-                let n = ((r.usage.estimate() as f64 / biggest as f64 * 10.).round() as usize)
-                    .clamp(1, 10);
-                line.push_span(span("━".repeat(n), if active { t.accent } else { t.muted }));
-                line.push_span(span(format!("{}   ", "─".repeat(10 - n)), t.edge));
-            }
-            line.push_span(if skipped {
-                span("− Omitted", t.muted)
-            } else if self
-                .commits
-                .get(&r.id)
-                .and_then(|c| c.finished(r))
-                .is_some()
-            {
-                span("✓ Finished", t.accent)
+            let name_width = width.saturating_sub(14 + status_width + mark.width());
+            let name = if skipped {
+                t.muted
+            } else if focus {
+                t.title
             } else {
-                status(r, t, report)
-            });
-            ListItem::new(line)
-        });
-        let mut state = ListState::default()
-            .with_selected(Some(self.index))
-            .with_offset(self.index.saturating_sub(list.height as usize / 2));
-        f.render_stateful_widget(List::new(items).highlight_style(t.focus), list, &mut state);
-        if rows.is_empty() {
-            f.render_widget(span("  No matches. Press esc to clear.", t.wait), list);
-        }
-        if room && let Some(r) = rows.get(self.index) {
-            let frame = panel(t, false)
-                .title(span(format!(" {} ", r.tree.owner.label()), t.accent))
-                .title(
-                    Line::from(span(
-                        format!(" {} of {} ", self.index + 1, rows.len()),
-                        t.muted,
-                    ))
-                    .right_aligned(),
-                );
-            f.render_widget(frame, preview);
-            let body = inner(preview);
-            f.render_widget(span(human_path(&r.tree.path), t.title), row(body, 0));
-            let age = report.scanned_at.saturating_sub(r.usage.latest) / 86400;
-            let mut changed = Line::from(span(
-                if r.is_waiting() {
-                    "Not checked yet".into()
-                } else if r.usage.latest == 0 {
-                    "Last change unknown".into()
-                } else {
-                    format!("Last change {age}d ago")
-                },
-                t.muted,
-            ));
-            if let Some(h) = self.commits.get(&r.id).and_then(card::Commits::unmerged) {
-                let room = body.width as usize;
-                let brief = format!("↑ {}", unmerged_brief(h));
-                // Counted in the cells a terminal draws, which a wide letter
-                // takes two of.
-                if changed.width() + 7 + brief.width() <= room {
-                    changed.push_span(span("   ·   ", t.edge));
-                    changed.push_span(span(brief, t.wait));
-                } else {
-                    // A narrow window has room for one of the two. Where the
-                    // commits are matters more than the last change, which
-                    // the card shows. The column's heading names the branch.
-                    let short = format!("↑ {}", unmerged_short(h));
-                    let text = if brief.width() <= room { brief } else { short };
-                    changed = Line::from(span(fit(&text, room), t.wait));
-                }
-            }
-            f.render_widget(changed, row(body, 1));
-            let ready = r.outputs.iter().find(|o| o.reason == "ready");
-            let hint = if r.is_waiting() {
-                span(
-                    "◌ Its size and status appear here when the check ends.",
-                    t.muted,
-                )
-            } else if let Some(h) = self.commits.get(&r.id).and_then(|c| c.finished(r)) {
-                span(
-                    format!("✓ Merged into {}  ·  Entire worktree can go", h.base),
-                    t.accent,
-                )
-            } else if let Some(choice) = r.outputs.iter().find(|o| o.review.is_some()) {
-                span(
-                    format!(
-                        "□ Review {}   ·   {}   ·   c choose folders",
-                        bytes(inventory::reviewable([*r])),
-                        safe(&choice.path.display().to_string())
-                    ),
-                    t.wait,
-                )
-            } else if let (Some(o), Some(bytes_ready)) = (ready, cleanable(r)) {
-                span(
-                    format!(
-                        "✓ {}   ·   {}   ·   Can clean {} now",
-                        o.kind.label(),
-                        o.path.display(),
-                        bytes(bytes_ready)
-                    ),
-                    t.accent,
-                )
-            } else {
-                // The same mark and color as this row's status in the list.
-                let (tone, icon, _) = card::state(r, report);
-                // A worktree whose generated folders Botmop doesn't clean
-                // names what is there.
-                let unsupported = crate::console::blocker(r) == "unsupported_kind";
-                let large = other_folders(r).filter(|_| unsupported);
-                let tip = card::kept(r)
-                    .or_else(|| card::advice(r, report))
-                    .or_else(|| large.map(|named| format!("{named}  ·  Not folders Botmop cleans")))
-                    .unwrap_or_else(|| botmop::policy::describe(crate::console::blocker(r)).into());
-                span(format!("{icon} {tip}"), tone.style(t))
+                Style::default()
             };
-            f.render_widget(hint, row(body, 2));
-        }
+            let narrow_finished =
+                status_width == 0 && !skipped && commits.and_then(|c| c.finished(r)).is_some();
+            let size = if r.is_waiting() {
+                " ".repeat(12)
+            } else {
+                format!(
+                    "{:>10} {}",
+                    bytes(r.usage.estimate()),
+                    if narrow_finished { "✓" } else { " " }
+                )
+            };
+            let mut line = Line::from(vec![
+                span(
+                    if skipped {
+                        "− "
+                    } else if focus {
+                        "› "
+                    } else {
+                        "  "
+                    },
+                    t.accent,
+                ),
+                span(fit_path(&label(r), name_width), name),
+                span(mark, t.wait),
+                span(size, if narrow_finished { t.accent } else { name }),
+            ]);
+            if status_width > 0 {
+                let (tone, icon, message) = self.status(r, report);
+                line.push_span(span(
+                    fit(&format!("{icon} {message}"), status_width),
+                    tone.style(t),
+                ));
+            }
+            line
+        });
+        choices(f, list, t, self.index, items);
+
+        // Surface a single useful fact about the selection. Everything else
+        // stays on the card until requested.
+        let info = if self.editing {
+            String::new()
+        } else if !self.search.is_empty() {
+            format!("Filter   {}    esc clears", self.search)
+        } else if let Some(warning) = report.warnings.first() {
+            safe(warning)
+        } else if let Some(r) = rows.get(self.index) {
+            if let Some(h) = self.commits.get(&r.id).and_then(card::Commits::unmerged) {
+                let full = format!("↑ {}", unmerged_brief(h));
+                if full.width() <= width {
+                    full
+                } else {
+                    format!("↑ {}", unmerged_short(h))
+                }
+            } else if status_width == 0 {
+                self.status(r, report).2
+            } else if self.oldest {
+                "Oldest first".into()
+            } else {
+                String::new()
+            }
+        } else {
+            String::new()
+        };
+        f.render_widget(span(fit(&info, width), t.muted), row(foot, u16::from(tall)));
         if self.editing {
             keys(f, area, t, &[("↵", "apply"), ("esc", "clear")])
         } else {
@@ -372,33 +198,46 @@ impl Browser {
                 area,
                 t,
                 &[
-                    ("↑↓", "move"),
-                    ("↵", "inspect"),
+                    ("↵", if width < 44 { "open" } else { "inspect" }),
                     (
                         "c",
-                        if self.cleanable(&included) {
-                            if !finished.is_empty() {
-                                "folders"
-                            } else if self.checking.is_some() {
-                                "clean checked"
-                            } else {
-                                "clean list"
-                            }
+                        if folders && !finished.is_empty() {
+                            "folders"
+                        } else {
+                            ""
+                        },
+                    ),
+                    (
+                        "space",
+                        if !finished.is_empty() || folders {
+                            "omit"
                         } else {
                             ""
                         },
                     ),
                     ("q", "quit"),
                     ("/", "find"),
-                    ("space", "omit"),
                     ("s", "sort"),
                 ],
             )
         }
     }
-}
 
-impl Browser {
+    fn status(&self, row: &Row, report: &Report) -> (card::Tone, &'static str, String) {
+        if self.excluded.contains(&row.id) {
+            (card::Tone::Hold, "−", "Omitted".into())
+        } else if self
+            .commits
+            .get(&row.id)
+            .and_then(|c| c.finished(row))
+            .is_some()
+        {
+            (card::Tone::Go, "✓", "Finished".into())
+        } else {
+            card::state(row, report)
+        }
+    }
+
     pub(super) fn finished<'a>(&'a self, rows: &[&'a Row]) -> Vec<(&'a Row, &'a History)> {
         rows.iter()
             .enumerate()
@@ -484,22 +323,29 @@ fn checkout_review(
         let mut last = 0;
         let key = ui.key(|f, area, t| {
             header(f, area, t, "Remove worktrees", Line::default());
-            let [_, intro, content, _] =
-                Layout::vertical([Length(3), Length(4), Min(1), Length(2)]).areas(area);
+            let tall = area.height >= 16;
+            let [_, intro, content, _] = Layout::vertical([
+                Length(if tall { 3 } else { 2 }),
+                Length(if tall { 5 } else { 3 }),
+                Min(1),
+                Length(if tall { 2 } else { 1 }),
+            ])
+            .areas(area);
             f.render_widget(span(&summary, t.title), row(intro, 0));
+            let note = if tall { 2 } else { 1 };
             f.render_widget(
-                span("Permanently deletes all files, including", t.danger),
-                row(intro, 1),
+                span("Permanently deletes all files,", t.danger),
+                row(intro, note),
             );
             f.render_widget(
-                span("ignored files. Git branches stay.", t.danger),
-                row(intro, 2),
+                span("even ignored ones. Branches stay.", t.muted),
+                row(intro, note + 1),
             );
             let lines = rows
                 .iter()
                 .map(|(r, h)| {
                     Line::from(vec![
-                        span(human_path(&r.tree.path), t.title),
+                        span(human_path(&r.tree.path), Style::default()),
                         span(
                             format!("  ·  {}  ·  {}", h.base, bytes(r.usage.estimate())),
                             t.muted,
