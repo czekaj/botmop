@@ -186,6 +186,7 @@ fn sample(reason: &str, owner: Owner) -> Row {
         }],
         other_bytes: 0,
         other_folders: vec![],
+        filtered: 0,
         history: None,
     }
 }
@@ -1385,8 +1386,37 @@ fn a_worktree_with_nothing_botmop_cleans_names_what_is_there() {
     assert!(view.contains("Other files  ·  2.00 MB"), "{view}");
     assert!(view.contains("◇ assets"), "{view}");
     mixed.usage.exclusive = 300_000_000;
-    let view = card((80, 40), mixed, card::Commits::NoBase, true);
+    let view = card((80, 40), mixed.clone(), card::Commits::NoBase, true);
     assert!(!view.contains("Other files"), "{view}");
+    // The plain report gives the total either way, also with no folder to
+    // name, as when one file at the top holds the space.
+    mixed.other_folders.clear();
+    let explained = crate::console::lines(&mixed, 2 * DAY).join("\n");
+    assert!(explained.contains("   2.00 MB  Other files"), "{explained}");
+
+    // A worktree whose folders --kind or --path left out has some. It
+    // doesn't read as if it had none.
+    let mut skipped = row.clone();
+    skipped.filtered = 1;
+    assert_eq!(crate::console::verdict(&skipped, &report), "Filtered out");
+    let explained = crate::console::lines(&skipped, 2 * DAY).join("\n");
+    assert!(explained.contains("left out by --kind or --path"));
+    assert!(!explained.contains("This worktree has none"), "{explained}");
+    let filtered = Report::new(vec![skipped.clone()], vec![], &Options::default());
+    let rows = filtered.rows.iter().collect::<Vec<_>>();
+    let view = render(100, 21, |f| list.draw(f, f.area(), theme, &filtered, &rows));
+    let tip = "◇ Its folders are left out by --kind or --path";
+    assert!(
+        view.contains("◇ Filtered out") && view.contains(tip),
+        "{view}"
+    );
+    let view = card((100, 40), skipped, card::Commits::NoBase, true);
+    for text in [" ◇ Filtered out ", "left out by --kind or --path"] {
+        assert!(view.contains(text), "lost {text} in {view}");
+    }
+    for text in ["Nothing supported", "This worktree has none"] {
+        assert!(!view.contains(text), "says {text}: {view}");
+    }
 }
 
 #[test]

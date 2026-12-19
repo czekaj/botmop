@@ -81,6 +81,7 @@ fn explain(code: &str) -> Option<&'static str> {
         "lock_mismatch" => "Installed packages differ from the lockfile",
         "unknown_package" => "Unexpected package data",
         "no_outputs" => "None of the folders Botmop cleans is here",
+        "filtered_out" => "Its folders are left out by --kind or --path",
         "expired" => "Approval expired after 24 hours",
         "empty" => "No files inside",
         "submodule" => "Contains a Git submodule",

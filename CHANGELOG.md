@@ -2,7 +2,7 @@
 
 ## 0.2.6
 
-- Say what the space a cleanup leaves in place is. The list and the card call it “Not cleaned” instead of “Protected”. A worktree with none of the folders Botmop cleans reads “Nothing supported” instead of “Nothing to clean”, and its card says which folders Botmop cleans.
+- Say what the space a cleanup leaves in place is. The list and the card call it “Not cleaned” instead of “Protected”. A worktree with none of the folders Botmop cleans reads “Nothing supported” instead of “Nothing to clean”, and its card says which folders Botmop cleans. One whose folders `--kind` or `--path` leaves out reads “Filtered out”.
 - Name the largest folders outside the ones Botmop cleans, such as a Swift or Rust build folder, with their sizes. The card lists them under “Other files”, and the panel under the list and `botmop explain` name them too. In `--json`, each row gains `other_bytes` and `other_folders`.
 - Say that an install “failed a check” when the cleanup screen can’t add it.
 

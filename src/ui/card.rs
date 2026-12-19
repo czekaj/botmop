@@ -2,8 +2,8 @@
 //! commits it adds to the main branch.
 use super::*;
 use crate::console::{
-    LITTLE, NONE, OTHER, app_name, blocker, brief, cleanable, commits_title, date, held,
-    idle_label, label, unmerged,
+    LITTLE, OTHER, app_name, blocker, brief, cleanable, commits_title, date, held, idle_label,
+    label, none, unmerged,
 };
 use botmop::{
     git::{self, History, Landed, Tree},
@@ -540,7 +540,7 @@ pub(super) fn lines(
     let count = Some(r.outputs.len().to_string());
     out.push(heading("Folders".into(), count, w, t));
     if r.outputs.is_empty() {
-        out.extend(prose(NONE, t.muted, w));
+        out.extend(prose(none(r), t.muted, w));
     }
     let biggest = r.outputs.iter().map(|o| o.usage.estimate()).max();
     for o in r.outputs.iter().take(FOLDERS) {

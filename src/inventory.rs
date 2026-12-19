@@ -63,6 +63,10 @@ pub struct Row {
     pub other_bytes: u64,
     /// The largest folders in that space, largest first.
     pub other_folders: Vec<Folder>,
+    /// How many folders Botmop cleans are here but not listed, because
+    /// `--kind` or `--path` left them out.
+    #[serde(skip)]
+    pub filtered: usize,
     /// Its commits, compared with the main branch. A scan leaves this out:
     /// `Report::read_commits` fills it in for a report that names them.
     #[serde(rename = "commits", skip_serializing_if = "Option::is_none")]
@@ -149,6 +153,7 @@ impl Row {
             outputs: vec![],
             other_bytes: 0,
             other_folders: vec![],
+            filtered: 0,
             history: None,
         }
     }
@@ -241,6 +246,7 @@ impl Row {
                 .collect(),
             other_bytes: self.other_bytes,
             other_folders: self.other_folders.clone(),
+            filtered: self.filtered,
             history: self.history.clone(),
         }
     }
@@ -732,6 +738,7 @@ fn examine(
     // A node_modules folder comes before the caches inside it.
     let all = groups.clone();
     let mut whole: Vec<PathBuf> = vec![];
+    let mut filtered = 0;
     for (path, (kind, mut u)) in groups {
         if whole.iter().any(|p| path.starts_with(p)) {
             continue;
@@ -739,6 +746,7 @@ fn examine(
         if (!options.kinds.is_empty() && !options.kinds.contains(&kind))
             || (!options.paths.is_empty() && !options.paths.contains(&path))
         {
+            filtered += 1;
             continue;
         }
         let mut reason = reasons.first().cloned().unwrap_or("ready".into());
@@ -805,6 +813,7 @@ fn examine(
         outputs,
         other_bytes,
         other_folders: largest(sizes),
+        filtered,
         history: None,
     })
 }

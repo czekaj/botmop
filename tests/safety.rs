@@ -2925,6 +2925,19 @@ fn a_scan_names_the_largest_folders_it_leaves_alone() {
     for path in ["dist", "node_modules", "build/web/node_modules"] {
         assert!(listed.contains(&path.into()), "{listed:?}");
     }
+    assert_eq!(row.filtered, 0);
+
+    // A filter that leaves out every folder Botmop cleans doesn't make the
+    // worktree one that has none.
+    let options = Options {
+        at: f.now,
+        kinds: vec![Kind::Vitest],
+        ..Default::default()
+    };
+    let row = inventory::inspect(&f.tree, &options, &f.j.data, &Activity::default()).unwrap();
+    assert!(row.outputs.is_empty(), "{:?}", row.outputs);
+    assert_eq!(row.filtered, 3);
+    assert_eq!(megabytes(row.other_bytes), 7, "{}", row.other_bytes);
 }
 
 #[test]

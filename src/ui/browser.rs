@@ -301,7 +301,7 @@ impl Browser {
                 // The same mark and color as this row's status in the list.
                 let (tone, icon, _) = card::state(r, report);
                 // A worktree with nothing Botmop cleans names what is there.
-                let large = other_folders(r).filter(|_| r.outputs.is_empty());
+                let large = other_folders(r).filter(|_| r.outputs.is_empty() && r.filtered == 0);
                 let tip = card::kept(r)
                     .or_else(|| card::advice(r, report))
                     .or_else(|| large.map(|named| format!("{named}  ·  Not folders Botmop cleans")))
