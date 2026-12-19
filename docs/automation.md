@@ -55,7 +55,7 @@ Botmop reads the event from standard input.
 }
 ```
 
-A start protects the worktree. Botmop needs a matching end in the same worktree after you enable the rule. All recorded sessions must end, and the [other checks](safety.md#what-blocks-cleanup) still apply. An idle chat or a completed turn doesn’t count.
+A start protects the worktree. Botmop needs a matching end in the same worktree after you enable the rule. All recorded sessions must end, and the [other checks](safety.md#what-blocks-folder-cleanup) still apply. An idle chat or a completed turn doesn’t count.
 
 **End older sessions first.** Botmop doesn’t know about sessions that started before you enabled the rule. Missing events and reused session IDs can also leave gaps in the record, and Botmop can’t see remote jobs. Use automation only where you control how sessions start and end.
 

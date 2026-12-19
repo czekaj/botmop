@@ -37,7 +37,7 @@ Botmop checks ignored, untracked directories in registered Git worktrees. Each p
 
 ## What blocks folder cleanup
 
-- **Git** reports local changes, untracked work, a lock, an operation in progress, hidden index flags, submodules or unsupported settings. Files on your [global ignore list](https://git-scm.com/docs/gitignore), such as `.DS_Store`, don’t count as untracked work. They still keep the [merged PR rule](automation.md#merged-pull-requests) from removing the worktree, and only the project’s own rules can mark a folder as generated.
+- **Git** reports local changes, untracked work, a lock, an operation in progress, hidden index flags, submodules or unsupported settings. Files covered by [Git’s ignore rules](https://git-scm.com/docs/gitignore), such as `.DS_Store`, don’t count as untracked work. A repository can override your personal excludes file. They still keep the [merged PR rule](automation.md#merged-pull-requests) from removing the worktree, and only the project’s own rules can mark a folder as generated.
 - **Activity** includes a recorded open session and a program using the worktree, such as a running agent. Botmop also skips pinned worktrees and those it can’t inspect.
 - **Files** include unexpected symlinks and hard links, special files, potentially sensitive data, another owner or a different volume.
 - **Something changed** after review, such as the checkout, folder, parent directory, permissions, contents or PR.
@@ -104,7 +104,7 @@ Botmop stages each folder under its receipt ID before moving it to Trash. It nev
 
 ### After Git removes a worktree
 
-The [merged PR rule](automation.md#merged-pull-requests) keeps the original branch. Restore checks out the saved commit on a new branch such as `botmop/recover-R000001`. Botmop keeps the reference under `refs/botmop/recovery/` for at least 30 days. A later run can remove it only if it’s unchanged and a local branch still contains the commit.
+Both interactive removal and the [merged PR rule](automation.md#merged-pull-requests) keep the original branch when it exists. Restore checks out the saved commit on a new branch such as `botmop/recover-R000001`. Botmop keeps the reference under `refs/botmop/recovery/` for at least 30 days. A later run can remove it only if it’s unchanged and a local branch still contains the commit.
 
 ## State and privacy
 

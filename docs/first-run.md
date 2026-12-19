@@ -22,9 +22,9 @@ botmop --repo .
 
 Press `w` to review all finished worktrees or `c` to choose folders. For just one worktree, open it with Enter first. Press `d` on the card for details. For a read-only report use `botmop clean --preview --repo .`.
 
-**↑2 beside a worktree means two of its commits aren’t in the main branch.** The mark has nothing to do with the cleanup status: a build folder can be safe to clean in a worktree whose work was never merged. The card says whether only this computer has those commits or a branch on the remote has them too.
+**↑2 means two commits are missing from the base.** You can still clean eligible folders there. Open the card to see whether a remote branch also holds the commits.
 
-![Sample worktrees with size estimates and reasons for skipping a recent change, local changes and a Git lock](media/worktrees.png)
+![Eight sample worktrees, including three finished checkouts totaling 5.70 GB and one branch with two unmerged commits](media/worktrees.png)
 
 ## Include your other projects
 
@@ -39,6 +39,10 @@ botmop config folders ~/Clients
 ## Compare projects
 
 Press `p` while Botmop scans. Longer bars mean more space. Use ↑ / ↓ to see which worktrees are finished, which have folders you can clean and what’s holding the others back. Press Enter to focus on that project or Esc to return.
+
+![Atlas accounts for 6 GB of the 10 GB measured. Two finished worktrees use 4.20 GB, or 70% of Atlas.](media/projects.png)
+
+The percentage beside a project is its share of all measured worktrees. The percentages below show how the selected project splits by state. **Folders** counts the entire checkout where you can choose individual folders. Press `c` in the list to see how much those folders can free.
 
 Press `s` in the worktree list to group by state, again for oldest first and once more for largest first. New results keep your chosen worktree in focus.
 
@@ -68,6 +72,8 @@ From the card, press `c` to review just that worktree. From the list, press `/` 
 
 Verified folders start selected. Press Space on any row to change it. `a` selects verified folders or clears the selection. **Check contents** identifies a build or cache with a layout Botmop could not fully verify. The row names the extra entry or missing script. Select the folder to include all its contents. Enter continues to confirmation.
 
+![Two selected folders in the checkout worktree total 1.26 GB. Space toggles a folder.](media/folders.png)
+
 Set the age, output type or exact path before the scan.
 
 ```sh
@@ -80,6 +86,10 @@ A path matches **every linked worktree** in the selected repository. Use `botmop
 ## Remove a finished worktree
 
 The list shows the count and estimated space of **Finished** worktrees. Press `w` to review them together. Use `/` to filter or Space to omit a row first. To remove just one, open it with Enter and press `w`. Only worktrees in the review can be removed, even if more results arrive.
+
+![The review lists two Atlas checkouts totaling 4.20 GB, each merged into origin/main. Esc goes back.](media/review.png)
+
+[Upgrade scheduled jobs and agent hooks](safety.md#remove-a-worktree) before your first whole-worktree removal.
 
 **Press `y` once to permanently remove the listed worktrees.** Esc goes back. Each branch stays. The receipt can [recover committed files](safety.md#after-git-removes-a-worktree). Ignored files, including local settings and databases, bypass Trash and cannot be restored from Git.
 
@@ -102,11 +112,11 @@ On first use, press Space to clear **Save as my default** if you want to choose 
 
 Read the full paths, then type `TRASH` or `CLEAN` as shown. The review expires after 15 minutes. Botmop rechecks each folder before moving it. The screen names the folder it is on and counts them.
 
-When a selected folder is in a worktree with commits that aren’t in the main branch, the review names that worktree first and says where the commits are. The cleanup removes only the listed folders.
+The review flags unmerged commits and any Git checks still running. The cleanup removes only the listed folders.
 
 Press `q` or Ctrl-C to stop a cleanup. Botmop finishes a folder it has already moved and leaves the others as they were.
 
-![A cleanup receipt says two folders were removed, how much space that freed and where each one was](media/cleanup.png)
+![Sample permanent cleanup receipt showing the two folder paths, receipt IDs and 1.26 GB freed](media/cleanup.png)
 
 Use the receipt ID from `botmop history` to [restore a folder from Trash](safety.md#recovery).
 
