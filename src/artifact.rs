@@ -1238,9 +1238,9 @@ fn swift(root: &Path, m: &Manifest) -> Result<()> {
     // SwiftPM fills the copy under `repositories` by copying, file for file,
     // the one in its cache. A copy in a cache kept here has that name too,
     // and the name alone doesn't make it the dependency's. So each entry in
-    // it has to be in the other copy as well, the same. Git names a file of
-    // commits after what is in it, and for those the size is compared. Every
-    // other file is read.
+    // it has to be in the other copy as well, with the same contents. Both
+    // files are read for that, whatever their names and sizes say, so a scan
+    // takes longer where a build keeps such a cache.
     let twin = |name: &str, below: &[&str], e: &Entry| {
         let other = Path::new("repositories").join(name);
         let other = other.join(below.iter().collect::<PathBuf>());
@@ -1250,15 +1250,9 @@ fn swift(root: &Path, m: &Manifest) -> Result<()> {
         if e.directory || other.directory {
             return e.directory && other.directory;
         }
-        let (here, there) = (root.join(&e.relative), root.join(&other.relative));
-        let same = if below.first() == Some(&"objects") {
-            let size = |file: &Path| file.symlink_metadata().ok().map(|m| m.len());
-            size(&here).zip(size(&there)).map(|(a, b)| a == b)
-        } else {
-            let read = |file: &Path| disk::read(file, 16 << 20).ok();
-            read(&here).zip(read(&there)).map(|(a, b)| a == b)
-        };
-        plain(e) && plain(other) && same == Some(true)
+        let read = |e: &Entry| disk::contents(root, e).ok();
+        let same = read(e).zip(read(other)).is_some_and(|(a, b)| a == b);
+        plain(e) && plain(other) && same
     };
 
     // Some folders at the top have no fixed name, so they are known by what
@@ -1287,18 +1281,21 @@ fn swift(root: &Path, m: &Manifest) -> Result<()> {
             _ => false,
         };
         *modules.entry(top).or_insert(true) &= compiled;
-        let cached = match below {
-            ["manifests" | "repositories"] => e.directory,
-            ["manifests", name] => {
-                plain(e) && matches!(*name, "manifest.db" | "manifest.db-shm" | "manifest.db-wal")
-            }
-            ["repositories", name, inside @ ..] => {
-                repository(&Path::new(top).join("repositories").join(name), name, e)
-                    && twin(name, inside, e)
-            }
-            _ => false,
-        };
-        *caches.entry(top).or_insert(true) &= cached;
+        // Once an entry rules a folder out, nothing more in it is read.
+        let cache = caches.entry(top).or_insert(true);
+        *cache = *cache
+            && match below {
+                ["manifests" | "repositories"] => e.directory,
+                ["manifests", name] => {
+                    plain(e)
+                        && matches!(*name, "manifest.db" | "manifest.db-shm" | "manifest.db-wal")
+                }
+                ["repositories", name, inside @ ..] => {
+                    repository(&Path::new(top).join("repositories").join(name), name, e)
+                        && twin(name, inside, e)
+                }
+                _ => false,
+            };
     }
     let is = |kind: &BTreeMap<&str, bool>, top: &str| kind.get(top) == Some(&true);
     let built = |top: &str| matches!(top, "out" | "plugins") || is(&platforms, top);

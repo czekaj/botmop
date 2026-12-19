@@ -1385,16 +1385,19 @@ fn swift_build_folder_takes_only_cache_files_in_a_cache() {
     }
     // It has the name of the copy the dependency uses, and the name alone
     // doesn't make it that dependency's. It has to match the other, file for
-    // file: no file of its own, none with other contents, and no file of
-    // commits of another size.
+    // file: no file of its own and none with other contents, also where the
+    // name and the size are those of a file of commits in the other.
     let commit = git_output(&build.join("checkouts/swift-dep"), &["rev-parse", "HEAD"]);
     let packs = fs::read_dir(copy.join(&name).join("objects/pack")).unwrap();
     let packs = packs.map(|pack| pack.unwrap().file_name().into_string().unwrap());
     let pack = { packs }.find(|pack| pack.ends_with(".pack")).unwrap();
+    let pack = format!("objects/pack/{pack}");
+    let size = fs::metadata(copy.join(&name).join(&pack)).unwrap().len();
+    let filler = "x".repeat(size as usize);
     for (file, content) in [
         ("description", "Notes that someone keeps here.\n"),
         ("refs/heads/extra", commit.as_str()),
-        (&*format!("objects/pack/{pack}"), "kept"),
+        (pack.as_str(), filler.as_str()),
     ] {
         let file = format!(".build/PackageCache/repositories/{name}/{file}");
         let reason = f.reason_with(".build", &file, content);
