@@ -51,14 +51,23 @@ perl -MIO::Compress::Zip=zip -e '
     ExtAttr => 0100755 << 16 or die "zip failed"'
 rm -r Tool.artifactbundle
 
-# Swift 6.4 changed the build system and what it leaves in the build folder.
-# The one from before is still in use, so a second copy is built with it.
 cp -R /real/swift /real/swift-native
-for system in swiftbuild native; do
-  swift build --build-system $system --configuration release
-  swift test --build-system $system
+cp -R /real/swift /real/swift-caches
+run() {
+  swift build "$@" --configuration release
+  swift test "$@"
   # Last, because this one starts the program instead of ending the way the
   # others do, so SwiftPM's marker in the build folder stays as the tests left it.
-  swift run --build-system $system App
-  cd /real/swift-native
-done
+  swift run "$@" App
+}
+# Swift 6.4 changed the build system and what it leaves in the build folder.
+# The one from before is still in use, so a second copy is built with it.
+run --build-system swiftbuild
+cd /real/swift-native
+run --build-system native
+# A third keeps in its build folder the two caches that otherwise sit in the
+# home folder, as an agent does where it can't write there.
+cd /real/swift-caches
+export SWIFTPM_MODULECACHE_OVERRIDE="$PWD/.build/ModuleCache"
+export CLANG_MODULE_CACHE_PATH="$PWD/.build/ModuleCache"
+run --cache-path .build/PackageCache

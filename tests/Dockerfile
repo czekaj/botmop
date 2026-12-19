@@ -27,6 +27,7 @@ WORKDIR /work
 COPY --from=real --chown=dev /real /real
 COPY --from=swift --chown=dev /real/swift /real/swift
 COPY --from=swift --chown=dev /real/swift-native /real/swift-native
+COPY --from=swift --chown=dev /real/swift-caches /real/swift-caches
 COPY --chown=dev . .
 RUN cargo fetch --locked
 

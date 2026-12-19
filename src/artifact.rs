@@ -178,9 +178,10 @@ pub fn verify(t: &Tree, rel: &Path, kind: Kind) -> Result<Manifest> {
     // Cleanup reads every file before it deletes one. A scan doesn't.
     let m = disk::outline(&root)?;
     ensure!(m.entries.iter().any(|e| !e.directory), "empty");
-    let own = |e: &Entry| kind == Kind::Swift && swift_own(e);
+    // SwiftPM gives some of its own files names that mean local data
+    // elsewhere, so its check applies this rule itself.
     ensure!(
-        !m.entries.iter().any(|e| suspect(&e.relative) && !own(e)),
+        kind == Kind::Swift || !m.entries.iter().any(|e| suspect(&e.relative)),
         "sensitive_file"
     );
     contents(t, pkg, &root, kind, &meta, &m)?;
@@ -1068,22 +1069,17 @@ fn fetched(root: &Path) -> Result<Fetched> {
     }
     Ok(found)
 }
-/// Names that mean local data elsewhere are SwiftPM's own here: the build
-/// system's database, and what a dependency's repository holds. Git answers
-/// for every file of a checkout, and [`swift`] turns away a repository that
-/// SwiftPM's record doesn't name.
-fn swift_own(e: &Entry) -> bool {
-    let rel = &e.relative;
-    // The compiler's index sorts its records into folders named with two
-    // characters, and `DB` is one of them.
-    let sorted = e.directory
-        && rel.file_name().is_some_and(|name| name.len() == 2)
-        && rel.parent().is_some_and(|dir| dir.ends_with("v5/records"));
-    sorted
-        || rel.starts_with("checkouts")
-        || rel.starts_with("repositories")
-        || rel == Path::new("build.db")
-        || rel == Path::new("out/Intermediates.noindex/XCBuildData/build.db")
+/// Whether a compiler keeps a file of this name among the modules it has
+/// compiled: a module, or its own note of when it last checked or cleared
+/// them.
+fn module(name: &str) -> bool {
+    [".swiftmodule", ".pcm", ".pcm.timestamp"]
+        .iter()
+        .any(|kind| name.ends_with(kind))
+        || matches!(
+            name,
+            "modules.timestamp" | "modules.idx" | "Session.modulevalidation"
+        )
 }
 
 /// A Swift package's build folder holds what the build system compiled and
@@ -1093,9 +1089,9 @@ fn swift_own(e: &Entry) -> bool {
 /// The names at the top are SwiftPM's own, and so is every fetched folder the
 /// record names. Git confirms that each dependency is still the commit in the
 /// record, with nothing changed or added. The build system keeps no list of
-/// the files it writes, so inside its folders Botmop goes by time: SwiftPM
-/// rewrites its marker at the end of every run, and a file written after that
-/// is not from a build.
+/// the files it writes, so inside its folders Botmop goes by name and by
+/// time: SwiftPM rewrites its marker at the end of every run, and a file
+/// written after that is not from a build.
 fn swift(root: &Path, m: &Manifest) -> Result<()> {
     const UNEXPECTED: &str = "unexpected_build_entry";
     let tag = disk::read(&root.join("CACHEDIR.TAG"), 8192).ok();
@@ -1128,16 +1124,57 @@ fn swift(root: &Path, m: &Manifest) -> Result<()> {
         "later_writes"
     );
 
-    // The build system before Swift 6.4 keeps a folder for each platform,
-    // with one folder for each configuration in it.
+    // A copy of a dependency's repository, as Git stores one. SwiftPM names
+    // it after the last part of its address and a hash of the whole address.
+    let repository = |dir: &Path, name: &str| {
+        let recorded = name
+            .rsplit_once('-')
+            .is_some_and(|(name, id)| hex(id, 8) && fetched.sources.contains(name));
+        let stored = folder(&dir.join("objects")) && folder(&dir.join("refs"));
+        recorded && stored && entries.get(&*dir.join("HEAD")).is_some_and(|e| plain(e))
+    };
+
+    // Some folders at the top have no fixed name, so they are known by what
+    // every entry in them is. The build system before Swift 6.4 keeps a
+    // folder for each platform, with one for each configuration in it. And a
+    // build can be told to keep two caches here that otherwise sit in the
+    // home folder, as an agent does where it can't write there: the modules a
+    // compiler has compiled, and SwiftPM's own, with its database of package
+    // files and its copies of the dependencies' repositories.
     let mut platforms: BTreeMap<&str, bool> = BTreeMap::new();
+    let mut modules: BTreeMap<&str, bool> = BTreeMap::new();
+    let mut caches: BTreeMap<&str, bool> = BTreeMap::new();
     for e in &m.entries {
-        if let [top, name] = parts(e)[..] {
-            let configuration = e.directory && matches!(name, "debug" | "release");
+        let parts = parts(e);
+        let [top, below @ ..] = &parts[..] else {
+            continue;
+        };
+        if let [name] = below {
+            let configuration = e.directory && matches!(*name, "debug" | "release");
             *platforms.entry(top).or_insert(true) &= configuration;
         }
+        let compiled = match below {
+            [] => continue,
+            [name] => e.directory || (plain(e) && module(name)),
+            [_, name] => plain(e) && module(name),
+            _ => false,
+        };
+        *modules.entry(top).or_insert(true) &= compiled;
+        let cached = match below {
+            ["manifests" | "repositories"] => e.directory,
+            ["manifests", name] => {
+                plain(e) && matches!(*name, "manifest.db" | "manifest.db-shm" | "manifest.db-wal")
+            }
+            ["repositories", name, ..] => {
+                repository(&Path::new(top).join("repositories").join(name), name)
+            }
+            _ => false,
+        };
+        *caches.entry(top).or_insert(true) &= cached;
     }
-    let built = |top: &str| matches!(top, "out" | "plugins") || platforms.get(top) == Some(&true);
+    let is = |kind: &BTreeMap<&str, bool>, top: &str| kind.get(top) == Some(&true);
+    let built = |top: &str| matches!(top, "out" | "plugins") || is(&platforms, top);
+    let kept = |top: &str| built(top) || is(&modules, top) || is(&caches, top);
 
     for e in m.entries.iter().skip(1) {
         let known = match parts(e)[..] {
@@ -1162,28 +1199,38 @@ fn swift(root: &Path, m: &Manifest) -> Result<()> {
                 top.is_some_and(built)
             }
             ["checkouts" | "repositories" | "artifacts"] => e.directory,
-            [top] => e.directory && built(top),
+            [top] => e.directory && kept(top),
             ["checkouts", ..] => {
                 let below = e.relative.strip_prefix("checkouts")?;
                 e.directory || fetched.checkouts.keys().any(|dir| below.starts_with(dir))
             }
-            // A copy of a dependency's repository, as Git stores one.
-            ["repositories", name, ..] => {
-                let dir = Path::new("repositories").join(name);
-                let recorded = name
-                    .rsplit_once('-')
-                    .is_some_and(|(name, id)| hex(id, 8) && fetched.sources.contains(name));
-                let stored = folder(&dir.join("objects")) && folder(&dir.join("refs"));
-                recorded && stored && entries.get(&*dir.join("HEAD")).is_some_and(|e| plain(e))
-            }
+            ["repositories", name, ..] => repository(&Path::new("repositories").join(name), name),
             ["artifacts", ..] => {
                 e.directory || fetched.artifacts.iter().any(|p| e.relative.starts_with(p))
             }
-            [top, ..] => built(top),
+            [top, ..] => kept(top),
             [] => false,
         };
         ensure!(known, UNEXPECTED);
     }
+    // Names that mean local data elsewhere are SwiftPM's own here: the build
+    // system's database and SwiftPM's, and what a dependency's repository
+    // holds. Git answers for every file of a checkout, and a repository that
+    // the record doesn't name was turned away above. The compiler's index
+    // sorts its records into folders named with two characters, and `DB` is
+    // one of them.
+    let own = |e: &Entry| match parts(e)[..] {
+        ["checkouts" | "repositories", ..] | ["build.db"] => true,
+        ["out", "Intermediates.noindex", "XCBuildData", "build.db"] => true,
+        [top, "manifests", "manifest.db"] | [top, "repositories", ..] => is(&caches, top),
+        [.., "v5", "records", name] => e.directory && name.len() == 2,
+        _ => false,
+    };
+    ensure!(
+        !m.entries.iter().any(|e| suspect(&e.relative) && !own(e)),
+        "sensitive_file"
+    );
+
     for (dir, commit) in &fetched.checkouts {
         let dir = Path::new("checkouts").join(dir);
         if !folder(&dir) {

@@ -1273,15 +1273,68 @@ fn real_vitepress_output_is_cleaned_without_touching_the_source() {
 /// that has a dependency, a prebuilt tool and a build plugin.
 #[test]
 fn real_swift_build_folder_is_cleaned_without_touching_the_source() {
-    // Swift 6.4's build system, then the one before it.
-    for (project, built) in [("swift", "out"), ("swift-native", "build.db")] {
+    // Swift 6.4's build system, the one before it, and a build that keeps
+    // SwiftPM's cache and the compiler's inside the folder.
+    let caches = [
+        "PackageCache/manifests/manifest.db",
+        "ModuleCache/modules.timestamp",
+    ];
+    for (project, built) in [
+        ("swift", &["out"][..]),
+        ("swift-native", &["build.db"]),
+        ("swift-caches", &caches),
+    ] {
         let Some(f) = Fixture::real(project, &[]) else {
             return;
         };
-        let made = f.tree.path.join(".build").join(built);
-        assert!(made.exists(), "{project} was built another way");
+        for made in built {
+            let made = f.tree.path.join(".build").join(made);
+            assert!(made.exists(), "{project} was built another way");
+        }
         swift_build_folder_is_cleaned(f);
     }
+}
+/// A build can keep two caches in the folder: the modules a compiler has
+/// compiled, and SwiftPM's database and copies of repositories.
+#[test]
+fn swift_build_folder_takes_only_cache_files_in_a_cache() {
+    let Some(f) = Fixture::real("swift-caches", &[]) else {
+        return;
+    };
+    let build = f.tree.path.join(".build");
+    assert_eq!(f.reason(".build"), "ready");
+    let copy = build.join("PackageCache/repositories");
+    let copied = fs::read_dir(&copy).unwrap().count();
+    assert_eq!(copied, 1, "the dependency did not come through the cache");
+    // Any other file makes the folder something Botmop doesn't know, also
+    // one named like SwiftPM's own database.
+    for file in [
+        ".build/ModuleCache/notes.txt",
+        ".build/ModuleCache/notes.timestamp",
+        ".build/ModuleCache/notes.sqlite",
+        ".build/PackageCache/notes.txt",
+        ".build/PackageCache/manifests/notes.db",
+        ".build/PackageCache/repositories/notes.txt",
+    ] {
+        let reason = f.reason_with(".build", file, "kept");
+        assert_eq!(reason, "unexpected_build_entry", "{file}");
+    }
+    // SwiftPM's database is its own only in its cache.
+    let elsewhere = ".build/out/manifests/manifest.db";
+    assert_eq!(f.reason_with(".build", elsewhere, "kept"), "sensitive_file");
+    assert_eq!(f.reason(".build"), "ready");
+    // A compiled module is a file, one folder down at most.
+    let deeper = build.join("ModuleCache/ABC123/deeper");
+    fs::create_dir_all(&deeper).unwrap();
+    assert_eq!(f.reason(".build"), "unexpected_build_entry");
+    fs::remove_dir(&deeper).unwrap();
+    assert_eq!(f.reason(".build"), "ready");
+    // A repository that the record doesn't name is not a dependency's.
+    age(&f.put(
+        ".build/PackageCache/repositories/mine-0a1b2c3d/HEAD",
+        "ref: refs/heads/main",
+    ));
+    assert_eq!(f.reason(".build"), "unexpected_build_entry");
 }
 fn swift_build_folder_is_cleaned(mut f: Fixture) {
     let row = f.inspect();
