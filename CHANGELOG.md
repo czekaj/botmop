@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.7
+
+- Say “Nothing to clean” again for a worktree that holds only the project’s own files, such as one Botmop has just cleaned. 0.2.6 called every worktree with none of the folders Botmop cleans “Nothing supported”. That now shows only where the worktree holds a folder of 1 MB or more that Git ignores, which another tool most likely generated.
+- In `--json`, each entry of `other_folders` gains `ignored`.
+
 ## 0.2.6
 
 - Say what the space a cleanup leaves in place is. The list and the card call it “Not cleaned” instead of “Protected”. A worktree with none of the folders Botmop cleans reads “Nothing supported” instead of “Nothing to clean”, and its card says which folders Botmop cleans. One whose folders `--kind` or `--path` leaves out reads “Filtered out”.
