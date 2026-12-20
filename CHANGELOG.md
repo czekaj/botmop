@@ -3,6 +3,7 @@
 ## 0.3.3
 
 - Remove finished worktrees on a schedule when you merge on your own computer, with no pull request. `botmop init` asks how you merge, and `botmop auto merged` takes `--local`. The worktree’s exact last commit has to stay in the local target branch for three days. A squashed or rebased copy, an undone merge or a branch log that doesn’t show the merge keeps the worktree. Update the Botmop that your schedule and session hooks run before you approve such a rule.
+- Remove finished worktrees on a schedule in projects that keep symbolic links in Git, such as `CLAUDE.md` pointing to `AGENTS.md`. Only the link goes, never what it points to. A changed link, or one Git doesn’t track, keeps the worktree.
 - Cover agent worktrees on every branch with one rule, whatever the agent called the branch. `botmop init` asks, and `botmop auto merged --agents` takes `--any-branch` in place of `--prefix`. The work in each worktree still has to be merged, and one on the target branch stays. Rules you approved with a prefix keep it.
 
 ## 0.3.2

@@ -105,6 +105,11 @@ fn link(dir: &File, name: &OsStr) -> Result<PathBuf> {
     let target = at::readlinkat(dir, name, vec![])?;
     Ok(OsString::from_vec(target.into_bytes()).into())
 }
+/// Where a link points, exactly as it says. Nothing is followed.
+pub fn read_link(path: &Path) -> Result<PathBuf> {
+    let (dir, name) = parent(path)?;
+    link(&dir, name)
+}
 /// Work out where a relative link points without following it. Both paths
 /// start at the same folder, and a link that leaves that folder has no answer.
 pub fn resolve(link: &Path, target: &Path) -> Option<PathBuf> {
@@ -452,15 +457,21 @@ pub(crate) fn checkout_stamp(root: &Path) -> Result<String> {
 
 /// Record a folder without reading its files.
 pub fn outline(root: &Path) -> Result<Manifest> {
-    record(root, None, false)
+    record(root, &|_| false, None, false)
 }
 /// Record a folder and the contents of every file in it.
 pub fn manifest(root: &Path) -> Result<Manifest> {
-    record(root, None, true)
+    record(root, &|_| false, None, true)
 }
-/// Record a worktree without its `.git` file and the folders to skip.
-pub fn checkout(root: &Path, skip: &dyn Fn(&Path) -> bool) -> Result<Manifest> {
-    record(root, Some(skip), true)
+/// Record a worktree without its `.git` file and the folders to skip. It may
+/// hold only the links that the caller knows. They can point anywhere, because
+/// Botmop never follows them and Git removes the worktree.
+pub fn checkout(
+    root: &Path,
+    skip: &dyn Fn(&Path) -> bool,
+    known: &dyn Fn(&Path) -> bool,
+) -> Result<Manifest> {
+    record(root, skip, Some(known), true)
 }
 /// The contents of one recorded file, read now.
 pub fn contents(root: &Path, e: &Entry) -> Result<String> {
@@ -477,8 +488,13 @@ pub fn contents(root: &Path, e: &Entry) -> Result<String> {
     );
     file_digest(file, &m)
 }
-fn record(root: &Path, skip: Option<&dyn Fn(&Path) -> bool>, contents: bool) -> Result<Manifest> {
-    let checkout = skip.is_some();
+fn record(
+    root: &Path,
+    skip: &dyn Fn(&Path) -> bool,
+    known: Option<&dyn Fn(&Path) -> bool>,
+    contents: bool,
+) -> Result<Manifest> {
+    let checkout = known.is_some();
     let volume = identity(root)?.dev;
     let mut hash = blake3::Hasher::new();
     let mut outline = blake3::Hasher::new();
@@ -490,7 +506,7 @@ fn record(root: &Path, skip: Option<&dyn Fn(&Path) -> bool>, contents: bool) -> 
         .into_iter()
         .filter_entry(|e| {
             let rel = e.path().strip_prefix(root).unwrap_or(e.path());
-            !skip.is_some_and(|skip| skip(rel))
+            !skip(rel)
         })
     {
         let e = e?;
@@ -505,7 +521,7 @@ fn record(root: &Path, skip: Option<&dyn Fn(&Path) -> bool>, contents: bool) -> 
                 && m.uid() == uid()
                 && (m.is_dir()
                     || (m.is_file() && (m.nlink() == 1 || !checkout))
-                    || (m.is_symlink() && m.nlink() == 1 && !checkout)),
+                    || (m.is_symlink() && m.nlink() == 1 && known.is_none_or(|known| known(rel)))),
             "unsafe entry in manifest"
         );
         // Cleanup reads every file once the folder has moved, so refuse one it
@@ -532,7 +548,10 @@ fn record(root: &Path, skip: Option<&dyn Fn(&Path) -> bool>, contents: bool) -> 
         } else {
             let (dir, name) = parent(e.path())?;
             let to = link(&dir, name)?;
-            ensure!(resolve(rel, &to).is_some(), "unsafe entry in manifest");
+            ensure!(
+                checkout || resolve(rel, &to).is_some(),
+                "unsafe entry in manifest"
+            );
             let digest = format!("link to {}", to.display());
             target = Some(to);
             digest

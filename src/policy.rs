@@ -129,7 +129,7 @@ fn explain(code: &str) -> Option<&'static str> {
             "An earlier Botmop saved only part of this rule. Disable it and add it again"
         }
         "no_branch" => "No branch checked out",
-        "non_regular_tracked_file" => "Git tracks a symbolic link or submodule here",
+        "non_regular_tracked_file" => "Git tracks a submodule or an unusual file here",
         "tracked_content_changed" => "Tracked files changed",
         "generated_files_changed" => "Build or package files changed",
         "missing_files" => "Tracked files are missing",

@@ -2934,6 +2934,84 @@ fn a_local_merge_undone_in_the_undo_hour_brings_the_worktree_back() {
         assert!(f.tree.path.join("dist/index.html").is_file());
     }
 }
+/// Links in Git to a file beside them, to one outside and to nothing.
+fn with_links(path: &str, agent_days: Option<u64>) -> (Fixture, PathBuf) {
+    let mut f = worked(path, agent_days);
+    let outside = f.tree.repo.parent().unwrap().join("shared.md");
+    fs::write(&outside, "shared").unwrap();
+    f.put("AGENTS.md", "rules");
+    for (link, target) in [
+        ("CLAUDE.md", Path::new("AGENTS.md")),
+        ("shared.md", &outside),
+        ("later.md", Path::new("../not here")),
+    ] {
+        symlink(target, f.tree.path.join(link)).unwrap();
+    }
+    git(&f.tree.path, &["add", "."]);
+    git(&f.tree.path, &["commit", "-m", "Links"]);
+    f.tree = f.tree.refresh().unwrap();
+    on_main(&f, 0, &MERGE);
+    (f, outside)
+}
+#[test]
+fn tracked_links_go_and_what_they_point_to_stays() {
+    for (path, agent_days) in [(CLAUDE, Some(3)), ("mine/a", None)] {
+        let (mut f, outside) = with_links(path, agent_days);
+        for hour in &CHECKS[..3] {
+            check_here(&mut f, &Idle, *hour);
+        }
+        assert_eq!(f.j.data.receipts[0].phase, Phase::Staged);
+        maintenance::restore(&mut f.j, "R000001", f.now + 101 * HOUR).unwrap();
+        let link = |name: &str| fs::read_link(f.tree.path.join(name)).unwrap();
+        assert_eq!(link("CLAUDE.md"), Path::new("AGENTS.md"));
+        assert_eq!(link("shared.md"), outside);
+        assert_eq!(link("later.md"), Path::new("../not here"));
+
+        f.j.data.pins.clear();
+        for hour in CHECKS {
+            check_here(&mut f, &Idle, 200 + hour);
+        }
+        assert_eq!(f.j.data.receipts[1].phase, Phase::Removed);
+        assert!(!f.tree.path.exists() && !f.j.stage("R000002").exists());
+        assert_eq!(fs::read_to_string(outside).unwrap(), "shared");
+    }
+}
+#[test]
+fn changed_and_unknown_links_keep_the_worktree() {
+    let local = "Local changes or untracked files";
+    type Change<'a> = (&'a str, &'a dyn Fn(&Fixture));
+    let changes: [Change; 5] = [
+        (local, &|f| {
+            fs::remove_file(f.tree.path.join("CLAUDE.md")).unwrap();
+            symlink("package.json", f.tree.path.join("CLAUDE.md")).unwrap();
+        }),
+        // The same words in a file instead of a link.
+        (local, &|f| {
+            fs::remove_file(f.tree.path.join("CLAUDE.md")).unwrap();
+            f.put("CLAUDE.md", "AGENTS.md");
+        }),
+        (local, &|f| {
+            symlink("AGENTS.md", f.tree.path.join("NOTES.md")).unwrap();
+        }),
+        ("Link, mount, unusual file or different owner", &|f| {
+            symlink("AGENTS.md", f.tree.path.join(".env")).unwrap();
+        }),
+        ("Hidden index changes or submodule", &|f| {
+            let entry = format!("160000,{},vendored", f.tree.head);
+            let add = ["update-index", "--add", "--cacheinfo", &entry];
+            git(&f.tree.path, &add);
+        }),
+    ];
+    for (i, (reason, change)) in changes.iter().enumerate() {
+        let (mut f, _) = with_links(CLAUDE, Some(3));
+        change(&f);
+        for hour in CHECKS {
+            let log = check_here(&mut f, &Idle, hour);
+            assert!(log.ends_with(reason), "change {i}: {log}");
+        }
+        assert!(f.tree.path.exists() && f.j.data.receipts.is_empty());
+    }
+}
 /// Let the fixture's rule for agent worktrees take every branch.
 fn every_branch(f: &mut Fixture) {
     if let Action::Merged {
