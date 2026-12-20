@@ -30,6 +30,10 @@ pub fn rule(rule: &botmop::journal::Rule) {
         human_path(&rule.repo),
         human_path(&rule.root)
     );
+    if rule.incomplete() {
+        println!("  {}", policy::describe("incomplete_rule"));
+        return;
+    }
     match &rule.action {
         Action::Outputs {
             paths,

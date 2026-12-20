@@ -145,6 +145,20 @@ impl Rule {
             && t.path.starts_with(&self.root)
             && t.path != self.root
     }
+    /// Whether an earlier Botmop dropped a part of this rule that it doesn't
+    /// know. The rule covers nothing then.
+    pub fn incomplete(&self) -> bool {
+        match &self.action {
+            Action::Merged {
+                remote,
+                prefix,
+                agents,
+                local,
+                ..
+            } => (agents.is_none() && prefix.is_empty()) || (!local && remote.name.is_empty()),
+            Action::Outputs { .. } => false,
+        }
+    }
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(untagged)]

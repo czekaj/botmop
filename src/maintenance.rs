@@ -35,6 +35,10 @@ pub trait Host {
     fn trash(&self, _: &Path) -> Result<std::path::PathBuf> {
         bail!("Trash unavailable")
     }
+    /// The time now, in a check that began at `began`. Tests choose it.
+    fn now(&self, began: u64) -> u64 {
+        began
+    }
 }
 pub struct System;
 impl Host for System {
@@ -43,6 +47,9 @@ impl Host for System {
     }
     fn snapshot(&self) -> Activity {
         Activity::observe()
+    }
+    fn now(&self, began: u64) -> u64 {
+        crate::now().max(began)
     }
 }
 
@@ -57,6 +64,9 @@ impl Host for WithoutApps<'_> {
     }
     fn snapshot(&self) -> Activity {
         self.0.snapshot().without_apps()
+    }
+    fn now(&self, began: u64) -> u64 {
+        self.0.now(began)
     }
 }
 
@@ -363,9 +373,11 @@ fn queued(j: &mut Journal, p: &dyn Host, now: u64, log: &mut Vec<String>) -> Res
 
 /// Whether a merged rule is about this branch. Only a rule for agent worktrees
 /// can be about every one.
-fn takes(agents: Option<&Agents>, prefix: &str, branch: &str) -> Result<bool> {
-    ensure!(agents.is_some() || !prefix.is_empty(), "incomplete_rule");
-    Ok(branch.starts_with(agents.map_or(prefix, |a| &a.prefix)))
+fn takes(agents: Option<&Agents>, prefix: &str, branch: &str) -> bool {
+    match agents {
+        Some(a) => branch.starts_with(&a.prefix),
+        None => !prefix.is_empty() && branch.starts_with(prefix),
+    }
 }
 /// What shows that a worktree's work was merged, and since when.
 #[derive(PartialEq)]
@@ -385,6 +397,7 @@ impl Proof {
 }
 fn merge_proof(t: &Tree, rule: &Rule, provider: &dyn Provider, now: u64) -> Result<Proof> {
     rule.valid()?;
+    ensure!(!rule.incomplete(), "incomplete_rule");
     let Action::Merged {
         remote,
         base,
@@ -399,10 +412,9 @@ fn merge_proof(t: &Tree, rule: &Rule, provider: &dyn Provider, now: u64) -> Resu
     };
     let branch = t.branch.as_ref().context("detached checkout")?;
     ensure!(
-        takes(agents.as_ref(), prefix, branch)? && branch != base,
+        takes(agents.as_ref(), prefix, branch) && branch != base,
         "outside rule"
     );
-    ensure!(*local || !remote.name.is_empty(), "incomplete_rule");
     let proof = if *local {
         let arrival = Arrival::find(t, base)?;
         Proof {
@@ -550,7 +562,8 @@ fn stage_checkout(
     );
     check_idle(j, ctx.processes, &current, &t.path)?;
     still_quiet(j, rule, t)?;
-    j.mark(i, Phase::Staged, now)?;
+    // The undo hour starts here. The check may have begun long before.
+    j.mark(i, Phase::Staged, ctx.processes.now(now))?;
     Ok(id)
 }
 
@@ -931,9 +944,10 @@ fn run_rule(
             agents,
             ..
         } => {
+            ensure!(!rule.incomplete(), "incomplete_rule");
             let branch = t.branch.as_deref();
             ensure!(agents.is_none() || branch.is_some(), "no_branch");
-            if !takes(agents.as_ref(), prefix, branch.unwrap_or_default())? {
+            if !takes(agents.as_ref(), prefix, branch.unwrap_or_default()) {
                 return Ok(());
             }
             ensure!(branch != Some(base), "target_branch");

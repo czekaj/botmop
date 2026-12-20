@@ -984,6 +984,18 @@ fn hook() -> Result<()> {
         .or_else(|| {
             let mut queue = state.queue.into_iter().map(|x| x.target.tree);
             queue.find(|t| cwd.starts_with(&t.path))
+        })
+        .or_else(|| {
+            // A worktree that Botmop set aside is still the one it was.
+            let staged = |id: &str| path.join(id).canonicalize();
+            let mut aside = state.receipts.into_iter();
+            aside
+                .find(|r| {
+                    r.pending()
+                        && r.retirement.is_some()
+                        && staged(&r.id).is_ok_and(|dir| cwd.starts_with(dir))
+                })
+                .map(|r| r.tree)
         });
     let Some(t) = tree else { return Ok(()) };
     ensure!(!string("session_id")?.is_empty(), "empty session id");

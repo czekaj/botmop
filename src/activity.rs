@@ -8,7 +8,8 @@ use std::{
 
 #[derive(Debug, Default, Clone)]
 pub struct Activity {
-    paths: BTreeSet<PathBuf>,
+    /// Where programs run and the files they have open.
+    pub paths: BTreeSet<PathBuf>,
     pub codex: bool,
     pub claude: bool,
     /// An agent whose files we can't see could be working anywhere.
