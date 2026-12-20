@@ -7,7 +7,9 @@ use crate::{
     disk::{self, Manifest},
     git::{self, Owner, Tree},
     inventory::{self, Options},
-    journal::{Action, Evidence, Journal, Left, Pending, Phase, Receipt, Retirement, Rule, Target},
+    journal::{
+        Action, Agents, Evidence, Journal, Left, Pending, Phase, Receipt, Retirement, Rule, Target,
+    },
     policy::{self, DAY, MERGE_WAIT, OUTPUT_WAIT, UNDO, Watch},
     provider::{Merge, Provider},
 };
@@ -365,11 +367,13 @@ fn merge_proof(t: &Tree, rule: &Rule, provider: &dyn Provider, now: u64) -> Resu
         base,
         prefix,
         existing,
+        agents,
         ..
     } = &rule.action
     else {
         bail!("wrong grant")
     };
+    let prefix = agents.as_ref().map_or(prefix, |a| &a.prefix);
     let branch = t.branch.as_ref().context("detached checkout")?;
     ensure!(
         branch.starts_with(prefix) && !prefix.is_empty() && branch != base,
@@ -448,6 +452,15 @@ struct Contexts<'a> {
     now: u64,
 }
 
+/// Whether this worktree is still in the quiet period that just passed. Any
+/// session since then drops the record of it, even one that has ended.
+fn still_quiet(j: &Journal, rule: &Rule, t: &Tree) -> Result<()> {
+    ensure!(
+        j.data.watches.contains_key(&watch_key(rule, t)),
+        "session_ran"
+    );
+    Ok(())
+}
 fn stage_checkout(
     j: &mut Journal,
     t: &Tree,
@@ -472,6 +485,7 @@ fn stage_checkout(
         "merge or files changed"
     );
     check_idle(j, ctx.processes, t, &t.path)?;
+    still_quiet(j, rule, t)?;
     let i = move_checkout(
         j,
         t,
@@ -493,6 +507,7 @@ fn stage_checkout(
         "staged checkout changed"
     );
     check_idle(j, ctx.processes, &current, &t.path)?;
+    still_quiet(j, rule, t)?;
     j.mark(i, Phase::Staged, now)?;
     Ok(id)
 }
@@ -706,6 +721,12 @@ fn purge(j: &mut Journal, i: usize, ctx: &Contexts<'_>) -> Result<()> {
     }
     if !carried.entries.is_empty() {
         check_idle(j, ctx.processes, &current, &t.path)?;
+        // Deleting the folders above took a while. The main checkout must
+        // still have each of these, because it keeps the only other one.
+        ensure!(
+            carried::find(&current)?.digest == carried.digest,
+            "copy_changed"
+        );
         disk::discard(&staged, &carried)?;
     }
     finish_checkout(j, i, &current, ctx.processes, before, ctx.now)
@@ -772,6 +793,9 @@ fn observe(
         .or_insert_with(|| Watch::new(proof.into(), now))
         .observe(proof, now, wait)
 }
+fn watch_key(rule: &Rule, t: &Tree) -> String {
+    format!("{}-{}", rule.id, t.id())
+}
 fn run_rule(
     j: &mut Journal,
     rule: &Rule,
@@ -782,7 +806,7 @@ fn run_rule(
     if !rule.covers(t) {
         return Ok(());
     }
-    let key = format!("{}-{}", rule.id, t.id());
+    let key = watch_key(rule, t);
     let now = ctx.now;
     let opts = Options {
         at: now,
@@ -853,19 +877,21 @@ fn run_rule(
         Action::Merged {
             prefix,
             generated: allowed,
-            agent_days,
+            agents,
             ..
         } => {
-            ensure!(agent_days.is_none() || t.branch.is_some(), "no_branch");
+            let prefix = agents.as_ref().map_or(prefix, |a| &a.prefix);
+            ensure!(!prefix.is_empty(), "incomplete_rule");
+            ensure!(agents.is_none() || t.branch.is_some(), "no_branch");
             if !t.branch.as_ref().is_some_and(|b| b.starts_with(prefix)) {
                 return Ok(());
             }
-            let wait = match agent_days {
+            let wait = match agents {
                 None => {
                     ensure!(t.owner == Owner::Git, "owner_or_branch");
                     MERGE_WAIT
                 }
-                Some(days) => {
+                Some(Agents { days, .. }) => {
                     ensure!((3..=3650).contains(days), "invalid observation period");
                     // A label can be missing, such as without CODEX_HOME.
                     ensure!(
@@ -881,7 +907,7 @@ fn run_rule(
             if *allowed {
                 let opts = Options {
                     downloads: true,
-                    carried: agent_days.is_some(),
+                    carried: agents.is_some(),
                     ..opts
                 };
                 let row = inventory::inspect(t, &opts, &j.data, &activity)?;
@@ -889,7 +915,7 @@ fn run_rule(
                 // folder has to be cleaned by itself first.
                 let swift = row.outputs.iter().any(|o| o.kind == Kind::Swift);
                 ensure!(row.stamp.is_some() || !swift, "build_repository");
-                if agent_days.is_some() {
+                if agents.is_some() {
                     if let Some(code) = row.reasons.first() {
                         bail!("{code}")
                     }
@@ -901,7 +927,7 @@ fn run_rule(
             let (digest, _) = read_files(t, t.owner, &generated)?;
             let proof = merge_proof(t, rule, ctx.provider, now)?;
             let mut seen = serde_json::to_vec(&(t, &proof, &digest, &generated))?;
-            if agent_days.is_some() {
+            if agents.is_some() {
                 // Also notice a change that leaves every file as it was.
                 seen.extend(latest.to_le_bytes());
             }
@@ -913,7 +939,7 @@ fn run_rule(
                 now,
                 wait,
             );
-            if let Some(days) = agent_days
+            if let Some(Agents { days, .. }) = agents
                 && !(due && latest <= now.saturating_sub(wait))
             {
                 let since = j.data.watches[&key].first.max(latest);
@@ -1057,7 +1083,7 @@ pub fn run(
             if !rule.covers(&t) || t.path.starts_with(&j.dir) {
                 continue;
             }
-            let key = format!("{}-{}", rule.id, t.id());
+            let key = watch_key(&rule, &t);
             live.push(key.clone());
             if let Err(e) = run_rule(j, &rule, &t, ctx, &mut log) {
                 j.data.watches.retain(|k, _| !k.starts_with(&key));

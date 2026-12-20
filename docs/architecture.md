@@ -51,7 +51,7 @@ Queued jobs and rules keep the method approved at setup.
 - **Trash** records the destination returned by [FileManager](https://developer.apple.com/documentation/foundation/filemanager/trashitem%28at%3Aresultingitemurl%3A%29). A failed move stops cleanup.
 - **Permanent deletion** reads every file in the staged folder into a fresh manifest, then walks it in reverse. Botmop compares each file’s contents with the manifest before unlinking it. New entries prevent removal of their parent directory.
 - **Interactive worktree removal** rechecks inactivity, local changes, the checkout stamp and the current base. Git removes the checkout, including ignored files. The branch and recovery reference remain.
-- **Scheduled worktree removal** uses a verified GitHub merge and an undo window. It rejects extra ignored files. A rule covers either ordinary or agent worktrees, and `agent_days` in the journal marks the second kind. Botmop records an agent worktree’s owner before the move, because the path in private storage no longer shows it. Both paths use Git’s worktree commands.
+- **Scheduled worktree removal** uses a verified GitHub merge and an undo window. It rejects extra ignored files. A rule covers either ordinary or agent worktrees. The journal keeps an agent rule’s branch prefix and quiet days in `agents` and leaves the ordinary `prefix` empty, which matches nothing in an earlier version. A session that starts during the final checks restarts the quiet period, even if it has already ended. Botmop records an agent worktree’s owner before the move, because the path in private storage no longer shows it. Both paths use Git’s worktree commands.
 
 ## Trust boundary
 

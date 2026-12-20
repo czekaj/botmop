@@ -112,6 +112,11 @@ fn explain(code: &str) -> Option<&'static str> {
         "head_changed" => "The checked-out commit changed",
         "owner_or_branch" => "Agent worktree, or no branch checked out",
         "other_owner" => "Not recognized as a Codex or Claude Code worktree",
+        "session_ran" => "A session just ran here, so the quiet period starts again",
+        "copy_changed" => "A file copied from the main checkout no longer matches it",
+        "incomplete_rule" => {
+            "An earlier Botmop saved this rule without its agent scope. Disable it and add it again"
+        }
         "no_branch" => "No branch checked out",
         "non_regular_tracked_file" => "Git tracks a symbolic link or submodule here",
         "tracked_content_changed" => "Tracked files changed",

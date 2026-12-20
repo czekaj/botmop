@@ -8,7 +8,7 @@ use botmop::{
     artifact::Kind,
     disk, git,
     inventory::{Options, Scan},
-    journal::{self, Action, Check, Event, Journal, Rule, Target},
+    journal::{self, Action, Agents, Check, Event, Journal, Rule, Target},
     maintenance::{self, System},
     policy::{DAY, UNDO},
     projects,
@@ -785,10 +785,7 @@ fn auto(cli: &Cli, auto: &Auto, mut form: Option<ui::Wizard>) -> Result<()> {
                 }
             );
             ensure!(
-                *agents
-                    || !root
-                        .components()
-                        .any(|c| c.as_os_str() == ".claude" || c.as_os_str() == ".codex"),
+                *agents || git::agent_folder(&root) == (false, false),
                 "choose a Git-owned root outside agent storage, or add --agents"
             );
             let origin = provider::origin(&repo)?;
@@ -883,10 +880,17 @@ fn auto(cli: &Cli, auto: &Auto, mut form: Option<ui::Wizard>) -> Result<()> {
         } => Action::Merged {
             remote: Github.identify(&repo)?,
             base: base.clone(),
-            prefix: prefix.clone(),
+            prefix: if *agents {
+                String::new()
+            } else {
+                prefix.clone()
+            },
             existing: *include_existing,
             generated: true,
-            agent_days: agents.then(|| days.unwrap_or(AGENT_DAYS)),
+            agents: agents.then(|| Agents {
+                prefix: prefix.clone(),
+                days: days.unwrap_or(AGENT_DAYS),
+            }),
         },
         _ => unreachable!(),
     };

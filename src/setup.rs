@@ -228,13 +228,19 @@ fn ask(label: &str) -> Result<Option<String>> {
 }
 
 fn roots(trees: &[Tree]) -> Vec<PathBuf> {
+    let codex = git::codex_worktrees();
+    let agent = |p: &Path| {
+        p.ends_with(".codex/worktrees")
+            || p.ends_with(".claude/worktrees")
+            || codex.as_deref() == Some(p)
+    };
     let mut candidates = BTreeSet::new();
     for t in trees {
         if let Some(root) = t
             .path
             .ancestors()
             .skip(1)
-            .find(|p| p.ends_with(".codex/worktrees") || p.ends_with(".claude/worktrees"))
+            .find(|p| agent(p))
             .or_else(|| t.path.parent())
             && !t.repo.starts_with(root)
         {
@@ -317,8 +323,9 @@ fn paths(input: &str, choices: &[PathBuf]) -> Result<Vec<PathBuf>> {
 }
 
 const RETIRE: &str = "Retire clean worktrees after a verified GitHub merge";
-fn root_in(root: &Path, folder: &str) -> bool {
-    root.components().any(|c| c.as_os_str() == folder)
+/// Whether an agent's worktrees are under this root, or will be.
+fn managed_root(root: &Path, trees: &[&Tree]) -> bool {
+    git::agent_folder(root) != (false, false) || trees.iter().any(|t| t.owner != Owner::Git)
 }
 fn quiet_days(form: &mut super::ui::Wizard, title: &str) -> Result<Option<u64>> {
     let periods = [3, 7, 14, 30];
@@ -387,9 +394,7 @@ fn interactive_rule(
         .iter()
         .filter(|t| t.path.starts_with(&root) && t.path != root)
         .collect::<Vec<_>>();
-    let managed = root_in(&root, ".codex")
-        || root_in(&root, ".claude")
-        || matching.iter().any(|t| t.owner != Owner::Git);
+    let managed = managed_root(&root, &matching);
     let kinds = [
         "Clean generated files and keep worktrees".into(),
         RETIRE.into(),
@@ -415,7 +420,7 @@ fn interactive_rule(
     if kind[0] == 1 {
         let prefix = if !managed {
             "agent/"
-        } else if root_in(&grant.root, ".codex") {
+        } else if git::agent_folder(&grant.root).0 {
             "codex/"
         } else {
             "claude/"
@@ -558,9 +563,7 @@ pub fn init(cli: &Cli, preview: bool) -> Result<()> {
         .iter()
         .filter(|t| t.path.starts_with(&root) && t.path != root)
         .collect();
-    let managed = root_in(&root, ".codex")
-        || root_in(&root, ".claude")
-        || matching.iter().any(|t| t.owner != Owner::Git);
+    let managed = managed_root(&root, &matching);
     println!("\n  1  Clear generated files and keep the worktrees");
     println!("  2  {RETIRE}");
     if managed {

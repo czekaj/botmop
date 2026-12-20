@@ -9,7 +9,7 @@ use botmop::{
     disk, disposable,
     git::{self, Tree},
     inventory::{self, Options},
-    journal::{self, Action, Event, Journal, Phase, Rule, Target},
+    journal::{self, Action, Agents, Event, Journal, Phase, Rule, Target},
     maintenance::{self, Host},
     policy::{DAY, HOUR},
     provider::{Merge, Provider, Remote},
@@ -288,7 +288,7 @@ impl Fixture {
             prefix: "agent/".into(),
             existing: true,
             generated: true,
-            agent_days: None,
+            agents: None,
         });
         let provider = Local {
             merged: self.now,
@@ -554,7 +554,7 @@ fn retired(f: &mut Fixture, generated: bool) -> bool {
         prefix: "agent/".into(),
         existing: true,
         generated,
-        agent_days: None,
+        agents: None,
     });
     let provider = Local {
         merged: f.now,
@@ -1859,6 +1859,18 @@ fn real_linux_processes_hold_only_the_worktree_they_use() {
             Activity::observe()
         }
     }
+    /// Tests share one process. When another test starts a program, Linux first
+    /// copies that process with the files this one has open. The copy lets go
+    /// of them in a moment, so look again until only a program that stays is
+    /// left.
+    struct Settled([PathBuf; 2]);
+    impl Host for Settled {
+        fn snapshot(&self) -> Activity {
+            let mut looks = (0..500).map(|_| Activity::observe());
+            let quiet = looks.find(|a| !self.0.iter().any(|path| a.using(path)));
+            quiet.unwrap_or_else(Activity::observe)
+        }
+    }
     // cat waits for input, so it stays open until the test stops it.
     fn start(program: &Path, dir: &Path, out: Stdio) -> Child {
         Command::new(program)
@@ -1984,10 +1996,9 @@ fn real_linux_processes_hold_only_the_worktree_they_use() {
         assert!(log.ends_with("Open file or working directory"), "{log}");
     }
     stop(unrecorded);
-    for hour in CHECKS {
-        check_at(&mut f, &Real, 200 + hour);
-    }
-    assert_eq!(f.j.data.receipts[0].phase, Phase::Removed);
+    let settled = Settled([f.tree.path.clone(), f.j.stage("R000001")]);
+    let logs = CHECKS.map(|hour| check_at(&mut f, &settled, 200 + hour));
+    assert_eq!(f.j.data.receipts[0].phase, Phase::Removed, "{logs:?}");
     assert!(!f.tree.path.exists());
     stop(child);
 }
@@ -2266,10 +2277,28 @@ fn merged_into_main(agent_days: Option<u64>) -> Action {
             id: 1,
         },
         base: "main".into(),
-        prefix: "agent/".into(),
+        prefix: if agent_days.is_some() { "" } else { "agent/" }.into(),
         existing: true,
         generated: true,
-        agent_days,
+        agents: agent_days.map(|days| Agents {
+            prefix: "agent/".into(),
+            days,
+        }),
+    }
+}
+/// Something that happens at the given look at running programs.
+struct During<F: Fn()> {
+    looks: Cell<u32>,
+    at: u32,
+    act: F,
+}
+impl<F: Fn()> Host for During<F> {
+    fn snapshot(&self) -> Activity {
+        self.looks.set(self.looks.get() + 1);
+        if self.looks.get() == self.at {
+            (self.act)()
+        }
+        Activity::default()
     }
 }
 /// GitHub merged exactly this commit and nothing else.
@@ -2642,7 +2671,7 @@ fn rules_keep_to_the_worktrees_they_were_approved_for() {
         f.j.data.session(&f.tree, "one".into(), true, f.now);
         f.j.data.session(&f.tree, "one".into(), false, f.now);
         let saved = serde_json::to_string(&f.j.data.rules[0].action).unwrap();
-        assert!(!saved.contains("agent_days"), "{saved}");
+        assert!(!saved.contains("agents"), "{saved}");
         f.j.data.rules[0].action = serde_json::from_str(&saved).unwrap();
         for hour in CHECKS {
             let log = check_at(&mut f, &Idle, hour);
@@ -2660,6 +2689,82 @@ fn rules_keep_to_the_worktrees_they_were_approved_for() {
         assert!(log.contains("Skipped · Not recognized as"), "{log}");
     }
     assert!(f.tree.path.exists());
+
+    // An earlier Botmop reads and saves that rule without its agent part. It
+    // must not pass for a rule about ordinary worktrees then.
+    let mut f = unfinished("workers/mine", Some(3));
+    let mut saved = serde_json::to_value(&f.j.data.rules[0].action).unwrap();
+    saved.as_object_mut().unwrap().remove("agents").unwrap();
+    assert_eq!(saved["prefix"], "");
+    f.j.data.rules[0].action = serde_json::from_value(saved).unwrap();
+    for hour in CHECKS {
+        let log = check_at(&mut f, &Idle, hour);
+        assert!(log.contains("without its agent scope"), "{log}");
+    }
+    assert!(f.tree.path.exists() && f.j.data.receipts.is_empty());
+}
+#[test]
+fn a_short_session_while_a_worktree_is_checked_restarts_its_quiet_period() {
+    for (path, agent_days) in [(CLAUDE, Some(3)), (CODEX, Some(3)), ("mine/a", None)] {
+        // The session starts and ends before the first check, before the move
+        // or after it.
+        for at in 1..=3 {
+            let mut f = unfinished(path, agent_days);
+            f.j.data.session(&f.tree, "one".into(), true, f.now);
+            f.j.data.session(&f.tree, "one".into(), false, f.now);
+            check_at(&mut f, &Idle, 0);
+            check_at(&mut f, &Idle, 100);
+            let (dir, tree, now) = (f.j.dir.clone(), f.tree.clone(), f.now + 101 * HOUR);
+            let host = During {
+                looks: Cell::new(0),
+                at,
+                act: || {
+                    for start in [true, false] {
+                        let event = Event {
+                            tree: tree.clone(),
+                            session: "brief".into(),
+                            start,
+                            at: now,
+                        };
+                        journal::record(&dir, &event).unwrap();
+                    }
+                },
+            };
+            let log = check_at(&mut f, &host, 101);
+            assert!(log.contains("Skipped · A session just ran"), "{at}: {log}");
+            if at == 3 {
+                // It had already moved, so a person has to bring it back.
+                assert_eq!(f.j.data.receipts[0].phase, Phase::Intent);
+                maintenance::restore(&mut f.j, "R000001", now).unwrap();
+            } else {
+                assert!(f.j.data.receipts.is_empty(), "{at}: {log}");
+            }
+            assert!(f.tree.path.join("dist/index.html").is_file());
+            let log = check_at(&mut f, &Idle, 102);
+            assert!(!log.contains("Staged") && f.tree.path.exists(), "{log}");
+        }
+    }
+}
+#[test]
+fn a_main_checkout_that_changes_during_removal_leaves_the_last_copy() {
+    // While the build folder is deleted, and just before the copy goes.
+    for at in [3, 4] {
+        let mut f = with_copies(CLAUDE);
+        for hour in &CHECKS[..3] {
+            check_at(&mut f, &Idle, *hour);
+        }
+        let main = f.tree.repo.join(SETTINGS);
+        let host = During {
+            looks: Cell::new(0),
+            at,
+            act: || fs::write(&main, "changed").unwrap(),
+        };
+        let log = check_at(&mut f, &host, 102);
+        assert!(log.contains("no longer matches"), "{at}: {log}");
+        maintenance::restore(&mut f.j, "R000001", f.now + 102 * HOUR).unwrap();
+        let copy = fs::read_to_string(f.tree.path.join(SETTINGS)).unwrap();
+        assert_eq!(copy, r#"{"permissions":{}}"#);
+    }
 }
 #[test]
 fn agent_worktrees_need_their_own_approval_on_the_command_line() {
@@ -2688,6 +2793,17 @@ fn agent_worktrees_need_their_own_approval_on_the_command_line() {
     assert!(ok && text.contains("7 quiet days"), "{text}");
     assert!(text.contains("Codex and Claude Code worktrees for agent/*"));
     assert!(text.contains("1 hour to undo  ·  branches kept"), "{text}");
+
+    // Codex can keep its worktrees elsewhere, and none has to be there yet.
+    let home = f.tree.repo.parent().unwrap().join("other");
+    let root = home.join("worktrees");
+    fs::create_dir_all(&root).unwrap();
+    let args = ["auto", "merged", "--prefix", "codex/", "--root"];
+    let mut preview = botmop(&f, &[&args[..], &[root.to_str().unwrap()]].concat());
+    assert!(preview.output().unwrap().status.success());
+    let out = preview.env("CODEX_HOME", &home).output().unwrap();
+    let text = String::from_utf8(out.stderr).unwrap();
+    assert!(text.contains("add --agents"), "{text}");
 }
 /// Run the real command against a private folder of its own.
 fn botmop(f: &Fixture, args: &[&str]) -> Command {

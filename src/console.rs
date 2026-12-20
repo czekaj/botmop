@@ -49,12 +49,12 @@ pub fn rule(rule: &botmop::journal::Rule) {
             base,
             existing,
             generated,
-            agent_days,
+            agents,
             ..
         } => println!(
             "  Retire merged {}worktrees  ·  {}* → {}  ·  {}  ·  {}{}",
-            if agent_days.is_some() { "agent " } else { "" },
-            safe(prefix),
+            if agents.is_some() { "agent " } else { "" },
+            safe(agents.as_ref().map_or(prefix, |a| &a.prefix)),
             safe(base),
             if *existing {
                 "Includes past merges"
@@ -66,7 +66,9 @@ pub fn rule(rule: &botmop::journal::Rule) {
             } else {
                 "Any ignored file blocks removal"
             },
-            agent_days.map_or(String::new(), |days| format!("  ·  {days} quiet days"))
+            agents
+                .as_ref()
+                .map_or(String::new(), |a| format!("  ·  {} quiet days", a.days))
         ),
     }
 }

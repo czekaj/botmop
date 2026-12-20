@@ -96,12 +96,20 @@ pub enum Action {
         /// Rules approved before this existed still refuse every extra file.
         #[serde(default)]
         generated: bool,
-        /// Quiet days before a Codex or Claude Code worktree goes. A rule has
-        /// this or covers ordinary worktrees, as every rule approved before
-        /// this existed does.
+        /// A rule has this or covers ordinary worktrees, as every rule
+        /// approved before this existed does. `prefix` is empty beside it.
+        /// That matches nothing, so an earlier Botmop that doesn't know this
+        /// field can't take the rule for one about ordinary worktrees.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        agent_days: Option<u64>,
+        agents: Option<Agents>,
     },
+}
+/// The Codex and Claude Code worktrees that a merged rule covers.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Agents {
+    pub prefix: String,
+    /// Quiet days before a worktree goes.
+    pub days: u64,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Rule {

@@ -283,11 +283,19 @@ impl Owner {
         }
     }
 }
+/// Where Codex keeps its worktrees when CODEX_HOME names another folder.
+pub fn codex_worktrees() -> Option<PathBuf> {
+    env::var_os("CODEX_HOME").map(|home| PathBuf::from(home).join("worktrees"))
+}
+/// Whether a path is inside Codex's own folder, and whether it is inside
+/// Claude Code's. The folder can still be empty.
+pub fn agent_folder(path: &Path) -> (bool, bool) {
+    let inside = |name: &str| path.components().any(|c| c.as_os_str() == name);
+    let codex = codex_worktrees().is_some_and(|root| path.starts_with(root));
+    (codex || inside(".codex"), inside(".claude"))
+}
 fn owner(path: &Path, admin: &Path) -> Result<Owner> {
-    let mut codex = path.components().any(|c| c.as_os_str() == ".codex")
-        || env::var_os("CODEX_HOME")
-            .is_some_and(|p| path.starts_with(PathBuf::from(p).join("worktrees")));
-    let mut claude = path.components().any(|c| c.as_os_str() == ".claude");
+    let (mut codex, mut claude) = agent_folder(path);
     for e in fs::read_dir(admin)? {
         let name = e?.file_name().to_string_lossy().to_lowercase();
         codex |= name.contains("codex");

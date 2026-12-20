@@ -96,11 +96,12 @@ botmop auto merged --agents --days 3 --root .claude/worktrees \
 
 For Codex, use `--root ~/.codex/worktrees` and the branch prefix you use there. The prefix ends in `/` or `-`, so `worktree-` works too. In `botmop init`, choose the agent’s worktree directory and then the merge option.
 
-Do these three things in this order.
+Do these four things in this order.
 
-1. Set up both [session hooks](#agent-sessions), `SessionStart` and `SessionEnd`.
-2. Approve the rule. The hooks record sessions only where a rule covers the worktree.
-3. End every session that started before that. Botmop has no record of those.
+1. Update the Botmop that your schedule and session hooks run to 0.3.2 or later. An earlier version skips these worktrees and saves the rule without its agent scope. `botmop status` then asks you to add the rule again.
+2. Set up both [session hooks](#agent-sessions), `SessionStart` and `SessionEnd`.
+3. Approve the rule. The hooks record sessions only where a rule covers the worktree.
+4. End every session that started before that. Botmop has no record of those.
 
 The [merge checks and the undo hour](#merged-pull-requests) are the same as for other worktrees. Botmop also requires all of these.
 
@@ -118,7 +119,7 @@ Three things that agent tools copy from the main checkout can go along. Each has
 - A `node_modules` link to the main checkout’s own folder, which stays in place
 - The `.claude` folder and an empty `.claude/.cc-writes` folder
 
-Any other extra file keeps the worktree, such as `.env`, your own notes or edited settings. So does a Swift `.build` folder that holds a dependency’s repository, until you [clean that folder](#generated-files). `botmop status` gives the reason for each worktree it kept.
+Build and package folders that pass Botmop’s checks go too, as with other worktrees. Any other extra file keeps the worktree, such as `.env`, your own notes or edited settings. So does a Swift `.build` folder that holds a dependency’s repository, until you [clean that folder](#generated-files). `botmop status` gives the reason for each worktree it kept.
 
 **A rule keeps the scope you approved.** One without `--agents` never removes a Codex or Claude Code worktree, and one with it never removes any other.
 

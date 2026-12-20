@@ -2,8 +2,8 @@
 
 ## 0.3.2
 
-- Remove finished Codex and Claude Code worktrees on a schedule, also while the apps are open. Run `botmop init` and choose the merge option for the agent’s worktree directory, or add `--agents` to `botmop auto merged`. A worktree goes after its PR merges, every recorded session in it ends and at least three quiet days pass. You have an hour to undo it, and the branch stays. Set up the session hooks before you approve the rule.
-- Let Claude settings and a `node_modules` link go with an agent’s worktree when they match the main checkout exactly. Any other extra file keeps the worktree.
+- Remove finished Codex and Claude Code worktrees on a schedule, also while the apps are open. Run `botmop init` and choose the merge option for the agent’s worktree directory, or add `--agents` to `botmop auto merged`. A worktree goes after its PR merges, every recorded session in it ends and at least three quiet days pass. You have an hour to undo it, and the branch stays. Update the Botmop that your schedule and session hooks run, and set up the hooks, before you approve the rule.
+- Let Claude settings and a `node_modules` link go with an agent’s worktree when they match the main checkout exactly. Build and package folders that pass Botmop’s checks go too, as with other worktrees. Any other extra file keeps the worktree.
 - Show how long each worktree under such a rule has been quiet, or why Botmop kept it, in `botmop status`.
 - Keep a worktree under every merged PR rule while its Swift `.build` folder holds a dependency’s repository, as interactive removal does. Clean `.build` first.
 - Rules you approved earlier keep their scope. They never remove a Codex or Claude Code worktree.
