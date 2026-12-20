@@ -366,7 +366,7 @@ pub struct Entry {
     pub identity: Identity,
     pub digest: String,
 }
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct Manifest {
     pub entries: Vec<Entry>,
     /// Every name, identity, size and time. Nothing has to be read for it, so

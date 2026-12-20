@@ -228,13 +228,19 @@ fn ask(label: &str) -> Result<Option<String>> {
 }
 
 fn roots(trees: &[Tree]) -> Vec<PathBuf> {
+    let codex = git::codex_worktrees();
+    let agent = |p: &Path| {
+        p.ends_with(".codex/worktrees")
+            || p.ends_with(".claude/worktrees")
+            || codex.as_deref() == Some(p)
+    };
     let mut candidates = BTreeSet::new();
     for t in trees {
         if let Some(root) = t
             .path
             .ancestors()
             .skip(1)
-            .find(|p| p.ends_with(".codex/worktrees") || p.ends_with(".claude/worktrees"))
+            .find(|p| agent(p))
             .or_else(|| t.path.parent())
             && !t.repo.starts_with(root)
         {
@@ -316,6 +322,43 @@ fn paths(input: &str, choices: &[PathBuf]) -> Result<Vec<PathBuf>> {
     Ok(selected.into_iter().collect())
 }
 
+const RETIRE: &str = "Retire clean worktrees after a verified GitHub merge";
+/// Whether an agent's worktrees are under this root, or will be.
+fn managed_root(root: &Path, trees: &[&Tree]) -> bool {
+    git::agent_folder(root) != (false, false) || trees.iter().any(|t| t.owner != Owner::Git)
+}
+fn quiet_days(form: &mut super::ui::Wizard, title: &str) -> Result<Option<u64>> {
+    let periods = [3, 7, 14, 30];
+    let mut options = periods
+        .iter()
+        .map(|n| format!("{n} quiet days"))
+        .collect::<Vec<_>>();
+    options.push("Enter a different period…".into());
+    let Some(age) = form.select(
+        title,
+        &options,
+        false,
+        "A change, a new session or a program using the worktree restarts the quiet period.",
+    )?
+    else {
+        return Ok(None);
+    };
+    if let Some(n) = periods.get(age[0]) {
+        return Ok(Some(*n));
+    }
+    let Some(input) = form.input("Quiet days before cleanup", "3")? else {
+        return Ok(None);
+    };
+    parse_days(&input).map(Some)
+}
+fn parse_days(input: &str) -> Result<u64> {
+    let days = input
+        .parse::<u64>()
+        .context("enter a whole number of days")?;
+    ensure!((3..=3650).contains(&days), "choose 3 to 3650 quiet days");
+    Ok(days)
+}
+
 fn interactive_rule(
     trees: &[Tree],
     roots: &[PathBuf],
@@ -351,14 +394,11 @@ fn interactive_rule(
         .iter()
         .filter(|t| t.path.starts_with(&root) && t.path != root)
         .collect::<Vec<_>>();
-    let managed = root
-        .components()
-        .any(|c| c.as_os_str() == ".codex" || c.as_os_str() == ".claude")
-        || matching.iter().any(|t| t.owner != Owner::Git);
-    let mut kinds = vec!["Clean generated files and keep worktrees".into()];
-    if !managed {
-        kinds.push("Retire clean worktrees after a verified GitHub merge".into())
-    }
+    let managed = managed_root(&root, &matching);
+    let kinds = [
+        "Clean generated files and keep worktrees".into(),
+        RETIRE.into(),
+    ];
     let grant = Grant {
         root,
         enable: true,
@@ -369,7 +409,7 @@ fn interactive_rule(
         &kinds,
         false,
         if managed {
-            "Agent worktrees require session hooks. The app manages the checkout."
+            "Both need session hooks for agent worktrees. Each has its own approval."
         } else {
             "Generated files and merged worktrees need separate approvals."
         },
@@ -378,7 +418,14 @@ fn interactive_rule(
         return Ok(None);
     };
     if kind[0] == 1 {
-        let Some(prefix) = form.input("Source branch prefix", "agent/")? else {
+        let prefix = if !managed {
+            "agent/"
+        } else if git::agent_folder(&grant.root).0 {
+            "codex/"
+        } else {
+            "claude/"
+        };
+        let Some(prefix) = form.input("Source branch prefix", prefix)? else {
             return Ok(None);
         };
         let Some(base) = form.input("Destination branch", "main")? else {
@@ -388,16 +435,30 @@ fn interactive_rule(
             "Which merges count?",
             &["Future merges only".into(), "Include past merges".into()],
             false,
-            "Every checkout still needs 24 quiet hours and a fresh merge check.",
+            if managed {
+                "Every worktree still needs its quiet days and a fresh merge check."
+            } else {
+                "Every checkout still needs 24 quiet hours and a fresh merge check."
+            },
         )?
         else {
             return Ok(None);
+        };
+        let days = if managed {
+            let Some(days) = quiet_days(form, "How long should a worktree stay unused?")? else {
+                return Ok(None);
+            };
+            Some(days)
+        } else {
+            None
         };
         return Ok(Some(Auto::Merged {
             grant,
             prefix,
             base,
             include_existing: past[0] == 1,
+            agents: managed,
+            days,
         }));
     }
     let suggestions = suggestions(&matching);
@@ -426,32 +487,9 @@ fn interactive_rule(
             chosen.extend(paths(&list, &[])?);
         }
     }
-    let periods = [3, 7, 14, 30];
-    let mut options = periods
-        .iter()
-        .map(|n| format!("{n} quiet days"))
-        .collect::<Vec<_>>();
-    options.push("Enter a different period…".into());
-    let Some(age) = form.select(
-        "How long should files stay unchanged?",
-        &options,
-        false,
-        "A change, a new session or a program using the worktree restarts the quiet period.",
-    )?
-    else {
+    let Some(days) = quiet_days(form, "How long should files stay unchanged?")? else {
         return Ok(None);
     };
-    let days = if let Some(n) = periods.get(age[0]) {
-        *n
-    } else {
-        let Some(input) = form.input("Quiet days before cleanup", "3")? else {
-            return Ok(None);
-        };
-        input
-            .parse::<u64>()
-            .context("enter a whole number of days")?
-    };
-    ensure!((3..=3650).contains(&days), "choose 3 to 3650 quiet days");
     Ok(Some(Auto::Outputs {
         grant,
         path: chosen.into_iter().collect(),
@@ -525,17 +563,11 @@ pub fn init(cli: &Cli, preview: bool) -> Result<()> {
         .iter()
         .filter(|t| t.path.starts_with(&root) && t.path != root)
         .collect();
-    let managed = root
-        .components()
-        .any(|c| c.as_os_str() == ".codex" || c.as_os_str() == ".claude")
-        || matching.iter().any(|t| t.owner != Owner::Git);
+    let managed = managed_root(&root, &matching);
     println!("\n  1  Clear generated files and keep the worktrees");
-    if !managed {
-        println!("  2  Retire clean worktrees after a verified GitHub merge")
-    } else {
-        println!(
-            "Agent worktrees require session hooks for scheduled cleanup. The app keeps control of the checkout."
-        )
+    println!("  2  {RETIRE}");
+    if managed {
+        println!("Both need session hooks for agent worktrees.")
     }
     let Some(choice) = ask("Choose a rule [1]")? else {
         return Ok(());
@@ -545,8 +577,13 @@ pub fn init(cli: &Cli, preview: bool) -> Result<()> {
         enable: true,
         preview: false,
     };
-    let request = if choice == "2" && !managed {
-        let Some(prefix) = ask("Source branch prefix, such as agent/")? else {
+    let request = if choice == "2" {
+        let Some(prefix) = ask(if managed {
+            "Source branch prefix, such as claude/ or codex/"
+        } else {
+            "Source branch prefix, such as agent/"
+        })?
+        else {
             return Ok(());
         };
         let Some(base) = ask("Destination branch [main]")? else {
@@ -555,11 +592,25 @@ pub fn init(cli: &Cli, preview: bool) -> Result<()> {
         let Some(past) = ask("Include past merges? [y/N]")? else {
             return Ok(());
         };
+        let days = if managed {
+            let Some(timing) = ask("Quiet days before removal [3]")? else {
+                return Ok(());
+            };
+            Some(if timing.is_empty() {
+                super::AGENT_DAYS
+            } else {
+                parse_days(&timing)?
+            })
+        } else {
+            None
+        };
         Auto::Merged {
             grant,
             prefix,
             base: if base.is_empty() { "main".into() } else { base },
             include_existing: past.eq_ignore_ascii_case("y"),
+            agents: managed,
+            days,
         }
     } else {
         ensure!(choice.is_empty() || choice == "1", "choose a listed rule");
@@ -584,11 +635,8 @@ pub fn init(cli: &Cli, preview: bool) -> Result<()> {
         let days = if timing.is_empty() {
             3
         } else {
-            timing
-                .parse::<u64>()
-                .context("enter a whole number of days")?
+            parse_days(&timing)?
         };
-        ensure!((3..=3650).contains(&days), "choose 3 to 3650 quiet days");
         Auto::Outputs {
             grant,
             path,

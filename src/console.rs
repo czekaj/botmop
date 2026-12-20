@@ -30,6 +30,10 @@ pub fn rule(rule: &botmop::journal::Rule) {
         human_path(&rule.repo),
         human_path(&rule.root)
     );
+    if rule.incomplete() {
+        println!("  {}", policy::describe("incomplete_rule"));
+        return;
+    }
     match &rule.action {
         Action::Outputs {
             paths,
@@ -49,10 +53,12 @@ pub fn rule(rule: &botmop::journal::Rule) {
             base,
             existing,
             generated,
+            agents,
             ..
         } => println!(
-            "  Retire merged worktrees  ·  {}* → {}  ·  {}  ·  {}",
-            safe(prefix),
+            "  Retire merged {}worktrees  ·  {}* → {}  ·  {}  ·  {}{}",
+            if agents.is_some() { "agent " } else { "" },
+            safe(agents.as_ref().map_or(prefix, |a| &a.prefix)),
             safe(base),
             if *existing {
                 "Includes past merges"
@@ -63,7 +69,10 @@ pub fn rule(rule: &botmop::journal::Rule) {
                 "Includes build and package folders"
             } else {
                 "Any ignored file blocks removal"
-            }
+            },
+            agents
+                .as_ref()
+                .map_or(String::new(), |a| format!("  ·  {} quiet days", a.days))
         ),
     }
 }

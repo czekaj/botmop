@@ -8,7 +8,7 @@ Run `botmop init` in your main checkout.
 
 1. Choose the directory that contains your linked worktrees.
 2. Pick [generated files](#generated-files) or [whole worktrees after a merge](#merged-pull-requests).
-3. For files, choose the exact folders, idle period and [cleanup method](first-run.md#choose-how-to-clean). For worktrees, choose the branch prefix, target branch and whether to include past merges.
+3. For files, choose the exact folders, idle period and [cleanup method](first-run.md#choose-how-to-clean). For worktrees, choose the branch prefix, target branch and whether to include past merges. Codex and Claude Code worktrees also need an idle period.
 4. Review the paths and type `ENABLE` to save the rule locally.
 
 Setup leaves files in place. The rule takes effect the next time `botmop run` executes. If you haven’t scheduled checks on [macOS](#schedule-on-macos) or [Linux](#schedule-on-linux), set them up after reviewing the requirements below.
@@ -69,7 +69,7 @@ The idle period starts again when you clear it.
 
 ### Merged pull requests
 
-Use this rule for ordinary Git worktrees **outside Codex and Claude Code storage**. It removes the checkout through Git and keeps the branch. Your Trash preference applies only to generated files.
+This rule covers ordinary Git worktrees. [Codex and Claude Code worktrees](#finished-codex-and-claude-code-worktrees) need a rule of their own. It removes the checkout through Git and keeps the branch. Your Trash preference applies only to generated files.
 
 ```sh
 botmop auto merged --root ~/worktrees/beacon \
@@ -85,6 +85,44 @@ The preview reads local Git settings. To enable the rule, you need a `github.com
 
 **Rules you approved in 0.1.0 still refuse every ignored file.** To include build and package folders, run `botmop auto disable <RULE_ID>` and approve the rule again.
 
+### Finished Codex and Claude Code worktrees
+
+Add `--agents` to remove the worktrees that Codex and Claude Code leave behind after their PRs merge. Branches stay.
+
+```sh
+botmop auto merged --agents --days 3 --root .claude/worktrees \
+  --prefix claude/ --base main --preview
+```
+
+For Codex, use `--root ~/.codex/worktrees` and the branch prefix you use there. The prefix ends in `/` or `-`, so `worktree-` works too. In `botmop init`, choose the agent’s worktree directory and then the merge option.
+
+Do these four things in this order.
+
+1. Update the Botmop that your schedule and session hooks run to 0.3.2 or later. An earlier version skips these worktrees and saves the rule without its agent scope. `botmop status` then asks you to add the rule again.
+2. Set up both [session hooks](#agent-sessions), `SessionStart` and `SessionEnd`.
+3. Approve the rule. The hooks record sessions only where a rule covers the worktree.
+4. End every session that started before that. Botmop has no record of those.
+
+The [merge checks and the undo hour](#merged-pull-requests) are the same as for other worktrees. Botmop also requires all of these.
+
+- **The sessions are over.** At least one session was recorded in the worktree after you approved the rule, and every recorded one has ended. A worktree without such a record stays.
+- **The worktree is quiet** for the number of days you chose. Three is the minimum and the default. A change or a new session starts the count again.
+- **Nothing is using it.** A program that runs in the worktree or has a file open there keeps it. Codex and Claude Code can stay open for other work.
+
+A new session during the undo hour stops the removal. [Restore the worktree](safety.md#recovery) to continue in it.
+
+**An idle session that nobody recorded doesn’t protect its worktree.** Botmop notices it only while its program runs in the worktree or has a file open there. A desktop app can keep a chat without either. If that worktree meets every other requirement, Botmop removes it and the chat loses its folder. The commits stay on the branch, and an uncommitted change keeps the worktree. Pin a worktree you want to come back to with `botmop keep <WORKTREE_ID>`.
+
+Three things that agent tools copy from the main checkout can go along. Each has to match it exactly.
+
+- `.claude/settings.local.json` with the same contents as the main checkout’s file
+- A `node_modules` link to the main checkout’s own folder, which stays in place
+- The `.claude` folder and an empty `.claude/.cc-writes` folder
+
+Build and package folders that pass Botmop’s checks go too, as with other worktrees. Any other extra file keeps the worktree, such as `.env`, your own notes or edited settings. So does a Swift `.build` folder that holds a dependency’s repository, until you [clean that folder](#generated-files). `botmop status` gives the reason for each worktree it kept.
+
+**A rule keeps the scope you approved.** One without `--agents` never removes a Codex or Claude Code worktree, and one with it never removes any other.
+
 ## Schedule on macOS
 
 Check `botmop status` before scheduling. **Each run processes all enabled rules and queued folders.** The job uses the path to the Botmop executable that generates it, so run these commands from a stable installation.
@@ -94,7 +132,7 @@ mkdir -p ~/Library/LaunchAgents
 botmop launchd > ~/Library/LaunchAgents/dev.botmop.hourly.plist
 ```
 
-If you use `XDG_STATE_HOME` or executables outside the standard macOS and Homebrew paths, set the matching environment variables in the plist before loading it.
+If you use `XDG_STATE_HOME`, `CODEX_HOME` or executables outside the standard macOS and Homebrew paths, set the matching environment variables in the plist before loading it.
 
 ```sh
 plutil -lint ~/Library/LaunchAgents/dev.botmop.hourly.plist
@@ -113,7 +151,7 @@ botmop systemd service > ~/.config/systemd/user/botmop.service
 botmop systemd timer > ~/.config/systemd/user/botmop.timer
 ```
 
-If you use `XDG_STATE_HOME`, or keep Git or `gh` outside the standard paths, add the matching `Environment=` lines to the service before starting the timer.
+If you use `XDG_STATE_HOME` or `CODEX_HOME`, or keep Git or `gh` outside the standard paths, add the matching `Environment=` lines to the service before starting the timer.
 
 ```sh
 systemctl --user daemon-reload

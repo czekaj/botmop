@@ -9,7 +9,7 @@ use botmop::{
     disk, disposable,
     git::{self, Tree},
     inventory::{self, Options},
-    journal::{self, Action, Event, Journal, Phase, Rule, Target},
+    journal::{self, Action, Agents, Event, Journal, Phase, Rule, Target},
     maintenance::{self, Host},
     policy::{DAY, HOUR},
     provider::{Merge, Provider, Remote},
@@ -104,6 +104,11 @@ impl Fixture {
             j,
             now: botmop::now() + 4 * DAY,
         }
+    }
+    /// The journal that the botmop command uses in these tests.
+    fn command_journal(&self) -> Journal {
+        let home = self.tree.repo.parent().unwrap();
+        Journal::open(home.join("xdg/botmop")).unwrap()
     }
     /// Use output from the published build tools. scripts/test.sh provides it.
     fn real(project: &str, outputs: &[&str]) -> Option<Self> {
@@ -264,6 +269,9 @@ impl Fixture {
     }
     fn enroll(&mut self, action: Action) {
         let root = self.tree.path.parent().unwrap().to_owned();
+        self.enroll_at(root, action);
+    }
+    fn enroll_at(&mut self, root: PathBuf, action: Action) {
         self.j.data.rules.push(Rule {
             id: "A1".into(),
             repo: self.tree.repo.clone(),
@@ -285,6 +293,7 @@ impl Fixture {
             prefix: "agent/".into(),
             existing: true,
             generated: true,
+            agents: None,
         });
         let provider = Local {
             merged: self.now,
@@ -550,6 +559,7 @@ fn retired(f: &mut Fixture, generated: bool) -> bool {
         prefix: "agent/".into(),
         existing: true,
         generated,
+        agents: None,
     });
     let provider = Local {
         merged: f.now,
@@ -1854,6 +1864,18 @@ fn real_linux_processes_hold_only_the_worktree_they_use() {
             Activity::observe()
         }
     }
+    /// Tests share one process. When another test starts a program, Linux first
+    /// copies that process with the files this one has open. The copy lets go
+    /// of them in a moment, so look again until only a program that stays is
+    /// left.
+    struct Settled([PathBuf; 2]);
+    impl Host for Settled {
+        fn snapshot(&self) -> Activity {
+            let mut looks = (0..500).map(|_| Activity::observe());
+            let quiet = looks.find(|a| !self.0.iter().any(|path| a.using(path)));
+            quiet.unwrap_or_else(Activity::observe)
+        }
+    }
     // cat waits for input, so it stays open until the test stops it.
     fn start(program: &Path, dir: &Path, out: Stdio) -> Child {
         Command::new(program)
@@ -1969,6 +1991,20 @@ fn real_linux_processes_hold_only_the_worktree_they_use() {
     maintenance::clean(&mut f.j, &batch, method, 3, &look_past, f.now).unwrap();
     assert!(!path.join("dist").exists());
     assert_eq!(f.j.data.receipts[1].phase, Phase::Removed);
+
+    // The same for a rule that removes an agent's whole worktree. Claude Code
+    // is open throughout. A second one that nobody recorded waits inside.
+    let mut f = finished(CLAUDE);
+    let unrecorded = start(&agent, &f.tree.path, Stdio::null());
+    for hour in CHECKS {
+        let log = check_at(&mut f, &Real, hour);
+        assert!(log.ends_with("Open file or working directory"), "{log}");
+    }
+    stop(unrecorded);
+    let settled = Settled([f.tree.path.clone(), f.j.stage("R000001")]);
+    let logs = CHECKS.map(|hour| check_at(&mut f, &settled, 200 + hour));
+    assert_eq!(f.j.data.receipts[0].phase, Phase::Removed, "{logs:?}");
+    assert!(!f.tree.path.exists());
     stop(child);
 }
 #[cfg(target_os = "linux")]
@@ -2209,6 +2245,702 @@ fn a_session_that_starts_during_cleanup_stops_it() {
     }
     assert_eq!(stopped, [3, 1]);
 }
+const CLAUDE: &str = "app/.claude/worktrees/done";
+const CODEX: &str = ".codex/worktrees/1a2b/app";
+/// A finished worktree where an agent tool puts it, with a build, an ended
+/// session and a rule that removes it after three quiet days.
+fn finished(path: &str) -> Fixture {
+    let mut f = unfinished(path, Some(3));
+    f.j.data.session(&f.tree, "one".into(), true, f.now);
+    f.j.data.session(&f.tree, "one".into(), false, f.now);
+    f
+}
+/// As `finished`, without any session on record.
+fn unfinished(path: &str, agent_days: Option<u64>) -> Fixture {
+    let mut f = Fixture::new();
+    let dir = f.tree.repo.parent().unwrap().to_owned();
+    let path = dir.join(path);
+    let add = [
+        "worktree",
+        "add",
+        "-b",
+        "agent/done",
+        path.to_str().unwrap(),
+    ];
+    git(&f.tree.repo, &add);
+    f.tree = git::lookup(&f.tree.repo, &path).unwrap();
+    f.site();
+    let root = path.ancestors().find(|p| p.ends_with("worktrees"));
+    let root = root.unwrap_or(path.parent().unwrap()).to_owned();
+    f.enroll_at(root, merged_into_main(agent_days));
+    f
+}
+fn merged_into_main(agent_days: Option<u64>) -> Action {
+    Action::Merged {
+        remote: Remote {
+            name: "test/app".into(),
+            id: 1,
+        },
+        base: "main".into(),
+        prefix: if agent_days.is_some() { "" } else { "agent/" }.into(),
+        existing: true,
+        generated: true,
+        agents: agent_days.map(|days| Agents {
+            prefix: "agent/".into(),
+            days,
+        }),
+    }
+}
+/// Something that happens at the given look at running programs.
+struct During<F: Fn()> {
+    looks: Cell<u32>,
+    at: u32,
+    act: F,
+}
+impl<F: Fn()> Host for During<F> {
+    fn snapshot(&self) -> Activity {
+        self.looks.set(self.looks.get() + 1);
+        if self.looks.get() == self.at {
+            (self.act)()
+        }
+        Activity::default()
+    }
+}
+/// GitHub merged exactly this commit and nothing else.
+struct MergedAt(String, u64);
+impl Provider for MergedAt {
+    fn identify(&self, _: &Path) -> Result<Remote> {
+        panic!("unexpected network setup")
+    }
+    fn check(&self, t: &Tree, _: &Remote, _: &str) -> Result<Merge> {
+        if t.head != self.0 {
+            bail!("no exact merged PR")
+        }
+        Ok(Merge {
+            number: 42,
+            merged: self.1,
+        })
+    }
+}
+/// The check at one hour after the rule was approved.
+fn check_at(f: &mut Fixture, host: &dyn Host, hour: u64) -> String {
+    let main = git_output(&f.tree.repo, &["rev-parse", "main"]);
+    let provider = MergedAt(main.trim().into(), f.now);
+    let now = f.now + hour * HOUR;
+    let log = maintenance::run(&mut f.j, host, &provider, now).unwrap();
+    log.join("\n")
+}
+/// Checks that remove a finished worktree: one to start the quiet period, one
+/// after it, one to confirm and one when the undo hour is over.
+const CHECKS: [u64; 4] = [0, 100, 101, 102];
+#[test]
+fn a_rule_removes_finished_claude_and_codex_worktrees_and_keeps_branches() {
+    for path in [CLAUDE, CODEX] {
+        let mut f = finished(path);
+        for hour in (0..72).step_by(2) {
+            let log = check_at(&mut f, &Idle, hour);
+            let quiet = format!("Waiting · Quiet for {} of 3 days", hour / 24);
+            assert!(log.ends_with(&quiet), "{path}: {log}");
+            assert!(f.tree.path.join("dist/index.html").is_file());
+        }
+        let log = check_at(&mut f, &Idle, 72);
+        assert!(log.contains("undo with botmop restore R000001"), "{log}");
+        assert!(!f.tree.path.exists() && f.j.stage("R000001").exists());
+
+        let log = check_at(&mut f, &Idle, 73);
+        assert!(log.contains("Removed checkout · branch kept"), "{log}");
+        assert!(!f.j.stage("R000001").exists());
+        let branch = git_output(&f.tree.repo, &["rev-parse", "refs/heads/agent/done"]);
+        assert_eq!(branch.trim(), f.tree.head);
+        // The main checkout and the other worktree aren't part of it.
+        assert!(f.tree.repo.join("package.json").is_file());
+        let other = f.tree.repo.parent().unwrap().join("workers/fix");
+        assert!(other.join("package.json").is_file());
+
+        // The commit is still there, so the worktree can come back later.
+        maintenance::restore(&mut f.j, "R000001", f.now + 4 * DAY).unwrap();
+        let back = git::lookup(&f.tree.repo, &f.tree.path).unwrap();
+        assert_eq!(back.head, f.tree.head);
+    }
+}
+#[test]
+fn a_removed_agent_worktree_can_be_undone_for_an_hour() {
+    for path in [CLAUDE, CODEX] {
+        let mut f = finished(path);
+        for hour in &CHECKS[..3] {
+            check_at(&mut f, &Idle, *hour);
+        }
+        assert!(!f.tree.path.exists());
+        maintenance::restore(&mut f.j, "R000001", f.now + 101 * HOUR).unwrap();
+        assert_eq!(f.tree.refresh().unwrap(), f.tree);
+        assert!(f.tree.path.join("dist/index.html").is_file());
+        // Someone wanted it back, so the rule leaves it alone from now on.
+        for hour in [102, 202, 203, 204] {
+            let log = check_at(&mut f, &Idle, hour);
+            assert!(log.contains("Pinned in Botmop"), "{log}");
+        }
+        assert!(f.tree.path.exists());
+    }
+}
+#[test]
+fn unfinished_agent_worktrees_stay_and_say_why() {
+    let put = |f: &Fixture, file: &str| drop(f.put(file, "keep"));
+    let ignore = |f: &Fixture, rule: &str| {
+        let exclude = f.tree.repo.join(".git/info/exclude");
+        fs::write(exclude, rule).unwrap();
+    };
+    type Setup<'a> = &'a dyn Fn(&mut Fixture);
+    let cases: &[(&str, Setup)] = &[
+        ("no exact merged PR", &|f| {
+            put(f, "feature.js");
+            git(&f.tree.path, &["add", "."]);
+            git(&f.tree.path, &["commit", "-m", "Not merged"]);
+        }),
+        ("Local changes or untracked files", &|f| {
+            put(f, "package.json")
+        }),
+        ("Local changes or untracked files", &|f| put(f, "notes.md")),
+        ("Extra files or directories", &|f| put(f, ".env")),
+        ("Extra files or directories", &|f| {
+            put(f, "dist/notes.html");
+        }),
+        ("Extra files or directories", &|f| {
+            ignore(f, ".claude/\n");
+            put(f, ".claude/plan.md");
+        }),
+        ("Extra files or directories", &|f| {
+            ignore(f, ".claude/\n");
+            put(f, ".claude/.cc-writes/plan.md");
+        }),
+        ("A recorded session is still open", &|f| {
+            f.j.data.session(&f.tree, "two".into(), true, f.now);
+        }),
+        ("no recorded session end", &|f| f.j.data.released.clear()),
+        ("no recorded session end", &|f| {
+            // Only a session before the rule was approved.
+            f.j.data.released.clear();
+            f.j.data.session(&f.tree, "one".into(), true, f.now - 1);
+            f.j.data.session(&f.tree, "one".into(), false, f.now - 1);
+        }),
+        ("Locked in Git", &|f| {
+            let path = f.tree.path.to_str().unwrap();
+            git(&f.tree.repo, &["worktree", "lock", path]);
+        }),
+        ("No branch checked out", &|f| {
+            git(&f.tree.path, &["checkout", "--detach"]);
+        }),
+        ("Pinned in Botmop", &|f| {
+            f.j.data.pins.insert(f.tree.id());
+        }),
+    ];
+    for path in [CLAUDE, CODEX] {
+        for (reason, setup) in cases {
+            let mut f = finished(path);
+            setup(&mut f);
+            // Both apps are open, so each reason has to hold by itself.
+            for hour in CHECKS {
+                let log = check_at(&mut f, &apps_open(), hour);
+                assert!(log.ends_with(reason), "{path}, {reason}: {log}");
+            }
+            assert!(f.tree.path.join("dist/index.html").is_file(), "{reason}");
+            assert!(f.j.data.receipts.is_empty(), "{reason}");
+        }
+    }
+}
+/// Codex and Claude Code are running, but not in any worktree.
+fn apps_open() -> At {
+    let mut a = Activity::default();
+    a.codex = true;
+    a.claude = true;
+    At(a)
+}
+#[test]
+fn an_open_app_does_not_keep_a_worktree_whose_sessions_ended() {
+    for path in [CLAUDE, CODEX] {
+        let mut f = finished(path);
+        for hour in CHECKS {
+            check_at(&mut f, &apps_open(), hour);
+        }
+        assert_eq!(f.j.data.receipts[0].phase, Phase::Removed);
+        assert!(!f.tree.path.exists() && !f.j.stage("R000001").exists());
+    }
+}
+#[test]
+fn a_session_in_the_undo_hour_keeps_an_agent_worktree() {
+    for path in [CLAUDE, CODEX] {
+        let mut f = finished(path);
+        for hour in &CHECKS[..3] {
+            check_at(&mut f, &apps_open(), *hour);
+        }
+        assert_eq!(f.j.data.receipts[0].phase, Phase::Staged);
+        // Not seeing what runs only makes it wait.
+        let mut blind = Activity::default();
+        blind.unavailable = true;
+        let log = check_at(&mut f, &At(blind), 102);
+        assert!(log.contains("Waiting · Cannot verify"), "{log}");
+        assert_eq!(f.j.data.receipts[0].phase, Phase::Staged);
+
+        f.j.data.session(&f.tree, "two".into(), true, f.now);
+        for hour in [103, 203, 204] {
+            check_at(&mut f, &apps_open(), hour);
+            assert_eq!(f.j.data.receipts[0].phase, Phase::Held);
+        }
+        maintenance::restore(&mut f.j, "R000001", f.now + 204 * HOUR).unwrap();
+        assert!(f.tree.path.join("dist/index.html").is_file());
+    }
+}
+#[test]
+fn the_undo_hour_starts_when_the_worktree_has_moved() {
+    /// A check that gets to this worktree 20 minutes after it began.
+    struct Slow;
+    impl Host for Slow {
+        fn snapshot(&self) -> Activity {
+            Activity::default()
+        }
+        fn now(&self, began: u64) -> u64 {
+            began + HOUR / 3
+        }
+    }
+    for (path, agent_days) in [(CLAUDE, Some(3)), ("mine/a", None)] {
+        let mut f = unfinished(path, agent_days);
+        f.j.data.session(&f.tree, "one".into(), true, f.now);
+        f.j.data.session(&f.tree, "one".into(), false, f.now);
+        for hour in &CHECKS[..3] {
+            check_at(&mut f, &Slow, *hour);
+        }
+        // Only 40 minutes have passed at the next check.
+        check_at(&mut f, &Slow, 102);
+        assert_eq!(f.j.data.receipts[0].phase, Phase::Staged);
+        check_at(&mut f, &Slow, 103);
+        assert_eq!(f.j.data.receipts[0].phase, Phase::Removed);
+    }
+    // Outside tests it's the real time, also behind the wrapper.
+    let system = maintenance::System;
+    assert!(maintenance::WithoutApps(&system).now(0) >= botmop::now() - 5);
+    assert_eq!(system.now(u64::MAX), u64::MAX);
+}
+#[test]
+fn a_program_in_the_moved_folder_stops_the_removal() {
+    /// A program opens a file there before the given look.
+    struct Opens(Cell<u32>, u32, PathBuf);
+    impl Host for Opens {
+        fn snapshot(&self) -> Activity {
+            self.0.set(self.0.get() + 1);
+            let mut a = Activity::default();
+            if self.0.get() >= self.1 {
+                a.paths.insert(self.2.clone());
+            }
+            a
+        }
+    }
+    // Every look until the copied settings go.
+    for at in 1..=4 {
+        let mut f = with_copies(CLAUDE);
+        for hour in &CHECKS[..3] {
+            check_at(&mut f, &Idle, *hour);
+        }
+        let staged = f.j.stage("R000001").join(SETTINGS);
+        let host = Opens(Cell::new(0), at, staged.clone());
+        let log = check_at(&mut f, &host, 102);
+        assert!(
+            log.contains("Held · Open file or working directory"),
+            "{at}: {log}"
+        );
+        assert!(staged.is_file(), "{at}");
+    }
+}
+#[test]
+fn a_short_session_while_the_files_go_stops_the_removal() {
+    /// A session starts and ends in the moved folder before the given look.
+    struct Brief(Cell<u32>, u32, PathBuf, Tree);
+    impl Host for Brief {
+        fn snapshot(&self) -> Activity {
+            self.0.set(self.0.get() + 1);
+            if self.0.get() == self.1 {
+                for start in [true, false] {
+                    let tree = self.3.clone();
+                    let event = Event {
+                        tree,
+                        session: "two".into(),
+                        start,
+                        at: botmop::now(),
+                    };
+                    journal::record(&self.2, &event).unwrap();
+                }
+            }
+            Activity::default()
+        }
+    }
+    // Every look, also the last one before Git removes the worktree.
+    for at in 1..=5 {
+        let mut f = with_copies(CLAUDE);
+        for hour in &CHECKS[..3] {
+            check_at(&mut f, &Idle, *hour);
+        }
+        let host = Brief(Cell::new(0), at, f.j.dir.clone(), f.tree.clone());
+        let log = check_at(&mut f, &host, 102);
+        assert!(log.contains("Held · "), "{at}: {log}");
+        assert_ne!(f.j.data.receipts[0].phase, Phase::Removed, "{at}");
+        assert!(f.j.stage("R000001").join(".git").is_file(), "{at}");
+    }
+}
+#[test]
+fn a_session_inside_the_moved_folder_stops_the_removal() {
+    let mut f = finished(CLAUDE);
+    let mut j = f.command_journal();
+    j.data = f.j.data.clone();
+    f.j = j;
+    for hour in &CHECKS[..3] {
+        check_at(&mut f, &Idle, *hour);
+    }
+    assert_eq!(f.j.data.receipts[0].phase, Phase::Staged);
+    let sent = |child: std::process::Child| {
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+    };
+    let inside = f.j.stage("R000001").join("dist");
+    sent(session_event(&f, "SessionStart", "two", &inside));
+    check_at(&mut f, &Idle, 102);
+    assert_eq!(f.j.data.receipts[0].phase, Phase::Held);
+
+    // It counts for the same worktree once a person brings it back.
+    maintenance::restore(&mut f.j, "R000001", f.now + 102 * HOUR).unwrap();
+    assert!(f.j.data.active(&f.tree.path));
+    sent(session_event(&f, "SessionEnd", "two", &f.tree.path));
+    f.j.receive().unwrap();
+    assert!(!f.j.data.active(&f.tree.path));
+}
+/// A Swift dependency's repository keeps the whole worktree, by a rule as by
+/// hand. The worktree can go once its build folder was cleaned by itself.
+#[test]
+fn a_rule_waits_until_a_swift_build_folder_is_cleaned() {
+    for agent_days in [None, Some(3)] {
+        let Some(mut f) = Fixture::swift("swift") else {
+            return;
+        };
+        if agent_days.is_some() {
+            let path = f.tree.repo.join(".claude/worktrees/swift");
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let (from, to) = (f.tree.path.to_str().unwrap(), path.to_str().unwrap());
+            git(&f.tree.repo, &["worktree", "move", from, to]);
+            let note = path.join(SWIFT_LENDER);
+            let line = fs::read_to_string(&note).unwrap();
+            rewrite(&note, &line.replace(from, to));
+            f.tree = git::lookup(&f.tree.repo, &path).unwrap();
+        }
+        assert_eq!(f.reason(".build"), "ready");
+        f.enroll(merged_into_main(agent_days));
+        f.j.data.session(&f.tree, "one".into(), true, f.now);
+        f.j.data.session(&f.tree, "one".into(), false, f.now);
+        let provider = Local {
+            merged: f.now,
+            failed: Cell::new(false),
+        };
+        let check = |f: &mut Fixture, hour| {
+            let now = f.now + hour * HOUR;
+            maintenance::run(&mut f.j, &Idle, &provider, now).unwrap()
+        };
+        for hour in CHECKS {
+            let log = check(&mut f, hour);
+            assert!(log[0].ends_with("Clean .build first"), "{log:?}");
+        }
+        assert!(f.tree.path.join(".build").exists() && f.j.data.receipts.is_empty());
+
+        // The session has to have ended three days ago for this too.
+        f.now += 200 * HOUR;
+        f.clean(".build");
+        for hour in CHECKS {
+            check(&mut f, hour);
+        }
+        assert_eq!(f.j.data.receipts[1].phase, Phase::Removed);
+        assert!(!f.tree.path.exists());
+    }
+}
+#[test]
+fn work_in_an_agent_worktree_starts_the_quiet_period_again() {
+    let changes: [&dyn Fn(&mut Fixture); 3] = [
+        &|f| drop(f.put("dist/assets/app-1234abcd.js", "console.log(2)")),
+        // The same contents written again still mean that someone was here.
+        &|f| f.site(),
+        &|f| {
+            let later = f.now + 50 * HOUR;
+            f.j.data.session(&f.tree, "two".into(), true, later);
+            f.j.data.session(&f.tree, "two".into(), false, later);
+        },
+    ];
+    for (i, change) in changes.iter().enumerate() {
+        let mut f = finished(CLAUDE);
+        // File times come from the real clock, so start from there.
+        f.now = botmop::now() + HOUR;
+        f.j.data.rules[0].created = f.now;
+        f.j.data.released.values_mut().for_each(|r| r.1 = f.now);
+        check_at(&mut f, &Idle, 0);
+        std::thread::sleep(Duration::from_millis(1100));
+        change(&mut f);
+        let mut removed = None;
+        for hour in (50..=124).step_by(2) {
+            let log = check_at(&mut f, &Idle, hour);
+            if !f.tree.path.exists() {
+                removed = Some(hour);
+                break;
+            }
+            assert!(log.contains("Waiting · Quiet"), "change {i}: {log}");
+        }
+        assert_eq!(removed, Some(122), "change {i}");
+    }
+}
+/// What an agent tool copies from the main checkout into a new worktree.
+fn with_copies(path: &str) -> Fixture {
+    let f = finished(path);
+    let repo = f.tree.repo.clone();
+    fs::create_dir_all(repo.join(".claude")).unwrap();
+    fs::write(repo.join(SETTINGS), r#"{"permissions":{}}"#).unwrap();
+    fs::create_dir(repo.join("node_modules")).unwrap();
+    fs::write(repo.join("node_modules/package.js"), "main").unwrap();
+    f.put(SETTINGS, r#"{"permissions":{}}"#);
+    fs::create_dir(f.tree.path.join(".claude/.cc-writes")).unwrap();
+    symlink(repo.join("node_modules"), f.tree.path.join("node_modules")).unwrap();
+    f
+}
+const SETTINGS: &str = ".claude/settings.local.json";
+#[test]
+fn copies_from_the_main_checkout_go_with_an_agent_worktree() {
+    for path in [CLAUDE, CODEX] {
+        for ignored in ["", ".claude/settings.local.json\nnode_modules\n"] {
+            let mut f = with_copies(path);
+            fs::write(f.tree.repo.join(".git/info/exclude"), ignored).unwrap();
+            for hour in &CHECKS[..3] {
+                check_at(&mut f, &Idle, *hour);
+            }
+            assert_eq!(f.j.data.receipts[0].phase, Phase::Staged);
+            // Undo brings them back too.
+            maintenance::restore(&mut f.j, "R000001", f.now + 101 * HOUR).unwrap();
+            assert!(f.tree.path.join(SETTINGS).is_file());
+            assert!(f.tree.path.join("node_modules/package.js").is_file());
+
+            f.j.data.pins.clear();
+            for hour in CHECKS {
+                check_at(&mut f, &Idle, 200 + hour);
+            }
+            assert_eq!(f.j.data.receipts[1].phase, Phase::Removed);
+            assert!(!f.tree.path.exists() && !f.j.stage("R000002").exists());
+            let packages = f.tree.repo.join("node_modules/package.js");
+            assert_eq!(fs::read_to_string(packages).unwrap(), "main");
+            assert!(f.tree.repo.join(SETTINGS).is_file());
+        }
+    }
+}
+#[test]
+fn a_copy_that_differs_from_the_main_checkout_keeps_the_worktree() {
+    let link = |f: &Fixture, target: &Path| {
+        let path = f.tree.path.join("node_modules");
+        fs::remove_file(&path).unwrap();
+        symlink(target, path).unwrap();
+    };
+    type Change<'a> = &'a dyn Fn(&Fixture);
+    let (extra, unusual) = (
+        "Extra files or directories",
+        "Link, mount, unusual file or different owner",
+    );
+    let changes: [(&str, Change); 5] = [
+        (extra, &|f| drop(f.put(SETTINGS, "mine"))),
+        (extra, &|f| {
+            fs::remove_file(f.tree.repo.join(SETTINGS)).unwrap();
+        }),
+        (unusual, &|f| {
+            link(f, &f.tree.repo.parent().unwrap().join("workers"));
+        }),
+        (unusual, &|f| link(f, Path::new("missing"))),
+        (unusual, &|f| {
+            let path = f.tree.path.join(SETTINGS);
+            fs::remove_file(&path).unwrap();
+            symlink(f.tree.repo.join(SETTINGS), path).unwrap();
+        }),
+    ];
+    for (i, (hidden, change)) in changes.iter().enumerate() {
+        for (ignored, reason) in [
+            ("", "Local changes or untracked files"),
+            (".claude/\nnode_modules\n", *hidden),
+        ] {
+            let mut f = with_copies(CLAUDE);
+            fs::write(f.tree.repo.join(".git/info/exclude"), ignored).unwrap();
+            change(&f);
+            for hour in CHECKS {
+                let log = check_at(&mut f, &Idle, hour);
+                assert!(log.ends_with(reason), "change {i}: {log}");
+            }
+            assert!(f.tree.path.exists() && f.j.data.receipts.is_empty());
+        }
+    }
+
+    // After the move, a change to either side keeps the files for a person.
+    for mine in [true, false] {
+        let mut f = with_copies(CLAUDE);
+        for hour in &CHECKS[..3] {
+            check_at(&mut f, &Idle, *hour);
+        }
+        let staged = f.j.stage("R000001");
+        let side = if mine { &staged } else { &f.tree.repo };
+        fs::write(side.join(SETTINGS), "changed").unwrap();
+        check_at(&mut f, &Idle, 102);
+        assert_eq!(f.j.data.receipts[0].phase, Phase::Held);
+        maintenance::restore(&mut f.j, "R000001", f.now + 102 * HOUR).unwrap();
+        assert!(f.tree.path.join(SETTINGS).is_file());
+        assert!(f.tree.path.join("dist/index.html").is_file());
+    }
+}
+#[test]
+fn rules_keep_to_the_worktrees_they_were_approved_for() {
+    // A rule without quiet days for agents, as every earlier version saved it.
+    for path in [CLAUDE, CODEX] {
+        let mut f = unfinished(path, None);
+        f.j.data.session(&f.tree, "one".into(), true, f.now);
+        f.j.data.session(&f.tree, "one".into(), false, f.now);
+        let saved = serde_json::to_string(&f.j.data.rules[0].action).unwrap();
+        assert!(!saved.contains("agents"), "{saved}");
+        f.j.data.rules[0].action = serde_json::from_str(&saved).unwrap();
+        for hour in CHECKS {
+            let log = check_at(&mut f, &Idle, hour);
+            assert!(log.contains("Skipped · Agent worktree"), "{log}");
+        }
+        assert!(f.tree.path.exists() && f.j.data.receipts.is_empty());
+    }
+
+    // A rule for agents leaves a worktree that a person made alone.
+    let mut f = unfinished("workers/mine", Some(3));
+    f.j.data.session(&f.tree, "one".into(), true, f.now);
+    f.j.data.session(&f.tree, "one".into(), false, f.now);
+    for hour in CHECKS {
+        let log = check_at(&mut f, &Idle, hour);
+        assert!(log.contains("Skipped · Not recognized as"), "{log}");
+    }
+    assert!(f.tree.path.exists());
+
+    // An earlier Botmop reads and saves that rule without its agent part. It
+    // must not pass for a rule about ordinary worktrees then.
+    let mut f = unfinished("workers/mine", Some(3));
+    let mut saved = serde_json::to_value(&f.j.data.rules[0].action).unwrap();
+    saved.as_object_mut().unwrap().remove("agents").unwrap();
+    assert_eq!(saved["prefix"], "");
+    f.j.data.rules[0].action = serde_json::from_value(saved).unwrap();
+    for hour in CHECKS {
+        let log = check_at(&mut f, &Idle, hour);
+        assert!(log.contains("without its agent scope"), "{log}");
+    }
+    assert!(f.tree.path.exists() && f.j.data.receipts.is_empty());
+    // A person who looks at the rule sees that too, also without a worktree.
+    let mut j = f.command_journal();
+    j.data.rules = f.j.data.rules.clone();
+    j.save().unwrap();
+    let out = botmop(&f, &["status"]).output().unwrap();
+    let status = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        status.contains("Disable it and add it again") && !status.contains("* →"),
+        "{status}"
+    );
+}
+#[test]
+fn a_short_session_while_a_worktree_is_checked_restarts_its_quiet_period() {
+    for (path, agent_days) in [(CLAUDE, Some(3)), (CODEX, Some(3)), ("mine/a", None)] {
+        // The session starts and ends before the first check, before the move
+        // or after it.
+        for at in 1..=3 {
+            let mut f = unfinished(path, agent_days);
+            f.j.data.session(&f.tree, "one".into(), true, f.now);
+            f.j.data.session(&f.tree, "one".into(), false, f.now);
+            check_at(&mut f, &Idle, 0);
+            check_at(&mut f, &Idle, 100);
+            let (dir, tree, now) = (f.j.dir.clone(), f.tree.clone(), f.now + 101 * HOUR);
+            let host = During {
+                looks: Cell::new(0),
+                at,
+                act: || {
+                    for start in [true, false] {
+                        let event = Event {
+                            tree: tree.clone(),
+                            session: "brief".into(),
+                            start,
+                            at: now,
+                        };
+                        journal::record(&dir, &event).unwrap();
+                    }
+                },
+            };
+            let log = check_at(&mut f, &host, 101);
+            assert!(log.contains("Skipped · A session just ran"), "{at}: {log}");
+            if at == 3 {
+                // It had already moved, so a person has to bring it back.
+                assert_eq!(f.j.data.receipts[0].phase, Phase::Intent);
+                maintenance::restore(&mut f.j, "R000001", now).unwrap();
+            } else {
+                assert!(f.j.data.receipts.is_empty(), "{at}: {log}");
+            }
+            assert!(f.tree.path.join("dist/index.html").is_file());
+            let log = check_at(&mut f, &Idle, 102);
+            assert!(!log.contains("Staged") && f.tree.path.exists(), "{log}");
+        }
+    }
+}
+#[test]
+fn a_main_checkout_that_changes_during_removal_leaves_the_last_copy() {
+    // While the build folder is deleted, and just before the copy goes.
+    for at in [3, 4] {
+        let mut f = with_copies(CLAUDE);
+        for hour in &CHECKS[..3] {
+            check_at(&mut f, &Idle, *hour);
+        }
+        let main = f.tree.repo.join(SETTINGS);
+        let host = During {
+            looks: Cell::new(0),
+            at,
+            act: || fs::write(&main, "changed").unwrap(),
+        };
+        let log = check_at(&mut f, &host, 102);
+        assert!(log.contains("no longer matches"), "{at}: {log}");
+        maintenance::restore(&mut f.j, "R000001", f.now + 102 * HOUR).unwrap();
+        let copy = fs::read_to_string(f.tree.path.join(SETTINGS)).unwrap();
+        assert_eq!(copy, r#"{"permissions":{}}"#);
+    }
+}
+#[test]
+fn agent_worktrees_need_their_own_approval_on_the_command_line() {
+    let f = unfinished(CLAUDE, Some(3));
+    let origin = "https://github.com/example/app.git";
+    git(&f.tree.repo, &["remote", "add", "origin", origin]);
+    let root = f.tree.path.parent().unwrap().to_str().unwrap();
+    let preview = |more: &[&str]| {
+        let args = ["auto", "merged", "--root", root, "--base", "main"];
+        let out = botmop(&f, &[&args, more].concat()).output().unwrap();
+        let text = [out.stdout, out.stderr].concat();
+        (out.status.success(), String::from_utf8(text).unwrap())
+    };
+    let (ok, text) = preview(&["--prefix", "agent/"]);
+    assert!(!ok && text.contains("add --agents"), "{text}");
+    let (ok, text) = preview(&["--prefix", "agent/", "--days", "7"]);
+    assert!(!ok && text.contains("--agents"), "{text}");
+    let (ok, text) = preview(&["--prefix", "agent/", "--agents", "--days", "2"]);
+    assert!(!ok && text.contains("3..=3650"), "{text}");
+    let (ok, text) = preview(&["--prefix", "worktree", "--agents"]);
+    assert!(!ok && text.contains("ending in / or -"), "{text}");
+
+    let (ok, text) = preview(&["--prefix", "worktree-", "--agents"]);
+    assert!(ok && text.contains("3 quiet days"), "{text}");
+    let (ok, text) = preview(&["--prefix", "agent/", "--agents", "--days", "7"]);
+    assert!(ok && text.contains("7 quiet days"), "{text}");
+    assert!(text.contains("Codex and Claude Code worktrees for agent/*"));
+    assert!(text.contains("1 hour to undo  ·  branches kept"), "{text}");
+
+    // Codex can keep its worktrees elsewhere, and none has to be there yet.
+    let home = f.tree.repo.parent().unwrap().join("other");
+    let root = home.join("worktrees");
+    fs::create_dir_all(&root).unwrap();
+    let args = ["auto", "merged", "--prefix", "codex/", "--root"];
+    let mut preview = botmop(&f, &[&args[..], &[root.to_str().unwrap()]].concat());
+    assert!(preview.output().unwrap().status.success());
+    let out = preview.env("CODEX_HOME", &home).output().unwrap();
+    let text = String::from_utf8(out.stderr).unwrap();
+    assert!(text.contains("add --agents"), "{text}");
+}
 /// Run the real command against a private folder of its own.
 fn botmop(f: &Fixture, args: &[&str]) -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_botmop"));
@@ -2219,6 +2951,18 @@ fn botmop(f: &Fixture, args: &[&str]) -> Command {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     c
+}
+/// Tell Botmop about a session as an agent does.
+fn session_event(f: &Fixture, event: &str, id: &str, cwd: &Path) -> std::process::Child {
+    let mut child = botmop(f, &["hook"]).spawn().unwrap();
+    let body = serde_json::json!({
+        "hook_event_name": event,
+        "session_id": id,
+        "cwd": cwd,
+    });
+    let mut input = child.stdin.take().unwrap();
+    input.write_all(body.to_string().as_bytes()).unwrap();
+    child
 }
 /// A home folder with nothing but the projects a test adds.
 struct Home(Fixture, PathBuf);
@@ -2441,17 +3185,7 @@ fn every_session_is_recorded_while_a_cleanup_runs() {
     running.save().unwrap();
     let send = |event: &str| {
         let hooks: Vec<_> = (0..8)
-            .map(|id| {
-                let mut child = botmop(&f, &["hook"]).spawn().unwrap();
-                let body = serde_json::json!({
-                    "hook_event_name": event,
-                    "session_id": format!("s{id}"),
-                    "cwd": f.tree.path,
-                });
-                let mut input = child.stdin.take().unwrap();
-                input.write_all(body.to_string().as_bytes()).unwrap();
-                child
-            })
+            .map(|id| session_event(&f, event, &format!("s{id}"), &f.tree.path))
             .collect();
         for hook in hooks {
             let out = hook.wait_with_output().unwrap();
@@ -2767,6 +3501,18 @@ fn stopping_after_the_last_deletion_does_not_block_the_worktree() {
     maintenance::restore(&mut f.j, "R000001", later).unwrap();
     assert!(f.tree.path.join("package.json").exists());
 }
+/// Close a journal and wait until its lock is free. When another test starts a
+/// program, Linux first copies this process, and the copy has the lock too
+/// until that program runs.
+fn close(j: Journal) {
+    let dir = j.dir.clone();
+    drop(j);
+    let mut tries = (0..5000).map(|_| {
+        std::thread::yield_now();
+        Journal::open(dir.clone())
+    });
+    assert!(tries.any(|j| j.is_ok()));
+}
 #[test]
 fn status_explains_the_last_check() {
     let mut f = Fixture::new();
@@ -2781,7 +3527,7 @@ fn status_explains_the_last_check() {
     j.data.pins.insert(f.tree.id());
     j.data.last_run = Some(botmop::now() + DAY);
     j.save().unwrap();
-    drop(j);
+    close(j);
     show(&["run"]);
     let failed = |text: &str| text.contains("Last run failed") && text.contains("clock moved");
     let status = show(&["status"]);
@@ -2794,7 +3540,7 @@ fn status_explains_the_last_check() {
 
     j.data.last_run = None;
     j.save().unwrap();
-    drop(j);
+    close(j);
     show(&["run"]);
     let status = show(&["status"]);
     assert!(status.contains("Last run  20"), "{status}");

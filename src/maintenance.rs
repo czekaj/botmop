@@ -2,10 +2,14 @@
 use crate::removal::Method;
 use crate::{
     activity::Activity,
-    disk,
+    artifact::Kind,
+    carried,
+    disk::{self, Manifest},
     git::{self, Owner, Tree},
     inventory::{self, Options},
-    journal::{Action, Evidence, Journal, Left, Pending, Phase, Receipt, Retirement, Rule, Target},
+    journal::{
+        Action, Agents, Evidence, Journal, Left, Pending, Phase, Receipt, Retirement, Rule, Target,
+    },
     policy::{self, DAY, MERGE_WAIT, OUTPUT_WAIT, UNDO, Watch},
     provider::{Merge, Provider},
 };
@@ -30,6 +34,10 @@ pub trait Host {
     fn trash(&self, _: &Path) -> Result<std::path::PathBuf> {
         bail!("Trash unavailable")
     }
+    /// The time now, in a check that began at `began`. Tests choose it.
+    fn now(&self, began: u64) -> u64 {
+        began
+    }
 }
 pub struct System;
 impl Host for System {
@@ -38,6 +46,9 @@ impl Host for System {
     }
     fn snapshot(&self) -> Activity {
         Activity::observe()
+    }
+    fn now(&self, began: u64) -> u64 {
+        crate::now().max(began)
     }
 }
 
@@ -52,6 +63,9 @@ impl Host for WithoutApps<'_> {
     }
     fn snapshot(&self) -> Activity {
         self.0.snapshot().without_apps()
+    }
+    fn now(&self, began: u64) -> u64 {
+        self.0.now(began)
     }
 }
 
@@ -363,14 +377,16 @@ fn merge_proof(t: &Tree, rule: &Rule, provider: &dyn Provider, now: u64) -> Resu
         base,
         prefix,
         existing,
+        agents,
         ..
     } = &rule.action
     else {
         bail!("wrong grant")
     };
+    let prefix = agents.as_ref().map_or(prefix, |a| &a.prefix);
     let branch = t.branch.as_ref().context("detached checkout")?;
     ensure!(
-        t.owner == Owner::Git && branch.starts_with(prefix) && !prefix.is_empty() && branch != base,
+        branch.starts_with(prefix) && !prefix.is_empty() && branch != base,
         "outside rule"
     );
     let evidence = provider.check(t, remote, base)?;
@@ -416,10 +432,28 @@ fn reference(t: &Tree, name: &str) -> Result<()> {
     );
     Ok(())
 }
+/// A move changes the path, and leaving .claude or .codex drops the owner.
 fn moved_matches(a: &Tree, b: &Tree) -> bool {
     let mut copy = a.clone();
     copy.path.clone_from(&b.path);
+    if b.owner == Owner::Git {
+        copy.owner = Owner::Git;
+    }
     &copy == b
+}
+/// Read every file of a checkout that a rule removes whole. Only an agent's
+/// may hold what its tool copied from the main checkout, which is returned.
+fn read_files(
+    t: &Tree,
+    owner: Owner,
+    generated: &BTreeMap<PathBuf, String>,
+) -> Result<(String, Manifest)> {
+    if owner == Owner::Git {
+        return Ok((t.pristine(generated)?, Manifest::default()));
+    }
+    let carried = carried::find(t)?;
+    let digest = t.pristine_beside(generated, &carried)?;
+    Ok((format!("{digest}-{}", carried.digest), carried))
 }
 struct Contexts<'a> {
     initial: Activity,
@@ -428,6 +462,15 @@ struct Contexts<'a> {
     now: u64,
 }
 
+/// Whether this worktree is still in the quiet period that just passed. Any
+/// session since then drops the record of it, even one that has ended.
+fn still_quiet(j: &Journal, rule: &Rule, t: &Tree) -> Result<()> {
+    ensure!(
+        j.data.watches.contains_key(&watch_key(rule, t)),
+        "session_ran"
+    );
+    Ok(())
+}
 fn stage_checkout(
     j: &mut Journal,
     t: &Tree,
@@ -447,10 +490,12 @@ fn stage_checkout(
         "cannot stage on this volume"
     );
     ensure!(
-        merge_proof(t, rule, ctx.provider, now)? == proof && t.pristine(&generated)? == digest,
+        merge_proof(t, rule, ctx.provider, now)? == proof
+            && read_files(t, t.owner, &generated)?.0 == digest,
         "merge or files changed"
     );
     check_idle(j, ctx.processes, t, &t.path)?;
+    still_quiet(j, rule, t)?;
     let i = move_checkout(
         j,
         t,
@@ -467,12 +512,14 @@ fn stage_checkout(
     let current = git::lookup(&t.repo, &j.stage(&id))?;
     ensure!(
         moved_matches(t, &current)
-            && current.pristine(&generated)? == digest
+            && read_files(&current, t.owner, &generated)?.0 == digest
             && disk::vacant(&t.path),
         "staged checkout changed"
     );
     check_idle(j, ctx.processes, &current, &t.path)?;
-    j.mark(i, Phase::Staged, now)?;
+    still_quiet(j, rule, t)?;
+    // The undo hour starts here. The check may have begun long before.
+    j.mark(i, Phase::Staged, ctx.processes.now(now))?;
     Ok(id)
 }
 
@@ -595,9 +642,16 @@ pub fn remove_checkout(
     current.check()?;
     reference(t, &format!("refs/botmop/recovery/{id}"))?;
     let before = disk::settled(&j.dir)?;
+    let ended = j.data.release_time(t);
     j.mark(i, Phase::Removing, now)?;
-    finish_checkout(j, i, &current, host, before, now)?;
+    finish_checkout(j, i, &current, host, (before, ended), now)?;
     Ok(id)
+}
+/// A session that starts once the files have begun to go can't hold the
+/// receipt any more. When it ends, the time its last session ended moves.
+fn no_session_since(j: &Journal, t: &Tree, ended: Option<u64>) -> Result<()> {
+    ensure!(j.data.release_time(t) == ended, "session_ran");
+    Ok(())
 }
 
 fn move_checkout(j: &mut Journal, t: &Tree, mut retirement: Retirement, now: u64) -> Result<usize> {
@@ -654,7 +708,8 @@ fn purge(j: &mut Journal, i: usize, ctx: &Contexts<'_>) -> Result<()> {
     let staged = j.stage(&r.id);
     let current = git::lookup(&t.repo, &staged)?;
     ensure!(
-        moved_matches(t, &current) && current.pristine(&retire.generated)? == retire.digest,
+        moved_matches(t, &current)
+            && read_files(&current, t.owner, &retire.generated)?.0 == retire.digest,
         "staged checkout changed"
     );
     ensure!(
@@ -662,8 +717,9 @@ fn purge(j: &mut Journal, i: usize, ctx: &Contexts<'_>) -> Result<()> {
         "PR changed"
     );
     reference(&current, &retire.recovery_ref)?;
+    let (digest, carried) = read_files(&current, t.owner, &retire.generated)?;
     ensure!(
-        current.refresh()? == current && current.pristine(&retire.generated)? == retire.digest,
+        current.refresh()? == current && digest == retire.digest,
         "checkout changed"
     );
     check_idle(j, ctx.processes, &current, &t.path)?;
@@ -673,23 +729,38 @@ fn purge(j: &mut Journal, i: usize, ctx: &Contexts<'_>) -> Result<()> {
     );
     // Scheduled removal covers only the generated folders in the rule.
     let before = disk::settled(&j.dir)?;
+    let ended = j.data.release_time(t);
     j.mark(i, Phase::Removing, ctx.now)?;
     for (rel, digest) in &retire.generated {
         let folder = staged.join(rel);
         let frozen = disk::manifest(&folder)?;
         ensure!(frozen.matches(digest), "generated_files_changed");
         check_idle(j, ctx.processes, &current, &t.path)?;
+        no_session_since(j, t, ended)?;
         disk::discard(&folder, &frozen)?;
     }
-    finish_checkout(j, i, &current, ctx.processes, before, ctx.now)
+    if !carried.entries.is_empty() {
+        check_idle(j, ctx.processes, &current, &t.path)?;
+        no_session_since(j, t, ended)?;
+        // Deleting the folders above took a while. The main checkout must
+        // still have each of these, because it keeps the only other one.
+        ensure!(
+            carried::find(&current)?.digest == carried.digest,
+            "copy_changed"
+        );
+        disk::discard(&staged, &carried)?;
+    }
+    finish_checkout(j, i, &current, ctx.processes, (before, ended), ctx.now)
 }
 
+/// It gets the free space and the end of the last session from just before
+/// the files began to go.
 fn finish_checkout(
     j: &mut Journal,
     i: usize,
     current: &Tree,
     host: &dyn Host,
-    before: u64,
+    (before, ended): (u64, Option<u64>),
     now: u64,
 ) -> Result<()> {
     let r = j.data.receipts[i].clone();
@@ -701,6 +772,7 @@ fn finish_checkout(
         "checkout changed"
     );
     check_idle(j, host, current, &t.path)?;
+    no_session_since(j, t, ended)?;
     let remove = [
         "worktree",
         "remove",
@@ -745,6 +817,9 @@ fn observe(
         .or_insert_with(|| Watch::new(proof.into(), now))
         .observe(proof, now, wait)
 }
+fn watch_key(rule: &Rule, t: &Tree) -> String {
+    format!("{}-{}", rule.id, t.id())
+}
 fn run_rule(
     j: &mut Journal,
     rule: &Rule,
@@ -755,7 +830,7 @@ fn run_rule(
     if !rule.covers(t) {
         return Ok(());
     }
-    let key = format!("{}-{}", rule.id, t.id());
+    let key = watch_key(rule, t);
     let now = ctx.now;
     let opts = Options {
         at: now,
@@ -826,32 +901,80 @@ fn run_rule(
         Action::Merged {
             prefix,
             generated: allowed,
+            agents,
             ..
         } => {
+            ensure!(!rule.incomplete(), "incomplete_rule");
+            let prefix = agents.as_ref().map_or(prefix, |a| &a.prefix);
+            ensure!(agents.is_none() || t.branch.is_some(), "no_branch");
             if !t.branch.as_ref().is_some_and(|b| b.starts_with(prefix)) {
                 return Ok(());
             }
+            let wait = match agents {
+                None => {
+                    ensure!(t.owner == Owner::Git, "owner_or_branch");
+                    MERGE_WAIT
+                }
+                Some(Agents { days, .. }) => {
+                    ensure!((3..=3650).contains(days), "invalid observation period");
+                    // A label can be missing, such as without CODEX_HOME.
+                    ensure!(
+                        matches!(t.owner, Owner::Codex | Owner::Claude),
+                        "other_owner"
+                    );
+                    ensure!(recorded, "no recorded session end");
+                    days * DAY
+                }
+            };
             let mut generated = BTreeMap::new();
+            let mut latest = 0;
             if *allowed {
                 let opts = Options {
                     downloads: true,
+                    carried: agents.is_some(),
                     ..opts
                 };
                 let row = inventory::inspect(t, &opts, &j.data, &activity)?;
+                // Interactive removal refuses such a worktree too. Its build
+                // folder has to be cleaned by itself first.
+                let swift = row.outputs.iter().any(|o| o.kind == Kind::Swift);
+                ensure!(row.stamp.is_some() || !swift, "build_repository");
+                if agents.is_some() {
+                    if let Some(code) = row.reasons.first() {
+                        bail!("{code}")
+                    }
+                    latest = row.usage.latest;
+                }
                 let ready = row.outputs.into_iter().filter(|o| o.reason == "ready");
                 generated.extend(ready.filter_map(|o| o.target).map(|t| (t.rel, t.digest)));
             }
-            let digest = t.pristine(&generated)?;
+            let (digest, _) = read_files(t, t.owner, &generated)?;
             let proof = merge_proof(t, rule, ctx.provider, now)?;
-            let fingerprint = crate::id(&serde_json::to_vec(&(t, &proof, &digest, &generated))?);
+            let mut seen = serde_json::to_vec(&(t, &proof, &digest, &generated))?;
+            if agents.is_some() {
+                // Also notice a change that leaves every file as it was.
+                seen.extend(latest.to_le_bytes());
+            }
             keys.insert(key.clone());
-            if observe(
+            let due = observe(
                 &mut j.data.watches,
                 key.clone(),
-                &fingerprint,
+                &crate::id(&seen),
                 now,
-                MERGE_WAIT,
-            ) {
+                wait,
+            );
+            if let Some(Agents { days, .. }) = agents
+                && !(due && latest <= now.saturating_sub(wait))
+            {
+                let since = j.data.watches[&key].first.max(latest);
+                let quiet = now.saturating_sub(since) / DAY;
+                let progress = if quiet < *days {
+                    format!("Quiet for {quiet} of {days} days")
+                } else {
+                    "Quiet long enough. The next check decides".into()
+                };
+                log.push(format!("{}  Waiting · {progress}", t.id()));
+            } else if due {
                 let id = stage_checkout(j, t, rule, proof, digest, generated, ctx)?;
                 log.push(format!(
                     "{id}  Staged {} · undo with botmop restore {id}",
@@ -919,6 +1042,14 @@ pub fn run(
         provider,
         now,
     };
+    // A merged rule takes an agent's worktree only after every session in it
+    // has ended, so an app that is only open doesn't hold it.
+    let past_apps = Contexts {
+        initial: ctx.initial.clone().without_apps(),
+        processes: &WithoutApps(p),
+        provider,
+        now,
+    };
     if j.data.last_run.is_some_and(|last| now < last) {
         j.data.freeze(None);
         j.save()?;
@@ -931,7 +1062,16 @@ pub fn run(
         }
         if r.phase == Phase::Staged && now.saturating_sub(r.changed) >= UNDO {
             let id = r.id.clone();
-            if let Err(e) = purge(j, i, &ctx) {
+            // As before staging, not seeing what runs makes an agent's
+            // worktree wait. It stays restorable meanwhile.
+            let waiting = past_apps.initial.reason(&j.stage(&id), r.tree.owner);
+            if r.tree.owner != Owner::Git
+                && let Some(code @ ("app_open" | "activity_unavailable")) = waiting
+            {
+                log.push(format!("{id}  Waiting · {}", policy::describe(code)));
+                continue;
+            }
+            if let Err(e) = purge(j, i, &past_apps) {
                 if j.data.receipts[i].phase == Phase::Staged {
                     j.mark(i, Phase::Held, now)?
                 }
@@ -943,6 +1083,10 @@ pub fn run(
     }
     queued(j, p, now, &mut log)?;
     for rule in j.data.rules.clone() {
+        let ctx = match rule.action {
+            Action::Merged { .. } => &past_apps,
+            Action::Outputs { .. } => &ctx,
+        };
         let trees = match rule.valid().and_then(|_| git::list(&rule.repo)) {
             Ok(t) => t,
             Err(e) => {
@@ -963,9 +1107,9 @@ pub fn run(
             if !rule.covers(&t) || t.path.starts_with(&j.dir) {
                 continue;
             }
-            let key = format!("{}-{}", rule.id, t.id());
+            let key = watch_key(&rule, &t);
             live.push(key.clone());
-            if let Err(e) = run_rule(j, &rule, &t, &ctx, &mut log) {
+            if let Err(e) = run_rule(j, &rule, &t, ctx, &mut log) {
                 j.data.watches.retain(|k, _| !k.starts_with(&key));
                 log.push(format!("{}  Skipped · {}", t.id(), policy::reason(&e)));
             }

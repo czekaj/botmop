@@ -3,6 +3,7 @@
 
 pub mod activity;
 pub mod artifact;
+pub mod carried;
 pub mod disk;
 pub mod disposable;
 pub mod git;

@@ -96,7 +96,20 @@ pub enum Action {
         /// Rules approved before this existed still refuse every extra file.
         #[serde(default)]
         generated: bool,
+        /// A rule has this or covers ordinary worktrees, as every rule
+        /// approved before this existed does. `prefix` is empty beside it.
+        /// That matches nothing, so an earlier Botmop that doesn't know this
+        /// field can't take the rule for one about ordinary worktrees.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agents: Option<Agents>,
     },
+}
+/// The Codex and Claude Code worktrees that a merged rule covers.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Agents {
+    pub prefix: String,
+    /// Quiet days before a worktree goes.
+    pub days: u64,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Rule {
@@ -125,6 +138,16 @@ impl Rule {
             && self.repo_id == t.repo_id
             && t.path.starts_with(&self.root)
             && t.path != self.root
+    }
+    /// Whether an earlier Botmop dropped a part of this rule that it doesn't
+    /// know. The rule covers nothing then.
+    pub fn incomplete(&self) -> bool {
+        match &self.action {
+            Action::Merged { prefix, agents, .. } => {
+                agents.as_ref().map_or(prefix, |a| &a.prefix).is_empty()
+            }
+            Action::Outputs { .. } => false,
+        }
     }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]

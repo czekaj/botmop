@@ -8,7 +8,7 @@ use botmop::{
     artifact::Kind,
     disk, git,
     inventory::{Options, Scan},
-    journal::{self, Action, Check, Event, Journal, Rule, Target},
+    journal::{self, Action, Agents, Check, Event, Journal, Rule, Target},
     maintenance::{self, System},
     policy::{DAY, UNDO},
     projects,
@@ -178,7 +178,7 @@ enum Auto {
         #[arg(long)]
         downloads: bool,
     },
-    /// Retire pristine Git-owned checkouts after a verified GitHub merge.
+    /// Remove clean worktrees after a verified GitHub merge. Branches stay.
     Merged {
         #[command(flatten)]
         grant: Grant,
@@ -191,6 +191,12 @@ enum Auto {
         /// Include already merged branches in this observation period.
         #[arg(long)]
         include_existing: bool,
+        /// Cover Codex and Claude Code worktrees instead of ordinary ones.
+        #[arg(long)]
+        agents: bool,
+        /// Required quiet days with --agents, at least three (default 3).
+        #[arg(long, requires = "agents", value_parser=clap::value_parser!(u64).range(3..=3650))]
+        days: Option<u64>,
     },
     /// Revoke one rule and freeze its pending retirements.
     Disable { id: String },
@@ -239,6 +245,8 @@ impl Removal {
         }
     }
 }
+/// Quiet days for a rule with --agents that doesn't name any.
+const AGENT_DAYS: u64 = 3;
 fn parse_size(s: &str) -> std::result::Result<u64, String> {
     let s = s.to_ascii_uppercase();
     let n = s.bytes().take_while(u8::is_ascii_digit).count();
@@ -340,6 +348,7 @@ fn show(cli: &Cli) -> Result<()> {
         downloads: scope.downloads,
         kinds: scope.kind.clone(),
         paths: scope.path.clone(),
+        carried: false,
         at: botmop::now(),
     };
     let dir = journal::location()?;
@@ -758,31 +767,43 @@ fn auto(cli: &Cli, auto: &Auto, mut form: Option<ui::Wizard>) -> Result<()> {
             base,
             prefix,
             include_existing,
+            agents,
+            days,
             ..
         } => {
             ensure!(
-                !prefix.is_empty()
-                    && prefix.ends_with('/')
-                    && !base.is_empty()
-                    && safe(base) == *base
-                    && safe(prefix) == *prefix,
-                "use a branch prefix ending in /"
+                !base.is_empty() && safe(base) == *base && safe(prefix) == *prefix,
+                "use plain branch names"
+            );
+            // Claude Code names some branches worktree-example.
+            ensure!(
+                prefix.len() > 1 && (prefix.ends_with('/') || (*agents && prefix.ends_with('-'))),
+                if *agents {
+                    "use a branch prefix ending in / or -, such as claude/ or worktree-"
+                } else {
+                    "use a branch prefix ending in /"
+                }
             );
             ensure!(
-                !root
-                    .components()
-                    .any(|c| c.as_os_str() == ".claude" || c.as_os_str() == ".codex"),
-                "choose a Git-owned root outside agent storage"
+                *agents || git::agent_folder(&root) == (false, false),
+                "choose a Git-owned root outside agent storage, or add --agents"
             );
-            format!(
-                "Read PRs from github.com/{} via gh. Retire clean checkouts for {prefix}* branches merged into {base}.\nBuild and package folders that Botmop can verify go with them. Any other ignored file blocks removal.\n{}  ·  24 quiet hours  ·  1 hour to undo  ·  branches kept",
-                provider::origin(&repo)?,
-                if *include_existing {
-                    "Includes past merges"
-                } else {
-                    "Future merges only"
-                }
-            )
+            let origin = provider::origin(&repo)?;
+            let past = if *include_existing {
+                "Includes past merges"
+            } else {
+                "Future merges only"
+            };
+            if *agents {
+                let days = days.unwrap_or(AGENT_DAYS);
+                format!(
+                    "Read PRs from github.com/{origin} via gh. Remove finished Codex and Claude Code worktrees for {prefix}* branches merged into {base}.\nBuild and package folders that Botmop can verify go with them. So do Claude settings and a node_modules link that match the main checkout. Any other ignored file blocks removal.\nEvery recorded session in a worktree has to end first. The app can stay open.\n{past}  ·  {days} quiet days  ·  1 hour to undo  ·  branches kept"
+                )
+            } else {
+                format!(
+                    "Read PRs from github.com/{origin} via gh. Retire clean checkouts for {prefix}* branches merged into {base}.\nBuild and package folders that Botmop can verify go with them. Any other ignored file blocks removal.\n{past}  ·  24 quiet hours  ·  1 hour to undo  ·  branches kept"
+                )
+            }
         }
         _ => unreachable!(),
     };
@@ -853,13 +874,23 @@ fn auto(cli: &Cli, auto: &Auto, mut form: Option<ui::Wizard>) -> Result<()> {
             base,
             prefix,
             include_existing,
+            agents,
+            days,
             ..
         } => Action::Merged {
             remote: Github.identify(&repo)?,
             base: base.clone(),
-            prefix: prefix.clone(),
+            prefix: if *agents {
+                String::new()
+            } else {
+                prefix.clone()
+            },
             existing: *include_existing,
             generated: true,
+            agents: agents.then(|| Agents {
+                prefix: prefix.clone(),
+                days: days.unwrap_or(AGENT_DAYS),
+            }),
         },
         _ => unreachable!(),
     };
@@ -919,6 +950,18 @@ fn hook() -> Result<()> {
         .or_else(|| {
             let mut queue = state.queue.into_iter().map(|x| x.target.tree);
             queue.find(|t| cwd.starts_with(&t.path))
+        })
+        .or_else(|| {
+            // A worktree that Botmop set aside is still the one it was.
+            let staged = |id: &str| path.join(id).canonicalize();
+            let mut aside = state.receipts.into_iter();
+            aside
+                .find(|r| {
+                    r.pending()
+                        && r.retirement.is_some()
+                        && staged(&r.id).is_ok_and(|dir| cwd.starts_with(dir))
+                })
+                .map(|r| r.tree)
         });
     let Some(t) = tree else { return Ok(()) };
     ensure!(!string("session_id")?.is_empty(), "empty session id");
