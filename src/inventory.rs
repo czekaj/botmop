@@ -1,7 +1,7 @@
 use crate::{
     activity::Activity,
-    artifact::{self, Kind},
-    disk::{self, Copies, Usage},
+    artifact::{self, Kind, Review},
+    disk::{self, Copies, Manifest, Usage},
     git::{self, History, Tree},
     journal::{State, Target},
     policy::{self, DAY},
@@ -63,6 +63,8 @@ pub struct Row {
     pub usage: Usage,
     pub reasons: Vec<String>,
     /// Metadata observed during the size scan, for a whole-checkout review.
+    /// None where the worktree can't be removed whole: it holds a file of
+    /// another owner, or a repository in a build folder.
     #[serde(skip)]
     pub stamp: Option<String>,
     pub outputs: Vec<Output>,
@@ -631,6 +633,10 @@ pub fn inspect(t: &Tree, options: &Options, state: &State, activity: &Activity) 
 }
 /// Whole-checkout eligibility only depends on Git, activity and age.
 /// The folder scan counts sizes during this same walk.
+///
+/// A worktree with a repository inside it is never removed whole, so it gets
+/// no stamp, even where the repository counts as part of a build folder for
+/// the folder scan.
 pub(crate) fn worktree(
     t: &Tree,
     options: &Options,
@@ -638,7 +644,7 @@ pub(crate) fn worktree(
     activity: &Activity,
     stop: &AtomicBool,
     mut visit: impl FnMut(&Path, &Path, &std::fs::Metadata, u64),
-) -> Result<(Vec<String>, u64, Option<String>)> {
+) -> Result<(Vec<String>, u64, Option<String>, Checked)> {
     let mut latest = 0;
     let mut reasons = vec![];
     if let Some(r) = state.held(t) {
@@ -650,6 +656,10 @@ pub(crate) fn worktree(
     let mut hash = blake3::Hasher::new();
     let uid = disk::uid();
     let mut owned = true;
+    // The folders Botmop cleans that the walk is inside, and those of them
+    // that hold a repository their build tool keeps there.
+    let mut stack: Vec<(PathBuf, Kind)> = vec![];
+    let mut lenders: BTreeMap<PathBuf, Kind> = BTreeMap::new();
     let mut walk = walkdir::WalkDir::new(&t.path)
         .sort_by_file_name()
         .follow_root_links(false)
@@ -660,16 +670,24 @@ pub(crate) fn worktree(
         let p = e.path();
         let rel = p.strip_prefix(&t.path)?;
         let m = e.metadata()?;
-        if m.dev() != t.root_id.dev
-            || !disk::valid_path(rel)
-            || (rel.ends_with(".git") && e.depth() > 1)
-        {
+        enter(&mut stack, rel, m.is_dir());
+        // A repository inside the worktree holds work that Botmop can't see,
+        // unless a build tool keeps it in a folder that is checked as a
+        // whole, as SwiftPM does with a dependency. Whether the folder passes
+        // that check is settled below.
+        let repository = rel.ends_with(".git") && e.depth() > 1;
+        let fetched = stack.last().filter(|(dir, kind)| {
+            let below = rel.strip_prefix(dir).ok();
+            repository && below.is_some_and(|below| kind.repository(below))
+        });
+        if m.dev() != t.root_id.dev || !disk::valid_path(rel) || (repository && fetched.is_none()) {
             reasons.push("incomplete".to_string());
             if m.is_dir() {
                 walk.skip_current_dir()
             }
             continue;
         }
+        lenders.extend(fetched.cloned());
         let changed = if m.is_dir() {
             state.changed(&m)
         } else {
@@ -680,6 +698,8 @@ pub(crate) fn worktree(
         disk::stamp_entry(&mut hash, rel, &m);
         visit(p, rel, &m, changed);
     }
+    // Where the walk's own reasons end, among the worktree's.
+    let walked = reasons.len();
     for name in ["HEAD", "index", "logs/HEAD", "gitdir"] {
         let path = t.admin.join(name);
         if !disk::vacant(&path) {
@@ -697,12 +717,48 @@ pub(crate) fn worktree(
     if let Some(code) = activity.reason(&t.path, t.owner) {
         reasons.push(code.into());
     }
+    // A repository counted as part of its folder during the walk. That holds
+    // only for a folder that passes as its build tool's, whether or not a
+    // filter leaves it out of a list. In any other folder it is a repository
+    // Botmop can't see into, which holds the whole worktree back as it would
+    // anywhere else.
+    //
+    // Cleaning the folder is the only way such a repository goes. Removing
+    // the worktree whole refuses any repository once the worktree is staged,
+    // so one that holds a repository is not offered for that.
+    let whole = owned && lenders.is_empty();
+    let mut checked = Checked::new();
+    if matches!(reasons.first().map(String::as_str), None | Some("app_open")) {
+        for (path, kind) in lenders {
+            let found = artifact::assess(t, &path, kind);
+            checked.insert(path, found.map_err(|e| policy::code(&e)));
+        }
+        if !checked.values().all(|found| matches!(found, Ok((_, None)))) {
+            reasons.insert(walked, "incomplete".into());
+        }
+    }
     reasons.dedup();
     Ok((
         reasons,
         latest,
-        owned.then(|| hash.finalize().to_hex().to_string()),
+        whole.then(|| hash.finalize().to_hex().to_string()),
+        checked,
     ))
+}
+/// What the walk already found out about the folders it had to check, so a
+/// scan doesn't check them a second time.
+pub(crate) type Checked = BTreeMap<PathBuf, Result<(Manifest, Option<Review>), String>>;
+/// Follow a walk into and out of the folders Botmop cleans. One starts at
+/// the top of the worktree, or straight inside `node_modules`. Returns the
+/// kind of the folder that starts at this entry.
+fn enter(stack: &mut Vec<(PathBuf, Kind)>, rel: &Path, directory: bool) -> Option<Kind> {
+    while stack.last().is_some_and(|(dir, _)| !rel.starts_with(dir)) {
+        stack.pop();
+    }
+    let open = stack.is_empty() || (stack.len() == 1 && stack[0].0.ends_with("node_modules"));
+    let kind = Kind::at(rel).filter(|_| directory && open)?;
+    stack.push((rel.into(), kind));
+    Some(kind)
 }
 
 fn examine(
@@ -716,18 +772,11 @@ fn examine(
     let mut other_bytes = 0;
     let mut sizes: BTreeMap<PathBuf, u64> = BTreeMap::new();
     let mut groups: BTreeMap<PathBuf, (Kind, Usage)> = BTreeMap::new();
-    let mut stack: Vec<PathBuf> = vec![];
-    let (reasons, latest, stamp) =
+    let mut stack: Vec<(PathBuf, Kind)> = vec![];
+    let (reasons, latest, stamp, mut checked) =
         worktree(t, options, state, activity, stop, |p, rel, m, changed| {
-            while stack.last().is_some_and(|dir| !rel.starts_with(dir)) {
-                stack.pop();
-            }
-            if m.is_dir()
-                && (stack.is_empty() || (stack.len() == 1 && stack[0].ends_with("node_modules")))
-                && let Some(k) = Kind::at(rel)
-            {
-                groups.insert(rel.into(), (k, Usage::default()));
-                stack.push(rel.into());
+            if let Some(kind) = enter(&mut stack, rel, m.is_dir()) {
+                groups.insert(rel.into(), (kind, Usage::default()));
             }
             let space = if m.is_file() && m.nlink() == 1 {
                 disk::space(p)
@@ -737,7 +786,7 @@ fn examine(
             let before = usage.exclusive + usage.unknown;
             usage.add(m, space, changed);
             match stack.last() {
-                Some(parent) => groups.get_mut(parent).unwrap().1.add(m, space, changed),
+                Some((parent, _)) => groups.get_mut(parent).unwrap().1.add(m, space, changed),
                 // Outside every folder Botmop cleans. What deleting this file
                 // alone would free is its part of the space that stays.
                 None => {
@@ -792,9 +841,23 @@ fn examine(
         }
         let mut target = None;
         let mut review = None;
-        if matches!(reason.as_str(), "ready" | "app_open") {
+        let known = checked.remove(&path);
+        // What keeps a folder the walk checked says more than what that
+        // does to the worktree.
+        let own = match &known {
+            Some(Err(code)) => Some(code.clone()),
+            Some(Ok((_, Some(review)))) => Some(review.code.to_string()),
+            _ => None,
+        };
+        if let Some(own) = own {
+            reason = own;
+        } else if matches!(reason.as_str(), "ready" | "app_open") {
             let total = entire(&u);
-            match assess(t, &path, kind, total.estimate()) {
+            let found = match known {
+                Some(Ok(found)) => Ok(found),
+                _ => artifact::assess(t, &path, kind),
+            };
+            match found.and_then(|found| assessed(t, &path, kind, total.estimate(), found)) {
                 Ok((mut plan, Some(code))) => {
                     if reason == "ready" {
                         plan.copies = total.copies.clone();
@@ -869,8 +932,17 @@ pub(crate) fn assess(
     kind: Kind,
     bytes: u64,
 ) -> Result<(Target, Option<&'static str>)> {
+    assessed(t, rel, kind, bytes, artifact::assess(t, rel, kind)?)
+}
+/// The plan for a folder from what its check found.
+fn assessed(
+    t: &Tree,
+    rel: &Path,
+    kind: Kind,
+    bytes: u64,
+    (m, review): (Manifest, Option<Review>),
+) -> Result<(Target, Option<&'static str>)> {
     let root = t.path.join(rel);
-    let (m, review) = artifact::assess(t, rel, kind)?;
     let code = review.as_ref().map(|r| r.code);
     Ok((
         Target {
@@ -898,14 +970,14 @@ mod tests {
         let sizes = [
             (".git", 9_000_000),
             ("build", 2_000_000),
-            (".build", 3_000_000),
+            ("target", 3_000_000),
             ("docs", 999_999),
             ("assets", 2_000_000),
             ("vendor", 1_500_000),
         ];
         let named = largest(sizes.into_iter().map(|(p, n)| (p.into(), n)).collect());
         let named: Vec<_> = named.iter().map(|f| f.path.to_str().unwrap()).collect();
-        assert_eq!(named, [".build", "assets", "build"]);
+        assert_eq!(named, ["target", "assets", "build"]);
     }
 
     fn tree(name: &str) -> Tree {

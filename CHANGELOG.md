@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.1
+
+- Clean the `.build` folder SwiftPM writes beside a `Package.swift`. It is listed as a Swift build and starts selected, like a Vite build. Botmop checks SwiftPM’s marker and its record of what it fetched, and asks Git whether each dependency is still the commit in that record. A name SwiftPM doesn’t use, a file named like local data, a change inside a dependency or a write after SwiftPM’s last run keeps the folder. Inside the folders the build system fills, an older file under an ordinary name passes, so keep your own files out of `.build`. A module cache or a SwiftPM cache that a build keeps inside `.build` goes with it. The next build starts from nothing and fetches the dependencies again. Filter with `--kind swift`.
+- Stop holding back a worktree’s other folders because a Swift dependency’s checkout has a Git repository of its own, once its `.build` folder passes as SwiftPM’s. Such a worktree read “Incomplete inventory” before, and still does while that folder doesn’t pass. Clean `.build` before removing the whole worktree: one that still holds a dependency’s repository isn’t offered for removal.
+
 ## 0.3.0
 
 - Run `botmop` to see the count and estimated space of finished worktrees. Press `w` to review them together and `y` to remove them. Filter with `/`, omit with Space or open one with Enter. Git branches stay. Ignored files are permanently deleted.
