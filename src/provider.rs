@@ -9,7 +9,8 @@ use std::{
 };
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+/// Empty in a rule that looks for merges on this computer.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Remote {
     pub name: String,
     pub id: u64,

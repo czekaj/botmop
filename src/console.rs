@@ -50,15 +50,17 @@ pub fn rule(rule: &botmop::journal::Rule) {
             existing,
             generated,
             agents,
+            local,
             ..
         } => println!(
-            "  Retire merged {}worktrees  ·  {} → {}  ·  {}  ·  {}{}",
+            "  Retire merged {}worktrees  ·  {} → {}{}  ·  {}  ·  {}{}",
             if agents.is_some() { "agent " } else { "" },
             match agents.as_ref().map_or(prefix, |a| &a.prefix).as_str() {
                 "" if agents.is_some() => "every branch".into(),
                 prefix => format!("{}*", safe(prefix)),
             },
             safe(base),
+            if *local { " on this computer" } else { "" },
             if *existing {
                 "Includes past merges"
             } else {

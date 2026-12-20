@@ -2,6 +2,7 @@
 use crate::removal::Method;
 use crate::{
     activity::Activity,
+    arrival::Arrival,
     artifact::Kind,
     carried,
     disk::{self, Manifest},
@@ -10,8 +11,8 @@ use crate::{
     journal::{
         Action, Agents, Evidence, Journal, Left, Pending, Phase, Receipt, Retirement, Rule, Target,
     },
-    policy::{self, DAY, MERGE_WAIT, OUTPUT_WAIT, UNDO, Watch},
-    provider::{Merge, Provider},
+    policy::{self, DAY, LOCAL_WAIT, MERGE_WAIT, OUTPUT_WAIT, UNDO, Watch},
+    provider::Provider,
 };
 use anyhow::{Context, Result, bail, ensure};
 use std::{
@@ -366,7 +367,23 @@ fn takes(agents: Option<&Agents>, prefix: &str, branch: &str) -> Result<bool> {
     ensure!(agents.is_some() || !prefix.is_empty(), "incomplete_rule");
     Ok(branch.starts_with(agents.map_or(prefix, |a| &a.prefix)))
 }
-fn merge_proof(t: &Tree, rule: &Rule, provider: &dyn Provider, now: u64) -> Result<Merge> {
+/// What shows that a worktree's work was merged, and since when.
+#[derive(PartialEq)]
+struct Proof {
+    evidence: Evidence,
+    merged: u64,
+    /// Where a branch on this computer was. It can't move during a check.
+    tip: Option<String>,
+}
+impl Proof {
+    /// Whole days so far of the wait for work merged on this computer, or
+    /// nothing when that is over. A PR stays merged, so it has no wait.
+    fn waiting(&self, now: u64) -> Option<u64> {
+        let held = now.saturating_sub(self.merged);
+        (self.tip.is_some() && held < LOCAL_WAIT).then_some(held / DAY)
+    }
+}
+fn merge_proof(t: &Tree, rule: &Rule, provider: &dyn Provider, now: u64) -> Result<Proof> {
     rule.valid()?;
     let Action::Merged {
         remote,
@@ -374,6 +391,7 @@ fn merge_proof(t: &Tree, rule: &Rule, provider: &dyn Provider, now: u64) -> Resu
         prefix,
         existing,
         agents,
+        local,
         ..
     } = &rule.action
     else {
@@ -384,9 +402,28 @@ fn merge_proof(t: &Tree, rule: &Rule, provider: &dyn Provider, now: u64) -> Resu
         takes(agents.as_ref(), prefix, branch)? && branch != base,
         "outside rule"
     );
-    let evidence = provider.check(t, remote, base)?;
+    ensure!(*local || !remote.name.is_empty(), "incomplete_rule");
+    let proof = if *local {
+        let arrival = Arrival::find(t, base)?;
+        Proof {
+            merged: arrival.at,
+            tip: Some(arrival.tip),
+            evidence: Evidence::Integrated {
+                base: base.clone(),
+                tip: arrival.commit,
+                days: agents.as_ref().map_or(MERGE_WAIT / DAY, |a| a.days),
+            },
+        }
+    } else {
+        let merge = provider.check(t, remote, base)?;
+        Proof {
+            merged: merge.merged,
+            tip: None,
+            evidence: Evidence::PullRequest(merge),
+        }
+    };
     ensure!(
-        now >= evidence.merged && (*existing || evidence.merged > rule.created),
+        now >= proof.merged && (*existing || proof.merged > rule.created),
         "merge outside rule"
     );
     if rule.covers(t) {
@@ -397,7 +434,7 @@ fn merge_proof(t: &Tree, rule: &Rule, provider: &dyn Provider, now: u64) -> Resu
             .created()?
             .duration_since(std::time::UNIX_EPOCH)?
             .as_secs();
-        ensure!(created <= evidence.merged, "checkout created after merge");
+        ensure!(created <= proof.merged, "checkout created after merge");
     }
     let log = git::run(
         &t.path,
@@ -417,8 +454,8 @@ fn merge_proof(t: &Tree, rule: &Rule, provider: &dyn Provider, now: u64) -> Resu
         .1
         .trim_end_matches('}')
         .parse()?;
-    ensure!(changed <= evidence.merged, "branch reused since merge");
-    Ok(evidence)
+    ensure!(changed <= proof.merged, "branch reused since merge");
+    Ok(proof)
 }
 fn reference(t: &Tree, name: &str) -> Result<()> {
     ensure!(
@@ -470,7 +507,7 @@ fn stage_checkout(
     j: &mut Journal,
     t: &Tree,
     rule: &Rule,
-    proof: Merge,
+    proof: Proof,
     digest: String,
     generated: BTreeMap<PathBuf, String>,
     ctx: &Contexts<'_>,
@@ -496,7 +533,7 @@ fn stage_checkout(
         t,
         Retirement {
             grant: Some(rule.id.clone()),
-            evidence: Evidence::PullRequest(proof),
+            evidence: proof.evidence,
             digest: digest.clone(),
             generated: generated.clone(),
             recovery_ref: String::new(),
@@ -699,9 +736,10 @@ fn purge(j: &mut Journal, i: usize, ctx: &Contexts<'_>) -> Result<()> {
             && read_files(&current, t.owner, &retire.generated)?.0 == retire.digest,
         "staged checkout changed"
     );
+    let proof = merge_proof(&current, &rule, ctx.provider, ctx.now)?;
     ensure!(
-        matches!(retire.evidence, Evidence::PullRequest(ref proof) if merge_proof(&current, &rule, ctx.provider, ctx.now)? == *proof),
-        "PR changed"
+        proof.evidence == retire.evidence && proof.waiting(ctx.now).is_none(),
+        "merge changed"
     );
     reference(&current, &retire.recovery_ref)?;
     let (digest, carried) = read_files(&current, t.owner, &retire.generated)?;
@@ -710,6 +748,12 @@ fn purge(j: &mut Journal, i: usize, ctx: &Contexts<'_>) -> Result<()> {
         "checkout changed"
     );
     check_idle(j, ctx.processes, &current, &t.path)?;
+    // Anyone can move a branch on this computer at any moment.
+    ensure!(
+        proof.tip.is_none()
+            || merge_proof(&current, &rule, ctx.provider, ctx.now)?.evidence == retire.evidence,
+        "merge changed"
+    );
     ensure!(
         j.data.receipts[i].phase == Phase::Staged && disk::vacant(&t.path),
         "original path reused"
@@ -761,7 +805,8 @@ fn finish_checkout(
         staged.to_str().context("invalid worktree path")?,
     ];
     match retire.evidence {
-        Evidence::Integrated { base, tip, days } => {
+        // A person chose this one. A rule has shown the merge again already.
+        Evidence::Integrated { base, tip, days } if retire.grant.is_none() => {
             check_quiet(j, t, days, now)?;
             ensure!(
                 disk::checkout_stamp(&current.path)? == retire.digest
@@ -771,7 +816,7 @@ fn finish_checkout(
             );
             git::with_ignores(&t.repo, &staged, &remove)?;
         }
-        Evidence::PullRequest(_) => {
+        _ => {
             current.pristine(&BTreeMap::new())?;
             git::run(&t.repo, &remove)?;
         }
@@ -932,7 +977,7 @@ fn run_rule(
             }
             let (digest, _) = read_files(t, t.owner, &generated)?;
             let proof = merge_proof(t, rule, ctx.provider, now)?;
-            let mut seen = serde_json::to_vec(&(t, &proof, &digest, &generated))?;
+            let mut seen = serde_json::to_vec(&(t, &proof.evidence, &digest, &generated))?;
             if agents.is_some() {
                 // Also notice a change that leaves every file as it was.
                 seen.extend(latest.to_le_bytes());
@@ -956,6 +1001,11 @@ fn run_rule(
                     "Quiet long enough. The next check decides".into()
                 };
                 log.push(format!("{}  Waiting · {progress}", t.id()));
+            } else if due && let Some(days) = proof.waiting(now) {
+                let (id, all) = (t.id(), LOCAL_WAIT / DAY);
+                log.push(format!(
+                    "{id}  Waiting · In {base} for {days} of {all} days"
+                ));
             } else if due {
                 let id = stage_checkout(j, t, rule, proof, digest, generated, ctx)?;
                 log.push(format!(

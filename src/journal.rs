@@ -102,6 +102,11 @@ pub enum Action {
         /// field can't take the rule for one about ordinary worktrees.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         agents: Option<Agents>,
+        /// The work has to reach the base branch on this computer. Otherwise
+        /// GitHub has to show a merged PR. An earlier Botmop that doesn't
+        /// know this field finds no repository in `remote` and skips the rule.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        local: bool,
     },
 }
 /// The Codex and Claude Code worktrees that a merged rule covers.
@@ -141,10 +146,12 @@ impl Rule {
             && t.path != self.root
     }
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(untagged)]
 pub enum Evidence {
     PullRequest(Merge),
+    /// For a person's own removal, `tip` is where the base was. For a rule
+    /// it's the commit the base moved to when it took the work.
     Integrated {
         base: String,
         tip: String,

@@ -322,7 +322,7 @@ fn paths(input: &str, choices: &[PathBuf]) -> Result<Vec<PathBuf>> {
     Ok(selected.into_iter().collect())
 }
 
-const RETIRE: &str = "Retire clean worktrees after a verified GitHub merge";
+const RETIRE: &str = "Remove finished worktrees after their work is merged";
 /// Whether an agent's worktrees are under this root, or will be.
 fn managed_root(root: &Path, trees: &[&Tree]) -> bool {
     git::agent_folder(root) != (false, false) || trees.iter().any(|t| t.owner != Owner::Git)
@@ -418,12 +418,25 @@ fn interactive_rule(
         return Ok(None);
     };
     if kind[0] == 1 {
+        let Some(how) = form.select(
+            "How do you merge finished work?",
+            &[
+                "With pull requests on GitHub".into(),
+                "Into a branch on this computer".into(),
+            ],
+            false,
+            "Choose the second if you merge here, whether or not you push afterwards.",
+        )?
+        else {
+            return Ok(None);
+        };
+        let local = how[0] == 1;
         let every = if managed {
             let Some(branches) = form.select(
                 "Which branches count?",
                 &["Every branch".into(), "Only branches with a prefix".into()],
                 false,
-                "Each worktree still needs a merged pull request of its own.",
+                "The work in each worktree still has to be merged.",
             )?
             else {
                 return Ok(None);
@@ -473,6 +486,7 @@ fn interactive_rule(
         };
         return Ok(Some(Auto::Merged {
             grant,
+            local,
             any_branch: prefix.is_none(),
             prefix,
             base,
@@ -598,6 +612,12 @@ pub fn init(cli: &Cli, preview: bool) -> Result<()> {
         preview: false,
     };
     let request = if choice == "2" {
+        println!("\n  1  Merged with pull requests on GitHub");
+        println!("  2  Merged into a branch on this computer, whether or not you push it");
+        let Some(how) = ask("How do you merge finished work? [1]")? else {
+            return Ok(());
+        };
+        ensure!(matches!(how.as_str(), "" | "1" | "2"), "choose 1 or 2");
         let Some(prefix) = ask(if managed {
             "Source branch prefix, such as claude/, or return for every branch"
         } else {
@@ -627,6 +647,7 @@ pub fn init(cli: &Cli, preview: bool) -> Result<()> {
         let prefix = Some(prefix).filter(|p| !(managed && p.is_empty()));
         Auto::Merged {
             grant,
+            local: how == "2",
             any_branch: prefix.is_none(),
             prefix,
             base: if base.is_empty() { "main".into() } else { base },

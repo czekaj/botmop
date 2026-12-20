@@ -5,14 +5,15 @@ mod ui;
 use anyhow::{Context, Result, ensure};
 use botmop::removal::Method;
 use botmop::{
+    arrival,
     artifact::Kind,
     disk, git,
     inventory::{Options, Scan},
     journal::{self, Action, Agents, Check, Event, Journal, Rule, Target},
     maintenance::{self, System},
-    policy::{DAY, UNDO},
+    policy::{self, DAY, UNDO},
     projects,
-    provider::{self, Github, Provider},
+    provider::{self, Github, Provider, Remote},
     report::{self, Channel},
     safe,
 };
@@ -178,10 +179,14 @@ enum Auto {
         #[arg(long)]
         downloads: bool,
     },
-    /// Remove clean worktrees after a verified GitHub merge. Branches stay.
+    /// Remove clean worktrees after their work is merged. Branches stay.
     Merged {
         #[command(flatten)]
         grant: Grant,
+        /// Accept a merge into the target branch on this computer, without a
+        /// pull request. It has to stay there for three days.
+        #[arg(long)]
+        local: bool,
         /// Trusted destination branch.
         #[arg(long, default_value = "main")]
         base: String,
@@ -772,6 +777,7 @@ fn auto(cli: &Cli, auto: &Auto, mut form: Option<ui::Wizard>) -> Result<()> {
             include_existing,
             agents,
             days,
+            local,
             ..
         } => {
             let prefix = prefix.as_deref();
@@ -793,7 +799,22 @@ fn auto(cli: &Cli, auto: &Auto, mut form: Option<ui::Wizard>) -> Result<()> {
                 *agents || git::agent_folder(&root) == (false, false),
                 "choose a Git-owned root outside agent storage, or add --agents"
             );
-            let origin = provider::origin(&repo)?;
+            let proof = if *local {
+                arrival::readable(&repo, base).map_err(|e| {
+                    anyhow::anyhow!(
+                        "Can't use {base} in this repository. {}",
+                        policy::reason(&e)
+                    )
+                })?;
+                format!(
+                    "Read merges into {base} on this computer. GitHub isn't asked. The worktree's last commit has to stay in {base} for 3 days. A squashed or rebased copy of it doesn't count.\n"
+                )
+            } else {
+                format!(
+                    "Read PRs from github.com/{} via gh. ",
+                    provider::origin(&repo)?
+                )
+            };
             let past = if *include_existing {
                 "Includes past merges"
             } else {
@@ -803,12 +824,12 @@ fn auto(cli: &Cli, auto: &Auto, mut form: Option<ui::Wizard>) -> Result<()> {
                 let days = days.unwrap_or(AGENT_DAYS);
                 let branches = prefix.map_or("every branch".into(), |p| format!("{p}* branches"));
                 format!(
-                    "Read PRs from github.com/{origin} via gh. Remove finished Codex and Claude Code worktrees for {branches} merged into {base}.\nBuild and package folders that Botmop can verify go with them. So do Claude settings and a node_modules link that match the main checkout. Any other ignored file blocks removal.\nEvery recorded session in a worktree has to end first. The app can stay open.\n{past}  ·  {days} quiet days  ·  1 hour to undo  ·  branches kept"
+                    "{proof}Remove finished Codex and Claude Code worktrees for {branches} merged into {base}.\nBuild and package folders that Botmop can verify go with them. So do Claude settings and a node_modules link that match the main checkout. Any other ignored file blocks removal.\nEvery recorded session in a worktree has to end first. The app can stay open.\n{past}  ·  {days} quiet days  ·  1 hour to undo  ·  branches kept"
                 )
             } else {
                 let prefix = prefix.unwrap_or_default();
                 format!(
-                    "Read PRs from github.com/{origin} via gh. Retire clean checkouts for {prefix}* branches merged into {base}.\nBuild and package folders that Botmop can verify go with them. Any other ignored file blocks removal.\n{past}  ·  24 quiet hours  ·  1 hour to undo  ·  branches kept"
+                    "{proof}Retire clean checkouts for {prefix}* branches merged into {base}.\nBuild and package folders that Botmop can verify go with them. Any other ignored file blocks removal.\n{past}  ·  24 quiet hours  ·  1 hour to undo  ·  branches kept"
                 )
             }
         }
@@ -883,9 +904,15 @@ fn auto(cli: &Cli, auto: &Auto, mut form: Option<ui::Wizard>) -> Result<()> {
             include_existing,
             agents,
             days,
+            local,
             ..
         } => Action::Merged {
-            remote: Github.identify(&repo)?,
+            remote: if *local {
+                Remote::default()
+            } else {
+                Github.identify(&repo)?
+            },
+            local: *local,
             base: base.clone(),
             prefix: prefix.clone().filter(|_| !agents).unwrap_or_default(),
             existing: *include_existing,

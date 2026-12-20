@@ -29,7 +29,12 @@ use std::{
 };
 
 fn git(p: &Path, args: &[&str]) {
+    git_at(p, botmop::now(), args)
+}
+/// As `git`, at a time that Git records in its logs.
+fn git_at(p: &Path, at: u64, args: &[&str]) {
     let out = Command::new("git")
+        .env("GIT_COMMITTER_DATE", format!("@{at} +0000"))
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .args([
@@ -289,6 +294,7 @@ impl Fixture {
             existing: true,
             generated: true,
             agents: None,
+            local: false,
         });
         let provider = Local {
             merged: self.now,
@@ -555,6 +561,7 @@ fn retired(f: &mut Fixture, generated: bool) -> bool {
         existing: true,
         generated,
         agents: None,
+        local: false,
     });
     let provider = Local {
         merged: f.now,
@@ -2284,6 +2291,7 @@ fn merged_into_main(agent_days: Option<u64>) -> Action {
             prefix: "agent/".into(),
             days,
         }),
+        local: false,
     }
 }
 /// Something that happens at the given look at running programs.
@@ -2699,9 +2707,232 @@ fn rules_keep_to_the_worktrees_they_were_approved_for() {
     f.j.data.rules[0].action = serde_json::from_value(saved).unwrap();
     for hour in CHECKS {
         let log = check_at(&mut f, &Idle, hour);
-        assert!(log.contains("without its agent scope"), "{log}");
+        assert!(log.contains("saved only part of this rule"), "{log}");
     }
     assert!(f.tree.path.exists() && f.j.data.receipts.is_empty());
+
+    // Nor may a rule about this computer pass for one about GitHub.
+    let mut f = worked(CLAUDE, Some(3));
+    on_main(&f, 0, &MERGE);
+    let mut saved = serde_json::to_value(&f.j.data.rules[0].action).unwrap();
+    saved.as_object_mut().unwrap().remove("local").unwrap();
+    f.j.data.rules[0].action = serde_json::from_value(saved).unwrap();
+    for hour in CHECKS {
+        let log = check_here(&mut f, &Idle, hour);
+        assert!(log.contains("saved only part of this rule"), "{log}");
+    }
+    assert!(f.tree.path.exists());
+}
+/// GitHub has no part in a merge on this computer.
+struct NoGithub;
+impl Provider for NoGithub {
+    fn identify(&self, _: &Path) -> Result<Remote> {
+        panic!("asked GitHub")
+    }
+    fn check(&self, _: &Tree, _: &Remote, _: &str) -> Result<Merge> {
+        panic!("asked GitHub")
+    }
+}
+fn check_here(f: &mut Fixture, host: &dyn Host, hour: u64) -> String {
+    let now = f.now + hour * HOUR;
+    maintenance::run(&mut f.j, host, &NoGithub, now)
+        .unwrap()
+        .join("\n")
+}
+/// As `finished`, with a commit of its own, under a rule for work that is
+/// merged on this computer.
+fn worked(path: &str, agent_days: Option<u64>) -> Fixture {
+    let mut f = unfinished(path, agent_days);
+    f.put("feature.js", "work");
+    git(&f.tree.path, &["add", "."]);
+    git(&f.tree.path, &["commit", "-m", "Feature"]);
+    f.tree = f.tree.refresh().unwrap();
+    f.j.data.session(&f.tree, "one".into(), true, f.now);
+    f.j.data.session(&f.tree, "one".into(), false, f.now);
+    if let Action::Merged { remote, local, .. } = &mut f.j.data.rules[0].action {
+        *remote = Remote::default();
+        *local = true;
+    }
+    f
+}
+/// Change the main checkout's branch at one hour after the rule was approved.
+fn on_main(f: &Fixture, hour: u64, args: &[&str]) {
+    git_at(&f.tree.repo, f.now + hour * HOUR, args);
+}
+const MERGE: [&str; 4] = ["merge", "--no-ff", "--no-edit", "agent/done"];
+const FORWARD: [&str; 3] = ["merge", "--ff-only", "agent/done"];
+#[test]
+fn work_merged_on_this_computer_goes_without_github() {
+    for (path, agent_days) in [(CLAUDE, Some(3)), (CODEX, Some(3)), ("mine/a", None)] {
+        for (merge, pushed) in [(&MERGE[..], true), (&FORWARD[..], false)] {
+            let mut f = worked(path, agent_days);
+            on_main(&f, 0, merge);
+            if pushed {
+                let remote = f.tree.repo.parent().unwrap().join("remote.git");
+                let remote = remote.to_str().unwrap();
+                git(&f.tree.repo, &["init", "--bare", remote]);
+                git(&f.tree.repo, &["remote", "add", "origin", remote]);
+                git(&f.tree.repo, &["push", "origin", "main"]);
+            }
+            check_here(&mut f, &Idle, 0);
+            // Other work goes into main meanwhile, also in the undo hour.
+            on_main(&f, 50, &["commit", "--allow-empty", "-m", "Next"]);
+            check_here(&mut f, &Idle, 100);
+            let log = check_here(&mut f, &Idle, 101);
+            assert!(log.contains("undo with botmop restore"), "{path}: {log}");
+            on_main(&f, 101, &["commit", "--allow-empty", "-m", "Later"]);
+            let log = check_here(&mut f, &Idle, 102);
+            assert!(log.contains("Removed checkout · branch kept"), "{log}");
+            assert!(!f.tree.path.exists() && !f.j.stage("R000001").exists());
+            let branch = git_output(&f.tree.repo, &["rev-parse", "refs/heads/agent/done"]);
+            assert_eq!(branch.trim(), f.tree.head);
+            assert!(f.tree.repo.join("feature.js").is_file());
+        }
+    }
+}
+#[test]
+fn work_has_to_stay_in_the_local_branch_for_three_days() {
+    // An ordinary worktree is quiet after a day, so only the merge is new.
+    let mut f = worked("mine/a", None);
+    on_main(&f, 0, &MERGE);
+    for hour in 0..72 {
+        let log = check_here(&mut f, &Idle, hour);
+        let waits = format!("Waiting · In main for {} of 3 days", hour / 24);
+        assert!(hour < 24 || log.ends_with(&waits), "{hour}: {log}");
+        assert!(f.tree.path.exists());
+    }
+    assert!(check_here(&mut f, &Idle, 72).contains("Staged"));
+
+    // A merge that was undone and made again counts from the second time.
+    let mut f = worked(CLAUDE, Some(3));
+    on_main(&f, 0, &FORWARD);
+    check_here(&mut f, &Idle, 0);
+    on_main(&f, 40, &["reset", "--hard", "HEAD~1"]);
+    on_main(&f, 41, &FORWARD);
+    check_here(&mut f, &Idle, 100);
+    let log = check_here(&mut f, &Idle, 101);
+    assert!(log.ends_with("Waiting · In main for 2 of 3 days"), "{log}");
+    check_here(&mut f, &Idle, 112);
+    assert!(check_here(&mut f, &Idle, 113).contains("Staged"));
+}
+#[test]
+fn unclear_or_undone_local_merges_keep_the_worktree() {
+    let main_log = |f: &Fixture| f.tree.repo.join(".git/logs/refs/heads/main");
+    let rewrite_log = |f: &Fixture, keep: &dyn Fn(usize) -> bool| {
+        let text = fs::read_to_string(main_log(f)).unwrap();
+        let lines = text.lines().enumerate().filter(|(i, _)| keep(*i));
+        let kept: String = lines.map(|(_, line)| format!("{line}\n")).collect();
+        fs::write(main_log(f), kept).unwrap();
+    };
+    let missing = "Its last commit isn't in the target branch on this computer";
+    let unclear = "Git's log doesn't show when the target branch got this work";
+    type Story<'a> = (&'a str, &'a dyn Fn(&mut Fixture));
+    let stories: [Story; 12] = [
+        (missing, &|_| {}),
+        (missing, &|f| {
+            on_main(f, 0, &["merge", "--squash", "agent/done"]);
+            on_main(f, 0, &["commit", "-m", "Squashed"]);
+        }),
+        // Only part of the work is in.
+        (missing, &|f| {
+            on_main(f, 0, &MERGE);
+            f.put("more.js", "more");
+            git(&f.tree.path, &["add", "."]);
+            git(&f.tree.path, &["commit", "-m", "More"]);
+        }),
+        (missing, &|f| {
+            on_main(f, 0, &MERGE);
+            on_main(f, 0, &["reset", "--hard", "HEAD~1"]);
+        }),
+        ("The target branch reverted this work", &|f| {
+            on_main(f, 0, &MERGE);
+            on_main(f, 0, &["revert", "--no-edit", "-m", "1", "HEAD"]);
+        }),
+        ("The target branch reverted this work", &|f| {
+            on_main(f, 0, &FORWARD);
+            on_main(f, 0, &["revert", "--no-edit", "HEAD"]);
+        }),
+        ("Git has no log of when this branch changed", &|f| {
+            on_main(f, 0, &MERGE);
+            fs::remove_file(main_log(f)).unwrap();
+        }),
+        // The line before the merge is gone, then one after it.
+        (unclear, &|f| {
+            on_main(f, 0, &MERGE);
+            rewrite_log(f, &|i| i > 0);
+        }),
+        (unclear, &|f| {
+            on_main(f, 0, &MERGE);
+            on_main(f, 0, &["commit", "--allow-empty", "-m", "Next"]);
+            on_main(f, 0, &["commit", "--allow-empty", "-m", "Later"]);
+            rewrite_log(f, &|i| i != 2);
+        }),
+        (unclear, &|f| {
+            on_main(f, 0, &MERGE);
+            rewrite_log(f, &|i| i == 0);
+        }),
+        ("The target branch isn't on this computer", &|f| {
+            if let Action::Merged { base, .. } = &mut f.j.data.rules[0].action {
+                *base = "release".into();
+            }
+        }),
+        ("branch reused since merge", &|f| {
+            on_main(f, 0, &MERGE);
+            on_main(f, 0, &["commit", "--allow-empty", "-m", "Next"]);
+            git_at(&f.tree.path, f.now + HOUR, &["merge", "--ff-only", "main"]);
+        }),
+    ];
+    for (i, (reason, story)) in stories.iter().enumerate() {
+        let mut f = worked(CLAUDE, Some(3));
+        story(&mut f);
+        for hour in CHECKS {
+            let log = check_here(&mut f, &Idle, hour);
+            assert!(log.ends_with(reason), "story {i}: {log}");
+        }
+        assert!(f.tree.path.join("feature.js").is_file());
+        assert!(f.j.data.receipts.is_empty());
+    }
+
+    // A new worktree starts at a commit that main has. Nobody worked there.
+    let mut f = worked(CLAUDE, Some(3));
+    git(&f.tree.path, &["reset", "--hard", "main"]);
+    let log = f.tree.repo.join(".git/logs/refs/heads/agent/done");
+    let head = f.tree.admin.join("logs/HEAD");
+    for path in [log, head] {
+        let first = fs::read_to_string(&path).unwrap();
+        fs::write(path, first.lines().next().unwrap().to_owned() + "\n").unwrap();
+    }
+    for hour in CHECKS {
+        let log = check_here(&mut f, &Idle, hour);
+        assert!(log.ends_with("No commits were made here yet"), "{log}");
+    }
+}
+#[test]
+fn a_local_merge_undone_in_the_undo_hour_brings_the_worktree_back() {
+    // Before the last check, and while it looks at running programs.
+    for during in [false, true] {
+        let mut f = worked(CLAUDE, Some(3));
+        on_main(&f, 0, &MERGE);
+        for hour in &CHECKS[..3] {
+            check_here(&mut f, &Idle, *hour);
+        }
+        assert_eq!(f.j.data.receipts[0].phase, Phase::Staged);
+        let (repo, now) = (f.tree.repo.clone(), f.now + 102 * HOUR);
+        let undo = || git_at(&repo, now, &["reset", "--hard", "HEAD~1"]);
+        if !during {
+            undo();
+        }
+        let host = During {
+            looks: Cell::new(0),
+            at: if during { 2 } else { 0 },
+            act: undo,
+        };
+        let log = check_here(&mut f, &host, 102);
+        assert!(log.contains("Held · Its last commit isn't in"), "{log}");
+        maintenance::restore(&mut f.j, "R000001", now).unwrap();
+        assert!(f.tree.path.join("feature.js").is_file());
+        assert!(f.tree.path.join("dist/index.html").is_file());
+    }
 }
 /// Let the fixture's rule for agent worktrees take every branch.
 fn every_branch(f: &mut Fixture) {
@@ -2883,6 +3114,22 @@ fn agent_worktrees_need_their_own_approval_on_the_command_line() {
         let (ok, text) = preview(more);
         assert!(!ok && text.contains(reason), "{more:?}: {text}");
     }
+
+    // Merges on this computer need no remote, only a branch to look at.
+    git(&f.tree.repo, &["remote", "remove", "origin"]);
+    let (ok, text) = preview(&["--agents", "--any-branch", "--local"]);
+    assert!(ok && text.contains("GitHub isn't asked"), "{text}");
+    let (ok, text) = preview(&["--agents", "--any-branch"]);
+    assert!(!ok && text.contains("origin"), "{text}");
+    let args = ["auto", "merged", "--local", "--agents", "--any-branch"];
+    let more = ["--root", root, "--base", "release"];
+    let out = botmop(&f, &[&args[..], &more].concat()).output().unwrap();
+    let text = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        text.contains("target branch isn't on this computer"),
+        "{text}"
+    );
+    git(&f.tree.repo, &["remote", "add", "origin", origin]);
 
     // Codex can keep its worktrees elsewhere, and none has to be there yet.
     let home = f.tree.repo.parent().unwrap().join("other");

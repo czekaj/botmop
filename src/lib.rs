@@ -2,6 +2,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 pub mod activity;
+pub mod arrival;
 pub mod artifact;
 pub mod carried;
 pub mod disk;
