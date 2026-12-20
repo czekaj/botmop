@@ -3363,6 +3363,18 @@ fn stopping_after_the_last_deletion_does_not_block_the_worktree() {
     maintenance::restore(&mut f.j, "R000001", later).unwrap();
     assert!(f.tree.path.join("package.json").exists());
 }
+/// Close a journal and wait until its lock is free. When another test starts a
+/// program, Linux first copies this process, and the copy has the lock too
+/// until that program runs.
+fn close(j: Journal) {
+    let dir = j.dir.clone();
+    drop(j);
+    let mut tries = (0..5000).map(|_| {
+        std::thread::yield_now();
+        Journal::open(dir.clone())
+    });
+    assert!(tries.any(|j| j.is_ok()));
+}
 #[test]
 fn status_explains_the_last_check() {
     let mut f = Fixture::new();
@@ -3377,7 +3389,7 @@ fn status_explains_the_last_check() {
     j.data.pins.insert(f.tree.id());
     j.data.last_run = Some(botmop::now() + DAY);
     j.save().unwrap();
-    drop(j);
+    close(j);
     show(&["run"]);
     let failed = |text: &str| text.contains("Last run failed") && text.contains("clock moved");
     let status = show(&["status"]);
@@ -3390,7 +3402,7 @@ fn status_explains_the_last_check() {
 
     j.data.last_run = None;
     j.save().unwrap();
-    drop(j);
+    close(j);
     show(&["run"]);
     let status = show(&["status"]);
     assert!(status.contains("Last run  20"), "{status}");
