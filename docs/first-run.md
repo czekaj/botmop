@@ -91,7 +91,7 @@ The list shows the count and estimated space of **Finished** worktrees. Press `w
 
 [Upgrade scheduled jobs and agent hooks](safety.md#remove-a-worktree) before your first whole-worktree removal.
 
-**Press `y` once to permanently remove the listed worktrees.** Esc goes back. Each branch stays. The receipt can [recover committed files](safety.md#after-git-removes-a-worktree). Ignored files, including local settings and databases, bypass Trash and cannot be restored from Git.
+**Press `y` once to remove the listed worktrees.** Esc goes back. Each branch stays. `botmop restore` can [bring a worktree back](safety.md#after-git-removes-a-worktree) with its commit and [local files](safety.md#local-files), such as settings and databases. Builds and packages bypass Trash and are gone.
 
 A finished worktree must be clean, unused and idle for the selected period (three days by default). Botmop checks that its commits or all their changes reached the base. This includes a matching squash merge. A partial match, uncertain result or change since review keeps the checkout.
 

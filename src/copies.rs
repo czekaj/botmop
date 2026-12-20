@@ -1,0 +1,299 @@
+//! Copies of the files that only a removed worktree had, such as `.env` or a
+//! local database. Git can't bring those back. Each removal has a private
+//! folder with a record beside the files. The journal doesn't mention it,
+//! because an earlier Botmop would drop that and leave the copy forever.
+use crate::{
+    artifact::{self, Kind},
+    disk,
+    git::Tree,
+    journal::{self, Receipt},
+    policy::DAY,
+};
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+use std::{
+    fs,
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+};
+
+/// How long a copy stays unless a person chose another time.
+pub const DAYS: u64 = 30;
+const LIMIT: &str = "copies.json";
+const RECORD: &str = "record.json";
+const FILES: &str = "files";
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Content {
+    Folder,
+    File {
+        bytes: u64,
+        digest: String,
+    },
+    /// Where a symbolic link points. Nothing is followed or copied.
+    Link(PathBuf),
+}
+/// One file, link or folder, with its place in the worktree.
+#[derive(Debug, Serialize, Deserialize)]
+struct Item {
+    path: PathBuf,
+    mode: u32,
+    content: Content,
+}
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Saved {
+    pub at: u64,
+    /// Tells the worktree apart from any other, also after it moved.
+    worktree: String,
+    items: Vec<Item>,
+}
+impl Saved {
+    /// Files and links. The folders only hold them.
+    pub fn files(&self) -> usize {
+        let held = |i: &&Item| !matches!(i.content, Content::Folder);
+        self.items.iter().filter(held).count()
+    }
+    pub fn bytes(&self) -> u64 {
+        let size = |i: &Item| match i.content {
+            Content::File { bytes, .. } => bytes,
+            _ => 0,
+        };
+        self.items.iter().map(size).sum()
+    }
+}
+
+fn all(dir: &Path) -> PathBuf {
+    dir.join("copies")
+}
+/// Where the copy for one receipt is.
+pub fn folder(dir: &Path, id: &str) -> PathBuf {
+    all(dir).join(id)
+}
+pub fn load(dir: &Path, id: &str) -> Result<Option<Saved>> {
+    let record = folder(dir, id).join(RECORD);
+    if disk::vacant(&record) {
+        return Ok(None);
+    }
+    let saved = disk::read(&record, 256 * 1024 * 1024)?;
+    Ok(Some(serde_json::from_slice(&saved)?))
+}
+/// Every copy with its receipt's ID.
+pub fn list(dir: &Path) -> Result<Vec<(String, Saved)>> {
+    let mut found = vec![];
+    for id in ids(dir)? {
+        if let Some(saved) = load(dir, &id)? {
+            found.push((id, saved));
+        }
+    }
+    Ok(found)
+}
+fn ids(dir: &Path) -> Result<Vec<String>> {
+    if disk::vacant(&all(dir)) {
+        return Ok(vec![]);
+    }
+    let mut ids = vec![];
+    for e in fs::read_dir(all(dir))? {
+        ids.extend(e?.file_name().into_string().ok());
+    }
+    ids.sort();
+    Ok(ids)
+}
+
+#[derive(Serialize, Deserialize)]
+struct Limit {
+    days: u64,
+}
+pub fn limit(dir: &Path) -> Result<u64> {
+    let path = dir.join(LIMIT);
+    if disk::vacant(&path) {
+        return Ok(DAYS);
+    }
+    let saved: Limit = serde_json::from_slice(&disk::read(&path, 4096)?)?;
+    Ok(saved.days)
+}
+pub fn set_limit(dir: &Path, days: u64) -> Result<()> {
+    ensure!((1..=3650).contains(&days), "choose 1 to 3650 days");
+    journal::store(dir, LIMIT, &Limit { days })
+}
+
+/// Whether a build or an install makes this again. The folders Botmop cleans
+/// have to pass their own check, so one with someone's file in it doesn't.
+/// Any other cache says so with the tag that build tools share.
+pub fn rebuilt(t: &Tree, rel: &Path) -> bool {
+    artifact::cache_tag(&t.path.join(rel).join("CACHEDIR.TAG")).is_ok()
+        || Kind::at(rel).is_some_and(|kind| artifact::verify(t, rel, kind).is_ok())
+}
+
+/// Copy what Git doesn't have and nothing can rebuild. Nothing may be removed
+/// before this succeeds. Returns None when there is nothing to keep.
+pub fn save(
+    dir: &Path,
+    id: &str,
+    t: &Tree,
+    rebuilt: &dyn Fn(&Path) -> bool,
+    now: u64,
+) -> Result<Option<Saved>> {
+    let worktree = crate::id(&serde_json::to_vec(&(&t.admin_id, &t.root_id))?);
+    let to = folder(dir, id);
+    // A removal that stopped before it began can leave a copy of files that
+    // this worktree still has. Any other copy may be the last one.
+    ensure!(
+        load(dir, id)?.is_none_or(|left| left.worktree == worktree),
+        "{} has a copy from another worktree. Move it somewhere else first",
+        to.display()
+    );
+    remove(dir, id)?;
+    let mut items = vec![];
+    for top in t.untracked()? {
+        let mut walk = walkdir::WalkDir::new(t.path.join(top))
+            .follow_root_links(false)
+            .sort_by_file_name()
+            .into_iter();
+        while let Some(e) = walk.next() {
+            let e = e?;
+            let (rel, m) = (e.path().strip_prefix(&t.path)?, e.metadata()?);
+            // Every package manager fills this folder again. A socket or a pipe
+            // that a stopped server left behind holds nothing.
+            let holds = m.is_dir() || m.is_file() || m.is_symlink();
+            if !holds || rel.ends_with("node_modules") || (m.is_dir() && rebuilt(rel)) {
+                if m.is_dir() {
+                    walk.skip_current_dir();
+                }
+                continue;
+            }
+            ensure!(
+                disk::valid_path(rel) && m.dev() == t.root_id.dev && m.uid() == disk::uid(),
+                "Cannot copy {}",
+                rel.display()
+            );
+            let content = if m.is_dir() {
+                Content::Folder
+            } else if m.is_symlink() {
+                Content::Link(disk::read_link(e.path())?)
+            } else {
+                Content::File {
+                    bytes: m.len(),
+                    digest: String::new(),
+                }
+            };
+            items.push(Item {
+                path: rel.into(),
+                mode: m.mode() & 0o7777,
+                content,
+            });
+        }
+    }
+    let mut saved = Saved {
+        at: now,
+        worktree,
+        items,
+    };
+    if saved.files() == 0 {
+        return Ok(None);
+    }
+    for item in &mut saved.items {
+        let place = to.join(FILES).join(&item.path);
+        match &mut item.content {
+            Content::Folder => disk::private_folder(&place)?,
+            Content::File { digest, .. } => {
+                disk::private_folder(place.parent().context("missing parent")?)?;
+                *digest = disk::duplicate(&t.path.join(&item.path), &place)
+                    .with_context(|| format!("Cannot copy {}", item.path.display()))?;
+            }
+            Content::Link(_) => {}
+        }
+    }
+    disk::private_folder(&to)?;
+    journal::store(&to, RECORD, &saved)?;
+    Ok(Some(saved))
+}
+
+/// Put the files back into a worktree that was just restored, without changing
+/// any that are there. The copy goes once the worktree has everything in it.
+/// Returns how many files were missing.
+pub fn put_back(dir: &Path, id: &str, root: &Path) -> Result<usize> {
+    let Some(saved) = load(dir, id)? else {
+        return Ok(0);
+    };
+    let (mut back, mut other) = (0, 0);
+    let mut made = vec![];
+    for Item {
+        path,
+        mode,
+        content,
+    } in &saved.items
+    {
+        ensure!(
+            disk::valid_path(path) && path.is_relative(),
+            "unexpected path in the copy"
+        );
+        let place = root.join(path);
+        // This also refuses a folder that became a link to somewhere else.
+        disk::identity(place.parent().context("missing parent")?)?;
+        let missing = disk::vacant(&place);
+        let same = match content {
+            Content::Folder if missing => {
+                disk::private_folder(&place)?;
+                made.push((place, *mode));
+                continue;
+            }
+            Content::Folder => disk::identity(&place).is_ok(),
+            Content::File { digest, .. } if missing => {
+                let from = folder(dir, id).join(FILES).join(path);
+                ensure!(disk::digest(&from)? == *digest, "the copy is damaged");
+                disk::duplicate(&from, &place)? == *digest
+            }
+            Content::File { digest, .. } => disk::digest(&place).is_ok_and(|d| d == *digest),
+            Content::Link(to) if missing => {
+                std::os::unix::fs::symlink(to, &place)?;
+                true
+            }
+            Content::Link(to) => disk::read_link(&place).is_ok_and(|now| now == *to),
+        };
+        back += usize::from(missing);
+        other += usize::from(!same);
+    }
+    // A folder can refuse new files, so its own settings come last.
+    for (place, mode) in made.into_iter().rev() {
+        disk::set_mode(&place, mode)?;
+    }
+    ensure!(other == 0, "{other} local files there are different");
+    remove(dir, id)?;
+    Ok(back)
+}
+
+/// Delete one copy for good.
+pub fn remove(dir: &Path, id: &str) -> Result<()> {
+    let folder = folder(dir, id);
+    if disk::vacant(&folder) {
+        return Ok(());
+    }
+    disk::discard(&folder, &disk::manifest(&folder)?)
+}
+/// Delete the copies that are past the limit. One for a cleanup that hasn't
+/// finished stays until a person decides what to do about it.
+pub fn expire(dir: &Path, receipts: &[Receipt], now: u64) -> Result<Vec<String>> {
+    let (days, mut log) = (limit(dir)?, vec![]);
+    for id in ids(dir)? {
+        let old = match load(dir, &id) {
+            Ok(Some(saved)) => now.saturating_sub(saved.at) >= days * DAY,
+            // It was never finished, so its worktree was never removed.
+            Ok(None) => true,
+            Err(e) => {
+                log.push(format!(
+                    "{id}  Cannot read the copy of its local files. {e}"
+                ));
+                continue;
+            }
+        };
+        if !old || receipts.iter().any(|r| r.id == id && r.pending()) {
+            continue;
+        }
+        log.push(match remove(dir, &id) {
+            Ok(()) => format!("{id}  Deleted the copy of its local files after {days} days"),
+            Err(e) => format!("{id}  Cannot delete the copy of its local files. {e}"),
+        });
+    }
+    Ok(log)
+}

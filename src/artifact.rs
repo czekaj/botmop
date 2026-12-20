@@ -771,7 +771,7 @@ fn vitepress_site<'a>(
 
 /// Starts the file a tool leaves in a folder it can make again.
 const CACHE_TAG: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55";
-fn cache_tag(path: &Path) -> Result<()> {
+pub(crate) fn cache_tag(path: &Path) -> Result<()> {
     ensure!(
         disk::read(path, 8192)?.starts_with(CACHE_TAG),
         "cache_signature"

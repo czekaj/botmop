@@ -1,7 +1,8 @@
 use super::*;
-use crate::console::{label, unmerged_brief, unmerged_short};
+use crate::console::{days as days_label, label, unmerged_brief, unmerged_short};
 use anyhow::Context;
 use botmop::{
+    copies,
     disk::Usage,
     git::{Comparisons, History},
     inventory::{self, Report, Row, Scan},
@@ -411,6 +412,20 @@ pub enum Outcome {
     Empty(Report),
 }
 
+/// What goes for good, and what a person can still bring back.
+fn review_notes(wide: bool, kept: &str) -> (&'static str, String) {
+    if wide {
+        (
+            "Deletes builds and packages. Branches stay.",
+            format!("Keeps other local files, such as .env, for {kept}."),
+        )
+    } else {
+        (
+            "Deletes builds. Branches stay.",
+            format!("Keeps local files for {kept}."),
+        )
+    }
+}
 /// The list is frozen while this screen is open. One confirmation covers the
 /// displayed count, even when the paths span more than one page.
 fn checkout_review(
@@ -426,11 +441,13 @@ fn checkout_review(
         "worktrees"
     };
     let summary = format!("Remove {} {noun} · {}?", rows.len(), bytes(total));
+    let kept = days_label(copies::limit(&journal::location()?)?);
     let mut offset = 0;
     loop {
         let mut last = 0;
         let key = ui.key(|f, area, t| {
             header(f, area, t, "Remove worktrees", Line::default());
+            let (goes, stays) = review_notes(area.width >= 60, &kept);
             let tall = area.height >= 16;
             let [_, intro, content, _] = Layout::vertical([
                 Length(if tall { 3 } else { 2 }),
@@ -441,14 +458,8 @@ fn checkout_review(
             .areas(area);
             f.render_widget(span(&summary, t.title), row(intro, 0));
             let note = if tall { 2 } else { 1 };
-            f.render_widget(
-                span("Permanently deletes all files,", t.danger),
-                row(intro, note),
-            );
-            f.render_widget(
-                span("even ignored ones. Branches stay.", t.muted),
-                row(intro, note + 1),
-            );
+            f.render_widget(span(goes, t.danger), row(intro, note));
+            f.render_widget(span(stays, t.muted), row(intro, note + 1));
             let lines = rows
                 .iter()
                 .map(|(r, h)| {

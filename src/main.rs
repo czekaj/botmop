@@ -7,7 +7,7 @@ use botmop::removal::Method;
 use botmop::{
     arrival,
     artifact::Kind,
-    disk, git,
+    copies, disk, git,
     inventory::{Options, Scan},
     journal::{self, Action, Agents, Check, Event, Journal, Rule, Target},
     maintenance::{self, System},
@@ -135,7 +135,8 @@ enum Cmd {
     Resume,
     /// Recover a folder from Trash, undo a staged move or recover a checkout.
     Restore { receipt: String },
-    /// Delete a folder that an unfinished cleanup left behind. No undo.
+    /// Delete a folder that an unfinished cleanup left behind, or the copy of
+    /// a removed worktree's local files. No undo.
     Discard { receipt: String },
     /// Record a session lifecycle event from JSON on stdin.
     Hook,
@@ -225,6 +226,12 @@ enum Setting {
         /// Stop searching these folders.
         #[arg(long, requires = "dirs")]
         remove: bool,
+    },
+    /// Show or change how long to keep the local files of removed worktrees.
+    Copies {
+        /// Delete each copy after this many days (default 30).
+        #[arg(long, value_parser=clap::value_parser!(u64).range(1..=3650))]
+        days: Option<u64>,
     },
     /// Send scheduled cleanup reports to a Discord or Fluxer channel.
     Reports {
@@ -394,6 +401,10 @@ fn show(cli: &Cli) -> Result<()> {
                 let host = maintenance::WithoutApps(&System);
                 let count = plans.len();
                 let mut failures = 0;
+                // Copies get old without a schedule too.
+                for line in copies::expire(&j.dir, &j.data.receipts, botmop::now())? {
+                    println!("{}", safe(&line));
+                }
                 for (i, plan) in plans.into_iter().enumerate() {
                     let now = botmop::now();
                     ensure!(
@@ -403,7 +414,11 @@ fn show(cli: &Cli) -> Result<()> {
                     println!("[{}/{}] {}", i + 1, count, console::human_path(plan.path()));
                     match maintenance::remove_checkout(&mut j, plan, &host, now) {
                         Ok(id) => {
-                            println!("Removed · Recover committed files with botmop restore {id}")
+                            println!("Removed · Recover it with botmop restore {id}");
+                            if let Some(kept) = copies::load(&j.dir, &id)? {
+                                let days = console::days(copies::limit(&j.dir)?);
+                                println!("Kept {} for {days}", console::local_files(&kept));
+                            }
                         }
                         Err(e) => {
                             failures += 1;
@@ -1046,6 +1061,33 @@ fn secret(prompt: &str) -> Result<String> {
     println!();
     result
 }
+/// What people need to know about the copies, without what is in them.
+fn copies_json(dir: &Path) -> Result<serde_json::Value> {
+    let kept = copies::list(dir)?;
+    let kept = kept.iter().map(
+        |(id, c)| serde_json::json!({"receipt":id,"at":c.at,"files":c.files(),"bytes":c.bytes()}),
+    );
+    Ok(serde_json::json!({"days":copies::limit(dir)?,"kept":kept.collect::<Vec<_>>()}))
+}
+fn keep_copies(days: Option<u64>, structured: bool) -> Result<()> {
+    let dir = journal::location()?;
+    if let Some(days) = days {
+        // Opening the journal creates the private folder and keeps others out.
+        let j = Journal::open(dir.clone())?;
+        copies::set_limit(&j.dir, days)?;
+    }
+    if structured {
+        return json(&copies_json(&dir)?);
+    }
+    println!(
+        "Copies of local files  Kept for {}",
+        console::days(copies::limit(&dir)?)
+    );
+    if days.is_some() {
+        println!("The next cleanup deletes the older ones.");
+    }
+    Ok(())
+}
 fn reports(remove: bool) -> Result<()> {
     // Opening the journal creates the private folder and keeps others out.
     let j = Journal::open(journal::location()?)?;
@@ -1184,8 +1226,23 @@ fn discard(cli: &Cli, id: &str) -> Result<()> {
     let state = journal::load(&dir)?;
     let receipt = state.receipts.iter().find(|r| r.id == id);
     let receipt = receipt.context("receipt not found")?;
-    let left = maintenance::leftover(&dir, receipt)?;
     ensure!(!cli.json, "discarding a folder requires a terminal");
+    if !receipt.pending()
+        && let Some(kept) = copies::load(&dir, id)?
+    {
+        println!("{id}  {}", console::human_path(&receipt.source()));
+        println!(
+            "Permanently delete the copy of {}. No undo. Restore can still recover the commit.",
+            console::local_files(&kept)
+        );
+        if !confirm(&format!("DISCARD {id}"))? {
+            return Ok(());
+        }
+        let j = Journal::open(dir)?;
+        copies::remove(&j.dir, id)?;
+        return write_log(&[format!("Discarded the copy for {id}")], false);
+    }
+    let left = maintenance::leftover(&dir, receipt)?;
     println!("{id}  {}", console::human_path(&receipt.source()));
     if left {
         println!(
@@ -1264,6 +1321,9 @@ fn execute(cli: Cli) -> Result<()> {
             setting: Setting::Folders { dirs, remove },
         }) => setup::folders(&cli, dirs, *remove),
         Some(Cmd::Config {
+            setting: Setting::Copies { days },
+        }) => keep_copies(*days, cli.json),
+        Some(Cmd::Config {
             setting: Setting::Reports { remove },
         }) => reports(*remove),
         Some(Cmd::Run) => run(cli.json),
@@ -1282,6 +1342,7 @@ fn execute(cli: Cli) -> Result<()> {
                 let mut value = serde_json::to_value(&state)?;
                 if status {
                     value["last_check"] = serde_json::to_value(&check)?;
+                    value["copies"] = copies_json(&dir)?;
                 }
                 return json(&value);
             }
@@ -1304,6 +1365,18 @@ fn execute(cli: Cli) -> Result<()> {
                         .default_method
                         .map_or("Choose at first cleanup", Method::label)
                 );
+                let kept = copies::list(&dir)?;
+                if !kept.is_empty() {
+                    println!(
+                        "Copies of local files  {}  ·  {}  ·  kept for {}",
+                        match kept.len() {
+                            1 => "1 worktree".into(),
+                            n => format!("{n} worktrees"),
+                        },
+                        console::bytes(kept.iter().map(|(_, c)| c.bytes()).sum()),
+                        console::days(copies::limit(&dir)?)
+                    );
+                }
                 if let Some(channel) = Channel::load(&dir)? {
                     println!("Reports  {}", safe(channel.host()));
                 }
@@ -1356,6 +1429,16 @@ fn execute(cli: Cli) -> Result<()> {
                         println!("         {}", console::human_path(path));
                     }
                 }
+                if r.phase == journal::Phase::Removed
+                    && let Some(kept) = copies::load(&dir, &r.id)?
+                {
+                    println!(
+                        "         {}  ·  kept until {}  ·  botmop restore {}",
+                        console::local_files(&kept),
+                        console::date(kept.at + copies::limit(&dir)? * DAY),
+                        r.id
+                    );
+                }
                 if r.pending() {
                     let left = dir.join(&r.id);
                     if !disk::vacant(&left) {
@@ -1385,9 +1468,15 @@ fn execute(cli: Cli) -> Result<()> {
             let mut j = Journal::open(journal::location()?)?;
             match &cli.cmd {
                 Some(Cmd::Restore { receipt }) => {
-                    maintenance::restore(&mut j, receipt, botmop::now())?;
+                    let files = match maintenance::restore(&mut j, receipt, botmop::now())? {
+                        0 => "",
+                        1 => " with 1 local file",
+                        n => &format!(" with {n} local files"),
+                    };
                     write_log(
-                        &[format!("Restored {receipt}. The checkout is pinned.")],
+                        &[format!(
+                            "Restored {receipt}{files}. The checkout is pinned."
+                        )],
                         cli.json,
                     )
                 }

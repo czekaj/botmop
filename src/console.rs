@@ -14,6 +14,15 @@ pub fn date(n: u64) -> String {
         .map(|d| format!("{} {:02}:{:02} UTC", d.date(), d.hour(), d.minute()))
         .unwrap_or_default()
 }
+pub fn days(n: u64) -> String {
+    format!("{n} {}", if n == 1 { "day" } else { "days" })
+}
+/// How much a copy holds. It never names the files, which can be secrets.
+pub fn local_files(kept: &botmop::copies::Saved) -> String {
+    let files = kept.files();
+    let noun = if files == 1 { "file" } else { "files" };
+    format!("{files} local {noun}  ·  {}", bytes(kept.bytes()))
+}
 pub fn human_path(p: &Path) -> String {
     if let Some(home) = std::env::home_dir()
         && let Ok(sub) = p.strip_prefix(home)

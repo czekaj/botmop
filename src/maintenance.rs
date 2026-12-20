@@ -4,7 +4,7 @@ use crate::{
     activity::Activity,
     arrival::Arrival,
     artifact::Kind,
-    carried,
+    carried, copies,
     disk::{self, Manifest},
     git::{self, Owner, Tree},
     inventory::{self, Options},
@@ -656,6 +656,10 @@ pub fn remove_checkout(
     );
     check_idle(j, host, t, &t.path)?;
     check_quiet(j, t, plan.days, now)?;
+    // A change after this still stops the removal, because every file has to
+    // match the review once more at the end.
+    copies::save(&j.dir, &j.new_id(), t, &|rel| copies::rebuilt(t, rel), now)
+        .context("Nothing was removed, because Botmop couldn't copy the files Git doesn't have")?;
     let i = move_checkout(
         j,
         t,
@@ -771,6 +775,9 @@ fn purge(j: &mut Journal, i: usize, ctx: &Contexts<'_>) -> Result<()> {
         j.data.receipts[i].phase == Phase::Staged && disk::vacant(&t.path),
         "original path reused"
     );
+    // The main checkout has these files too, but may not have them for long.
+    let generated = |rel: &Path| retire.generated.contains_key(rel);
+    copies::save(&j.dir, &r.id, &current, &generated, ctx.now)?;
     // Scheduled removal covers only the generated folders in the rule.
     let before = disk::settled(&j.dir)?;
     j.mark(i, Phase::Removing, ctx.now)?;
@@ -1101,9 +1108,16 @@ pub fn run(
         j.save()?;
         bail!("clock moved backwards, review held receipts")
     }
+    match copies::expire(&j.dir, &j.data.receipts, now) {
+        Ok(deleted) => log.extend(deleted),
+        Err(e) => log.push(format!("Cannot check the copies of local files. {e}")),
+    }
     for i in 0..j.data.receipts.len() {
         let r = &j.data.receipts[i];
-        if let Err(e) = expire_reference(r, now) {
+        // Restoring a copy needs the commit too.
+        if disk::vacant(&copies::folder(&j.dir, &r.id))
+            && let Err(e) = expire_reference(r, now)
+        {
             log.push(format!("{}  {e}", r.id));
         }
         if r.phase == Phase::Staged && now.saturating_sub(r.changed) >= UNDO {
@@ -1221,9 +1235,32 @@ fn position(j: &Journal, id: &str) -> Result<usize> {
         .position(|r| r.id == id)
         .context("receipt not found")
 }
-pub fn restore(j: &mut Journal, id: &str, now: u64) -> Result<()> {
+/// Put something back where it was. A whole worktree gets the local files that
+/// Botmop copied before it removed them. Returns how many.
+pub fn restore(j: &mut Journal, id: &str, now: u64) -> Result<usize> {
     let i = position(j, id)?;
+    let before = j.data.receipts[i].phase.clone();
+    bring_back(j, i, now)?;
+    let r = &j.data.receipts[i];
+    if r.output.is_some() {
+        return Ok(0);
+    }
+    if !matches!(before, Phase::Removed | Phase::Removing) {
+        // Nothing was deleted, so the worktree has the files themselves. A
+        // copy that can't go now goes when it's too old.
+        copies::remove(&j.dir, id).ok();
+        return Ok(0);
+    }
+    copies::put_back(&j.dir, id, &r.tree.path).with_context(|| {
+        format!(
+            "Restored the worktree, but not all of its local files. Their copy is in {}",
+            copies::folder(&j.dir, id).display()
+        )
+    })
+}
+fn bring_back(j: &mut Journal, i: usize, now: u64) -> Result<()> {
     let r = j.data.receipts[i].clone();
+    let id = r.id.as_str();
     let original = r.source();
     let staged = j.stage(id);
     if r.phase == Phase::Intent && disk::vacant(&staged) && !disk::vacant(&original) {

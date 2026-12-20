@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.4
+
+- Recover local files such as `.env` or a database with a removed worktree. Botmop copies them before it removes anything, and `botmop restore` brings them back with the commit. It makes no copy of `node_modules`, builds it recognizes or caches that carry the standard `CACHEDIR.TAG`. If it can’t make and check the copy, the worktree stays.
+- Keep those copies for 30 days, or choose another time with `botmop config copies --days 14`. `botmop status` shows how much space they use, and `botmop discard <RECEIPT>` deletes one right away.
+
 ## 0.3.3
 
 - Remove finished worktrees on a schedule when you merge on your own computer, with no pull request. `botmop init` asks how you merge, and `botmop auto merged` takes `--local`. The worktree’s exact last commit has to stay in the local target branch for three days. A squashed or rebased copy, an undone merge or a branch log that doesn’t show the merge keeps the worktree. Update the Botmop that your schedule and session hooks run before you approve such a rule.

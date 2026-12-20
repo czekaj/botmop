@@ -6,9 +6,12 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     ffi::{OsStr, OsString},
-    fs::{self, File, Metadata},
+    fs::{self, File, Metadata, Permissions},
     io::Read,
-    os::unix::{ffi::OsStringExt, fs::MetadataExt},
+    os::unix::{
+        ffi::OsStringExt,
+        fs::{DirBuilderExt, MetadataExt, PermissionsExt},
+    },
     path::{Component, Path, PathBuf},
 };
 
@@ -614,6 +617,25 @@ fn record(
             String::new()
         },
     })
+}
+
+/// Make a folder that only this user can open, with the ones above it.
+pub(crate) fn private_folder(path: &Path) -> Result<()> {
+    let mut make = fs::DirBuilder::new();
+    Ok(make.recursive(true).mode(0o700).create(path)?)
+}
+pub(crate) fn set_mode(folder: &Path, mode: u32) -> Result<()> {
+    identity(folder)?;
+    Ok(fs::set_permissions(folder, Permissions::from_mode(mode))?)
+}
+/// Copy a file to a new place and read both to be sure that they match.
+pub(crate) fn duplicate(from: &Path, to: &Path) -> Result<String> {
+    let expected = digest(from)?;
+    ensure!(vacant(to), "another file is in the way");
+    fs::copy(from, to)?;
+    File::open(to)?.sync_all()?;
+    ensure!(digest(to)? == expected, "the copy differs");
+    Ok(expected)
 }
 
 /// Returns the folder it moved from, just before and just after the move.

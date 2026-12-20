@@ -504,6 +504,13 @@ impl Tree {
         let list = run(&self.path, &["ls-files", "-z", "--", scope])?;
         Ok(list.split_terminator('\0').map(PathBuf::from).collect())
     }
+    /// Everything here that Git doesn't have, ignored or not. A folder without
+    /// a tracked file is one entry.
+    pub fn untracked(&self) -> Result<Vec<PathBuf>> {
+        let list = run(&self.path, &["ls-files", "--others", "--directory", "-z"])?;
+        let names = list.split_terminator('\0');
+        Ok(names.map(|s| s.trim_end_matches('/').into()).collect())
+    }
     /// The same base for the list, confirmation and final check. A local
     /// branch can include work that hasn't reached the remote yet.
     pub(crate) fn base(&self, listed: &str) -> Option<(String, String)> {

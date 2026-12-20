@@ -6,7 +6,7 @@ use anyhow::{Result, bail};
 use botmop::{
     activity::Activity,
     artifact::{self, Kind},
-    disk, disposable,
+    copies, disk, disposable,
     git::{self, Tree},
     inventory::{self, Options},
     journal::{self, Action, Agents, Event, Journal, Phase, Rule, Target},
@@ -2700,6 +2700,14 @@ fn copies_from_the_main_checkout_go_with_an_agent_worktree() {
             let packages = f.tree.repo.join("node_modules/package.js");
             assert_eq!(fs::read_to_string(packages).unwrap(), "main");
             assert!(f.tree.repo.join(SETTINGS).is_file());
+            // So does restore, long after the undo hour. The main checkout
+            // may have other settings by then.
+            fs::write(f.tree.repo.join(SETTINGS), "changed").unwrap();
+            let now = f.now + 9999 * HOUR;
+            let back = maintenance::restore(&mut f.j, "R000002", now).unwrap();
+            assert_eq!(back, 1);
+            let settings = fs::read_to_string(f.tree.path.join(SETTINGS)).unwrap();
+            assert_eq!(settings, r#"{"permissions":{}}"#);
         }
     }
 }
@@ -5276,7 +5284,218 @@ fn a_finished_agent_worktree_can_be_removed_and_its_commit_recovered() {
     f.j.data = journal::load(&f.j.dir).unwrap();
     maintenance::restore(&mut f.j, &id, f.now).unwrap();
     assert!(path.join("package.json").is_file());
-    assert!(!path.join("dist").exists());
+    let read = |rel: &str| fs::read_to_string(path.join(rel)).unwrap();
+    assert_eq!(read(".env"), "ignored settings");
+    assert_eq!(read(".local/.env.local"), "copy");
+    assert_eq!(read(".wrangler/state/local.sqlite"), "local data");
+    // Botmop didn't recognize this build, so someone may need it.
+    assert_eq!(read("dist/custom-output.txt"), "part of the build");
+    assert!(!path.join("node_modules").exists());
+}
+
+/// A finished worktree with everything that Git doesn't have.
+fn with_local_files() -> Fixture {
+    let f = Fixture::new();
+    f.site();
+    let ignored = "data/\ntarget/\nshared\n*.sock\n";
+    fs::write(f.tree.repo.join(".git/info/exclude"), ignored).unwrap();
+    let tag = "Signature: 8a477f597d28d172789f06886806bc55";
+    f.put("target/CACHEDIR.TAG", tag);
+    f.put("target/debug/app", "compiled");
+    f.put("node_modules/pkg/index.js", "installed");
+    f.put("packages/api/node_modules/pkg/index.js", "installed");
+    f.put(".env", "TOKEN=hunter2");
+    f.put("data/app.sqlite", "");
+    fs::write(
+        f.tree.path.join("data/app.sqlite"),
+        [0, 159, 146, 150, 10, 0],
+    )
+    .unwrap();
+    fs::create_dir(f.tree.path.join("data/empty")).unwrap();
+    for (path, mode) in [(".env", 0o600), ("data/app.sqlite", 0o440), ("data", 0o750)] {
+        let mode = fs::Permissions::from_mode(mode);
+        fs::set_permissions(f.tree.path.join(path), mode).unwrap();
+    }
+    symlink("/nowhere/shared", f.tree.path.join("shared")).unwrap();
+    std::os::unix::net::UnixListener::bind(f.tree.path.join("app.sock")).unwrap();
+    f
+}
+fn mode(path: &Path) -> u32 {
+    path.metadata().unwrap().permissions().mode() & 0o777
+}
+#[test]
+fn local_files_come_back_with_a_removed_worktree() {
+    let mut f = with_local_files();
+    let plan = f.review().unwrap();
+    let id = maintenance::remove_checkout(&mut f.j, plan, &Idle, f.now).unwrap();
+    assert!(!f.tree.path.exists());
+
+    // Only this user can open the copy, and it has no builds or packages.
+    let copy = copies::folder(&f.j.dir, &id);
+    assert_eq!((mode(copy.parent().unwrap()), mode(&copy)), (0o700, 0o700));
+    let files = copy.join("files");
+    let names = |dir: &Path| {
+        let all = fs::read_dir(dir).unwrap();
+        let mut names: Vec<_> = all.map(|e| e.unwrap().file_name()).collect();
+        names.sort();
+        names
+    };
+    assert_eq!(names(&files), [".env", "data", "packages"]);
+    assert_eq!(names(&files.join("data")), ["app.sqlite", "empty"]);
+    let saved = copies::load(&f.j.dir, &id).unwrap().unwrap();
+    assert_eq!((saved.files(), saved.bytes()), (3, 19));
+    for record in [f.j.dir.join("journal.json"), copy.join("record.json")] {
+        assert!(!fs::read_to_string(record).unwrap().contains("hunter2"));
+    }
+
+    assert_eq!(maintenance::restore(&mut f.j, &id, f.now).unwrap(), 3);
+    let at = |rel: &str| f.tree.path.join(rel);
+    assert_eq!(fs::read(at(".env")).unwrap(), b"TOKEN=hunter2");
+    let data = fs::read(at("data/app.sqlite")).unwrap();
+    assert_eq!(data, [0, 159, 146, 150, 10, 0]);
+    let modes = [".env", "data/app.sqlite", "data"].map(|p| mode(&at(p)));
+    assert_eq!(modes, [0o600, 0o440, 0o750]);
+    assert!(at("data/empty").is_dir());
+    let link = fs::read_link(at("shared")).unwrap();
+    assert_eq!(link, Path::new("/nowhere/shared"));
+    for rebuilt in [
+        "dist",
+        "target",
+        "node_modules",
+        "packages/api/node_modules",
+    ] {
+        assert!(!at(rebuilt).exists(), "{rebuilt}");
+    }
+    assert!(!copy.exists());
+}
+#[test]
+fn local_files_that_cannot_be_copied_stop_the_removal() {
+    let locked = |f: &Fixture| {
+        let path = f.tree.path.join(".env");
+        fs::set_permissions(path, fs::Permissions::from_mode(0o000)).unwrap();
+    };
+    // The same receipt ID, from a journal that someone deleted.
+    let taken = |f: &Fixture| {
+        let other = f.tree.repo.parent().unwrap().join("workers/other");
+        let add = ["worktree", "add", "-b", "other", other.to_str().unwrap()];
+        git(&f.tree.repo, &add);
+        fs::write(other.join(".env"), "last copy").unwrap();
+        let other = git::lookup(&f.tree.repo, &other).unwrap();
+        copies::save(&f.j.dir, "R000001", &other, &|_| false, f.now).unwrap();
+    };
+    type Case<'a> = (&'a str, &'a dyn Fn(&Fixture));
+    let cases: [Case; 2] = [("Cannot copy .env", &locked), ("another worktree", &taken)];
+    for (reason, prepare) in cases {
+        let mut f = with_local_files();
+        prepare(&f);
+        let plan = f.review().unwrap();
+        let e = maintenance::remove_checkout(&mut f.j, plan, &Idle, f.now).unwrap_err();
+        let e = format!("{e:#}");
+        assert!(
+            e.starts_with("Nothing was removed") && e.contains(reason),
+            "{e}"
+        );
+        assert!(f.tree.path.join("data/app.sqlite").is_file());
+        assert!(f.j.data.receipts.is_empty());
+        let left = copies::folder(&f.j.dir, "R000001").join("files/.env");
+        assert_eq!(left.exists(), reason == "another worktree");
+    }
+}
+#[test]
+fn restore_never_replaces_a_newer_local_file() {
+    // Git stopped partway, and someone wrote a new file in what was left.
+    let mut f = with_local_files();
+    let plan = f.review().unwrap();
+    let id = maintenance::remove_checkout(&mut f.j, plan, &Idle, f.now).unwrap();
+    maintenance::restore(&mut f.j, &id, f.now).unwrap();
+    f.tree = git::lookup(&f.tree.repo, &f.tree.path).unwrap();
+    copies::save(&f.j.dir, &id, &f.tree, &|_| false, f.now).unwrap();
+    f.put(".env", "newer");
+    fs::remove_file(f.tree.path.join("data/app.sqlite")).unwrap();
+    let e = copies::put_back(&f.j.dir, &id, &f.tree.path).unwrap_err();
+    assert!(
+        e.to_string().contains("1 local files there are different"),
+        "{e}"
+    );
+    let env = fs::read_to_string(f.tree.path.join(".env")).unwrap();
+    assert_eq!(env, "newer");
+    assert!(f.tree.path.join("data/app.sqlite").is_file());
+    let kept = copies::folder(&f.j.dir, &id).join("files/.env");
+    assert_eq!(fs::read_to_string(kept).unwrap(), "TOKEN=hunter2");
+}
+#[test]
+fn copies_go_after_the_limit_a_person_chose() {
+    let mut f = with_local_files();
+    let plan = f.review().unwrap();
+    let id = maintenance::remove_checkout(&mut f.j, plan, &Idle, f.now).unwrap();
+    let copy = copies::folder(&f.j.dir, &id);
+    let reference = format!("refs/botmop/recovery/{id}");
+    let provider = MergedAt(String::new(), 0);
+    let check = |f: &mut Fixture, day: u64| {
+        let now = f.now + day * DAY;
+        let log = maintenance::run(&mut f.j, &Idle, &provider, now).unwrap();
+        let refs = git_output(&f.tree.repo, &["for-each-ref", &reference]);
+        (copy.exists(), !refs.is_empty(), log.join("\n"))
+    };
+    assert_eq!(copies::limit(&f.j.dir).unwrap(), 30);
+    assert_eq!(check(&mut f, 29), (true, true, String::new()));
+
+    // The commit has to stay as long as the copy, or restore has no use.
+    copies::set_limit(&f.j.dir, 40).unwrap();
+    assert_eq!(check(&mut f, 39), (true, true, String::new()));
+    let (copy, reference, log) = check(&mut f, 40);
+    assert!(!copy && !reference, "{log}");
+    assert_eq!(
+        log,
+        format!("{id}  Deleted the copy of its local files after 40 days")
+    );
+
+    // One that a person still has to decide about stays.
+    let mut f = with_local_files();
+    copies::save(&f.j.dir, "R000001", &f.tree, &|_| false, f.now).unwrap();
+    f.j.data.receipts = interrupted().j.data.receipts.clone();
+    assert_eq!(f.j.data.receipts[0].phase, Phase::Held);
+    let expire = |f: &Fixture| copies::expire(&f.j.dir, &f.j.data.receipts, f.now + 90 * DAY);
+    assert!(expire(&f).unwrap().is_empty());
+    f.j.data.receipts[0].phase = Phase::Removed;
+    assert_eq!(expire(&f).unwrap().len(), 1);
+}
+#[test]
+fn commands_say_what_is_kept_without_naming_it() {
+    let f = with_local_files();
+    let show = |args: &[&str]| {
+        let out = botmop(&f, args).output().unwrap();
+        String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).into_owned()
+    };
+    assert!(show(&["config", "copies"]).contains("Kept for 30 days"));
+    assert!(show(&["config", "copies", "--days", "0"]).contains("1..=3650"));
+    let plan = f.review().unwrap();
+    let mut j = f.command_journal();
+    assert!(show(&["config", "copies", "--days", "14"]).contains("another Botmop command"));
+    maintenance::remove_checkout(&mut j, plan, &Idle, f.now).unwrap();
+    close(j);
+    assert!(show(&["config", "copies", "--days", "14"]).contains("Kept for 14 days"));
+    let status = show(&["status"]);
+    assert!(
+        status.contains("Copies of local files  1 worktree  ·  19 B  ·  kept for 14 days"),
+        "{status}"
+    );
+    let history = show(&["history"]);
+    assert!(
+        history.contains("3 local files  ·  19 B  ·  kept until"),
+        "{history}"
+    );
+    let saved: serde_json::Value = serde_json::from_str(&show(&["status", "--json"])).unwrap();
+    assert_eq!(saved["copies"]["days"], 14);
+    assert_eq!(saved["copies"]["kept"][0]["files"], 3);
+    for text in [status, history, saved.to_string()] {
+        assert!(
+            !text.contains("hunter2") && !text.contains("sqlite"),
+            "{text}"
+        );
+    }
+    let refused = show(&["discard", "R000001"]);
+    assert!(refused.contains("copy of 3 local files"), "{refused}");
 }
 
 #[test]
