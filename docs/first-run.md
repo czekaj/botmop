@@ -12,7 +12,7 @@ To build the newest code from GitHub instead, use Rust 1.89 or newer.
 cargo install --locked --git https://github.com/czekaj/botmop
 ```
 
-Botmop uses Git, plus the `ps` and `lsof` that come with macOS. On Linux, it needs only Git. Run it directly on the computer, because from inside a container it can’t see programs outside. Only the [merged PR rule](automation.md#merged-pull-requests) needs the GitHub CLI.
+Botmop uses Git, plus the `ps` and `lsof` that come with macOS. On Linux, it needs only Git. Run it directly on the computer, because from inside a container it can’t see programs outside. Only a [rule for merged PRs](automation.md#merged-pull-requests) needs the GitHub CLI.
 
 ## Preview one repository
 

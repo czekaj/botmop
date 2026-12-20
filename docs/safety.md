@@ -12,7 +12,7 @@ A [merged PR rule](automation.md#merged-pull-requests) removes finished worktree
 
 | Botmop removes it when | Botmop keeps it and says why when |
 | --- | --- |
-| Exactly one merged PR matches its branch and last commit | It has another commit, no matching PR, or no branch |
+| Its work is merged: one merged PR matches its branch and last commit, or that commit has been in the target branch on this computer for three days, [whichever the rule asks for](automation.md#choose-how-you-merge) | It has another commit, no matching PR or local merge, a merge that was undone, or no branch |
 | Every recorded session in it ended, at least one of them since you approved the rule | A session is open, or none was recorded |
 | Nothing changed for the idle period you approved, and no program is using it | Something changed, or a program runs in it or has a file open there |
 | Everything in it is in Git, can be rebuilt, or exactly matches the main checkout | It has a local change, an untracked file, an ignored file that Botmop doesn’t recognize, or a Swift `.build` folder with a dependency’s repository |
@@ -131,6 +131,6 @@ Both interactive removal and the [merged PR rule](automation.md#merged-pull-requ
 
 **Keep the state directory while receipts are pending.** It can contain staged files. The default is `~/.local/state/botmop`, or `$XDG_STATE_HOME/botmop` when set. The journal stores paths, file identities, commit IDs, content hashes, rules, hashed session IDs and decisions.
 
-The scanner runs locally without telemetry, agent transcripts or builds. Only the merged PR rule contacts GitHub. It uses `gh` to read repository and PR metadata, including source branch names.
+The scanner runs locally without telemetry, agent transcripts or builds. Only a rule for merged PRs contacts GitHub. It uses `gh` to read repository and PR metadata, including source branch names.
 
 Before uninstalling, [stop the hourly job](automation.md#change-or-stop-automation), remove hooks you configured and resolve pending receipts.

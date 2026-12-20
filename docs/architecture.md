@@ -8,7 +8,7 @@ Process snapshot ──┼── inventory ── report ── terminal / JSON
 Disk usage ────────┘       │
                            └── approved scope ── fresh checks
                                                        │
-GitHub PR evidence ─── merged rule only ────────────────┤
+GitHub PR or local merge ─── merged rule only ──────────┤
                                                        ▼
                                           intent → move → recheck
                                                       │
@@ -26,6 +26,7 @@ GitHub PR evidence ─── merged rule only ───────────�
 | [inventory](../src/inventory.rs) | Combine checks into a report and prevent overlapping output estimates |
 | [policy](../src/policy.rs) | Apply observation windows and explain reason codes |
 | [provider](../src/provider.rs) | Isolate GitHub reads and check source identity |
+| [arrival](../src/arrival.rs) | Read when a worktree’s work reached a branch on this computer, and whether it is still there |
 | [journal](../src/journal.rs) | Persist grants, session observations, pins and receipts |
 | [maintenance](../src/maintenance.rs) | Revalidate, stage, restore and remove approved items |
 | [removal](../src/removal.rs) | Model the chosen method and ask macOS to move a staged folder to Trash |
@@ -51,7 +52,7 @@ Queued jobs and rules keep the method approved at setup.
 - **Trash** records the destination returned by [FileManager](https://developer.apple.com/documentation/foundation/filemanager/trashitem%28at%3Aresultingitemurl%3A%29). A failed move stops cleanup.
 - **Permanent deletion** reads every file in the staged folder into a fresh manifest, then walks it in reverse. Botmop compares each file’s contents with the manifest before unlinking it. New entries prevent removal of their parent directory.
 - **Interactive worktree removal** rechecks inactivity, local changes, the checkout stamp and the current base. Git removes the checkout, including ignored files. The branch and recovery reference remain.
-- **Scheduled worktree removal** uses a verified GitHub merge and an undo window. It rejects extra ignored files. A rule covers either ordinary or agent worktrees. The journal keeps an agent rule’s branch prefix and quiet days in `agents` and leaves the ordinary `prefix` empty, which matches nothing in an earlier version. A session that starts during the final checks restarts the quiet period, even if it has already ended. Botmop records an agent worktree’s owner before the move, because the path in private storage no longer shows it. Both paths use Git’s worktree commands.
+- **Scheduled worktree removal** uses a verified merge and an undo window. GitHub shows the merge, or for a `local` rule Git’s log of the target branch does. Such a rule names no repository in `remote`, so an earlier version skips it. It rejects extra ignored files. A rule covers either ordinary or agent worktrees. The journal keeps an agent rule’s branch prefix and quiet days in `agents` and leaves the ordinary `prefix` empty, which matches nothing in an earlier version. A session that starts during the final checks restarts the quiet period, even if it has already ended. Botmop records an agent worktree’s owner before the move, because the path in private storage no longer shows it. Both paths use Git’s worktree commands.
 
 ## Trust boundary
 

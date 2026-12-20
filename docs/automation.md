@@ -8,7 +8,7 @@ Run `botmop init` in your main checkout.
 
 1. Choose the directory that contains your linked worktrees.
 2. Pick [generated files](#generated-files) or [whole worktrees after a merge](#merged-pull-requests).
-3. For files, choose the exact folders, idle period and [cleanup method](first-run.md#choose-how-to-clean). For worktrees, choose the branches, target branch and whether to include past merges. Codex and Claude Code worktrees also need an idle period.
+3. For files, choose the exact folders, idle period and [cleanup method](first-run.md#choose-how-to-clean). For worktrees, choose [how you merge](#choose-how-you-merge), the branches, target branch and whether to include past merges. Codex and Claude Code worktrees also need an idle period.
 4. Review the paths and type `ENABLE` to save the rule locally.
 
 Setup leaves files in place. The rule takes effect the next time `botmop run` executes. If you haven’t scheduled checks on [macOS](#schedule-on-macos) or [Linux](#schedule-on-linux), set them up after reviewing the requirements below.
@@ -67,6 +67,15 @@ botmop clear-sessions <WORKTREE_ID>
 
 The idle period starts again when you clear it.
 
+### Choose how you merge
+
+A rule that removes whole worktrees needs to know that the work in them is merged. Each rule accepts one kind of proof.
+
+| Choose | When | Botmop checks |
+| --- | --- | --- |
+| [Merged pull requests](#merged-pull-requests) | You merge on GitHub | GitHub, for one merged PR with the worktree’s branch and last commit |
+| [Merges on this computer](#merges-on-this-computer) (`--local`) | You merge into a branch here, whether you push it later or not | Your own copy of the target branch, for the worktree’s last commit |
+
 ### Merged pull requests
 
 This rule covers ordinary Git worktrees. [Codex and Claude Code worktrees](#finished-codex-and-claude-code-worktrees) need a rule of their own. It removes the checkout through Git and keeps the branch. Your Trash preference applies only to generated files.
@@ -85,27 +94,45 @@ The preview reads local Git settings. To enable the rule, you need a `github.com
 
 **Rules you approved in 0.1.0 still refuse every ignored file.** To include build and package folders, run `botmop auto disable <RULE_ID>` and approve the rule again.
 
+### Merges on this computer
+
+Add `--local` when you merge without pull requests. Botmop never asks GitHub then, and the repository needs no remote.
+
+```sh
+botmop auto merged --local --root ~/worktrees/beacon \
+  --prefix agent/ --base main --preview
+```
+
+The worktree’s last commit has to be in your local `main` and stay there for three days. A merge commit and a fast-forward both count. Pushing `main` afterwards changes nothing. The other checks, the quiet period and the undo hour are the same as for [merged pull requests](#merged-pull-requests).
+
+Botmop reads the log that Git keeps of each change to `main`. It keeps the worktree and says why in each of these cases.
+
+- **The last commit isn’t in `main`.** A squash, a rebase onto `main` or a cherry-pick makes new commits, so a worktree with the old ones stays. [Review it yourself](first-run.md#remove-a-finished-worktree) to remove it.
+- **The merge was undone.** A reset takes the commit out of `main`. After a `git revert`, its message names the commit it undid. Merging again starts the three days again.
+- **The log doesn’t show when the commit arrived.** Git drops old entries after a while, usually 90 days, and a new clone starts a new log.
+- **`main` changed while Botmop checked,** or nobody has committed anything in the worktree.
+
 ### Finished Codex and Claude Code worktrees
 
-Add `--agents` to remove the worktrees that Codex and Claude Code leave behind after their PRs merge. Branches stay.
+Add `--agents` to remove the worktrees that Codex and Claude Code leave behind after their work is merged. Branches stay.
 
 ```sh
 botmop auto merged --agents --any-branch --days 3 \
   --root .claude/worktrees --base main --preview
 ```
 
-For Codex, use `--root ~/.codex/worktrees`. In `botmop init`, choose the agent’s worktree directory and then the merge option.
+For Codex, use `--root ~/.codex/worktrees`. Add `--local` if you [merge on this computer](#merges-on-this-computer). In `botmop init`, choose the agent’s worktree directory and then the merge option.
 
-**Choose which branches count.** `--any-branch` covers every branch in that directory, whatever the agent called it. To cover only some, use `--prefix claude/` instead. A prefix ends in `/` or `-`, so `worktree-` works too. Botmop takes one rule per directory, and worktrees with another prefix stay. Either way, each worktree needs a merged PR of its own, and one on the target branch stays.
+**Choose which branches count.** `--any-branch` covers every branch in that directory, whatever the agent called it. To cover only some, use `--prefix claude/` instead. A prefix ends in `/` or `-`, so `worktree-` works too. Botmop takes one rule per directory, and worktrees with another prefix stay. Either way, the work in each worktree has to be merged, and one on the target branch stays.
 
 Do these four things in this order.
 
-1. Update the Botmop that your schedule and session hooks run to 0.3.2 or later. An earlier version skips these worktrees and saves the rule without its agent scope. `botmop status` then asks you to add the rule again.
+1. Update the Botmop that your schedule and session hooks run to 0.3.3 or later. An earlier version skips these worktrees and can save only part of the rule. `botmop status` then asks you to add the rule again.
 2. Set up both [session hooks](#agent-sessions), `SessionStart` and `SessionEnd`.
 3. Approve the rule. The hooks record sessions only where a rule covers the worktree.
 4. End every session that started before that. Botmop has no record of those.
 
-The [merge checks and the undo hour](#merged-pull-requests) are the same as for other worktrees. Botmop also requires all of these.
+The [merge checks](#choose-how-you-merge) and the undo hour are the same as for other worktrees. Botmop also requires all of these.
 
 - **The sessions are over.** At least one session was recorded in the worktree after you approved the rule, and every recorded one has ended. A worktree without such a record stays.
 - **The worktree is quiet** for the number of days you chose. Three is the minimum and the default. A change or a new session starts the count again.
