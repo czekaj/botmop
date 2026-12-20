@@ -2,6 +2,7 @@
 use crate::removal::Method;
 use crate::{
     activity::Activity,
+    artifact::Kind,
     carried,
     disk::{self, Manifest},
     git::{self, Owner, Tree},
@@ -71,15 +72,6 @@ fn check_idle(j: &mut Journal, p: &dyn Host, t: &Tree, additional: &Path) -> Res
     }
     ensure!(!a.using(additional) && !a.using(&t.admin), "in_use");
     Ok(())
-}
-/// As `check_idle`, for a checkout that has moved to staging. Leaving .claude
-/// or .codex drops the label that says whose it is, but its app still counts.
-fn check_moved(j: &mut Journal, p: &dyn Host, current: &Tree, original: &Tree) -> Result<()> {
-    let labelled = Tree {
-        owner: original.owner,
-        ..current.clone()
-    };
-    check_idle(j, p, &labelled, &original.path)
 }
 fn commit_delta(j: &mut Journal, i: usize, before: u64, now: u64) -> Result<()> {
     j.data.receipts[i].observed_delta = disk::settled(&j.dir)
@@ -500,7 +492,7 @@ fn stage_checkout(
             && disk::vacant(&t.path),
         "staged checkout changed"
     );
-    check_moved(j, ctx.processes, &current, t)?;
+    check_idle(j, ctx.processes, &current, &t.path)?;
     j.mark(i, Phase::Staged, now)?;
     Ok(id)
 }
@@ -697,7 +689,7 @@ fn purge(j: &mut Journal, i: usize, ctx: &Contexts<'_>) -> Result<()> {
         current.refresh()? == current && digest == retire.digest,
         "checkout changed"
     );
-    check_moved(j, ctx.processes, &current, t)?;
+    check_idle(j, ctx.processes, &current, &t.path)?;
     ensure!(
         j.data.receipts[i].phase == Phase::Staged && disk::vacant(&t.path),
         "original path reused"
@@ -709,11 +701,11 @@ fn purge(j: &mut Journal, i: usize, ctx: &Contexts<'_>) -> Result<()> {
         let folder = staged.join(rel);
         let frozen = disk::manifest(&folder)?;
         ensure!(frozen.matches(digest), "generated_files_changed");
-        check_moved(j, ctx.processes, &current, t)?;
+        check_idle(j, ctx.processes, &current, &t.path)?;
         disk::discard(&folder, &frozen)?;
     }
     if !carried.entries.is_empty() {
-        check_moved(j, ctx.processes, &current, t)?;
+        check_idle(j, ctx.processes, &current, &t.path)?;
         disk::discard(&staged, &carried)?;
     }
     finish_checkout(j, i, &current, ctx.processes, before, ctx.now)
@@ -735,7 +727,7 @@ fn finish_checkout(
         current.refresh()? == *current && disk::vacant(&t.path),
         "checkout changed"
     );
-    check_moved(j, host, current, t)?;
+    check_idle(j, host, current, &t.path)?;
     let remove = [
         "worktree",
         "remove",
@@ -803,16 +795,7 @@ fn run_rule(
     }
     let recorded = j.data.release_time(t).is_some_and(|s| s >= rule.created);
     let finished = WithoutApps(ctx.processes);
-    // An ended session is enough to clean generated files while the app is
-    // open. An agent's whole worktree also waits for the app to quit.
-    let whole = matches!(
-        rule.action,
-        Action::Merged {
-            agent_days: Some(_),
-            ..
-        }
-    );
-    let (host, activity): (&dyn Host, _) = if recorded && !whole {
+    let (host, activity): (&dyn Host, _) = if recorded {
         (&finished, ctx.initial.clone().without_apps())
     } else {
         (ctx.processes, ctx.initial.clone())
@@ -902,6 +885,10 @@ fn run_rule(
                     ..opts
                 };
                 let row = inventory::inspect(t, &opts, &j.data, &activity)?;
+                // Interactive removal refuses such a worktree too. Its build
+                // folder has to be cleaned by itself first.
+                let swift = row.outputs.iter().any(|o| o.kind == Kind::Swift);
+                ensure!(row.stamp.is_some() || !swift, "build_repository");
                 if agent_days.is_some() {
                     if let Some(code) = row.reasons.first() {
                         bail!("{code}")
@@ -1005,6 +992,14 @@ pub fn run(
         provider,
         now,
     };
+    // A merged rule takes an agent's worktree only after every session in it
+    // has ended, so an app that is only open doesn't hold it.
+    let past_apps = Contexts {
+        initial: ctx.initial.clone().without_apps(),
+        processes: &WithoutApps(p),
+        provider,
+        now,
+    };
     if j.data.last_run.is_some_and(|last| now < last) {
         j.data.freeze(None);
         j.save()?;
@@ -1017,16 +1012,16 @@ pub fn run(
         }
         if r.phase == Phase::Staged && now.saturating_sub(r.changed) >= UNDO {
             let id = r.id.clone();
-            // As before staging, an agent app that is only open makes its
+            // As before staging, not seeing what runs makes an agent's
             // worktree wait. It stays restorable meanwhile.
-            let waiting = ctx.initial.reason(&j.stage(&id), r.tree.owner);
+            let waiting = past_apps.initial.reason(&j.stage(&id), r.tree.owner);
             if r.tree.owner != Owner::Git
                 && let Some(code @ ("app_open" | "activity_unavailable")) = waiting
             {
                 log.push(format!("{id}  Waiting · {}", policy::describe(code)));
                 continue;
             }
-            if let Err(e) = purge(j, i, &ctx) {
+            if let Err(e) = purge(j, i, &past_apps) {
                 if j.data.receipts[i].phase == Phase::Staged {
                     j.mark(i, Phase::Held, now)?
                 }
@@ -1038,6 +1033,10 @@ pub fn run(
     }
     queued(j, p, now, &mut log)?;
     for rule in j.data.rules.clone() {
+        let ctx = match rule.action {
+            Action::Merged { .. } => &past_apps,
+            Action::Outputs { .. } => &ctx,
+        };
         let trees = match rule.valid().and_then(|_| git::list(&rule.repo)) {
             Ok(t) => t,
             Err(e) => {
@@ -1060,7 +1059,7 @@ pub fn run(
             }
             let key = format!("{}-{}", rule.id, t.id());
             live.push(key.clone());
-            if let Err(e) = run_rule(j, &rule, &t, &ctx, &mut log) {
+            if let Err(e) = run_rule(j, &rule, &t, ctx, &mut log) {
                 j.data.watches.retain(|k, _| !k.starts_with(&key));
                 log.push(format!("{}  Skipped · {}", t.id(), policy::reason(&e)));
             }

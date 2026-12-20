@@ -1974,6 +1974,21 @@ fn real_linux_processes_hold_only_the_worktree_they_use() {
     maintenance::clean(&mut f.j, &batch, method, 3, &look_past, f.now).unwrap();
     assert!(!path.join("dist").exists());
     assert_eq!(f.j.data.receipts[1].phase, Phase::Removed);
+
+    // The same for a rule that removes an agent's whole worktree. Claude Code
+    // is open throughout. A second one that nobody recorded waits inside.
+    let mut f = finished(CLAUDE);
+    let unrecorded = start(&agent, &f.tree.path, Stdio::null());
+    for hour in CHECKS {
+        let log = check_at(&mut f, &Real, hour);
+        assert!(log.ends_with("Open file or working directory"), "{log}");
+    }
+    stop(unrecorded);
+    for hour in CHECKS {
+        check_at(&mut f, &Real, 200 + hour);
+    }
+    assert_eq!(f.j.data.receipts[0].phase, Phase::Removed);
+    assert!(!f.tree.path.exists());
     stop(child);
 }
 #[cfg(target_os = "linux")]
@@ -2240,22 +2255,22 @@ fn unfinished(path: &str, agent_days: Option<u64>) -> Fixture {
     f.tree = git::lookup(&f.tree.repo, &path).unwrap();
     f.site();
     let root = path.ancestors().find(|p| p.ends_with("worktrees"));
-    let remote = Remote {
-        name: "test/app".into(),
-        id: 1,
-    };
-    f.enroll_at(
-        root.unwrap_or(path.parent().unwrap()).to_owned(),
-        Action::Merged {
-            remote,
-            base: "main".into(),
-            prefix: "agent/".into(),
-            existing: true,
-            generated: true,
-            agent_days,
-        },
-    );
+    let root = root.unwrap_or(path.parent().unwrap()).to_owned();
+    f.enroll_at(root, merged_into_main(agent_days));
     f
+}
+fn merged_into_main(agent_days: Option<u64>) -> Action {
+    Action::Merged {
+        remote: Remote {
+            name: "test/app".into(),
+            id: 1,
+        },
+        base: "main".into(),
+        prefix: "agent/".into(),
+        existing: true,
+        generated: true,
+        agent_days,
+    }
 }
 /// GitHub merged exactly this commit and nothing else.
 struct MergedAt(String, u64);
@@ -2275,7 +2290,8 @@ impl Provider for MergedAt {
 }
 /// The check at one hour after the rule was approved.
 fn check_at(f: &mut Fixture, host: &dyn Host, hour: u64) -> String {
-    let provider = MergedAt(git_out(&f.tree.repo, &["rev-parse", "main"]), f.now);
+    let main = git_output(&f.tree.repo, &["rev-parse", "main"]);
+    let provider = MergedAt(main.trim().into(), f.now);
     let now = f.now + hour * HOUR;
     let log = maintenance::run(&mut f.j, host, &provider, now).unwrap();
     log.join("\n")
@@ -2283,15 +2299,6 @@ fn check_at(f: &mut Fixture, host: &dyn Host, hour: u64) -> String {
 /// Checks that remove a finished worktree: one to start the quiet period, one
 /// after it, one to confirm and one when the undo hour is over.
 const CHECKS: [u64; 4] = [0, 100, 101, 102];
-fn git_out(p: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
-        .args(args)
-        .current_dir(p)
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "git {args:?}");
-    String::from_utf8(out.stdout).unwrap().trim().into()
-}
 #[test]
 fn a_rule_removes_finished_claude_and_codex_worktrees_and_keeps_branches() {
     for path in [CLAUDE, CODEX] {
@@ -2309,8 +2316,8 @@ fn a_rule_removes_finished_claude_and_codex_worktrees_and_keeps_branches() {
         let log = check_at(&mut f, &Idle, 73);
         assert!(log.contains("Removed checkout · branch kept"), "{log}");
         assert!(!f.j.stage("R000001").exists());
-        let branch = git_out(&f.tree.repo, &["rev-parse", "refs/heads/agent/done"]);
-        assert_eq!(branch, f.tree.head);
+        let branch = git_output(&f.tree.repo, &["rev-parse", "refs/heads/agent/done"]);
+        assert_eq!(branch.trim(), f.tree.head);
         // The main checkout and the other worktree aren't part of it.
         assert!(f.tree.repo.join("package.json").is_file());
         let other = f.tree.repo.parent().unwrap().join("workers/fix");
@@ -2396,8 +2403,9 @@ fn unfinished_agent_worktrees_stay_and_say_why() {
         for (reason, setup) in cases {
             let mut f = finished(path);
             setup(&mut f);
+            // Both apps are open, so each reason has to hold by itself.
             for hour in CHECKS {
-                let log = check_at(&mut f, &Idle, hour);
+                let log = check_at(&mut f, &apps_open(), hour);
                 assert!(log.ends_with(reason), "{path}, {reason}: {log}");
             }
             assert!(f.tree.path.join("dist/index.html").is_file(), "{reason}");
@@ -2405,35 +2413,92 @@ fn unfinished_agent_worktrees_stay_and_say_why() {
         }
     }
 }
+/// Codex and Claude Code are running, but not in any worktree.
+fn apps_open() -> At {
+    let mut a = Activity::default();
+    a.codex = true;
+    a.claude = true;
+    At(a)
+}
 #[test]
-fn an_agent_app_that_is_open_keeps_its_worktrees() {
-    let open = |codex: bool| {
-        let mut a = Activity::default();
-        a.codex = codex;
-        a.claude = !codex;
-        At(a)
-    };
-    for (path, codex) in [(CLAUDE, false), (CODEX, true)] {
+fn an_open_app_does_not_keep_a_worktree_whose_sessions_ended() {
+    for path in [CLAUDE, CODEX] {
         let mut f = finished(path);
         for hour in CHECKS {
-            let log = check_at(&mut f, &open(codex), hour);
-            assert!(log.contains("Waiting · Agent app"), "{log}");
+            check_at(&mut f, &apps_open(), hour);
         }
-        assert!(f.tree.path.exists());
-
-        // It also waits when the app opens during the undo hour.
-        for hour in [200, 300, 301] {
-            check_at(&mut f, &Idle, hour);
+        assert_eq!(f.j.data.receipts[0].phase, Phase::Removed);
+        assert!(!f.tree.path.exists() && !f.j.stage("R000001").exists());
+    }
+}
+#[test]
+fn a_session_in_the_undo_hour_keeps_an_agent_worktree() {
+    for path in [CLAUDE, CODEX] {
+        let mut f = finished(path);
+        for hour in &CHECKS[..3] {
+            check_at(&mut f, &apps_open(), *hour);
         }
         assert_eq!(f.j.data.receipts[0].phase, Phase::Staged);
-        for hour in [302, 303] {
-            let log = check_at(&mut f, &open(codex), hour);
-            assert!(log.contains("Waiting · Agent app"), "{log}");
-            assert_eq!(f.j.data.receipts[0].phase, Phase::Staged);
+        // Not seeing what runs only makes it wait.
+        let mut blind = Activity::default();
+        blind.unavailable = true;
+        let log = check_at(&mut f, &At(blind), 102);
+        assert!(log.contains("Waiting · Cannot verify"), "{log}");
+        assert_eq!(f.j.data.receipts[0].phase, Phase::Staged);
+
+        f.j.data.session(&f.tree, "two".into(), true, f.now);
+        for hour in [103, 203, 204] {
+            check_at(&mut f, &apps_open(), hour);
+            assert_eq!(f.j.data.receipts[0].phase, Phase::Held);
         }
-        assert!(f.j.stage("R000001").join("dist/index.html").is_file());
-        check_at(&mut f, &Idle, 304);
-        assert_eq!(f.j.data.receipts[0].phase, Phase::Removed);
+        maintenance::restore(&mut f.j, "R000001", f.now + 204 * HOUR).unwrap();
+        assert!(f.tree.path.join("dist/index.html").is_file());
+    }
+}
+/// A Swift dependency's repository keeps the whole worktree, by a rule as by
+/// hand. The worktree can go once its build folder was cleaned by itself.
+#[test]
+fn a_rule_waits_until_a_swift_build_folder_is_cleaned() {
+    for agent_days in [None, Some(3)] {
+        let Some(mut f) = Fixture::swift("swift") else {
+            return;
+        };
+        if agent_days.is_some() {
+            let path = f.tree.repo.join(".claude/worktrees/swift");
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let (from, to) = (f.tree.path.to_str().unwrap(), path.to_str().unwrap());
+            git(&f.tree.repo, &["worktree", "move", from, to]);
+            let note = path.join(SWIFT_LENDER);
+            let line = fs::read_to_string(&note).unwrap();
+            rewrite(&note, &line.replace(from, to));
+            f.tree = git::lookup(&f.tree.repo, &path).unwrap();
+        }
+        assert_eq!(f.reason(".build"), "ready");
+        f.enroll(merged_into_main(agent_days));
+        f.j.data.session(&f.tree, "one".into(), true, f.now);
+        f.j.data.session(&f.tree, "one".into(), false, f.now);
+        let provider = Local {
+            merged: f.now,
+            failed: Cell::new(false),
+        };
+        let check = |f: &mut Fixture, hour| {
+            let now = f.now + hour * HOUR;
+            maintenance::run(&mut f.j, &Idle, &provider, now).unwrap()
+        };
+        for hour in CHECKS {
+            let log = check(&mut f, hour);
+            assert!(log[0].ends_with("Clean .build first"), "{log:?}");
+        }
+        assert!(f.tree.path.join(".build").exists() && f.j.data.receipts.is_empty());
+
+        // The session has to have ended three days ago for this too.
+        f.now += 200 * HOUR;
+        f.clean(".build");
+        for hour in CHECKS {
+            check(&mut f, hour);
+        }
+        assert_eq!(f.j.data.receipts[1].phase, Phase::Removed);
+        assert!(!f.tree.path.exists());
     }
 }
 #[test]

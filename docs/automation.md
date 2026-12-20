@@ -35,7 +35,7 @@ Botmop looks for these signs at each hourly check.
 - **Starts the idle period again:** a file or Git change, a new session, a program using the worktree or a clock that moves backward. Botmop’s own cleanup doesn’t count.
 - **Only delays cleanup:** a check that can’t read open files, or an agent that hides which files it’s using.
 
-**Codex and Claude Code can stay open.** Once every recorded session in a worktree has ended, only activity in that worktree protects it. Removing [the whole worktree](#finished-codex-and-claude-code-worktrees) is stricter and waits until the app quits.
+**Codex and Claude Code can stay open.** Once every recorded session in a worktree has ended, only activity in that worktree protects it.
 
 Time asleep counts as idle. After more than two hours without a check, Botmop waits for the next one before cleaning, in case you’ve just come back.
 
@@ -96,11 +96,21 @@ botmop auto merged --agents --days 3 --root .claude/worktrees \
 
 For Codex, use `--root ~/.codex/worktrees` and the branch prefix you use there. The prefix ends in `/` or `-`, so `worktree-` works too. In `botmop init`, choose the agent’s worktree directory and then the merge option.
 
-The [merge checks and the undo hour](#merged-pull-requests) are the same. Botmop also requires all of these.
+Do these three things in this order.
 
-- **The sessions are over.** Set up [session hooks](#agent-sessions) first. Every session recorded in the worktree must have ended after you approved the rule. A worktree without such a record stays.
+1. Set up both [session hooks](#agent-sessions), `SessionStart` and `SessionEnd`.
+2. Approve the rule. The hooks record sessions only where a rule covers the worktree.
+3. End every session that started before that. Botmop has no record of those.
+
+The [merge checks and the undo hour](#merged-pull-requests) are the same as for other worktrees. Botmop also requires all of these.
+
+- **The sessions are over.** At least one session was recorded in the worktree after you approved the rule, and every recorded one has ended. A worktree without such a record stays.
 - **The worktree is quiet** for the number of days you chose. Three is the minimum and the default. A change or a new session starts the count again.
-- **The app has quit.** While Codex or one of its helpers runs, Codex worktrees stay. The same goes for Claude Code. If the app opens during the undo hour, the worktree waits in private storage and you can still restore it.
+- **Nothing is using it.** A program that runs in the worktree or has a file open there keeps it. Codex and Claude Code can stay open for other work.
+
+A new session during the undo hour stops the removal. [Restore the worktree](safety.md#recovery) to continue in it.
+
+**An idle session that nobody recorded doesn’t protect its worktree.** Botmop notices it only while its program runs in the worktree or has a file open there. A desktop app can keep a chat without either. If that worktree meets every other requirement, Botmop removes it and the chat loses its folder. The commits stay on the branch, and an uncommitted change keeps the worktree. Pin a worktree you want to come back to with `botmop keep <WORKTREE_ID>`.
 
 Three things that agent tools copy from the main checkout can go along. Each has to match it exactly.
 
@@ -108,7 +118,7 @@ Three things that agent tools copy from the main checkout can go along. Each has
 - A `node_modules` link to the main checkout’s own folder, which stays in place
 - The `.claude` folder and an empty `.claude/.cc-writes` folder
 
-Any other extra file keeps the worktree, such as `.env`, your own notes or edited settings. `botmop status` gives the reason for each worktree it kept.
+Any other extra file keeps the worktree, such as `.env`, your own notes or edited settings. So does a Swift `.build` folder that holds a dependency’s repository, until you [clean that folder](#generated-files). `botmop status` gives the reason for each worktree it kept.
 
 **A rule keeps the scope you approved.** One without `--agents` never removes a Codex or Claude Code worktree, and one with it never removes any other.
 

@@ -105,6 +105,7 @@ fn explain(code: &str) -> Option<&'static str> {
         "no_swift_package" => "No Package.swift that Git tracks beside it",
         "no_swift_record" => "Cannot read SwiftPM's record of what it fetched",
         "changed_checkout" => "A dependency was changed after SwiftPM fetched it",
+        "build_repository" => "Its Swift build folder holds a Git repository. Clean .build first",
         "missing_browser_index" => "No Playwright browser list",
         "unknown_browser" => "Not a browser this Playwright version uses",
         "incomplete_browser" => "Browser download did not finish",

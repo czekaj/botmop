@@ -800,7 +800,7 @@ fn auto(cli: &Cli, auto: &Auto, mut form: Option<ui::Wizard>) -> Result<()> {
             if *agents {
                 let days = days.unwrap_or(AGENT_DAYS);
                 format!(
-                    "Read PRs from github.com/{origin} via gh. Remove finished Codex and Claude Code worktrees for {prefix}* branches merged into {base}.\nBuild and package folders that Botmop can verify go with them. So do Claude settings and a node_modules link that match the main checkout. Any other ignored file blocks removal.\nEvery recorded session has to end first, and the worktree waits until its app quits.\n{past}  ·  {days} quiet days  ·  1 hour to undo  ·  branches kept"
+                    "Read PRs from github.com/{origin} via gh. Remove finished Codex and Claude Code worktrees for {prefix}* branches merged into {base}.\nBuild and package folders that Botmop can verify go with them. So do Claude settings and a node_modules link that match the main checkout. Any other ignored file blocks removal.\nEvery recorded session in a worktree has to end first. The app can stay open.\n{past}  ·  {days} quiet days  ·  1 hour to undo  ·  branches kept"
                 )
             } else {
                 format!(

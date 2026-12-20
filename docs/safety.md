@@ -13,12 +13,14 @@ A [merged PR rule](automation.md#merged-pull-requests) removes finished worktree
 | Botmop removes it when | Botmop keeps it and says why when |
 | --- | --- |
 | Exactly one merged PR matches its branch and last commit | It has another commit, no matching PR, or no branch |
-| Every recorded session ended, and Codex or Claude Code has quit | A session is open or was never recorded, or the app is running |
-| Nothing changed for the idle period you approved | Something changed, or a program is using it |
-| Everything in it is in Git, can be rebuilt, or exactly matches the main checkout | It has a local change, an untracked file or an ignored file that Botmop doesn’t recognize |
+| Every recorded session in it ended, at least one of them since you approved the rule | A session is open, or none was recorded |
+| Nothing changed for the idle period you approved, and no program is using it | Something changed, or a program runs in it or has a file open there |
+| Everything in it is in Git, can be rebuilt, or exactly matches the main checkout | It has a local change, an untracked file, an ignored file that Botmop doesn’t recognize, or a Swift `.build` folder with a dependency’s repository |
 | It isn’t locked in Git or pinned in Botmop | It is locked or pinned |
 
-Ordinary worktrees need 24 quiet hours instead of a chosen number of days. For those, Botmop doesn’t wait for an app to quit or need a recorded session, and a copy from the main checkout counts as an extra file.
+Ordinary worktrees need 24 quiet hours instead of a chosen number of days. They don’t need a recorded session, and a copy from the main checkout counts as an extra file there.
+
+**Codex and Claude Code can stay open, so the session record matters.** [Set up the session hooks](automation.md#finished-codex-and-claude-code-worktrees) before you approve the rule, then end the sessions that started earlier. Botmop can miss a session that nobody recorded and that sits idle without a program or an open file in its worktree. Removal then takes the folder away from that session. Its commits stay on the branch, and any uncommitted change would have kept the worktree.
 
 Botmop first moves the worktree to private storage, where you can [undo the move](#recovery) for at least an hour. Then it repeats every check and lets Git remove the worktree. The branch stays.
 
@@ -86,7 +88,7 @@ botmop history
 | Receipt | What you can do |
 | --- | --- |
 | `Intent` | Check the original and staging paths. Restore can recognize an unchanged original if the move never happened. |
-| `Staged` | Restore a worktree staged by a scheduled merge rule. You have at least an hour, and longer while the app of an agent’s worktree is open. |
+| `Staged` | Restore a worktree staged by a scheduled merge rule. You have at least an hour. |
 | `Held` | Inspect the staging path in history, then restore the folder or [finish the cleanup](#finish-an-interrupted-cleanup). |
 | `Trashed` | Restore the folder while it remains in Trash. |
 | `Removing` | Restore what remains, which may be only part of the folder, or [finish the cleanup](#finish-an-interrupted-cleanup). |
