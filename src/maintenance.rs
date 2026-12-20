@@ -572,7 +572,7 @@ pub fn remove_checkout(
         at: now,
         ..Default::default()
     };
-    let (reasons, _, stamp) = inventory::worktree(
+    let (reasons, _, stamp, _) = inventory::worktree(
         t,
         &options,
         &j.data,

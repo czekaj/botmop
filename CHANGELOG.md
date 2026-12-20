@@ -1,11 +1,17 @@
 # Changelog
 
-## 0.3.1
+## 0.3.2
 
-- Remove finished Codex and Claude Code worktrees on a schedule. Run `botmop init` and choose the merge option for the agent’s worktree directory, or add `--agents` to `botmop auto merged`. A worktree goes after its PR merges, every recorded session ends, the app quits and at least three quiet days pass. You have an hour to undo it, and the branch stays.
+- Remove finished Codex and Claude Code worktrees on a schedule, also while the apps are open. Run `botmop init` and choose the merge option for the agent’s worktree directory, or add `--agents` to `botmop auto merged`. A worktree goes after its PR merges, every recorded session in it ends and at least three quiet days pass. You have an hour to undo it, and the branch stays. Set up the session hooks before you approve the rule.
 - Let Claude settings and a `node_modules` link go with an agent’s worktree when they match the main checkout exactly. Any other extra file keeps the worktree.
 - Show how long each worktree under such a rule has been quiet, or why Botmop kept it, in `botmop status`.
+- Keep a worktree under every merged PR rule while its Swift `.build` folder holds a dependency’s repository, as interactive removal does. Clean `.build` first.
 - Rules you approved earlier keep their scope. They never remove a Codex or Claude Code worktree.
+
+## 0.3.1
+
+- Clean the `.build` folder SwiftPM writes beside a `Package.swift`. It is listed as a Swift build and starts selected, like a Vite build. Botmop checks SwiftPM’s marker and its record of what it fetched, and asks Git whether each dependency is still the commit in that record. A name SwiftPM doesn’t use, a file named like local data, a change inside a dependency or a write after SwiftPM’s last run keeps the folder. Inside the folders the build system fills, an older file under an ordinary name passes, so keep your own files out of `.build`. A module cache or a SwiftPM cache that a build keeps inside `.build` goes with it. The next build starts from nothing and fetches the dependencies again. Filter with `--kind swift`.
+- Stop holding back a worktree’s other folders because a Swift dependency’s checkout has a Git repository of its own, once its `.build` folder passes as SwiftPM’s. Such a worktree read “Incomplete inventory” before, and still does while that folder doesn’t pass. Clean `.build` before removing the whole worktree: one that still holds a dependency’s repository isn’t offered for removal.
 
 ## 0.3.0
 
