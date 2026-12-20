@@ -690,9 +690,16 @@ pub fn remove_checkout(
     current.check()?;
     reference(t, &format!("refs/botmop/recovery/{id}"))?;
     let before = disk::settled(&j.dir)?;
+    let ended = j.data.release_time(t);
     j.mark(i, Phase::Removing, now)?;
-    finish_checkout(j, i, &current, host, before, now)?;
+    finish_checkout(j, i, &current, host, (before, ended), now)?;
     Ok(id)
+}
+/// A session that starts once the files have begun to go can't hold the
+/// receipt any more. When it ends, the time its last session ended moves.
+fn no_session_since(j: &Journal, t: &Tree, ended: Option<u64>) -> Result<()> {
+    ensure!(j.data.release_time(t) == ended, "session_ran");
+    Ok(())
 }
 
 fn move_checkout(j: &mut Journal, t: &Tree, mut retirement: Retirement, now: u64) -> Result<usize> {
@@ -780,16 +787,19 @@ fn purge(j: &mut Journal, i: usize, ctx: &Contexts<'_>) -> Result<()> {
     copies::save(&j.dir, &r.id, &current, &generated, ctx.now)?;
     // Scheduled removal covers only the generated folders in the rule.
     let before = disk::settled(&j.dir)?;
+    let ended = j.data.release_time(t);
     j.mark(i, Phase::Removing, ctx.now)?;
     for (rel, digest) in &retire.generated {
         let folder = staged.join(rel);
         let frozen = disk::manifest(&folder)?;
         ensure!(frozen.matches(digest), "generated_files_changed");
         check_idle(j, ctx.processes, &current, &t.path)?;
+        no_session_since(j, t, ended)?;
         disk::discard(&folder, &frozen)?;
     }
     if !carried.entries.is_empty() {
         check_idle(j, ctx.processes, &current, &t.path)?;
+        no_session_since(j, t, ended)?;
         // Deleting the folders above took a while. The main checkout must
         // still have each of these, because it keeps the only other one.
         ensure!(
@@ -798,15 +808,17 @@ fn purge(j: &mut Journal, i: usize, ctx: &Contexts<'_>) -> Result<()> {
         );
         disk::discard(&staged, &carried)?;
     }
-    finish_checkout(j, i, &current, ctx.processes, before, ctx.now)
+    finish_checkout(j, i, &current, ctx.processes, (before, ended), ctx.now)
 }
 
+/// It gets the free space and the end of the last session from just before
+/// the files began to go.
 fn finish_checkout(
     j: &mut Journal,
     i: usize,
     current: &Tree,
     host: &dyn Host,
-    before: u64,
+    (before, ended): (u64, Option<u64>),
     now: u64,
 ) -> Result<()> {
     let r = j.data.receipts[i].clone();
@@ -818,6 +830,7 @@ fn finish_checkout(
         "checkout changed"
     );
     check_idle(j, host, current, &t.path)?;
+    no_session_since(j, t, ended)?;
     let remove = [
         "worktree",
         "remove",
