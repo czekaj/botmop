@@ -1228,7 +1228,7 @@ fn discard(cli: &Cli, id: &str) -> Result<()> {
     let receipt = receipt.context("receipt not found")?;
     ensure!(!cli.json, "discarding a folder requires a terminal");
     if !receipt.pending()
-        && let Some(kept) = copies::load(&dir, id)?
+        && let Some(kept) = copies::of(&dir, receipt)?
     {
         println!("{id}  {}", console::human_path(&receipt.source()));
         println!(
@@ -1430,7 +1430,7 @@ fn execute(cli: Cli) -> Result<()> {
                     }
                 }
                 if r.phase == journal::Phase::Removed
-                    && let Some(kept) = copies::load(&dir, &r.id)?
+                    && let Some(kept) = copies::of(&dir, r)?
                 {
                     println!(
                         "         {}  ·  kept until {}  ·  botmop restore {}",

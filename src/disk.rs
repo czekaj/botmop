@@ -10,7 +10,7 @@ use std::{
     io::Read,
     os::unix::{
         ffi::OsStringExt,
-        fs::{DirBuilderExt, MetadataExt, PermissionsExt},
+        fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     },
     path::{Component, Path, PathBuf},
 };
@@ -627,6 +627,34 @@ pub(crate) fn private_folder(path: &Path) -> Result<()> {
 pub(crate) fn set_mode(folder: &Path, mode: u32) -> Result<()> {
     identity(folder)?;
     Ok(fs::set_permissions(folder, Permissions::from_mode(mode))?)
+}
+/// Make a folder that only this user can open. False when something else made
+/// it first.
+pub(crate) fn new_folder(path: &Path) -> Result<bool> {
+    match fs::DirBuilder::new().mode(0o700).create(path) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+/// Copy a file into a folder where other programs may write meanwhile. It
+/// never replaces a file or a link that one of them puts there first.
+pub(crate) fn restore_file(from: &Path, to: &Path) -> Result<String> {
+    let expected = digest(from)?;
+    let (dir, name) = parent(from)?;
+    let mut source = regular(&dir, name)?;
+    // Only this user can read it until it has the permissions it had.
+    let mut target = File::options()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(to)
+        .context("another file is in the way")?;
+    std::io::copy(&mut source, &mut target)?;
+    target.set_permissions(source.metadata()?.permissions())?;
+    target.sync_all()?;
+    ensure!(digest(to)? == expected, "the copy differs");
+    Ok(expected)
 }
 /// Copy a file to a new place and read both to be sure that they match.
 pub(crate) fn duplicate(from: &Path, to: &Path) -> Result<String> {

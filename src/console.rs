@@ -19,7 +19,11 @@ pub fn days(n: u64) -> String {
 }
 /// How much a copy holds. It never names the files, which can be secrets.
 pub fn local_files(kept: &botmop::copies::Saved) -> String {
-    let files = kept.files();
+    let (files, folders) = (kept.files(), kept.folders());
+    if files == 0 {
+        let noun = if folders == 1 { "folder" } else { "folders" };
+        return format!("{folders} empty {noun}");
+    }
     let noun = if files == 1 { "file" } else { "files" };
     format!("{files} local {noun}  ·  {}", bytes(kept.bytes()))
 }

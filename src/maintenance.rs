@@ -692,7 +692,11 @@ pub fn remove_checkout(
     let before = disk::settled(&j.dir)?;
     let ended = j.data.release_time(t);
     j.mark(i, Phase::Removing, now)?;
-    finish_checkout(j, i, &current, host, (before, ended), now)?;
+    let checks = Final {
+        host,
+        merged: &|| Ok(()),
+    };
+    finish_checkout(j, i, &current, &checks, (before, ended), now)?;
     Ok(id)
 }
 /// A session that starts once the files have begun to go can't hold the
@@ -772,12 +776,20 @@ fn purge(j: &mut Journal, i: usize, ctx: &Contexts<'_>) -> Result<()> {
         "checkout changed"
     );
     check_idle(j, ctx.processes, &current, &t.path)?;
-    // Anyone can move a branch on this computer at any moment.
-    ensure!(
-        proof.tip.is_none()
-            || merge_proof(&current, &rule, ctx.provider, ctx.now)?.evidence == retire.evidence,
-        "merge changed"
-    );
+    // Anyone can move a branch on this computer at any moment, up to the last
+    // look before Git removes the worktree. Work that left the branch and came
+    // back waits again. A merged PR stays merged.
+    let merged = || -> Result<()> {
+        if proof.tip.is_some() {
+            let again = merge_proof(&current, &rule, ctx.provider, ctx.now)?;
+            ensure!(
+                again.evidence == retire.evidence && again.waiting(ctx.now).is_none(),
+                "merge changed"
+            );
+        }
+        Ok(())
+    };
+    merged()?;
     ensure!(
         j.data.receipts[i].phase == Phase::Staged && disk::vacant(&t.path),
         "original path reused"
@@ -795,11 +807,13 @@ fn purge(j: &mut Journal, i: usize, ctx: &Contexts<'_>) -> Result<()> {
         ensure!(frozen.matches(digest), "generated_files_changed");
         check_idle(j, ctx.processes, &current, &t.path)?;
         no_session_since(j, t, ended)?;
+        merged()?;
         disk::discard(&folder, &frozen)?;
     }
     if !carried.entries.is_empty() {
         check_idle(j, ctx.processes, &current, &t.path)?;
         no_session_since(j, t, ended)?;
+        merged()?;
         // Deleting the folders above took a while. The main checkout must
         // still have each of these, because it keeps the only other one.
         ensure!(
@@ -808,7 +822,16 @@ fn purge(j: &mut Journal, i: usize, ctx: &Contexts<'_>) -> Result<()> {
         );
         disk::discard(&staged, &carried)?;
     }
-    finish_checkout(j, i, &current, ctx.processes, (before, ended), ctx.now)
+    let checks = Final {
+        host: ctx.processes,
+        merged: &merged,
+    };
+    finish_checkout(j, i, &current, &checks, (before, ended), ctx.now)
+}
+/// What the last look before Git removes a worktree checks again.
+struct Final<'a> {
+    host: &'a dyn Host,
+    merged: &'a dyn Fn() -> Result<()>,
 }
 
 /// It gets the free space and the end of the last session from just before
@@ -817,7 +840,7 @@ fn finish_checkout(
     j: &mut Journal,
     i: usize,
     current: &Tree,
-    host: &dyn Host,
+    checks: &Final<'_>,
     (before, ended): (u64, Option<u64>),
     now: u64,
 ) -> Result<()> {
@@ -829,8 +852,9 @@ fn finish_checkout(
         current.refresh()? == *current && disk::vacant(&t.path),
         "checkout changed"
     );
-    check_idle(j, host, current, &t.path)?;
+    check_idle(j, checks.host, current, &t.path)?;
     no_session_since(j, t, ended)?;
+    (checks.merged)()?;
     let remove = [
         "worktree",
         "remove",
@@ -1252,21 +1276,32 @@ fn position(j: &Journal, id: &str) -> Result<usize> {
 /// Botmop copied before it removed them. Returns how many.
 pub fn restore(j: &mut Journal, id: &str, now: u64) -> Result<usize> {
     let i = position(j, id)?;
-    let before = j.data.receipts[i].phase.clone();
+    let r = j.data.receipts[i].clone();
+    // Another worktree's copy can have this number after the journal was
+    // deleted and started again.
+    let kept = r.output.is_none() && copies::of(&j.dir, &r)?.is_some();
+    if r.phase == Phase::Restored && kept {
+        // The worktree came back before, but not all of its local files. An
+        // earlier Botmop also restores without them.
+        git::lookup(&r.tree.repo, &r.tree.path).context("The restored worktree isn't there")?;
+        return local_files(j, id, &r.tree.path);
+    }
     bring_back(j, i, now)?;
-    let r = &j.data.receipts[i];
-    if r.output.is_some() {
+    if !kept {
         return Ok(0);
     }
-    if !matches!(before, Phase::Removed | Phase::Removing) {
+    if !matches!(r.phase, Phase::Removed | Phase::Removing) {
         // Nothing was deleted, so the worktree has the files themselves. A
         // copy that can't go now goes when it's too old.
         copies::remove(&j.dir, id).ok();
         return Ok(0);
     }
-    copies::put_back(&j.dir, id, &r.tree.path).with_context(|| {
+    local_files(j, id, &j.data.receipts[i].tree.path)
+}
+fn local_files(j: &Journal, id: &str, root: &Path) -> Result<usize> {
+    copies::put_back(&j.dir, id, root).with_context(|| {
         format!(
-            "Restored the worktree, but not all of its local files. Their copy is in {}",
+            "Restored the worktree, but not all of its local files. Their copy is in {}. Run botmop restore {id} again to finish",
             copies::folder(&j.dir, id).display()
         )
     })

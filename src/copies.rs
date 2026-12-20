@@ -54,6 +54,11 @@ impl Saved {
         let held = |i: &&Item| !matches!(i.content, Content::Folder);
         self.items.iter().filter(held).count()
     }
+    /// Folders, which a copy can hold without any file in them.
+    pub fn folders(&self) -> usize {
+        let folder = |i: &&Item| matches!(i.content, Content::Folder);
+        self.items.iter().filter(folder).count()
+    }
     pub fn bytes(&self) -> u64 {
         let size = |i: &Item| match i.content {
             Content::File { bytes, .. } => bytes,
@@ -77,6 +82,18 @@ pub fn load(dir: &Path, id: &str) -> Result<Option<Saved>> {
     }
     let saved = disk::read(&record, 256 * 1024 * 1024)?;
     Ok(Some(serde_json::from_slice(&saved)?))
+}
+/// The copy for a receipt, when it holds that receipt's worktree. A journal
+/// that was deleted and started again can give the number to another one.
+pub fn of(dir: &Path, r: &Receipt) -> Result<Option<Saved>> {
+    let Some(saved) = load(dir, &r.id)? else {
+        return Ok(None);
+    };
+    Ok((saved.worktree == owner(&r.tree)?).then_some(saved))
+}
+/// Tells the worktree apart from any other, also after it moved.
+fn owner(t: &Tree) -> Result<String> {
+    Ok(crate::id(&serde_json::to_vec(&(&t.admin_id, &t.root_id))?))
 }
 /// Every copy with its receipt's ID.
 pub fn list(dir: &Path) -> Result<Vec<(String, Saved)>> {
@@ -134,7 +151,7 @@ pub fn save(
     rebuilt: &dyn Fn(&Path) -> bool,
     now: u64,
 ) -> Result<Option<Saved>> {
-    let worktree = crate::id(&serde_json::to_vec(&(&t.admin_id, &t.root_id))?);
+    let worktree = owner(t)?;
     let to = folder(dir, id);
     // A removal that stopped before it began can leave a copy of files that
     // this worktree still has. Any other copy may be the last one.
@@ -189,7 +206,8 @@ pub fn save(
         worktree,
         items,
     };
-    if saved.files() == 0 {
+    // An empty folder can matter too, such as one a program writes into.
+    if saved.items.is_empty() {
         return Ok(None);
     }
     for item in &mut saved.items {
@@ -234,15 +252,17 @@ pub fn put_back(dir: &Path, id: &str, root: &Path) -> Result<usize> {
         let missing = disk::vacant(&place);
         let same = match content {
             Content::Folder if missing => {
-                disk::private_folder(&place)?;
-                made.push((place, *mode));
+                // Another program may make it first. Then it stays as it is.
+                if disk::new_folder(&place)? {
+                    made.push((place, *mode));
+                }
                 continue;
             }
             Content::Folder => disk::identity(&place).is_ok(),
             Content::File { digest, .. } if missing => {
                 let from = folder(dir, id).join(FILES).join(path);
                 ensure!(disk::digest(&from)? == *digest, "the copy is damaged");
-                disk::duplicate(&from, &place)? == *digest
+                disk::restore_file(&from, &place)? == *digest
             }
             Content::File { digest, .. } => disk::digest(&place).is_ok_and(|d| d == *digest),
             Content::Link(to) if missing => {

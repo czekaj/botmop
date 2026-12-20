@@ -108,7 +108,7 @@ The worktree’s last commit has to be in your local `main` and stay there for t
 Botmop reads the log that Git keeps of each change to `main`. It keeps the worktree and says why in each of these cases.
 
 - **The last commit isn’t in `main`.** A squash, a rebase onto `main` or a cherry-pick makes new commits, so a worktree with the old ones stays. [Review it yourself](first-run.md#remove-a-finished-worktree) to remove it.
-- **The merge was undone.** A reset takes the commit out of `main`. After a `git revert`, its message names the commit it undid. Merging again starts the three days again.
+- **The merge was undone.** A reset takes the commit out of `main`, and merging it again starts the three days again. After a `git revert`, its message names the commit it undid, so the worktree stays for you to [review](first-run.md#remove-a-finished-worktree), also once the revert is reverted.
 - **The log doesn’t show when the commit arrived.** Git drops old entries after a while, usually 90 days, and a new clone starts a new log.
 - **`main` changed while Botmop checked,** or nobody has committed anything in the worktree.
 
