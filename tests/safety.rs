@@ -105,6 +105,11 @@ impl Fixture {
             now: botmop::now() + 4 * DAY,
         }
     }
+    /// The journal that the botmop command uses in these tests.
+    fn command_journal(&self) -> Journal {
+        let home = self.tree.repo.parent().unwrap();
+        Journal::open(home.join("xdg/botmop")).unwrap()
+    }
     /// Use output from the published build tools. scripts/test.sh provides it.
     fn real(project: &str, outputs: &[&str]) -> Option<Self> {
         let Some(root) = std::env::var_os("BOTMOP_REAL_OUTPUT") else {
@@ -2484,6 +2489,92 @@ fn a_session_in_the_undo_hour_keeps_an_agent_worktree() {
         assert!(f.tree.path.join("dist/index.html").is_file());
     }
 }
+#[test]
+fn the_undo_hour_starts_when_the_worktree_has_moved() {
+    /// A check that gets to this worktree 20 minutes after it began.
+    struct Slow;
+    impl Host for Slow {
+        fn snapshot(&self) -> Activity {
+            Activity::default()
+        }
+        fn now(&self, began: u64) -> u64 {
+            began + HOUR / 3
+        }
+    }
+    for (path, agent_days) in [(CLAUDE, Some(3)), ("mine/a", None)] {
+        let mut f = unfinished(path, agent_days);
+        f.j.data.session(&f.tree, "one".into(), true, f.now);
+        f.j.data.session(&f.tree, "one".into(), false, f.now);
+        for hour in &CHECKS[..3] {
+            check_at(&mut f, &Slow, *hour);
+        }
+        // Only 40 minutes have passed at the next check.
+        check_at(&mut f, &Slow, 102);
+        assert_eq!(f.j.data.receipts[0].phase, Phase::Staged);
+        check_at(&mut f, &Slow, 103);
+        assert_eq!(f.j.data.receipts[0].phase, Phase::Removed);
+    }
+    // Outside tests it's the real time, also behind the wrapper.
+    let system = maintenance::System;
+    assert!(maintenance::WithoutApps(&system).now(0) >= botmop::now() - 5);
+    assert_eq!(system.now(u64::MAX), u64::MAX);
+}
+#[test]
+fn a_program_in_the_moved_folder_stops_the_removal() {
+    /// A program opens a file there before the given look.
+    struct Opens(Cell<u32>, u32, PathBuf);
+    impl Host for Opens {
+        fn snapshot(&self) -> Activity {
+            self.0.set(self.0.get() + 1);
+            let mut a = Activity::default();
+            if self.0.get() >= self.1 {
+                a.paths.insert(self.2.clone());
+            }
+            a
+        }
+    }
+    // Every look until the copied settings go.
+    for at in 1..=4 {
+        let mut f = with_copies(CLAUDE);
+        for hour in &CHECKS[..3] {
+            check_at(&mut f, &Idle, *hour);
+        }
+        let staged = f.j.stage("R000001").join(SETTINGS);
+        let host = Opens(Cell::new(0), at, staged.clone());
+        let log = check_at(&mut f, &host, 102);
+        assert!(
+            log.contains("Held · Open file or working directory"),
+            "{at}: {log}"
+        );
+        assert!(staged.is_file(), "{at}");
+    }
+}
+#[test]
+fn a_session_inside_the_moved_folder_stops_the_removal() {
+    let mut f = finished(CLAUDE);
+    let mut j = f.command_journal();
+    j.data = f.j.data.clone();
+    f.j = j;
+    for hour in &CHECKS[..3] {
+        check_at(&mut f, &Idle, *hour);
+    }
+    assert_eq!(f.j.data.receipts[0].phase, Phase::Staged);
+    let sent = |child: std::process::Child| {
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+    };
+    let inside = f.j.stage("R000001").join("dist");
+    sent(session_event(&f, "SessionStart", "two", &inside));
+    check_at(&mut f, &Idle, 102);
+    assert_eq!(f.j.data.receipts[0].phase, Phase::Held);
+
+    // It counts for the same worktree once a person brings it back.
+    maintenance::restore(&mut f.j, "R000001", f.now + 102 * HOUR).unwrap();
+    assert!(f.j.data.active(&f.tree.path));
+    sent(session_event(&f, "SessionEnd", "two", &f.tree.path));
+    f.j.receive().unwrap();
+    assert!(!f.j.data.active(&f.tree.path));
+}
 /// A Swift dependency's repository keeps the whole worktree, by a rule as by
 /// hand. The worktree can go once its build folder was cleaned by itself.
 #[test]
@@ -2702,6 +2793,16 @@ fn rules_keep_to_the_worktrees_they_were_approved_for() {
         assert!(log.contains("without its agent scope"), "{log}");
     }
     assert!(f.tree.path.exists() && f.j.data.receipts.is_empty());
+    // A person who looks at the rule sees that too, also without a worktree.
+    let mut j = f.command_journal();
+    j.data.rules = f.j.data.rules.clone();
+    j.save().unwrap();
+    let out = botmop(&f, &["status"]).output().unwrap();
+    let status = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        status.contains("Disable it and add it again") && !status.contains("* →"),
+        "{status}"
+    );
 }
 #[test]
 fn a_short_session_while_a_worktree_is_checked_restarts_its_quiet_period() {
@@ -2815,6 +2916,18 @@ fn botmop(f: &Fixture, args: &[&str]) -> Command {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     c
+}
+/// Tell Botmop about a session as an agent does.
+fn session_event(f: &Fixture, event: &str, id: &str, cwd: &Path) -> std::process::Child {
+    let mut child = botmop(f, &["hook"]).spawn().unwrap();
+    let body = serde_json::json!({
+        "hook_event_name": event,
+        "session_id": id,
+        "cwd": cwd,
+    });
+    let mut input = child.stdin.take().unwrap();
+    input.write_all(body.to_string().as_bytes()).unwrap();
+    child
 }
 /// A home folder with nothing but the projects a test adds.
 struct Home(Fixture, PathBuf);
@@ -3037,17 +3150,7 @@ fn every_session_is_recorded_while_a_cleanup_runs() {
     running.save().unwrap();
     let send = |event: &str| {
         let hooks: Vec<_> = (0..8)
-            .map(|id| {
-                let mut child = botmop(&f, &["hook"]).spawn().unwrap();
-                let body = serde_json::json!({
-                    "hook_event_name": event,
-                    "session_id": format!("s{id}"),
-                    "cwd": f.tree.path,
-                });
-                let mut input = child.stdin.take().unwrap();
-                input.write_all(body.to_string().as_bytes()).unwrap();
-                child
-            })
+            .map(|id| session_event(&f, event, &format!("s{id}"), &f.tree.path))
             .collect();
         for hook in hooks {
             let out = hook.wait_with_output().unwrap();

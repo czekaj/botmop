@@ -6,6 +6,7 @@
 - Let Claude settings and a `node_modules` link go with an agent’s worktree when they match the main checkout exactly. Build and package folders that pass Botmop’s checks go too, as with other worktrees. Any other extra file keeps the worktree.
 - Show how long each worktree under such a rule has been quiet, or why Botmop kept it, in `botmop status`.
 - Keep a worktree under every merged PR rule while its Swift `.build` folder holds a dependency’s repository, as interactive removal does. Clean `.build` first.
+- Count the undo hour from when the worktree has moved. It used to start with the check, so a long check could cut it short.
 - Rules you approved earlier keep their scope. They never remove a Codex or Claude Code worktree.
 
 ## 0.3.1

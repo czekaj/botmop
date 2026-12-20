@@ -34,6 +34,10 @@ pub trait Host {
     fn trash(&self, _: &Path) -> Result<std::path::PathBuf> {
         bail!("Trash unavailable")
     }
+    /// The time now, in a check that began at `began`. Tests choose it.
+    fn now(&self, began: u64) -> u64 {
+        began
+    }
 }
 pub struct System;
 impl Host for System {
@@ -42,6 +46,9 @@ impl Host for System {
     }
     fn snapshot(&self) -> Activity {
         Activity::observe()
+    }
+    fn now(&self, began: u64) -> u64 {
+        crate::now().max(began)
     }
 }
 
@@ -56,6 +63,9 @@ impl Host for WithoutApps<'_> {
     }
     fn snapshot(&self) -> Activity {
         self.0.snapshot().without_apps()
+    }
+    fn now(&self, began: u64) -> u64 {
+        self.0.now(began)
     }
 }
 
@@ -508,7 +518,8 @@ fn stage_checkout(
     );
     check_idle(j, ctx.processes, &current, &t.path)?;
     still_quiet(j, rule, t)?;
-    j.mark(i, Phase::Staged, now)?;
+    // The undo hour starts here. The check may have begun long before.
+    j.mark(i, Phase::Staged, ctx.processes.now(now))?;
     Ok(id)
 }
 
@@ -880,8 +891,8 @@ fn run_rule(
             agents,
             ..
         } => {
+            ensure!(!rule.incomplete(), "incomplete_rule");
             let prefix = agents.as_ref().map_or(prefix, |a| &a.prefix);
-            ensure!(!prefix.is_empty(), "incomplete_rule");
             ensure!(agents.is_none() || t.branch.is_some(), "no_branch");
             if !t.branch.as_ref().is_some_and(|b| b.starts_with(prefix)) {
                 return Ok(());
