@@ -2550,6 +2550,41 @@ fn a_program_in_the_moved_folder_stops_the_removal() {
     }
 }
 #[test]
+fn a_short_session_while_the_files_go_stops_the_removal() {
+    /// A session starts and ends in the moved folder before the given look.
+    struct Brief(Cell<u32>, u32, PathBuf, Tree);
+    impl Host for Brief {
+        fn snapshot(&self) -> Activity {
+            self.0.set(self.0.get() + 1);
+            if self.0.get() == self.1 {
+                for start in [true, false] {
+                    let tree = self.3.clone();
+                    let event = Event {
+                        tree,
+                        session: "two".into(),
+                        start,
+                        at: botmop::now(),
+                    };
+                    journal::record(&self.2, &event).unwrap();
+                }
+            }
+            Activity::default()
+        }
+    }
+    // Every look, also the last one before Git removes the worktree.
+    for at in 1..=5 {
+        let mut f = with_copies(CLAUDE);
+        for hour in &CHECKS[..3] {
+            check_at(&mut f, &Idle, *hour);
+        }
+        let host = Brief(Cell::new(0), at, f.j.dir.clone(), f.tree.clone());
+        let log = check_at(&mut f, &host, 102);
+        assert!(log.contains("Held · "), "{at}: {log}");
+        assert_ne!(f.j.data.receipts[0].phase, Phase::Removed, "{at}");
+        assert!(f.j.stage("R000001").join(".git").is_file(), "{at}");
+    }
+}
+#[test]
 fn a_session_inside_the_moved_folder_stops_the_removal() {
     let mut f = finished(CLAUDE);
     let mut j = f.command_journal();
