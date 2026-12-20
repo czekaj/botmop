@@ -360,6 +360,12 @@ fn queued(j: &mut Journal, p: &dyn Host, now: u64, log: &mut Vec<String>) -> Res
     Ok(())
 }
 
+/// Whether a merged rule is about this branch. Only a rule for agent worktrees
+/// can be about every one.
+fn takes(agents: Option<&Agents>, prefix: &str, branch: &str) -> Result<bool> {
+    ensure!(agents.is_some() || !prefix.is_empty(), "incomplete_rule");
+    Ok(branch.starts_with(agents.map_or(prefix, |a| &a.prefix)))
+}
 fn merge_proof(t: &Tree, rule: &Rule, provider: &dyn Provider, now: u64) -> Result<Merge> {
     rule.valid()?;
     let Action::Merged {
@@ -373,10 +379,9 @@ fn merge_proof(t: &Tree, rule: &Rule, provider: &dyn Provider, now: u64) -> Resu
     else {
         bail!("wrong grant")
     };
-    let prefix = agents.as_ref().map_or(prefix, |a| &a.prefix);
     let branch = t.branch.as_ref().context("detached checkout")?;
     ensure!(
-        branch.starts_with(prefix) && !prefix.is_empty() && branch != base,
+        takes(agents.as_ref(), prefix, branch)? && branch != base,
         "outside rule"
     );
     let evidence = provider.check(t, remote, base)?;
@@ -876,16 +881,17 @@ fn run_rule(
         }
         Action::Merged {
             prefix,
+            base,
             generated: allowed,
             agents,
             ..
         } => {
-            let prefix = agents.as_ref().map_or(prefix, |a| &a.prefix);
-            ensure!(!prefix.is_empty(), "incomplete_rule");
-            ensure!(agents.is_none() || t.branch.is_some(), "no_branch");
-            if !t.branch.as_ref().is_some_and(|b| b.starts_with(prefix)) {
+            let branch = t.branch.as_deref();
+            ensure!(agents.is_none() || branch.is_some(), "no_branch");
+            if !takes(agents.as_ref(), prefix, branch.unwrap_or_default())? {
                 return Ok(());
             }
+            ensure!(branch != Some(base), "target_branch");
             let wait = match agents {
                 None => {
                     ensure!(t.owner == Owner::Git, "owner_or_branch");

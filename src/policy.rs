@@ -112,6 +112,7 @@ fn explain(code: &str) -> Option<&'static str> {
         "head_changed" => "The checked-out commit changed",
         "owner_or_branch" => "Agent worktree, or no branch checked out",
         "other_owner" => "Not recognized as a Codex or Claude Code worktree",
+        "target_branch" => "On the branch that others merge into",
         "session_ran" => "A session just ran here, so the quiet period starts again",
         "copy_changed" => "A file copied from the main checkout no longer matches it",
         "incomplete_rule" => {

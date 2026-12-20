@@ -185,9 +185,12 @@ enum Auto {
         /// Trusted destination branch.
         #[arg(long, default_value = "main")]
         base: String,
-        /// Required source branch prefix, such as agent/.
-        #[arg(long)]
-        prefix: String,
+        /// Source branch prefix, such as agent/.
+        #[arg(long, required_unless_present = "any_branch")]
+        prefix: Option<String>,
+        /// With --agents, cover every branch, whatever its name.
+        #[arg(long, requires = "agents", conflicts_with = "prefix")]
+        any_branch: bool,
         /// Include already merged branches in this observation period.
         #[arg(long)]
         include_existing: bool,
@@ -771,13 +774,15 @@ fn auto(cli: &Cli, auto: &Auto, mut form: Option<ui::Wizard>) -> Result<()> {
             days,
             ..
         } => {
+            let prefix = prefix.as_deref();
             ensure!(
-                !base.is_empty() && safe(base) == *base && safe(prefix) == *prefix,
+                !base.is_empty() && safe(base) == *base && prefix.is_none_or(|p| safe(p) == p),
                 "use plain branch names"
             );
             // Claude Code names some branches worktree-example.
             ensure!(
-                prefix.len() > 1 && (prefix.ends_with('/') || (*agents && prefix.ends_with('-'))),
+                prefix.map_or(*agents, |p| p.len() > 1
+                    && (p.ends_with('/') || (*agents && p.ends_with('-')))),
                 if *agents {
                     "use a branch prefix ending in / or -, such as claude/ or worktree-"
                 } else {
@@ -796,10 +801,12 @@ fn auto(cli: &Cli, auto: &Auto, mut form: Option<ui::Wizard>) -> Result<()> {
             };
             if *agents {
                 let days = days.unwrap_or(AGENT_DAYS);
+                let branches = prefix.map_or("every branch".into(), |p| format!("{p}* branches"));
                 format!(
-                    "Read PRs from github.com/{origin} via gh. Remove finished Codex and Claude Code worktrees for {prefix}* branches merged into {base}.\nBuild and package folders that Botmop can verify go with them. So do Claude settings and a node_modules link that match the main checkout. Any other ignored file blocks removal.\nEvery recorded session in a worktree has to end first. The app can stay open.\n{past}  ·  {days} quiet days  ·  1 hour to undo  ·  branches kept"
+                    "Read PRs from github.com/{origin} via gh. Remove finished Codex and Claude Code worktrees for {branches} merged into {base}.\nBuild and package folders that Botmop can verify go with them. So do Claude settings and a node_modules link that match the main checkout. Any other ignored file blocks removal.\nEvery recorded session in a worktree has to end first. The app can stay open.\n{past}  ·  {days} quiet days  ·  1 hour to undo  ·  branches kept"
                 )
             } else {
+                let prefix = prefix.unwrap_or_default();
                 format!(
                     "Read PRs from github.com/{origin} via gh. Retire clean checkouts for {prefix}* branches merged into {base}.\nBuild and package folders that Botmop can verify go with them. Any other ignored file blocks removal.\n{past}  ·  24 quiet hours  ·  1 hour to undo  ·  branches kept"
                 )
@@ -880,15 +887,11 @@ fn auto(cli: &Cli, auto: &Auto, mut form: Option<ui::Wizard>) -> Result<()> {
         } => Action::Merged {
             remote: Github.identify(&repo)?,
             base: base.clone(),
-            prefix: if *agents {
-                String::new()
-            } else {
-                prefix.clone()
-            },
+            prefix: prefix.clone().filter(|_| !agents).unwrap_or_default(),
             existing: *include_existing,
             generated: true,
             agents: agents.then(|| Agents {
-                prefix: prefix.clone(),
+                prefix: prefix.clone().unwrap_or_default(),
                 days: days.unwrap_or(AGENT_DAYS),
             }),
         },

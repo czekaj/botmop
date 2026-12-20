@@ -418,15 +418,34 @@ fn interactive_rule(
         return Ok(None);
     };
     if kind[0] == 1 {
-        let prefix = if !managed {
-            "agent/"
-        } else if git::agent_folder(&grant.root).0 {
-            "codex/"
+        let every = if managed {
+            let Some(branches) = form.select(
+                "Which branches count?",
+                &["Every branch".into(), "Only branches with a prefix".into()],
+                false,
+                "Each worktree still needs a merged pull request of its own.",
+            )?
+            else {
+                return Ok(None);
+            };
+            branches[0] == 0
         } else {
-            "claude/"
+            false
         };
-        let Some(prefix) = form.input("Source branch prefix", prefix)? else {
-            return Ok(None);
+        let prefix = if every {
+            None
+        } else {
+            let example = if !managed {
+                "agent/"
+            } else if git::agent_folder(&grant.root).0 {
+                "codex/"
+            } else {
+                "claude/"
+            };
+            let Some(prefix) = form.input("Source branch prefix", example)? else {
+                return Ok(None);
+            };
+            Some(prefix)
         };
         let Some(base) = form.input("Destination branch", "main")? else {
             return Ok(None);
@@ -454,6 +473,7 @@ fn interactive_rule(
         };
         return Ok(Some(Auto::Merged {
             grant,
+            any_branch: prefix.is_none(),
             prefix,
             base,
             include_existing: past[0] == 1,
@@ -579,7 +599,7 @@ pub fn init(cli: &Cli, preview: bool) -> Result<()> {
     };
     let request = if choice == "2" {
         let Some(prefix) = ask(if managed {
-            "Source branch prefix, such as claude/ or codex/"
+            "Source branch prefix, such as claude/, or return for every branch"
         } else {
             "Source branch prefix, such as agent/"
         })?
@@ -604,8 +624,10 @@ pub fn init(cli: &Cli, preview: bool) -> Result<()> {
         } else {
             None
         };
+        let prefix = Some(prefix).filter(|p| !(managed && p.is_empty()));
         Auto::Merged {
             grant,
+            any_branch: prefix.is_none(),
             prefix,
             base: if base.is_empty() { "main".into() } else { base },
             include_existing: past.eq_ignore_ascii_case("y"),

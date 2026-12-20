@@ -107,6 +107,7 @@ pub enum Action {
 /// The Codex and Claude Code worktrees that a merged rule covers.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Agents {
+    /// Empty for every branch, whatever its name.
     pub prefix: String,
     /// Quiet days before a worktree goes.
     pub days: u64,

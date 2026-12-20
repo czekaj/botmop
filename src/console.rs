@@ -52,9 +52,12 @@ pub fn rule(rule: &botmop::journal::Rule) {
             agents,
             ..
         } => println!(
-            "  Retire merged {}worktrees  ·  {}* → {}  ·  {}  ·  {}{}",
+            "  Retire merged {}worktrees  ·  {} → {}  ·  {}  ·  {}{}",
             if agents.is_some() { "agent " } else { "" },
-            safe(agents.as_ref().map_or(prefix, |a| &a.prefix)),
+            match agents.as_ref().map_or(prefix, |a| &a.prefix).as_str() {
+                "" if agents.is_some() => "every branch".into(),
+                prefix => format!("{}*", safe(prefix)),
+            },
             safe(base),
             if *existing {
                 "Includes past merges"

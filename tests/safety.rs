@@ -2703,6 +2703,77 @@ fn rules_keep_to_the_worktrees_they_were_approved_for() {
     }
     assert!(f.tree.path.exists() && f.j.data.receipts.is_empty());
 }
+/// Let the fixture's rule for agent worktrees take every branch.
+fn every_branch(f: &mut Fixture) {
+    if let Action::Merged {
+        agents: Some(agents),
+        ..
+    } = &mut f.j.data.rules[0].action
+    {
+        agents.prefix.clear()
+    }
+}
+/// Another worktree beside the fixture's, with a build and an ended session.
+fn another(f: &mut Fixture, name: &str, add: &[&str]) -> Tree {
+    let path = f.tree.path.with_file_name(name);
+    let start = [&["worktree", "add", path.to_str().unwrap()], add].concat();
+    git(&f.tree.repo, &start);
+    let tree = git::lookup(&f.tree.repo, &path).unwrap();
+    let first = std::mem::replace(&mut f.tree, tree.clone());
+    f.site();
+    f.tree = first;
+    f.j.data.session(&tree, "one".into(), true, f.now);
+    f.j.data.session(&tree, "one".into(), false, f.now);
+    tree
+}
+#[test]
+fn one_rule_can_cover_agent_worktrees_on_every_branch() {
+    for every in [true, false] {
+        let mut f = finished(CLAUDE);
+        if every {
+            every_branch(&mut f);
+        }
+        let branches = ["feat/one", "worktree-two", "fix"];
+        let others = branches.map(|b| another(&mut f, &b.replace('/', "-"), &["-b", b]));
+        for hour in CHECKS {
+            let log = check_at(&mut f, &Idle, hour);
+            // A rule with a prefix is only about branches that start with it.
+            assert_eq!(log.lines().count(), if every { 4 } else { 1 }, "{log}");
+        }
+        assert!(!f.tree.path.exists());
+        for (tree, branch) in others.iter().zip(branches) {
+            assert_eq!(tree.path.exists(), !every, "{branch}");
+            let kept = git_output(
+                &f.tree.repo,
+                &["rev-parse", &format!("refs/heads/{branch}")],
+            );
+            assert_eq!(kept.trim(), tree.head);
+        }
+    }
+}
+#[test]
+fn a_rule_for_every_branch_keeps_the_target_and_unmerged_work() {
+    let mut f = finished(CLAUDE);
+    every_branch(&mut f);
+    git(&f.tree.repo, &["switch", "-c", "elsewhere"]);
+    let target = another(&mut f, "target", &["main"]);
+    let detached = another(&mut f, "detached", &["--detach", "main"]);
+    let unmerged = another(&mut f, "unmerged", &["-b", "feat/open"]);
+    git(&unmerged.path, &["commit", "--allow-empty", "-m", "Open"]);
+    for hour in CHECKS {
+        let log = check_at(&mut f, &Idle, hour);
+        for (tree, reason) in [
+            (&target, "On the branch that others merge into"),
+            (&detached, "No branch checked out"),
+            (&unmerged, "no exact merged PR"),
+        ] {
+            let line = format!("{}  Skipped · {reason}", tree.id());
+            assert!(log.contains(&line), "{log}");
+            assert!(tree.path.join("dist/index.html").is_file());
+        }
+    }
+    assert!(!f.tree.path.exists());
+}
 #[test]
 fn a_short_session_while_a_worktree_is_checked_restarts_its_quiet_period() {
     for (path, agent_days) in [(CLAUDE, Some(3)), (CODEX, Some(3)), ("mine/a", None)] {
@@ -2793,6 +2864,25 @@ fn agent_worktrees_need_their_own_approval_on_the_command_line() {
     assert!(ok && text.contains("7 quiet days"), "{text}");
     assert!(text.contains("Codex and Claude Code worktrees for agent/*"));
     assert!(text.contains("1 hour to undo  ·  branches kept"), "{text}");
+
+    // Every branch has to be asked for, and only agent worktrees can have it.
+    let (ok, text) = preview(&["--agents", "--any-branch"]);
+    assert!(
+        ok && text.contains("for every branch merged into main"),
+        "{text}"
+    );
+    for (more, reason) in [
+        (&["--agents"][..], "--prefix"),
+        (&["--any-branch"], "--agents"),
+        (&["--agents", "--prefix", ""], "ending in / or -"),
+        (
+            &["--agents", "--any-branch", "--prefix", "a/"],
+            "cannot be used",
+        ),
+    ] {
+        let (ok, text) = preview(more);
+        assert!(!ok && text.contains(reason), "{more:?}: {text}");
+    }
 
     // Codex can keep its worktrees elsewhere, and none has to be there yet.
     let home = f.tree.repo.parent().unwrap().join("other");

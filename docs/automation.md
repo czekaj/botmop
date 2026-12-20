@@ -8,7 +8,7 @@ Run `botmop init` in your main checkout.
 
 1. Choose the directory that contains your linked worktrees.
 2. Pick [generated files](#generated-files) or [whole worktrees after a merge](#merged-pull-requests).
-3. For files, choose the exact folders, idle period and [cleanup method](first-run.md#choose-how-to-clean). For worktrees, choose the branch prefix, target branch and whether to include past merges. Codex and Claude Code worktrees also need an idle period.
+3. For files, choose the exact folders, idle period and [cleanup method](first-run.md#choose-how-to-clean). For worktrees, choose the branches, target branch and whether to include past merges. Codex and Claude Code worktrees also need an idle period.
 4. Review the paths and type `ENABLE` to save the rule locally.
 
 Setup leaves files in place. The rule takes effect the next time `botmop run` executes. If you haven’t scheduled checks on [macOS](#schedule-on-macos) or [Linux](#schedule-on-linux), set them up after reviewing the requirements below.
@@ -90,11 +90,13 @@ The preview reads local Git settings. To enable the rule, you need a `github.com
 Add `--agents` to remove the worktrees that Codex and Claude Code leave behind after their PRs merge. Branches stay.
 
 ```sh
-botmop auto merged --agents --days 3 --root .claude/worktrees \
-  --prefix claude/ --base main --preview
+botmop auto merged --agents --any-branch --days 3 \
+  --root .claude/worktrees --base main --preview
 ```
 
-For Codex, use `--root ~/.codex/worktrees` and the branch prefix you use there. The prefix ends in `/` or `-`, so `worktree-` works too. In `botmop init`, choose the agent’s worktree directory and then the merge option.
+For Codex, use `--root ~/.codex/worktrees`. In `botmop init`, choose the agent’s worktree directory and then the merge option.
+
+**Choose which branches count.** `--any-branch` covers every branch in that directory, whatever the agent called it. To cover only some, use `--prefix claude/` instead. A prefix ends in `/` or `-`, so `worktree-` works too. Botmop takes one rule per directory, and worktrees with another prefix stay. Either way, each worktree needs a merged PR of its own, and one on the target branch stays.
 
 Do these four things in this order.
 

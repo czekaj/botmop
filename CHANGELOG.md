@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.3
+
+- Cover agent worktrees on every branch with one rule, whatever the agent called the branch. `botmop init` asks, and `botmop auto merged --agents` takes `--any-branch` in place of `--prefix`. Each worktree still needs a merged PR of its own, and one on the target branch stays. Rules you approved with a prefix keep it.
+
 ## 0.3.2
 
 - Remove finished Codex and Claude Code worktrees on a schedule, also while the apps are open. Run `botmop init` and choose the merge option for the agent’s worktree directory, or add `--agents` to `botmop auto merged`. A worktree goes after its PR merges, every recorded session in it ends and at least three quiet days pass. You have an hour to undo it, and the branch stays. Update the Botmop that your schedule and session hooks run, and set up the hooks, before you approve the rule.
