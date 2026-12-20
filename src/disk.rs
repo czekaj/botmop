@@ -773,7 +773,9 @@ mod tests {
     #[test]
     fn a_restore_that_stops_partway_leaves_nothing_half_written() {
         let dir = crate::disposable::folder().unwrap();
-        let (to, scratch) = (dir.path().join(".env"), dir.path().join("copy"));
+        // Botmop follows no link on the way, and macOS keeps /var as one.
+        let root = dir.path().canonicalize().unwrap();
+        let (to, scratch) = (root.join(".env"), root.join("copy"));
         fs::DirBuilder::new().mode(0o700).create(&scratch).unwrap();
         let mode = Permissions::from_mode(0o640);
         let left = || fs::read_dir(&scratch).unwrap().count();
@@ -789,7 +791,7 @@ mod tests {
         assert_eq!(fs::metadata(&to).unwrap().mode() & 0o777, 0o640);
 
         // A file that another program writes meanwhile stays as it is.
-        let other = dir.path().join("settings");
+        let other = root.join("settings");
         let racing = Races(&other, data);
         let e = write_new(racing, &other, mode, &expected, &scratch).unwrap_err();
         assert!(e.to_string().contains("in the way"), "{e}");
