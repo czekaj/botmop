@@ -642,7 +642,19 @@ pub(crate) fn new_folder(path: &Path) -> Result<bool> {
 pub(crate) fn restore_file(from: &Path, to: &Path) -> Result<String> {
     let expected = digest(from)?;
     let (dir, name) = parent(from)?;
-    let mut source = regular(&dir, name)?;
+    let source = regular(&dir, name)?;
+    let permissions = source.metadata()?.permissions();
+    write_new(source, to, permissions, &expected)?;
+    Ok(expected)
+}
+/// Write a new file. If that stops partway, such as on a full disk, nothing
+/// half written stays, so a later restore can try again.
+fn write_new(
+    mut source: impl Read,
+    to: &Path,
+    permissions: Permissions,
+    digest_of: &str,
+) -> Result<()> {
     // Only this user can read it until it has the permissions it had.
     let mut target = File::options()
         .write(true)
@@ -650,11 +662,21 @@ pub(crate) fn restore_file(from: &Path, to: &Path) -> Result<String> {
         .mode(0o600)
         .open(to)
         .context("another file is in the way")?;
-    std::io::copy(&mut source, &mut target)?;
-    target.set_permissions(source.metadata()?.permissions())?;
-    target.sync_all()?;
-    ensure!(digest(to)? == expected, "the copy differs");
-    Ok(expected)
+    let made = target.metadata()?;
+    let written = (|| -> Result<()> {
+        std::io::copy(&mut source, &mut target)?;
+        target.set_permissions(permissions)?;
+        target.sync_all()?;
+        ensure!(digest(to)? == digest_of, "the copy differs");
+        Ok(())
+    })();
+    // Only the file made here goes, not one that took its place.
+    let ours = |now: Metadata| now.dev() == made.dev() && now.ino() == made.ino();
+    if written.is_err() && to.symlink_metadata().is_ok_and(ours) {
+        let (dir, name) = parent(to)?;
+        at::unlinkat(&dir, name, AtFlags::empty())?;
+    }
+    written
 }
 /// Copy a file to a new place and read both to be sure that they match.
 pub(crate) fn duplicate(from: &Path, to: &Path) -> Result<String> {
@@ -732,6 +754,37 @@ pub(crate) fn discard(root: &Path, manifest: &Manifest) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Gives some bytes, then fails as a full disk would.
+    struct Stops(usize);
+    impl Read for Stops {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.0 == 0 {
+                return Err(std::io::Error::other("no space left"));
+            }
+            let n = self.0.min(buf.len());
+            buf[..n].fill(b'x');
+            self.0 -= n;
+            Ok(n)
+        }
+    }
+    #[test]
+    fn a_restore_that_stops_partway_leaves_nothing_half_written() {
+        let dir = crate::disposable::folder().unwrap();
+        let to = dir.path().join(".env");
+        let mode = Permissions::from_mode(0o600);
+        let e = write_new(Stops(100), &to, mode.clone(), "any").unwrap_err();
+        assert!(e.to_string().contains("no space left"), "{e}");
+        assert!(vacant(&to));
+        // Once there is space, the same file can be written.
+        let data: &[u8] = b"TOKEN=1";
+        let expected = blake3::hash(data).to_hex().to_string();
+        write_new(data, &to, mode.clone(), &expected).unwrap();
+        assert_eq!(read(&to, 64).unwrap(), data);
+        // A file that is already there stays as it is.
+        assert!(write_new(Stops(1), &to, mode, "any").is_err());
+        assert_eq!(read(&to, 64).unwrap(), data);
+    }
 
     fn copies(list: &[(u64, u64, u64)]) -> Copies {
         let one = |&(id, member, total)| Shared {
