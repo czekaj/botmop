@@ -262,7 +262,7 @@ pub fn put_back(dir: &Path, id: &str, root: &Path) -> Result<usize> {
             Content::File { digest, .. } if missing => {
                 let from = folder(dir, id).join(FILES).join(path);
                 ensure!(disk::digest(&from)? == *digest, "the copy is damaged");
-                disk::restore_file(&from, &place)? == *digest
+                disk::restore_file(&from, &place, &folder(dir, id))? == *digest
             }
             Content::File { digest, .. } => disk::digest(&place).is_ok_and(|d| d == *digest),
             Content::Link(to) if missing => {

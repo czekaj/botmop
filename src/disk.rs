@@ -10,7 +10,7 @@ use std::{
     io::Read,
     os::unix::{
         ffi::OsStringExt,
-        fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+        fs::{DirBuilderExt, MetadataExt, PermissionsExt},
     },
     path::{Component, Path, PathBuf},
 };
@@ -639,44 +639,35 @@ pub(crate) fn new_folder(path: &Path) -> Result<bool> {
 }
 /// Copy a file into a folder where other programs may write meanwhile. It
 /// never replaces a file or a link that one of them puts there first.
-pub(crate) fn restore_file(from: &Path, to: &Path) -> Result<String> {
+/// `scratch` is a private folder on the same volume.
+pub(crate) fn restore_file(from: &Path, to: &Path, scratch: &Path) -> Result<String> {
     let expected = digest(from)?;
     let (dir, name) = parent(from)?;
     let source = regular(&dir, name)?;
     let permissions = source.metadata()?.permissions();
-    write_new(source, to, permissions, &expected)?;
+    write_new(source, to, permissions, &expected, scratch)?;
     Ok(expected)
 }
-/// Write a new file. If that stops partway, such as on a full disk, nothing
-/// half written stays, so a later restore can try again.
+/// Write a new file in private storage, then put it in its place in one step
+/// that never replaces anything. If writing stops partway, such as on a full
+/// disk, nothing appears there, so a later restore can try again.
 fn write_new(
     mut source: impl Read,
     to: &Path,
     permissions: Permissions,
     digest_of: &str,
+    scratch: &Path,
 ) -> Result<()> {
-    // Only this user can read it until it has the permissions it had.
-    let mut target = File::options()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(to)
-        .context("another file is in the way")?;
-    let made = target.metadata()?;
-    let written = (|| -> Result<()> {
-        std::io::copy(&mut source, &mut target)?;
-        target.set_permissions(permissions)?;
-        target.sync_all()?;
-        ensure!(digest(to)? == digest_of, "the copy differs");
-        Ok(())
-    })();
-    // Only the file made here goes, not one that took its place.
-    let ours = |now: Metadata| now.dev() == made.dev() && now.ino() == made.ino();
-    if written.is_err() && to.symlink_metadata().is_ok_and(ours) {
-        let (dir, name) = parent(to)?;
-        at::unlinkat(&dir, name, AtFlags::empty())?;
+    // Only this user can open it until it's in its place.
+    let mut file = tempfile::NamedTempFile::new_in(scratch)?;
+    std::io::copy(&mut source, file.as_file_mut())?;
+    file.as_file().set_permissions(permissions)?;
+    file.as_file().sync_all()?;
+    ensure!(digest(file.path())? == digest_of, "the copy differs");
+    match at::linkat(at::CWD, file.path(), at::CWD, to, AtFlags::empty()) {
+        Err(rustix::io::Errno::EXIST) => anyhow::bail!("another file is in the way"),
+        linked => Ok(linked?),
     }
-    written
 }
 /// Copy a file to a new place and read both to be sure that they match.
 pub(crate) fn duplicate(from: &Path, to: &Path) -> Result<String> {
@@ -768,22 +759,42 @@ mod tests {
             Ok(n)
         }
     }
+    /// Another program writes the file while Botmop does.
+    struct Races<'a>(&'a Path, &'a [u8]);
+    impl Read for Races<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if !self.0.exists() {
+                let mut other = File::options().write(true).create_new(true).open(self.0)?;
+                std::io::Write::write_all(&mut other, b"theirs")?;
+            }
+            self.1.read(buf)
+        }
+    }
     #[test]
     fn a_restore_that_stops_partway_leaves_nothing_half_written() {
         let dir = crate::disposable::folder().unwrap();
-        let to = dir.path().join(".env");
-        let mode = Permissions::from_mode(0o600);
-        let e = write_new(Stops(100), &to, mode.clone(), "any").unwrap_err();
+        let (to, scratch) = (dir.path().join(".env"), dir.path().join("copy"));
+        fs::DirBuilder::new().mode(0o700).create(&scratch).unwrap();
+        let mode = Permissions::from_mode(0o640);
+        let left = || fs::read_dir(&scratch).unwrap().count();
+        let e = write_new(Stops(100), &to, mode.clone(), "any", &scratch).unwrap_err();
         assert!(e.to_string().contains("no space left"), "{e}");
-        assert!(vacant(&to));
+        assert!(vacant(&to) && left() == 0);
+
         // Once there is space, the same file can be written.
         let data: &[u8] = b"TOKEN=1";
         let expected = blake3::hash(data).to_hex().to_string();
-        write_new(data, &to, mode.clone(), &expected).unwrap();
+        write_new(data, &to, mode.clone(), &expected, &scratch).unwrap();
         assert_eq!(read(&to, 64).unwrap(), data);
-        // A file that is already there stays as it is.
-        assert!(write_new(Stops(1), &to, mode, "any").is_err());
-        assert_eq!(read(&to, 64).unwrap(), data);
+        assert_eq!(fs::metadata(&to).unwrap().mode() & 0o777, 0o640);
+
+        // A file that another program writes meanwhile stays as it is.
+        let other = dir.path().join("settings");
+        let racing = Races(&other, data);
+        let e = write_new(racing, &other, mode, &expected, &scratch).unwrap_err();
+        assert!(e.to_string().contains("in the way"), "{e}");
+        assert_eq!(read(&other, 64).unwrap(), b"theirs");
+        assert_eq!(left(), 0);
     }
 
     fn copies(list: &[(u64, u64, u64)]) -> Copies {
