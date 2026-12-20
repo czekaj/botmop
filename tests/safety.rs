@@ -3199,7 +3199,7 @@ fn agent_worktrees_need_their_own_approval_on_the_command_line() {
     assert!(ok && text.contains("GitHub isn't asked"), "{text}");
     let (ok, text) = preview(&["--agents", "--any-branch"]);
     assert!(
-        !ok && text.contains("origin on github.com") && text.contains("add --local"),
+        !ok && text.contains("origin on github.com") && !text.contains("git config"),
         "{text}"
     );
     let args = ["auto", "merged", "--local", "--agents", "--any-branch"];

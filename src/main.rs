@@ -812,9 +812,11 @@ fn auto(cli: &Cli, auto: &Auto, mut form: Option<ui::Wizard>) -> Result<()> {
             } else {
                 format!(
                     "Read PRs from github.com/{} via gh. ",
-                    provider::origin(&repo).context(
-                        "Merged pull requests need an origin on github.com. To use merges on this computer instead, add --local"
-                    )?
+                    provider::origin(&repo).map_err(|_| {
+                        anyhow::anyhow!(
+                            "Merged pull requests need an origin on github.com. Merges on this computer (--local) don't."
+                        )
+                    })?
                 )
             };
             let past = if *include_existing {
