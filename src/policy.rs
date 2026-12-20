@@ -40,7 +40,12 @@ pub fn describe(code: &str) -> &'static str {
 /// Say in words why something stopped. Some errors are only a code.
 pub fn reason(err: &anyhow::Error) -> String {
     let text = err.to_string();
-    explain(&text).map_or(text, String::from)
+    let code = if text.contains("unsafe entry") {
+        "unsafe_entry"
+    } else {
+        &text
+    };
+    explain(code).map_or(text.clone(), String::from)
 }
 fn explain(code: &str) -> Option<&'static str> {
     Some(match code {
@@ -102,6 +107,8 @@ fn explain(code: &str) -> Option<&'static str> {
         "incomplete_browser" => "Browser download did not finish",
         "head_changed" => "The checked-out commit changed",
         "owner_or_branch" => "Agent worktree, or no branch checked out",
+        "other_owner" => "Not recognized as a Codex or Claude Code worktree",
+        "no_branch" => "No branch checked out",
         "non_regular_tracked_file" => "Git tracks a symbolic link or submodule here",
         "tracked_content_changed" => "Tracked files changed",
         "generated_files_changed" => "Build or package files changed",

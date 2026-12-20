@@ -6,6 +6,22 @@
 
 **Upgrade the executables used by scheduled jobs and both agent session hooks to 0.3.0 or later before your first interactive worktree removal.** That operation upgrades the journal to version 2. Older versions cannot read the new receipts or record session events. Version 0.3.0 reads both journal versions.
 
+### On a schedule
+
+A [merged PR rule](automation.md#merged-pull-requests) removes finished worktrees without asking each time. Codex and Claude Code worktrees need [a rule approved for them](automation.md#finished-codex-and-claude-code-worktrees).
+
+| Botmop removes it when | Botmop keeps it and says why when |
+| --- | --- |
+| Exactly one merged PR matches its branch and last commit | It has another commit, no matching PR, or no branch |
+| Every recorded session ended, and Codex or Claude Code has quit | A session is open or was never recorded, or the app is running |
+| Nothing changed for the idle period you approved | Something changed, or a program is using it |
+| Everything in it is in Git, can be rebuilt, or exactly matches the main checkout | It has a local change, an untracked file or an ignored file that Botmop doesn’t recognize |
+| It isn’t locked in Git or pinned in Botmop | It is locked or pinned |
+
+Ordinary worktrees need 24 quiet hours instead of a chosen number of days. For those, Botmop doesn’t wait for an app to quit or need a recorded session, and a copy from the main checkout counts as an extra file.
+
+Botmop first moves the worktree to private storage, where you can [undo the move](#recovery) for at least an hour. Then it repeats every check and lets Git remove the worktree. The branch stays.
+
 ## Clean folders and keep the worktree
 
 Verified folders start selected. A compiled Vite site with extra files or a custom output script and a tagged Vitest cache with extra entries start unchecked. Space selects the whole folder. Bulk selection, scripts, queues and scheduled rules cannot choose these exceptions. A later edit cancels cleanup.
@@ -67,7 +83,7 @@ botmop history
 | Receipt | What you can do |
 | --- | --- |
 | `Intent` | Check the original and staging paths. Restore can recognize an unchanged original if the move never happened. |
-| `Staged` | Restore a worktree staged by a scheduled merge rule during its one-hour undo window. |
+| `Staged` | Restore a worktree staged by a scheduled merge rule. You have at least an hour, and longer while the app of an agent’s worktree is open. |
 | `Held` | Inspect the staging path in history, then restore the folder or [finish the cleanup](#finish-an-interrupted-cleanup). |
 | `Trashed` | Restore the folder while it remains in Trash. |
 | `Removing` | Restore what remains, which may be only part of the folder, or [finish the cleanup](#finish-an-interrupted-cleanup). |

@@ -1,5 +1,5 @@
 //! Only operate on worktrees Git registers in both directions.
-use crate::disk::{self, Identity};
+use crate::disk::{self, Identity, Manifest};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -306,6 +306,11 @@ impl Tree {
         lookup(&self.repo, &self.path)
     }
     pub fn check(&self) -> Result<()> {
+        self.check_beside(&Manifest::default())
+    }
+    /// As `check`, but a file or link that `carried` lists isn't a local change.
+    /// The project's own ignore rules don't always name them.
+    pub fn check_beside(&self, carried: &Manifest) -> Result<()> {
         ensure!(
             !self.locked && disk::vacant(&self.admin.join("locked")),
             "locked"
@@ -361,7 +366,12 @@ impl Tree {
                 "--ignore-submodules=none",
             ],
         )?;
-        ensure!(status.is_empty(), "local_changes");
+        let known = |s: &str| {
+            let mut files = carried.entries.iter().filter(|e| !e.directory);
+            s.strip_prefix("?? ")
+                .is_some_and(|rel| files.any(|e| e.relative == Path::new(rel)))
+        };
+        ensure!(status.split_terminator('\0').all(known), "local_changes");
         ensure!(
             run(&self.path, &["rev-parse", "HEAD"])?.trim() == self.head,
             "head_changed"
@@ -466,12 +476,17 @@ impl Tree {
     /// files whose bytes differ from the index after Git normalization.
     /// `generated` lists the only extra folders allowed, with their digests.
     pub fn pristine(&self, generated: &BTreeMap<PathBuf, String>) -> Result<String> {
-        ensure!(
-            self.owner == Owner::Git && self.branch.is_some(),
-            "owner_or_branch"
-        );
+        self.pristine_beside(generated, &Manifest::default())
+    }
+    /// As `pristine`, for a checkout that may also hold what `carried` lists.
+    pub fn pristine_beside(
+        &self,
+        generated: &BTreeMap<PathBuf, String>,
+        carried: &Manifest,
+    ) -> Result<String> {
+        ensure!(self.branch.is_some(), "no_branch");
         use sha1::{Digest, Sha1};
-        self.check()?;
+        self.check_beside(carried)?;
         let expected = run(&self.path, &["ls-tree", "-r", "-z", "HEAD"])?;
         let mut files = BTreeSet::new();
         let mut dirs = BTreeSet::new();
@@ -499,12 +514,19 @@ impl Tree {
                 "generated_files_changed"
             );
         }
-        let manifest = disk::checkout(&self.path, &|rel| generated.contains_key(rel))?;
+        // A carried folder may hold something else, so look inside it.
+        let spare = |rel: &Path, directory| {
+            let mut all = carried.entries.iter();
+            all.any(|e| e.relative == rel && e.directory == directory)
+        };
+        let manifest = disk::checkout(&self.path, &|rel| {
+            generated.contains_key(rel) || spare(rel, false)
+        })?;
         for e in &manifest.entries {
             if !e.relative.as_os_str().is_empty() {
                 ensure!(
                     if e.directory {
-                        dirs.contains(e.relative.as_path())
+                        dirs.contains(e.relative.as_path()) || spare(&e.relative, true)
                     } else {
                         files.remove(e.relative.as_path())
                     },

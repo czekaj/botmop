@@ -6,7 +6,7 @@
 
 - [Install Botmop](https://botmop.dev/#install) with Homebrew or Cargo.
 - [One-time cleanup](https://botmop.dev/guides/worktree-cleanup/) covers read-only previews, existing worktrees, npm packages, APFS estimates and recovery.
-- [Automatic cleanup](https://botmop.dev/guides/automation/) covers session hooks, scheduling and a separate rule for ordinary Git worktrees after a verified merge.
+- [Automatic cleanup](https://botmop.dev/guides/automation/) covers session hooks, scheduling and a separate rule that removes worktrees after a verified merge, including those from Codex and Claude Code.
 
 ## Reference
 

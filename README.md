@@ -60,7 +60,7 @@ For folders, choose [macOS Trash or permanent deletion](docs/first-run.md#choose
 
 Use `botmop init` to [set a rule](docs/automation.md) for specific folders. Schedule checks on [macOS](docs/automation.md#schedule-on-macos) or [Linux](docs/automation.md#schedule-on-linux).
 
-For ordinary Git worktrees outside agent storage, a separate [merged PR rule](docs/automation.md#merged-pull-requests) can remove the whole checkout while keeping the branch. You have an hour to undo the move.
+A separate [merged PR rule](docs/automation.md#merged-pull-requests) can remove the whole worktree while keeping the branch. Approve one for [Codex and Claude Code worktrees](docs/automation.md#finished-codex-and-claude-code-worktrees) to clear them after their PRs merge. You have an hour to undo the move.
 
 ## Why not just an agent skill?
 

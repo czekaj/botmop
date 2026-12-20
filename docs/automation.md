@@ -8,7 +8,7 @@ Run `botmop init` in your main checkout.
 
 1. Choose the directory that contains your linked worktrees.
 2. Pick [generated files](#generated-files) or [whole worktrees after a merge](#merged-pull-requests).
-3. For files, choose the exact folders, idle period and [cleanup method](first-run.md#choose-how-to-clean). For worktrees, choose the branch prefix, target branch and whether to include past merges.
+3. For files, choose the exact folders, idle period and [cleanup method](first-run.md#choose-how-to-clean). For worktrees, choose the branch prefix, target branch and whether to include past merges. Codex and Claude Code worktrees also need an idle period.
 4. Review the paths and type `ENABLE` to save the rule locally.
 
 Setup leaves files in place. The rule takes effect the next time `botmop run` executes. If you haven’t scheduled checks on [macOS](#schedule-on-macos) or [Linux](#schedule-on-linux), set them up after reviewing the requirements below.
@@ -35,7 +35,7 @@ Botmop looks for these signs at each hourly check.
 - **Starts the idle period again:** a file or Git change, a new session, a program using the worktree or a clock that moves backward. Botmop’s own cleanup doesn’t count.
 - **Only delays cleanup:** a check that can’t read open files, or an agent that hides which files it’s using.
 
-**Codex and Claude Code can stay open.** Once every recorded session in a worktree has ended, only activity in that worktree protects it.
+**Codex and Claude Code can stay open.** Once every recorded session in a worktree has ended, only activity in that worktree protects it. Removing [the whole worktree](#finished-codex-and-claude-code-worktrees) is stricter and waits until the app quits.
 
 Time asleep counts as idle. After more than two hours without a check, Botmop waits for the next one before cleaning, in case you’ve just come back.
 
@@ -69,7 +69,7 @@ The idle period starts again when you clear it.
 
 ### Merged pull requests
 
-Use this rule for ordinary Git worktrees **outside Codex and Claude Code storage**. It removes the checkout through Git and keeps the branch. Your Trash preference applies only to generated files.
+This rule covers ordinary Git worktrees. [Codex and Claude Code worktrees](#finished-codex-and-claude-code-worktrees) need a rule of their own. It removes the checkout through Git and keeps the branch. Your Trash preference applies only to generated files.
 
 ```sh
 botmop auto merged --root ~/worktrees/beacon \
@@ -85,6 +85,33 @@ The preview reads local Git settings. To enable the rule, you need a `github.com
 
 **Rules you approved in 0.1.0 still refuse every ignored file.** To include build and package folders, run `botmop auto disable <RULE_ID>` and approve the rule again.
 
+### Finished Codex and Claude Code worktrees
+
+Add `--agents` to remove the worktrees that Codex and Claude Code leave behind after their PRs merge. Branches stay.
+
+```sh
+botmop auto merged --agents --days 3 --root .claude/worktrees \
+  --prefix claude/ --base main --preview
+```
+
+For Codex, use `--root ~/.codex/worktrees` and the branch prefix you use there. The prefix ends in `/` or `-`, so `worktree-` works too. In `botmop init`, choose the agent’s worktree directory and then the merge option.
+
+The [merge checks and the undo hour](#merged-pull-requests) are the same. Botmop also requires all of these.
+
+- **The sessions are over.** Set up [session hooks](#agent-sessions) first. Every session recorded in the worktree must have ended after you approved the rule. A worktree without such a record stays.
+- **The worktree is quiet** for the number of days you chose. Three is the minimum and the default. A change or a new session starts the count again.
+- **The app has quit.** While Codex or one of its helpers runs, Codex worktrees stay. The same goes for Claude Code. If the app opens during the undo hour, the worktree waits in private storage and you can still restore it.
+
+Three things that agent tools copy from the main checkout can go along. Each has to match it exactly.
+
+- `.claude/settings.local.json` with the same contents as the main checkout’s file
+- A `node_modules` link to the main checkout’s own folder, which stays in place
+- The `.claude` folder and an empty `.claude/.cc-writes` folder
+
+Any other extra file keeps the worktree, such as `.env`, your own notes or edited settings. `botmop status` gives the reason for each worktree it kept.
+
+**A rule keeps the scope you approved.** One without `--agents` never removes a Codex or Claude Code worktree, and one with it never removes any other.
+
 ## Schedule on macOS
 
 Check `botmop status` before scheduling. **Each run processes all enabled rules and queued folders.** The job uses the path to the Botmop executable that generates it, so run these commands from a stable installation.
@@ -94,7 +121,7 @@ mkdir -p ~/Library/LaunchAgents
 botmop launchd > ~/Library/LaunchAgents/dev.botmop.hourly.plist
 ```
 
-If you use `XDG_STATE_HOME` or executables outside the standard macOS and Homebrew paths, set the matching environment variables in the plist before loading it.
+If you use `XDG_STATE_HOME`, `CODEX_HOME` or executables outside the standard macOS and Homebrew paths, set the matching environment variables in the plist before loading it.
 
 ```sh
 plutil -lint ~/Library/LaunchAgents/dev.botmop.hourly.plist
@@ -113,7 +140,7 @@ botmop systemd service > ~/.config/systemd/user/botmop.service
 botmop systemd timer > ~/.config/systemd/user/botmop.timer
 ```
 
-If you use `XDG_STATE_HOME`, or keep Git or `gh` outside the standard paths, add the matching `Environment=` lines to the service before starting the timer.
+If you use `XDG_STATE_HOME` or `CODEX_HOME`, or keep Git or `gh` outside the standard paths, add the matching `Environment=` lines to the service before starting the timer.
 
 ```sh
 systemctl --user daemon-reload

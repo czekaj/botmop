@@ -1,6 +1,7 @@
 use crate::{
     activity::Activity,
     artifact::{self, Kind},
+    carried,
     disk::{self, Copies, Usage},
     git::{self, History, Tree},
     journal::{State, Target},
@@ -26,6 +27,9 @@ pub struct Options {
     pub downloads: bool,
     pub kinds: Vec<Kind>,
     pub paths: Vec<PathBuf>,
+    /// Look past what an agent tool copied from the main checkout. Only for a
+    /// rule that was approved to remove it along with the worktree.
+    pub carried: bool,
     pub at: u64,
 }
 impl Default for Options {
@@ -36,6 +40,7 @@ impl Default for Options {
             downloads: false,
             kinds: vec![],
             paths: vec![],
+            carried: false,
             at: crate::now(),
         }
     }
@@ -644,7 +649,12 @@ pub(crate) fn worktree(
     if let Some(r) = state.held(t) {
         reasons.push(r.into())
     }
-    if let Err(e) = t.check() {
+    let checked = if options.carried {
+        carried::find(t).and_then(|found| t.check_beside(&found))
+    } else {
+        t.check()
+    };
+    if let Err(e) = checked {
         reasons.push(policy::code(&e));
     }
     let mut hash = blake3::Hasher::new();

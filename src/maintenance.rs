@@ -2,7 +2,8 @@
 use crate::removal::Method;
 use crate::{
     activity::Activity,
-    disk,
+    carried,
+    disk::{self, Manifest},
     git::{self, Owner, Tree},
     inventory::{self, Options},
     journal::{Action, Evidence, Journal, Left, Pending, Phase, Receipt, Retirement, Rule, Target},
@@ -70,6 +71,15 @@ fn check_idle(j: &mut Journal, p: &dyn Host, t: &Tree, additional: &Path) -> Res
     }
     ensure!(!a.using(additional) && !a.using(&t.admin), "in_use");
     Ok(())
+}
+/// As `check_idle`, for a checkout that has moved to staging. Leaving .claude
+/// or .codex drops the label that says whose it is, but its app still counts.
+fn check_moved(j: &mut Journal, p: &dyn Host, current: &Tree, original: &Tree) -> Result<()> {
+    let labelled = Tree {
+        owner: original.owner,
+        ..current.clone()
+    };
+    check_idle(j, p, &labelled, &original.path)
 }
 fn commit_delta(j: &mut Journal, i: usize, before: u64, now: u64) -> Result<()> {
     j.data.receipts[i].observed_delta = disk::settled(&j.dir)
@@ -370,7 +380,7 @@ fn merge_proof(t: &Tree, rule: &Rule, provider: &dyn Provider, now: u64) -> Resu
     };
     let branch = t.branch.as_ref().context("detached checkout")?;
     ensure!(
-        t.owner == Owner::Git && branch.starts_with(prefix) && !prefix.is_empty() && branch != base,
+        branch.starts_with(prefix) && !prefix.is_empty() && branch != base,
         "outside rule"
     );
     let evidence = provider.check(t, remote, base)?;
@@ -416,10 +426,28 @@ fn reference(t: &Tree, name: &str) -> Result<()> {
     );
     Ok(())
 }
+/// A move changes the path, and leaving .claude or .codex drops the owner.
 fn moved_matches(a: &Tree, b: &Tree) -> bool {
     let mut copy = a.clone();
     copy.path.clone_from(&b.path);
+    if b.owner == Owner::Git {
+        copy.owner = Owner::Git;
+    }
     &copy == b
+}
+/// Read every file of a checkout that a rule removes whole. Only an agent's
+/// may hold what its tool copied from the main checkout, which is returned.
+fn read_files(
+    t: &Tree,
+    owner: Owner,
+    generated: &BTreeMap<PathBuf, String>,
+) -> Result<(String, Manifest)> {
+    if owner == Owner::Git {
+        return Ok((t.pristine(generated)?, Manifest::default()));
+    }
+    let carried = carried::find(t)?;
+    let digest = t.pristine_beside(generated, &carried)?;
+    Ok((format!("{digest}-{}", carried.digest), carried))
 }
 struct Contexts<'a> {
     initial: Activity,
@@ -447,7 +475,8 @@ fn stage_checkout(
         "cannot stage on this volume"
     );
     ensure!(
-        merge_proof(t, rule, ctx.provider, now)? == proof && t.pristine(&generated)? == digest,
+        merge_proof(t, rule, ctx.provider, now)? == proof
+            && read_files(t, t.owner, &generated)?.0 == digest,
         "merge or files changed"
     );
     check_idle(j, ctx.processes, t, &t.path)?;
@@ -467,11 +496,11 @@ fn stage_checkout(
     let current = git::lookup(&t.repo, &j.stage(&id))?;
     ensure!(
         moved_matches(t, &current)
-            && current.pristine(&generated)? == digest
+            && read_files(&current, t.owner, &generated)?.0 == digest
             && disk::vacant(&t.path),
         "staged checkout changed"
     );
-    check_idle(j, ctx.processes, &current, &t.path)?;
+    check_moved(j, ctx.processes, &current, t)?;
     j.mark(i, Phase::Staged, now)?;
     Ok(id)
 }
@@ -654,7 +683,8 @@ fn purge(j: &mut Journal, i: usize, ctx: &Contexts<'_>) -> Result<()> {
     let staged = j.stage(&r.id);
     let current = git::lookup(&t.repo, &staged)?;
     ensure!(
-        moved_matches(t, &current) && current.pristine(&retire.generated)? == retire.digest,
+        moved_matches(t, &current)
+            && read_files(&current, t.owner, &retire.generated)?.0 == retire.digest,
         "staged checkout changed"
     );
     ensure!(
@@ -662,11 +692,12 @@ fn purge(j: &mut Journal, i: usize, ctx: &Contexts<'_>) -> Result<()> {
         "PR changed"
     );
     reference(&current, &retire.recovery_ref)?;
+    let (digest, carried) = read_files(&current, t.owner, &retire.generated)?;
     ensure!(
-        current.refresh()? == current && current.pristine(&retire.generated)? == retire.digest,
+        current.refresh()? == current && digest == retire.digest,
         "checkout changed"
     );
-    check_idle(j, ctx.processes, &current, &t.path)?;
+    check_moved(j, ctx.processes, &current, t)?;
     ensure!(
         j.data.receipts[i].phase == Phase::Staged && disk::vacant(&t.path),
         "original path reused"
@@ -678,8 +709,12 @@ fn purge(j: &mut Journal, i: usize, ctx: &Contexts<'_>) -> Result<()> {
         let folder = staged.join(rel);
         let frozen = disk::manifest(&folder)?;
         ensure!(frozen.matches(digest), "generated_files_changed");
-        check_idle(j, ctx.processes, &current, &t.path)?;
+        check_moved(j, ctx.processes, &current, t)?;
         disk::discard(&folder, &frozen)?;
+    }
+    if !carried.entries.is_empty() {
+        check_moved(j, ctx.processes, &current, t)?;
+        disk::discard(&staged, &carried)?;
     }
     finish_checkout(j, i, &current, ctx.processes, before, ctx.now)
 }
@@ -700,7 +735,7 @@ fn finish_checkout(
         current.refresh()? == *current && disk::vacant(&t.path),
         "checkout changed"
     );
-    check_idle(j, host, current, &t.path)?;
+    check_moved(j, host, current, t)?;
     let remove = [
         "worktree",
         "remove",
@@ -768,7 +803,16 @@ fn run_rule(
     }
     let recorded = j.data.release_time(t).is_some_and(|s| s >= rule.created);
     let finished = WithoutApps(ctx.processes);
-    let (host, activity): (&dyn Host, _) = if recorded {
+    // An ended session is enough to clean generated files while the app is
+    // open. An agent's whole worktree also waits for the app to quit.
+    let whole = matches!(
+        rule.action,
+        Action::Merged {
+            agent_days: Some(_),
+            ..
+        }
+    );
+    let (host, activity): (&dyn Host, _) = if recorded && !whole {
         (&finished, ctx.initial.clone().without_apps())
     } else {
         (ctx.processes, ctx.initial.clone())
@@ -826,32 +870,74 @@ fn run_rule(
         Action::Merged {
             prefix,
             generated: allowed,
+            agent_days,
             ..
         } => {
+            ensure!(agent_days.is_none() || t.branch.is_some(), "no_branch");
             if !t.branch.as_ref().is_some_and(|b| b.starts_with(prefix)) {
                 return Ok(());
             }
+            let wait = match agent_days {
+                None => {
+                    ensure!(t.owner == Owner::Git, "owner_or_branch");
+                    MERGE_WAIT
+                }
+                Some(days) => {
+                    ensure!((3..=3650).contains(days), "invalid observation period");
+                    // A label can be missing, such as without CODEX_HOME.
+                    ensure!(
+                        matches!(t.owner, Owner::Codex | Owner::Claude),
+                        "other_owner"
+                    );
+                    ensure!(recorded, "no recorded session end");
+                    days * DAY
+                }
+            };
             let mut generated = BTreeMap::new();
+            let mut latest = 0;
             if *allowed {
                 let opts = Options {
                     downloads: true,
+                    carried: agent_days.is_some(),
                     ..opts
                 };
                 let row = inventory::inspect(t, &opts, &j.data, &activity)?;
+                if agent_days.is_some() {
+                    if let Some(code) = row.reasons.first() {
+                        bail!("{code}")
+                    }
+                    latest = row.usage.latest;
+                }
                 let ready = row.outputs.into_iter().filter(|o| o.reason == "ready");
                 generated.extend(ready.filter_map(|o| o.target).map(|t| (t.rel, t.digest)));
             }
-            let digest = t.pristine(&generated)?;
+            let (digest, _) = read_files(t, t.owner, &generated)?;
             let proof = merge_proof(t, rule, ctx.provider, now)?;
-            let fingerprint = crate::id(&serde_json::to_vec(&(t, &proof, &digest, &generated))?);
+            let mut seen = serde_json::to_vec(&(t, &proof, &digest, &generated))?;
+            if agent_days.is_some() {
+                // Also notice a change that leaves every file as it was.
+                seen.extend(latest.to_le_bytes());
+            }
             keys.insert(key.clone());
-            if observe(
+            let due = observe(
                 &mut j.data.watches,
                 key.clone(),
-                &fingerprint,
+                &crate::id(&seen),
                 now,
-                MERGE_WAIT,
-            ) {
+                wait,
+            );
+            if let Some(days) = agent_days
+                && !(due && latest <= now.saturating_sub(wait))
+            {
+                let since = j.data.watches[&key].first.max(latest);
+                let quiet = now.saturating_sub(since) / DAY;
+                let progress = if quiet < *days {
+                    format!("Quiet for {quiet} of {days} days")
+                } else {
+                    "Quiet long enough. The next check decides".into()
+                };
+                log.push(format!("{}  Waiting · {progress}", t.id()));
+            } else if due {
                 let id = stage_checkout(j, t, rule, proof, digest, generated, ctx)?;
                 log.push(format!(
                     "{id}  Staged {} · undo with botmop restore {id}",
@@ -931,6 +1017,15 @@ pub fn run(
         }
         if r.phase == Phase::Staged && now.saturating_sub(r.changed) >= UNDO {
             let id = r.id.clone();
+            // As before staging, an agent app that is only open makes its
+            // worktree wait. It stays restorable meanwhile.
+            let waiting = ctx.initial.reason(&j.stage(&id), r.tree.owner);
+            if r.tree.owner != Owner::Git
+                && let Some(code @ ("app_open" | "activity_unavailable")) = waiting
+            {
+                log.push(format!("{id}  Waiting · {}", policy::describe(code)));
+                continue;
+            }
             if let Err(e) = purge(j, i, &ctx) {
                 if j.data.receipts[i].phase == Phase::Staged {
                     j.mark(i, Phase::Held, now)?

@@ -96,6 +96,11 @@ pub enum Action {
         /// Rules approved before this existed still refuse every extra file.
         #[serde(default)]
         generated: bool,
+        /// Quiet days before a Codex or Claude Code worktree goes. A rule has
+        /// this or covers ordinary worktrees, as every rule approved before
+        /// this existed does.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_days: Option<u64>,
     },
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -49,9 +49,11 @@ pub fn rule(rule: &botmop::journal::Rule) {
             base,
             existing,
             generated,
+            agent_days,
             ..
         } => println!(
-            "  Retire merged worktrees  ·  {}* → {}  ·  {}  ·  {}",
+            "  Retire merged {}worktrees  ·  {}* → {}  ·  {}  ·  {}{}",
+            if agent_days.is_some() { "agent " } else { "" },
             safe(prefix),
             safe(base),
             if *existing {
@@ -63,7 +65,8 @@ pub fn rule(rule: &botmop::journal::Rule) {
                 "Includes build and package folders"
             } else {
                 "Any ignored file blocks removal"
-            }
+            },
+            agent_days.map_or(String::new(), |days| format!("  ·  {days} quiet days"))
         ),
     }
 }

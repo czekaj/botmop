@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.1
+
+- Remove finished Codex and Claude Code worktrees on a schedule. Run `botmop init` and choose the merge option for the agent’s worktree directory, or add `--agents` to `botmop auto merged`. A worktree goes after its PR merges, every recorded session ends, the app quits and at least three quiet days pass. You have an hour to undo it, and the branch stays.
+- Let Claude settings and a `node_modules` link go with an agent’s worktree when they match the main checkout exactly. Any other extra file keeps the worktree.
+- Show how long each worktree under such a rule has been quiet, or why Botmop kept it, in `botmop status`.
+- Rules you approved earlier keep their scope. They never remove a Codex or Claude Code worktree.
+
 ## 0.3.0
 
 - Run `botmop` to see the count and estimated space of finished worktrees. Press `w` to review them together and `y` to remove them. Filter with `/`, omit with Space or open one with Enter. Git branches stay. Ignored files are permanently deleted.
