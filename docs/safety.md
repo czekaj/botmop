@@ -22,7 +22,12 @@ Before Botmop removes a whole worktree, it copies the files in it that Git doesn
 
 `botmop restore` deletes the copy once every file is back and saved to disk. Botmop deletes any other copy 30 days after the removal or the last restore, at the next scheduled run or whole-worktree removal. Choose another time, see how much space the copies use, or delete one now.
 
-A copy for a cleanup that didn’t finish stays past that time, because it may be the only one. `botmop status` lists it with what you can do. `botmop restore <ID>` brings the worktree back. When only part of the worktree is left, `botmop discard <ID>` [finishes the cleanup](#finish-an-interrupted-cleanup). Botmop never discards a whole worktree, so restore that one and remove it with `git worktree remove`. After either, the copy goes as described above.
+A copy for a cleanup that didn’t finish stays past that time, because it may be the only one. `botmop status` lists it with what you can do:
+
+- If any of the worktree is still in Botmop’s staging folder, or nothing was moved yet, run `botmop restore <ID>`. If you don’t want the worktree back, remove it afterwards with `git worktree remove`.
+- If nothing is left in staging, `botmop discard <ID>` [finishes the cleanup](#finish-an-interrupted-cleanup).
+
+After either, the copy goes as described above.
 
 ```sh
 botmop config copies --days 14
