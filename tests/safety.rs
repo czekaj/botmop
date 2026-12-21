@@ -5695,20 +5695,30 @@ fn a_restore_names_the_worktree_before_it_leaves_staging() {
 }
 #[test]
 fn a_restore_gives_the_copy_its_full_time_again() {
-    let mut f = with_local_files();
-    let plan = f.review().unwrap();
-    let id = maintenance::remove_checkout(&mut f.j, plan, &Idle, f.now).unwrap();
-    // A restore the day before the limit doesn't finish.
-    let path = f.tree.path.to_str().unwrap();
-    git(
-        &f.tree.repo,
-        &["worktree", "add", "-b", "other", "--", path, "main"],
-    );
-    let late = f.now + (copies::DAYS - 1) * DAY;
-    maintenance::restore(&mut f.j, &id, late).unwrap_err();
-    let after = f.now + (copies::DAYS + 1) * DAY;
-    copies::expire(&f.j.dir, &f.j.data.receipts, after).unwrap();
-    assert!(copies::folder(&f.j.dir, &id).join("files/.env").is_file());
+    for restored in [false, true] {
+        let mut f = with_local_files();
+        let plan = f.review().unwrap();
+        let id = maintenance::remove_checkout(&mut f.j, plan, &Idle, f.now).unwrap();
+        let kept = copies::folder(&f.j.dir, &id).join("files/.env");
+        let path = f.tree.path.to_str().unwrap().to_owned();
+        if restored {
+            // The worktree came back without all of its files, then moved.
+            fs::write(&kept, "damaged").unwrap();
+            maintenance::restore(&mut f.j, &id, f.now).unwrap_err();
+            fs::write(&kept, "TOKEN=hunter2").unwrap();
+            let away = format!("{path}-moved");
+            git(&f.tree.repo, &["worktree", "move", &path, &away]);
+        } else {
+            let add = ["worktree", "add", "-b", "other", "--", &path, "main"];
+            git(&f.tree.repo, &add);
+        }
+        // A restore the day before the limit doesn't finish.
+        let late = f.now + (copies::DAYS - 1) * DAY;
+        maintenance::restore(&mut f.j, &id, late).unwrap_err();
+        let after = f.now + (copies::DAYS + 1) * DAY;
+        copies::expire(&f.j.dir, &f.j.data.receipts, after).unwrap();
+        assert!(kept.is_file(), "restored: {restored}");
+    }
 }
 #[test]
 fn restore_puts_files_into_a_folder_it_may_write_to_but_not_read() {

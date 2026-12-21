@@ -338,14 +338,22 @@ pub fn hand_to(dir: &Path, id: &str, removed: &Tree, to: &Tree, now: u64) -> Res
         folder(dir, id).display()
     );
     (saved.at, saved.restored) = (now, Some(recipient));
-    journal::store(&folder(dir, id), RECORD, &saved)
+    keep(dir, id, &saved)
 }
 
 /// Start the time limit again, because someone is restoring the worktree.
 pub fn renew(dir: &Path, id: &str, now: u64) -> Result<()> {
     let mut saved = load(dir, id)?.context("the copy is gone")?;
     saved.at = now;
-    journal::store(&folder(dir, id), RECORD, &saved)
+    keep(dir, id, &saved)
+}
+
+/// Write the record so that the disk keeps it even if the computer stops.
+fn keep(dir: &Path, id: &str, saved: &Saved) -> Result<()> {
+    let to = folder(dir, id);
+    journal::store(&to, RECORD, saved)?;
+    ensure!(disk::sync_folder(&to)?, "Cannot sync {}", to.display());
+    Ok(())
 }
 
 /// Put the files back into a worktree that was just restored, without changing

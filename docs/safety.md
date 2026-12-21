@@ -18,7 +18,7 @@ Before Botmop removes a whole worktree, it copies the files in it that Git doesn
 
 **If Botmop can’t make the copy and read it back, it doesn’t remove the worktree.** The error names the file.
 
-Botmop deletes each copy 30 days after the removal or the last `botmop restore`, at the next scheduled run or whole-worktree removal. Choose another time, see how much space the copies use, or delete one now.
+`botmop restore` deletes the copy once every file is back and saved to disk. Botmop deletes any other copy 30 days after the removal or the last restore, at the next scheduled run or whole-worktree removal. Choose another time, see how much space the copies use, or delete one now.
 
 ```sh
 botmop config copies --days 14

@@ -1296,14 +1296,14 @@ pub fn restore(j: &mut Journal, id: &str, now: u64) -> Result<usize> {
     // Another worktree's copy can have this number after the journal was
     // deleted and started again.
     let kept = r.output.is_none() && copies::of(&j.dir, &r)?.is_some();
+    if kept && matches!(r.phase, Phase::Removed | Phase::Removing | Phase::Restored) {
+        // A restore that stops partway still leaves the copy its full time.
+        copies::renew(&j.dir, id, now)?;
+    }
     if r.phase == Phase::Restored && kept {
         // The worktree came back before, but not all of its local files. An
         // earlier Botmop also restores without them.
         return local_files(j, id, &r.tree, now);
-    }
-    if kept && matches!(r.phase, Phase::Removed | Phase::Removing) {
-        // A restore that stops partway still leaves the copy its full time.
-        copies::renew(&j.dir, id, now)?;
     }
     bring_back(j, i, now)?;
     if !kept {
