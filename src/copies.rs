@@ -50,6 +50,10 @@ pub struct Saved {
     /// The worktree that a restore made from the commit, which gets the files.
     #[serde(default)]
     restored: Option<String>,
+    /// Folders that a restore which stopped partway made, whose own settings
+    /// would refuse new files. The restore that finishes gives them those.
+    #[serde(default)]
+    made: Vec<PathBuf>,
     items: Vec<Item>,
 }
 impl Saved {
@@ -209,6 +213,7 @@ pub fn save(
         at: now,
         worktree,
         restored: None,
+        made: vec![],
         items,
     };
     // An empty folder can matter too, such as one a program writes into.
@@ -251,18 +256,24 @@ pub fn hand_to(dir: &Path, id: &str, to: &Tree, now: u64) -> Result<()> {
 /// any that are there. The copy goes once the worktree has everything in it.
 /// Returns how many files were missing.
 pub fn put_back(dir: &Path, id: &str, root: &Path) -> Result<usize> {
-    let Some(saved) = load(dir, id)? else {
+    let Some(mut saved) = load(dir, id)? else {
         return Ok(0);
     };
     let mut made = vec![];
     let (walked, back) = replay(dir, id, root, &saved, &mut made);
     // A folder can refuse new files, so its own settings come last. If this
-    // stopped partway, a folder that can't refuse them gets them already,
-    // because a second restore doesn't know which folders it made.
+    // stopped partway, a folder that can't refuse them gets them already, and
+    // the record keeps the others for the restore that finishes.
     let done = walked.as_ref().is_ok_and(|other| *other == 0);
-    for (place, mode) in made.into_iter().rev() {
-        if done || mode & 0o700 == 0o700 {
-            disk::set_mode(&place, mode)?;
+    let now = |mode: u32| done || mode & 0o700 == 0o700;
+    if !done {
+        let later = made.iter().filter(|(_, mode)| !now(*mode));
+        saved.made = later.map(|(path, _)| path.clone()).collect();
+        journal::store(&folder(dir, id), RECORD, &saved)?;
+    }
+    for (path, mode) in made.into_iter().rev() {
+        if now(mode) {
+            disk::set_mode(&root.join(path), mode)?;
         }
     }
     let other = walked?;
@@ -298,11 +309,17 @@ fn replay(
             let same = match content {
                 // Another program may make it first. Then it stays as it is.
                 Content::Folder if missing && disk::new_folder(&place)? => {
-                    made.push((place, *mode));
+                    made.push((path.clone(), *mode));
                     continue;
                 }
                 // That has to be a folder, and not a link to one.
-                Content::Folder => disk::identity(&place).is_ok(),
+                Content::Folder => {
+                    let real = disk::identity(&place).is_ok();
+                    if real && saved.made.contains(path) {
+                        made.push((path.clone(), *mode));
+                    }
+                    real
+                }
                 Content::File { digest, .. } if missing => {
                     let from = folder(dir, id).join(FILES).join(path);
                     ensure!(disk::digest(&from)? == *digest, "the copy is damaged");

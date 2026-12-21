@@ -5522,6 +5522,32 @@ fn restore_finishes_the_local_files_when_run_again() {
     assert!(!copies::folder(&f.j.dir, &id).exists());
 }
 #[test]
+fn a_folder_that_refuses_files_gets_its_settings_when_restore_finishes() {
+    let f = with_local_files();
+    let set =
+        |path: &Path, mode| fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    set(&f.tree.path.join("data"), 0o550);
+    let rebuilt = |rel: &Path| copies::rebuilt(&f.tree, rel);
+    copies::save(&f.j.dir, "R000001", &f.tree, &rebuilt, f.now).unwrap();
+    set(&f.tree.path.join("data"), 0o750);
+    let kept = copies::folder(&f.j.dir, "R000001").join("files/data/app.sqlite");
+    let saved = fs::read(&kept).unwrap();
+    set(&kept, 0o640);
+    fs::write(&kept, "damaged").unwrap();
+
+    let tmp = disposable::folder().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    copies::put_back(&f.j.dir, "R000001", &root).unwrap_err();
+    // It still has to take the files that are left.
+    assert_eq!(mode(&root.join("data")), 0o700);
+    fs::write(&kept, saved).unwrap();
+    set(&kept, 0o440);
+    assert_eq!(copies::put_back(&f.j.dir, "R000001", &root).unwrap(), 2);
+    assert_eq!(mode(&root.join("data")), 0o550);
+    assert!(root.join("data/app.sqlite").is_file());
+    set(&root.join("data"), 0o750);
+}
+#[test]
 fn a_second_restore_gives_files_only_to_the_worktree_it_made() {
     let mut f = with_local_files();
     let plan = f.review().unwrap();
