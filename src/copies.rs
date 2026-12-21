@@ -50,7 +50,7 @@ struct Item {
     mode: u32,
     content: Content,
 }
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Saved {
     /// When it was made, or when a restore last began to use it.
     pub at: u64,
@@ -243,12 +243,37 @@ pub fn save(
     }
     disk::private_folder(&to)?;
     // Restore and expiry couldn't read a larger record, so nothing may go.
-    if serde_json::to_vec(&saved)?.len() as u64 > RECORD_LIMIT {
+    if let Err(e) = fits(&saved, RECORD_LIMIT) {
         remove(dir, id)?;
-        anyhow::bail!("Too many local files to keep a copy of them");
+        return Err(e);
     }
     journal::store(&to, RECORD, &saved)?;
     Ok(Some(saved))
+}
+/// Whether the record stays readable as restores add to it: the worktree that
+/// gets the files, and each folder they make.
+fn fits(saved: &Saved, limit: u64) -> Result<()> {
+    let mut grown = saved.clone();
+    grown.restored = Some(saved.worktree.clone());
+    let biggest = disk::Identity {
+        dev: u64::MAX,
+        ino: u64::MAX,
+    };
+    let folders = saved
+        .items
+        .iter()
+        .filter(|i| matches!(i.content, Content::Folder));
+    grown.made = folders
+        .map(|i| Made {
+            path: i.path.clone(),
+            folder: biggest.clone(),
+        })
+        .collect();
+    ensure!(
+        serde_json::to_vec(&grown)?.len() as u64 <= limit,
+        "Too many local files to keep a copy of them"
+    );
+    Ok(())
 }
 
 /// Note the worktree a restore made, which is the only one that may get these
@@ -283,6 +308,17 @@ pub fn put_back(dir: &Path, id: &str, root: &Path) -> Result<usize> {
     // stopped partway, a folder that can't refuse them gets them already. The
     // record keeps every folder a restore made for the one that finishes.
     let done = walked.as_ref().is_ok_and(|other| *other == 0);
+    if done {
+        // The disk has to keep every name before the copy goes, so this comes
+        // before any folder gets settings that would keep Botmop from reading it.
+        let parents = saved
+            .items
+            .iter()
+            .filter_map(|i| root.join(&i.path).parent().map(Path::to_path_buf));
+        for parent in parents.collect::<std::collections::BTreeSet<_>>() {
+            disk::sync_folder(&parent)?;
+        }
+    }
     for (Made { path, folder }, mode) in made.into_iter().rev() {
         if done || mode & 0o700 == 0o700 {
             disk::set_mode(&root.join(path), &folder, mode)?;
@@ -290,14 +326,6 @@ pub fn put_back(dir: &Path, id: &str, root: &Path) -> Result<usize> {
     }
     let other = walked?;
     ensure!(other == 0, "{other} local files there are different");
-    // The disk has to keep every name before the copy goes.
-    let parents = saved
-        .items
-        .iter()
-        .filter_map(|i| root.join(&i.path).parent().map(Path::to_path_buf));
-    for parent in parents.collect::<std::collections::BTreeSet<_>>() {
-        disk::sync_folder(&parent)?;
-    }
     remove(dir, id)?;
     Ok(back)
 }
@@ -417,4 +445,40 @@ pub fn expire(dir: &Path, receipts: &[Receipt], now: u64) -> Result<Vec<String>>
         });
     }
     Ok(log)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_record_has_to_fit_once_restores_add_to_it() {
+        let folder = |k: u32| Item {
+            path: PathBuf::from(format!("folder-{k}")),
+            mode: 0o700,
+            content: Content::Folder,
+        };
+        let saved = Saved {
+            at: 0,
+            worktree: crate::id(b"removed"),
+            restored: None,
+            made: vec![],
+            items: (0..20).map(folder).collect(),
+        };
+        let grown = |n: u64| Saved {
+            restored: Some(crate::id(b"restored")),
+            made: (saved.items.iter())
+                .map(|i| Made {
+                    path: i.path.clone(),
+                    folder: disk::Identity { dev: n, ino: n },
+                })
+                .collect(),
+            ..saved.clone()
+        };
+        let size = |s: &Saved| serde_json::to_vec(s).unwrap().len() as u64;
+        // It fits as it is, but not with what restores add.
+        assert!(fits(&saved, size(&saved)).is_err());
+        assert!(fits(&saved, size(&grown(1 << 40)) - 1).is_err());
+        assert!(fits(&saved, size(&grown(u64::MAX))).is_ok());
+    }
 }

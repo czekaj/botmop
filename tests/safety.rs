@@ -3119,6 +3119,22 @@ fn a_local_merge_undone_while_the_worktree_is_moved_aside_keeps_it() {
         );
     }
 }
+#[test]
+fn a_restore_that_stopped_after_git_moved_the_worktree_back_finishes() {
+    let mut f = worked(CLAUDE, Some(3));
+    on_main(&f, 0, &MERGE);
+    for hour in &CHECKS[..3] {
+        check_here(&mut f, &Idle, *hour);
+    }
+    assert_eq!(f.j.data.receipts[0].phase, Phase::Staged);
+    // Botmop stopped after Git moved it back, before noting that.
+    let staged = f.j.stage("R000001");
+    let (from, to) = (staged.to_str().unwrap(), f.tree.path.to_str().unwrap());
+    git(&f.tree.repo, &["worktree", "move", "--", from, to]);
+    maintenance::restore(&mut f.j, "R000001", f.now).unwrap();
+    assert_eq!(f.j.data.receipts[0].phase, Phase::Restored);
+    assert!(f.tree.path.join("feature.js").is_file());
+}
 /// Links in Git to a file beside them, to one outside and to nothing.
 fn with_links(path: &str, agent_days: Option<u64>) -> (Fixture, PathBuf) {
     let mut f = worked(path, agent_days);
@@ -5623,6 +5639,24 @@ fn a_restore_that_stopped_after_git_made_the_worktree_finishes() {
     let env = fs::read_to_string(f.tree.path.join(".env")).unwrap();
     assert_eq!(env, "TOKEN=hunter2");
     assert!(!copies::folder(&f.j.dir, &id).exists());
+}
+#[test]
+fn restore_puts_files_into_a_folder_it_may_write_to_but_not_read() {
+    let f = with_local_files();
+    let rebuilt = |rel: &Path| copies::rebuilt(&f.tree, rel);
+    copies::save(&f.j.dir, "R000001", &f.tree, &rebuilt, f.now).unwrap();
+    let tmp = disposable::folder().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    fs::create_dir(root.join("data")).unwrap();
+    chmod(&root.join("data"), 0o300);
+
+    assert_eq!(copies::put_back(&f.j.dir, "R000001", &root).unwrap(), 3);
+    // That one stays as it was, and the folder made in it gets its own.
+    assert_eq!(mode(&root.join("data")), 0o300);
+    let empty = mode(&f.tree.path.join("data/empty"));
+    assert_eq!(mode(&root.join("data/empty")), empty);
+    chmod(&root.join("data"), 0o700);
+    assert!(root.join("data/app.sqlite").is_file());
 }
 #[test]
 fn a_second_restore_gives_files_only_to_the_worktree_it_made() {

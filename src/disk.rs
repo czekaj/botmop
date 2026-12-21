@@ -627,22 +627,42 @@ pub(crate) fn private_folder(path: &Path) -> Result<()> {
 /// Give a folder that Botmop made its saved settings. Nothing on the way is
 /// followed, and a folder that took its place keeps its own.
 pub(crate) fn set_mode(folder: &Path, made: &Identity, mode: u32) -> Result<()> {
-    let (dir, name) = parent(folder)?;
-    let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::DIRECTORY;
-    let open = File::from(at::openat(&dir, name, flags, Mode::empty())?);
+    let permissions = Permissions::from_mode(mode);
+    let open = match open_folder(folder) {
+        Ok(open) => open,
+        // A folder this user may write to but not read, here or above. Then
+        // it has to be checked by its path.
+        Err(e) if denied(&e) => {
+            ensure!(identity(folder)? == *made, "another folder took its place");
+            return Ok(fs::set_permissions(folder, permissions)?);
+        }
+        Err(e) => return Err(e),
+    };
     let m = open.metadata()?;
     ensure!(
         m.uid() == uid() && Identity::from(&m) == *made,
         "another folder took its place"
     );
-    Ok(open.set_permissions(Permissions::from_mode(mode))?)
+    Ok(open.set_permissions(permissions)?)
 }
-/// Make sure the disk keeps a folder's names, such as a file just put in it.
-/// Nothing on the way is followed.
-pub(crate) fn sync_folder(path: &Path) -> Result<()> {
+fn open_folder(path: &Path) -> Result<File> {
     let (dir, name) = parent(path)?;
     let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::DIRECTORY;
-    Ok(File::from(at::openat(&dir, name, flags, Mode::empty())?).sync_all()?)
+    Ok(File::from(at::openat(&dir, name, flags, Mode::empty())?))
+}
+fn denied(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<rustix::io::Errno>() == Some(&rustix::io::Errno::ACCESS)
+}
+/// Make sure the disk keeps a folder's names, such as a file just put in it.
+/// Nothing on the way is followed. A folder that this user may write to but
+/// not read, here or above, can't be opened for this, so it relies on the
+/// disk's own order.
+pub(crate) fn sync_folder(path: &Path) -> Result<()> {
+    match open_folder(path) {
+        Ok(open) => Ok(open.sync_all()?),
+        Err(e) if denied(&e) => Ok(()),
+        Err(e) => Err(e),
+    }
 }
 /// Make a folder that only this user can open. None when something else made
 /// it first.
