@@ -540,6 +540,13 @@ fn stage_checkout(
     );
     check_idle(j, ctx.processes, t, &t.path)?;
     still_quiet(j, rule, t)?;
+    // A merge on this computer can be undone while that looks.
+    if proof.tip.is_some() {
+        ensure!(
+            merge_proof(t, rule, ctx.provider, now)? == proof,
+            "merge changed"
+        );
+    }
     let i = move_checkout(
         j,
         t,
@@ -1301,7 +1308,7 @@ pub fn restore(j: &mut Journal, id: &str, now: u64) -> Result<usize> {
 fn local_files(j: &Journal, id: &str, removed: &Tree, now: u64) -> Result<usize> {
     let root = &removed.path;
     let made = git::lookup(&removed.repo, root).context("The restored worktree isn't there")?;
-    copies::hand_to(&j.dir, id, &made, now)?;
+    copies::hand_to(&j.dir, id, removed, &made, now)?;
     copies::put_back(&j.dir, id, root).with_context(|| {
         format!(
             "Restored the worktree, but not all of its local files. Their copy is in {}. Run botmop restore {id} again to finish",
@@ -1314,6 +1321,7 @@ fn bring_back(j: &mut Journal, i: usize, now: u64) -> Result<()> {
     let id = r.id.as_str();
     let original = r.source();
     let staged = j.stage(id);
+    let files_gone = r.output.is_none() && matches!(r.phase, Phase::Removed | Phase::Removing);
     if r.phase == Phase::Intent && disk::vacant(&staged) && !disk::vacant(&original) {
         ensure!(r.tree.refresh()? == r.tree, "original checkout changed");
         if let Some(ref target) = r.output {
@@ -1416,5 +1424,11 @@ fn bring_back(j: &mut Journal, i: usize, now: u64) -> Result<()> {
     }
     let t = git::lookup(&r.tree.repo, &r.tree.path)?;
     j.data.pins.insert(t.id());
+    // Name the worktree that gets the local files before the receipt says it's
+    // back, so a restore that stops in between can't give them to another one.
+    // If this fails, the step that puts them back tries again.
+    if files_gone {
+        copies::hand_to(&j.dir, id, &r.tree, &t, now).ok();
+    }
     j.mark(i, Phase::Restored, now)
 }

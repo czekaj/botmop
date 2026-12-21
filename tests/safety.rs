@@ -3095,6 +3095,30 @@ fn a_local_merge_undone_in_the_undo_hour_brings_the_worktree_back() {
         }
     }
 }
+#[test]
+fn a_local_merge_undone_while_the_worktree_is_moved_aside_keeps_it() {
+    // At each look at running programs in the hour that moves it aside.
+    for at in 1..=2 {
+        let mut f = worked(CLAUDE, Some(3));
+        on_main(&f, 0, &MERGE);
+        for hour in &CHECKS[..2] {
+            check_here(&mut f, &Idle, *hour);
+        }
+        let (repo, now) = (f.tree.repo.clone(), f.now + CHECKS[2] * HOUR);
+        let host = During {
+            looks: Cell::new(0),
+            at,
+            act: || git_at(&repo, now, &["reset", "--hard", "HEAD~1"]),
+        };
+        let log = check_here(&mut f, &host, CHECKS[2]);
+        assert!(host.looks.get() >= at, "{at}: {log}");
+        let staged = f.j.data.receipts.iter().any(|r| r.phase == Phase::Staged);
+        assert!(
+            !staged && f.tree.path.join("feature.js").is_file(),
+            "{at}: {log}"
+        );
+    }
+}
 /// Links in Git to a file beside them, to one outside and to nothing.
 fn with_links(path: &str, agent_days: Option<u64>) -> (Fixture, PathBuf) {
     let mut f = worked(path, agent_days);
@@ -5615,12 +5639,14 @@ fn another_worktrees_copy_under_the_same_number_stays() {
             .unwrap()
             .is_none()
     );
-    assert_eq!(maintenance::restore(&mut f.j, &id, f.now).unwrap(), 0);
-    // The worktree comes back without someone else's files.
+    assert_eq!(maintenance::restore(&mut f.j, &id, f.now + DAY).unwrap(), 0);
+    // The worktree comes back without someone else's files, and their copy
+    // isn't given to it.
     assert!(f.tree.path.join(".git").is_file());
     assert!(!f.tree.path.join(".env").exists());
     let kept = copies::folder(&f.j.dir, &id).join("files/.env");
     assert_eq!(fs::read_to_string(&kept).unwrap(), "last copy");
+    assert_eq!(copies::load(&f.j.dir, &id).unwrap().unwrap().at, f.now);
 
     // A cleanup of this worktree that hasn't finished doesn't keep it longer.
     f.j.data.receipts[0].phase = Phase::Held;

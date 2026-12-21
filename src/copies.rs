@@ -23,7 +23,7 @@ const LIMIT: &str = "copies.json";
 const RECORD: &str = "record.json";
 const FILES: &str = "files";
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Content {
     Folder,
@@ -42,7 +42,7 @@ struct Made {
     folder: disk::Identity,
 }
 /// One file, link or folder, with its place in the worktree.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct Item {
     path: PathBuf,
     mode: u32,
@@ -246,8 +246,12 @@ pub fn save(
 
 /// Note the worktree a restore made, which is the only one that may get these
 /// files, and give the person the whole time limit again from now.
-pub fn hand_to(dir: &Path, id: &str, to: &Tree, now: u64) -> Result<()> {
+pub fn hand_to(dir: &Path, id: &str, removed: &Tree, to: &Tree, now: u64) -> Result<()> {
     let mut saved = load(dir, id)?.context("the copy is gone")?;
+    ensure!(
+        saved.worktree == owner(removed)?,
+        "the copy is of another worktree"
+    );
     let recipient = owner(to)?;
     ensure!(
         saved.restored.as_ref().is_none_or(|was| *was == recipient),
@@ -267,23 +271,13 @@ pub fn put_back(dir: &Path, id: &str, root: &Path) -> Result<usize> {
         return Ok(0);
     };
     let mut made = vec![];
-    let (walked, back) = replay(dir, id, root, &saved, &mut made);
+    let (walked, back) = replay(dir, id, root, &mut saved, &mut made);
     // A folder can refuse new files, so its own settings come last. If this
-    // stopped partway, a folder that can't refuse them gets them already, and
-    // the record keeps the others for the restore that finishes.
+    // stopped partway, a folder that can't refuse them gets them already. The
+    // record keeps every folder a restore made for the one that finishes.
     let done = walked.as_ref().is_ok_and(|other| *other == 0);
-    let now = |mode: u32| done || mode & 0o700 == 0o700;
-    if !done {
-        // Also the ones that this run stopped before.
-        for (made, _) in made.iter().filter(|(_, mode)| !now(*mode)) {
-            if !saved.made.contains(made) {
-                saved.made.push(made.clone());
-            }
-        }
-        journal::store(&folder(dir, id), RECORD, &saved)?;
-    }
     for (Made { path, folder }, mode) in made.into_iter().rev() {
-        if now(mode) {
+        if done || mode & 0o700 == 0o700 {
             disk::set_mode(&root.join(path), &folder, mode)?;
         }
     }
@@ -297,18 +291,20 @@ fn replay(
     dir: &Path,
     id: &str,
     root: &Path,
-    saved: &Saved,
+    saved: &mut Saved,
     made: &mut Vec<(Made, u32)>,
 ) -> (Result<usize>, usize) {
     let mut back = 0;
     let walked = (|| -> Result<usize> {
         let mut other = 0;
-        for Item {
-            path,
-            mode,
-            content,
-        } in &saved.items
-        {
+        for k in 0..saved.items.len() {
+            // A copy, so that the record can change on the way.
+            let item = saved.items[k].clone();
+            let Item {
+                path,
+                mode,
+                content,
+            } = &item;
             ensure!(
                 disk::valid_path(path) && path.is_relative(),
                 "unexpected path in the copy"
@@ -319,14 +315,15 @@ fn replay(
             let missing = disk::vacant(&place);
             let same = match content {
                 Content::Folder if missing => {
-                    if let Some(folder) = disk::new_folder(&place)? {
-                        made.push((
-                            Made {
-                                path: path.clone(),
-                                folder,
-                            },
-                            *mode,
-                        ));
+                    if let Some(which) = disk::new_folder(&place)? {
+                        // Before anything can stop this restore.
+                        let new = Made {
+                            path: path.clone(),
+                            folder: which,
+                        };
+                        saved.made.push(new.clone());
+                        journal::store(&folder(dir, id), RECORD, saved)?;
+                        made.push((new, *mode));
                     } else {
                         // Another program made it first. Then it has to be a
                         // folder, and it stays as it is.
