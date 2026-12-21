@@ -5813,9 +5813,14 @@ fn a_restore_names_the_worktree_before_it_leaves_staging() {
     copies::hand_to(&f.j.dir, &id, &f.tree, &made, f.now).unwrap();
     git(&f.tree.repo, &["worktree", "move", "--", staged, path]);
 
-    // Someone removes it and makes another from the same branch.
-    git(&f.tree.repo, &["worktree", "remove", "--force", path]);
-    git(&f.tree.repo, &["worktree", "add", "--", path, &branch]);
+    // Someone moves it away and makes another from the same branch. Moved,
+    // not deleted, so that Linux can't give the new folders the old numbers.
+    let away = format!("{path}-moved");
+    git(&f.tree.repo, &["worktree", "move", "--", path, &away]);
+    git(
+        &f.tree.repo,
+        &["worktree", "add", "--force", "--", path, &branch],
+    );
     let e = maintenance::restore(&mut f.j, &id, f.now).unwrap_err();
     assert!(
         format!("{e:#}").contains("isn't the worktree Botmop restored"),
