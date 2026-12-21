@@ -48,6 +48,9 @@ struct Made {
 struct Item {
     path: PathBuf,
     mode: u32,
+    /// Who may share it, with the mode's group bits.
+    #[serde(default)]
+    group: Option<u32>,
     content: Content,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -214,6 +217,7 @@ pub fn save(
             items.push(Item {
                 path: rel.into(),
                 mode: m.mode() & 0o7777,
+                group: Some(m.gid()),
                 content,
             });
         }
@@ -238,7 +242,9 @@ pub fn save(
                 *digest = disk::duplicate(&t.path.join(&item.path), &place)
                     .with_context(|| format!("Cannot copy {}", item.path.display()))?;
             }
-            Content::Link(_) => {}
+            // A link is only its target, but the folders that lead to it
+            // are synced with the rest.
+            Content::Link(_) => disk::private_folder(place.parent().context("missing parent")?)?,
         }
     }
     disk::private_folder(&to)?;
@@ -259,7 +265,13 @@ pub fn save(
         if matches!(item.content, Content::Folder) {
             folders.insert(place.clone());
         }
-        folders.extend(place.parent().map(Path::to_path_buf));
+        // Each folder that leads to it holds a name too.
+        let above = place.ancestors().skip(1);
+        folders.extend(
+            above
+                .take_while(|a| a.starts_with(&files))
+                .map(Path::to_path_buf),
+        );
     }
     folders.extend([to.clone(), all(dir), dir.to_path_buf()]);
     for folder in folders {
@@ -341,9 +353,9 @@ pub fn put_back(dir: &Path, id: &str, root: &Path) -> Result<usize> {
             synced &= disk::sync_folder(&parent)?;
         }
     }
-    for (Made { path, folder }, mode) in made.into_iter().rev() {
+    for (Made { path, folder }, mode, group) in made.into_iter().rev() {
         if done || mode & 0o700 == 0o700 {
-            disk::set_mode(&root.join(path), &folder, mode)?;
+            disk::set_mode(&root.join(path), &folder, mode, group)?;
         }
     }
     let other = walked?;
@@ -360,7 +372,7 @@ fn replay(
     id: &str,
     root: &Path,
     saved: &mut Saved,
-    made: &mut Vec<(Made, u32)>,
+    made: &mut Vec<(Made, u32, Option<u32>)>,
 ) -> (Result<usize>, usize) {
     let mut back = 0;
     let walked = (|| -> Result<usize> {
@@ -371,6 +383,7 @@ fn replay(
             let Item {
                 path,
                 mode,
+                group,
                 content,
             } = &item;
             ensure!(
@@ -393,7 +406,7 @@ fn replay(
                         saved.made.retain(|m| m.path != *path);
                         saved.made.push(new.clone());
                         journal::store(&folder(dir, id), RECORD, saved)?;
-                        made.push((new, *mode));
+                        made.push((new, *mode, *group));
                     } else {
                         // Another program made it first. Then it has to be a
                         // folder, and it stays as it is.
@@ -409,14 +422,14 @@ fn replay(
                         folder,
                     };
                     if saved.made.contains(&earlier) {
-                        made.push((earlier, *mode));
+                        made.push((earlier, *mode, *group));
                     }
                     true
                 }),
                 Content::File { digest, .. } if missing => {
                     let from = folder(dir, id).join(FILES).join(path);
                     ensure!(disk::digest(&from)? == *digest, "the copy is damaged");
-                    disk::restore_file(&from, &place, &folder(dir, id))? == *digest
+                    disk::restore_file(&from, &place, &folder(dir, id), *group)? == *digest
                 }
                 Content::File { digest, .. } => disk::digest(&place).is_ok_and(|d| d == *digest),
                 Content::Link(to) if missing => {
@@ -483,6 +496,7 @@ mod tests {
         let folder = |k: u32| Item {
             path: PathBuf::from(format!("folder-{k}")),
             mode: 0o700,
+            group: None,
             content: Content::Folder,
         };
         let saved = Saved {

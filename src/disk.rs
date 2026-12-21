@@ -626,15 +626,24 @@ pub(crate) fn private_folder(path: &Path) -> Result<()> {
 }
 /// Give a folder that Botmop made its saved settings. Nothing on the way is
 /// followed, and a folder that took its place keeps its own.
-pub(crate) fn set_mode(folder: &Path, made: &Identity, mode: u32) -> Result<()> {
-    let permissions = Permissions::from_mode(mode);
+pub(crate) fn set_mode(
+    folder: &Path,
+    made: &Identity,
+    mode: u32,
+    group: Option<u32>,
+) -> Result<()> {
     let open = match open_folder(folder) {
         Ok(open) => open,
         // A folder this user may write to but not read, here or above. Then
         // it has to be checked by its path.
         Err(e) if denied(&e) => {
             ensure!(identity(folder)? == *made, "another folder took its place");
-            return Ok(fs::set_permissions(folder, permissions)?);
+            let kept =
+                group.is_some_and(|g| std::os::unix::fs::lchown(folder, None, Some(g)).is_ok());
+            return Ok(fs::set_permissions(
+                folder,
+                Permissions::from_mode(shared(kept, mode)),
+            )?);
         }
         Err(e) => return Err(e),
     };
@@ -643,7 +652,16 @@ pub(crate) fn set_mode(folder: &Path, made: &Identity, mode: u32) -> Result<()> 
         m.uid() == uid() && Identity::from(&m) == *made,
         "another folder took its place"
     );
-    Ok(open.set_permissions(permissions)?)
+    let mode = shared(regroup(&open, group), mode);
+    Ok(open.set_permissions(Permissions::from_mode(mode))?)
+}
+/// Give something restored the group it had. False when this user can't.
+fn regroup(open: &File, group: Option<u32>) -> bool {
+    group.is_some_and(|g| at::fchown(open, None, Some(at::Gid::from_raw(g))).is_ok())
+}
+/// Without its own group, no group may get what that one had.
+fn shared(kept: bool, mode: u32) -> u32 {
+    if kept { mode } else { mode & !0o2070 }
 }
 fn open_folder(path: &Path) -> Result<File> {
     let (dir, name) = parent(path)?;
@@ -675,12 +693,17 @@ pub(crate) fn new_folder(path: &Path) -> Result<Option<Identity>> {
 /// Copy a file into a folder where other programs may write meanwhile. It
 /// never replaces a file or a link that one of them puts there first.
 /// `scratch` is a private folder on the same volume.
-pub(crate) fn restore_file(from: &Path, to: &Path, scratch: &Path) -> Result<String> {
+pub(crate) fn restore_file(
+    from: &Path,
+    to: &Path,
+    scratch: &Path,
+    group: Option<u32>,
+) -> Result<String> {
     let expected = digest(from)?;
     let (dir, name) = parent(from)?;
     let source = regular(&dir, name)?;
     let permissions = source.metadata()?.permissions();
-    write_new(source, to, permissions, &expected, scratch)?;
+    write_new(source, to, (permissions, group), &expected, scratch)?;
     Ok(expected)
 }
 /// Write a new file in private storage, then put it in its place in one step
@@ -689,14 +712,16 @@ pub(crate) fn restore_file(from: &Path, to: &Path, scratch: &Path) -> Result<Str
 fn write_new(
     mut source: impl Read,
     to: &Path,
-    permissions: Permissions,
+    (permissions, group): (Permissions, Option<u32>),
     digest_of: &str,
     scratch: &Path,
 ) -> Result<()> {
     // Only this user can open it until it's in its place.
     let mut file = tempfile::NamedTempFile::new_in(scratch)?;
     std::io::copy(&mut source, file.as_file_mut())?;
-    file.as_file().set_permissions(permissions)?;
+    let mode = shared(regroup(file.as_file(), group), permissions.mode());
+    file.as_file()
+        .set_permissions(Permissions::from_mode(mode))?;
     file.as_file().sync_all()?;
     ensure!(digest(file.path())? == digest_of, "the copy differs");
     match at::linkat(at::CWD, file.path(), at::CWD, to, AtFlags::empty()) {
@@ -813,22 +838,29 @@ mod tests {
         let (to, scratch) = (root.join(".env"), root.join("copy"));
         fs::DirBuilder::new().mode(0o700).create(&scratch).unwrap();
         let mode = Permissions::from_mode(0o640);
+        let mine = (mode.clone(), Some(fs::metadata(&scratch).unwrap().gid()));
         let left = || fs::read_dir(&scratch).unwrap().count();
-        let e = write_new(Stops(100), &to, mode.clone(), "any", &scratch).unwrap_err();
+        let e = write_new(Stops(100), &to, mine.clone(), "any", &scratch).unwrap_err();
         assert!(e.to_string().contains("no space left"), "{e}");
         assert!(vacant(&to) && left() == 0);
 
         // Once there is space, the same file can be written.
         let data: &[u8] = b"TOKEN=1";
         let expected = blake3::hash(data).to_hex().to_string();
-        write_new(data, &to, mode.clone(), &expected, &scratch).unwrap();
+        write_new(data, &to, mine.clone(), &expected, &scratch).unwrap();
         assert_eq!(read(&to, 64).unwrap(), data);
         assert_eq!(fs::metadata(&to).unwrap().mode() & 0o777, 0o640);
+
+        // With a group this user can't give it, no group shares it.
+        let theirs = root.join(".env.other");
+        let group = (mode, Some(u32::MAX - 7));
+        write_new(data, &theirs, group, &expected, &scratch).unwrap();
+        assert_eq!(fs::metadata(&theirs).unwrap().mode() & 0o777, 0o600);
 
         // A file that another program writes meanwhile stays as it is.
         let other = root.join("settings");
         let racing = Races(&other, data);
-        let e = write_new(racing, &other, mode, &expected, &scratch).unwrap_err();
+        let e = write_new(racing, &other, mine, &expected, &scratch).unwrap_err();
         assert!(e.to_string().contains("in the way"), "{e}");
         assert_eq!(read(&other, 64).unwrap(), b"theirs");
         assert_eq!(left(), 0);

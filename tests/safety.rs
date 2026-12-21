@@ -3118,6 +3118,7 @@ fn a_local_merge_undone_while_the_worktree_is_moved_aside_keeps_it() {
         let aside = at == 3;
         assert_eq!(!f.tree.path.exists(), aside, "{at}: {log}");
         if aside {
+            assert_eq!(f.j.data.receipts[0].phase, Phase::Intent, "{log}");
             maintenance::restore(&mut f.j, "R000001", now).unwrap();
         }
         assert!(f.tree.path.join("feature.js").is_file(), "{at}: {log}");
@@ -5421,6 +5422,8 @@ fn mode(path: &Path) -> u32 {
 #[test]
 fn local_files_come_back_with_a_removed_worktree() {
     let mut f = with_local_files();
+    let kept = [".env", "data/app.sqlite", "data"];
+    let groups = kept.map(|p| f.tree.path.join(p).metadata().unwrap().gid());
     let plan = f.review().unwrap();
     let id = maintenance::remove_checkout(&mut f.j, plan, &Idle, f.now).unwrap();
     assert!(!f.tree.path.exists());
@@ -5450,6 +5453,7 @@ fn local_files_come_back_with_a_removed_worktree() {
     assert_eq!(data, [0, 159, 146, 150, 10, 0]);
     let modes = [".env", "data/app.sqlite", "data"].map(|p| mode(&at(p)));
     assert_eq!(modes, [0o600, 0o440, 0o750]);
+    assert_eq!(kept.map(|p| at(p).metadata().unwrap().gid()), groups);
     assert!(at("data/empty").is_dir());
     let link = fs::read_link(at("shared")).unwrap();
     assert_eq!(link, Path::new("/nowhere/shared"));
@@ -5699,6 +5703,44 @@ fn a_copy_of_only_a_link_comes_back() {
     assert!(copies::folder(&f.j.dir, &id).exists());
     assert_eq!(maintenance::restore(&mut f.j, &id, f.now).unwrap(), 1);
     let link = fs::read_link(f.tree.path.join("shared")).unwrap();
+    assert_eq!(link, Path::new("/nowhere/shared"));
+}
+#[test]
+fn a_restored_file_shares_nothing_with_a_group_it_did_not_have() {
+    let mut f = with_local_files();
+    let plan = f.review().unwrap();
+    let id = maintenance::remove_checkout(&mut f.j, plan, &Idle, f.now).unwrap();
+    // The copy says they had a group that this user isn't in.
+    let record = copies::folder(&f.j.dir, &id).join("record.json");
+    let mut saved: serde_json::Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+    for item in saved["items"].as_array_mut().unwrap() {
+        item["group"] = (u32::MAX - 7).into();
+    }
+    fs::write(&record, serde_json::to_vec(&saved).unwrap()).unwrap();
+
+    assert_eq!(maintenance::restore(&mut f.j, &id, f.now).unwrap(), 3);
+    let at = |rel: &str| f.tree.path.join(rel);
+    let modes = [".env", "data/app.sqlite", "data"].map(|p| mode(&at(p)));
+    assert_eq!(modes, [0o600, 0o400, 0o700]);
+}
+#[test]
+fn a_link_in_a_tracked_folder_comes_back() {
+    let mut f = Fixture::new();
+    f.site();
+    f.put("a/b/base", "tracked");
+    git(&f.tree.path, &["add", "a/b/base"]);
+    git(&f.tree.path, &["commit", "-m", "Base"]);
+    let branch = f.tree.branch.clone().unwrap();
+    git(&f.tree.repo, &["merge", "--ff-only", &branch]);
+    f.tree = f.tree.refresh().unwrap();
+    // Git lists only the link, without the folders that lead to it.
+    fs::write(f.tree.repo.join(".git/info/exclude"), "a/b/shared\n").unwrap();
+    symlink("/nowhere/shared", f.tree.path.join("a/b/shared")).unwrap();
+
+    let plan = f.review().unwrap();
+    let id = maintenance::remove_checkout(&mut f.j, plan, &Idle, f.now).unwrap();
+    assert_eq!(maintenance::restore(&mut f.j, &id, f.now).unwrap(), 1);
+    let link = fs::read_link(f.tree.path.join("a/b/shared")).unwrap();
     assert_eq!(link, Path::new("/nowhere/shared"));
 }
 #[test]
