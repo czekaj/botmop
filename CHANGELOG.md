@@ -8,6 +8,7 @@
 - Recover local files such as `.env` or a database with a removed worktree. Botmop copies them before it removes anything, and `botmop restore` brings them back with the commit. It makes no copy of `node_modules`, builds it recognizes or caches that carry the standard `CACHEDIR.TAG`. If it can’t make and check the copy, the worktree stays.
 - Keep those copies for 30 days, or choose another time with `botmop config copies --days 14`. A restore that puts every file back deletes the copy. One that doesn’t finish starts the time again. `botmop status` shows how much space they use, and `botmop discard <RECEIPT>` deletes one right away.
 - Stay on this version or a later one while Botmop keeps copies or has worktrees moved aside. An earlier Botmop doesn’t know about the copies. Its `botmop restore` brings back only what Git has, and this version then only says where the copy of the local files is. Its schedule can remove a worktree that was moved aside without copying its local files, and can delete a removed worktree’s commit after 30 days even when you keep copies longer.
+- Fix a Linux test of how Botmop sees running programs, which failed now and then and stopped a release. It now waits for a brief copy of the test program to go before it looks. Botmop itself works as before.
 
 ## 0.3.3
 

@@ -1925,22 +1925,41 @@ fn real_linux_processes_hold_only_the_worktree_they_use() {
         os::unix::fs::PermissionsExt,
         process::{Child, Stdio},
     };
+    /// Tests share one process. When another test starts a program, Linux first
+    /// makes a copy of the process, with every file it has open, and the copy
+    /// lets go of them once the program starts. A cleanup that has just read a
+    /// folder can see such a copy holding it. So look once no copy is left. A
+    /// copy made after that holds nothing of this test's, which is only
+    /// looking, and a program that stays, such as cat, is seen as before.
     struct Real;
-    impl Host for Real {
-        fn snapshot(&self) -> Activity {
+    impl Real {
+        fn look() -> Activity {
+            // A copy runs this program with the same arguments. A test that
+            // starts this program again gives it others.
+            let own = fs::read_link("/proc/self/exe").unwrap();
+            let args = fs::read("/proc/self/cmdline").unwrap();
+            let me = std::process::id();
+            let copies = || {
+                let mut all = fs::read_dir("/proc").unwrap().filter_map(Result::ok);
+                all.any(|e| {
+                    let pid: Option<u32> = e.file_name().to_str().and_then(|s| s.parse().ok());
+                    pid.is_some_and(|pid| pid != me)
+                        && fs::read_link(e.path().join("exe")).is_ok_and(|exe| exe == own)
+                        && fs::read(e.path().join("cmdline")).is_ok_and(|a| a == args)
+                })
+            };
+            // A copy is gone in a moment, so this ends long before the limit.
+            for _ in 0..10_000 {
+                if !copies() {
+                    break;
+                }
+            }
             Activity::observe()
         }
     }
-    /// Tests share one process. When another test starts a program, Linux first
-    /// copies that process with the files this one has open. The copy lets go
-    /// of them in a moment, so look again until only a program that stays is
-    /// left.
-    struct Settled([PathBuf; 2]);
-    impl Host for Settled {
+    impl Host for Real {
         fn snapshot(&self) -> Activity {
-            let mut looks = (0..500).map(|_| Activity::observe());
-            let quiet = looks.find(|a| !self.0.iter().any(|path| a.using(path)));
-            quiet.unwrap_or_else(Activity::observe)
+            Self::look()
         }
     }
     // cat waits for input, so it stays open until the test stops it.
@@ -1964,9 +1983,9 @@ fn real_linux_processes_hold_only_the_worktree_they_use() {
     let cat = Path::new("/bin/cat");
     let busy = f.tree.path.clone();
     let idle = home.join("workers/fi");
-    let reason = |path: &Path, owner| Activity::observe().reason(path, owner);
+    let reason = |path: &Path, owner| Real::look().reason(path, owner);
     // What a scan and a cleanup that a person approved go by.
-    let relaxed = |path: &Path, owner| Activity::observe().without_apps().reason(path, owner);
+    let relaxed = |path: &Path, owner| Real::look().without_apps().reason(path, owner);
     let accented = home.join("café 工作");
     fs::create_dir(&accented).unwrap();
 
@@ -2068,8 +2087,7 @@ fn real_linux_processes_hold_only_the_worktree_they_use() {
         assert!(log.ends_with("Open file or working directory"), "{log}");
     }
     stop(unrecorded);
-    let settled = Settled([f.tree.path.clone(), f.j.stage("R000001")]);
-    let logs = CHECKS.map(|hour| check_at(&mut f, &settled, 200 + hour));
+    let logs = CHECKS.map(|hour| check_at(&mut f, &Real, 200 + hour));
     assert_eq!(f.j.data.receipts[0].phase, Phase::Removed, "{logs:?}");
     assert!(!f.tree.path.exists());
     stop(child);
