@@ -248,6 +248,25 @@ pub fn save(
         return Err(e);
     }
     journal::store(&to, RECORD, &saved)?;
+    // The copy has to outlast a crash before anything goes: each folder in
+    // it, the record's name, and the folders that hold the copy.
+    let files = to.join(FILES);
+    let mut folders = std::collections::BTreeSet::from([files.clone()]);
+    for item in &saved.items {
+        let place = files.join(&item.path);
+        if matches!(item.content, Content::Folder) {
+            folders.insert(place.clone());
+        }
+        folders.extend(place.parent().map(Path::to_path_buf));
+    }
+    folders.extend([to.clone(), all(dir), dir.to_path_buf()]);
+    for folder in folders {
+        ensure!(
+            disk::sync_folder(&folder)?,
+            "Cannot sync {}",
+            folder.display()
+        );
+    }
     Ok(Some(saved))
 }
 /// Whether the record stays readable as restores add to it: the worktree that
