@@ -155,7 +155,7 @@ pub fn limit(dir: &Path) -> Result<u64> {
 }
 pub fn set_limit(dir: &Path, days: u64) -> Result<()> {
     ensure!((1..=3650).contains(&days), "choose 1 to 3650 days");
-    journal::store(dir, LIMIT, &Limit { days })
+    keep(dir, LIMIT, &Limit { days })
 }
 
 /// Whether a build or an install makes this again. The folders Botmop cleans
@@ -338,21 +338,20 @@ pub fn hand_to(dir: &Path, id: &str, removed: &Tree, to: &Tree, now: u64) -> Res
         folder(dir, id).display()
     );
     (saved.at, saved.restored) = (now, Some(recipient));
-    keep(dir, id, &saved)
+    keep(&folder(dir, id), RECORD, &saved)
 }
 
 /// Start the time limit again, because someone is restoring the worktree.
 pub fn renew(dir: &Path, id: &str, now: u64) -> Result<()> {
     let mut saved = load(dir, id)?.context("the copy is gone")?;
     saved.at = now;
-    keep(dir, id, &saved)
+    keep(&folder(dir, id), RECORD, &saved)
 }
 
-/// Write the record so that the disk keeps it even if the computer stops.
-fn keep(dir: &Path, id: &str, saved: &Saved) -> Result<()> {
-    let to = folder(dir, id);
-    journal::store(&to, RECORD, saved)?;
-    ensure!(disk::sync_folder(&to)?, "Cannot sync {}", to.display());
+/// Write it so that the disk keeps it even if the computer stops.
+fn keep(to: &Path, name: &str, value: &impl Serialize) -> Result<()> {
+    journal::store(to, name, value)?;
+    ensure!(disk::sync_folder(to)?, "Cannot sync {}", to.display());
     Ok(())
 }
 
