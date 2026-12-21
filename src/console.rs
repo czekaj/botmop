@@ -156,7 +156,8 @@ pub(super) fn idle_label(latest: u64, now: u64, days: u64) -> String {
 pub(super) const LITTLE: u64 = 1_000_000;
 /// The folders Botmop cleans, said where a worktree has none of them.
 pub(super) const NONE: &str = "Botmop cleans Vite and VitePress builds, Swift package builds, \
-    Vite and Vitest caches, npm packages and Playwright browsers. This worktree has none.";
+    Vite and Vitest caches, npm and pnpm packages and Playwright browsers. This worktree has \
+    none.";
 /// Said instead where a worktree has some that this run was told to skip.
 pub(super) const FILTERED: &str = "The folders Botmop cleans here are left out by --kind or \
     --path.";
@@ -271,6 +272,8 @@ pub(super) fn brief(code: &str, row: &Row, report: &Report) -> String {
         "no_swift_package" => "No Package.swift",
         "no_swift_record" => "No SwiftPM record",
         "changed_checkout" => "Dependency changed",
+        "codex_app" => "Codex app worktree",
+        "git_notes" => "Git merge notes",
         _ => policy::describe(code),
     }
     .into()

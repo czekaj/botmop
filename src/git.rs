@@ -416,6 +416,18 @@ impl Tree {
         ] {
             ensure!(disk::vacant(&self.admin.join(p)), "git_operation");
         }
+        // The Codex app keeps these while it manages the checkout, and Git
+        // leaves the others when a merge or rebase stopped for help. Someone
+        // may still come back to either.
+        for (p, code) in [
+            ("codex-thread.json", "codex_app"),
+            ("codex-synced-branch.json", "codex_app"),
+            ("AUTO_MERGE", "git_notes"),
+            ("MERGE_MSG", "git_notes"),
+            ("REBASE_HEAD", "git_notes"),
+        ] {
+            ensure!(disk::vacant(&self.admin.join(p)), code);
+        }
         plain_settings(command(&self.path), &self.path)?;
         ensure!(disk::vacant(&self.path.join(".gitmodules")), "submodule");
         nothing_hidden(command(&self.path), &self.path)?;

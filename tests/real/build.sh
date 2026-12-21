@@ -23,3 +23,7 @@ npm run build
 npm run build:own
 # The tests only need the builds.
 rm -rf node_modules
+# A workspace whose project uses another one, installed with its store kept
+# in the install.
+cd /real/pnpm
+pnpm install --ignore-scripts --no-frozen-lockfile
