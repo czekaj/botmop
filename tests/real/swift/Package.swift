@@ -9,7 +9,9 @@ let package = Package(
         .target(
             name: "Lib",
             dependencies: [.product(name: "Dep", package: "swift-dep")],
-            resources: [.copy("notes.txt")],
+            // A test certificate is named like local data. The build copies
+            // it unchanged.
+            resources: [.copy("notes.txt"), .copy("cert.pem")],
             plugins: ["Gen"]
         ),
         .testTarget(name: "LibTests", dependencies: ["Lib"]),

@@ -227,7 +227,7 @@ fn contents(
         }
         Kind::Npm => npm(t, pkg, root, meta, m)?,
         Kind::Browsers => browsers(root, pkg, m)?,
-        Kind::Swift => swift(root, m)?,
+        Kind::Swift => swift(t, pkg, root, m)?,
     }
     Ok(None)
 }
@@ -1223,7 +1223,7 @@ fn module(name: &str) -> bool {
 /// files it writes, so inside its folders Botmop goes by name and by time:
 /// SwiftPM rewrites its marker at the end of every run, and a file written
 /// after that is not from a build.
-fn swift(root: &Path, m: &Manifest) -> Result<()> {
+fn swift(t: &Tree, pkg: &Path, root: &Path, m: &Manifest) -> Result<()> {
     const UNEXPECTED: &str = "unexpected_build_entry";
     let tag = disk::read(&root.join("CACHEDIR.TAG"), 8192).ok();
     let tag = tag.context("cache_signature")?;
@@ -1424,10 +1424,14 @@ fn swift(root: &Path, m: &Manifest) -> Result<()> {
         [.., "v5", "records", name] => e.directory && name.len() == 2,
         _ => false,
     };
-    ensure!(
-        !m.entries.iter().any(|e| suspect(&e.relative) && !own(e)),
-        "sensitive_file"
-    );
+    let named: Vec<&Entry> = m
+        .entries
+        .iter()
+        .filter(|e| suspect(&e.relative) && !own(e))
+        .collect();
+    if !named.is_empty() {
+        resources(t, pkg, root, &named, |top| built(top))?;
+    }
 
     for (dir, commit) in &fetched.checkouts {
         let dir = Path::new("checkouts").join(dir);
@@ -1443,5 +1447,59 @@ fn swift(root: &Path, m: &Manifest) -> Result<()> {
         let exact = || git::exact(&root.join(&dir), commit).unwrap_or(false);
         ensure!(stored.all(borrowed) && exact(), "changed_checkout");
     }
+    Ok(())
+}
+
+/// The build system copies a package's resources into the folders it fills,
+/// under the names they have in the package. A test's certificate or sample
+/// database is named like local data, so such a file passes only as a copy:
+/// Git tracks a file of the same name in the package with the same contents,
+/// and removing the copy loses nothing. An edited copy, one whose original
+/// Git doesn't track, a link or a folder under such a name keeps `.build`.
+/// A dependency's resources are copied from under `checkouts`, which Git
+/// doesn't track for the package, so they keep it too.
+fn resources(
+    t: &Tree,
+    pkg: &Path,
+    root: &Path,
+    named: &[&Entry],
+    built: impl Fn(&str) -> bool,
+) -> Result<()> {
+    const SENSITIVE: &str = "sensitive_file";
+    let placed = |e: &Entry| {
+        let top = e.relative.iter().next().and_then(|s| s.to_str());
+        !e.directory && e.link.is_none() && top.is_some_and(&built)
+    };
+    ensure!(named.iter().all(|e| placed(e)), SENSITIVE);
+    // Only tracked files with one of these names can be an original.
+    let wanted: BTreeSet<_> = named
+        .iter()
+        .filter_map(|e| e.relative.file_name())
+        .collect();
+    let tracked = t.files(pkg)?;
+    let mut originals: BTreeMap<_, Vec<PathBuf>> = BTreeMap::new();
+    for p in &tracked {
+        if let Some(name) = p.file_name().filter(|name| wanted.contains(name)) {
+            originals.entry(name).or_default().push(t.path.join(p));
+        }
+    }
+    // A different size settles it without reading either file.
+    let size = |p: &Path| p.symlink_metadata().map(|m| m.len()).ok();
+    let copied = |e: &Entry| {
+        let sources = e.relative.file_name().and_then(|name| originals.get(name));
+        let own = size(&root.join(&e.relative));
+        let sized: Vec<_> = sources
+            .into_iter()
+            .flatten()
+            .filter(|p| own.is_some() && size(p) == own)
+            .collect();
+        !sized.is_empty()
+            && disk::contents(root, e).is_ok_and(|own| {
+                sized
+                    .iter()
+                    .any(|p| disk::digest(p).is_ok_and(|d| d == own))
+            })
+    };
+    ensure!(named.iter().all(|e| copied(e)), SENSITIVE);
     Ok(())
 }

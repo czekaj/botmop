@@ -127,7 +127,7 @@ For Codex, use `--root ~/.codex/worktrees`. Add `--local` if you [merge on this 
 
 Do these four things in this order.
 
-1. Update the Botmop that your schedule and session hooks run to 0.3.3 or later. An earlier version skips these worktrees and can save only part of the rule. `botmop status` then asks you to add the rule again.
+1. Update the Botmop that your schedule and session hooks run to 0.3.4 or later. An earlier version skips these worktrees and can save only part of the rule. `botmop status` then asks you to add the rule again.
 2. Set up both [session hooks](#agent-sessions), `SessionStart` and `SessionEnd`.
 3. Approve the rule. The hooks record sessions only where a rule covers the worktree.
 4. End every session that started before that. Botmop has no record of those.

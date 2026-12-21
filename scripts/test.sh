@@ -4,11 +4,15 @@
 # Pass a command to replace the default checks.
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
-previous=$(docker images --quiet botmop-test)
-docker build --file "$root/tests/Dockerfile" --tag botmop-test "$root"
-# Rebuilding leaves the old image behind without a name.
-if [ -n "$previous" ] && [ "$previous" != "$(docker images --quiet botmop-test)" ]; then
-  docker rmi "$previous" >/dev/null 2>&1 || true
-fi
-exec docker run --rm --network none --cap-drop ALL \
-  --security-opt no-new-privileges botmop-test "$@"
+# Each run builds and runs an image of its own, so a run started at the same
+# time from another copy of the repository can't swap its code in. Removing
+# the image at the end keeps the build cache, so the next build stays fast.
+image="botmop-test:run-$$-$(date +%s)"
+trap 'docker rmi "$image" >/dev/null 2>&1 || true' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+docker build --file "$root/tests/Dockerfile" --tag "$image" "$root"
+status=0
+docker run --rm --pull never --network none --cap-drop ALL \
+  --security-opt no-new-privileges "$image" "$@" || status=$?
+exit "$status"
