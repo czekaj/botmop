@@ -129,26 +129,35 @@ pub fn of(dir: &Path, r: &Receipt) -> Result<Option<Saved>> {
 fn owner(t: &Tree) -> Result<String> {
     Ok(crate::id(&serde_json::to_vec(&(&t.admin_id, &t.root_id))?))
 }
-/// Every copy with its receipt's ID, and the IDs of any that can't be read.
-pub type Listing = (Vec<(String, Saved)>, Vec<String>);
+/// The copies, each by its receipt's ID.
+#[derive(Default)]
+pub struct Listing {
+    pub kept: Vec<(String, Saved)>,
+    pub unreadable: Vec<String>,
+    /// Ones without a record, which nothing removed anything for: a copy stops
+    /// before its record, and its record goes first when it's deleted.
+    pub unfinished: Vec<String>,
+}
 pub fn list(dir: &Path) -> Result<Listing> {
-    let (mut found, mut unreadable) = (vec![], vec![]);
+    let mut found = Listing::default();
     for id in ids(dir)? {
         match load(dir, &id) {
-            Ok(Some(saved)) => found.push((id, saved)),
-            Ok(None) => {}
-            Err(_) => unreadable.push(id),
+            Ok(Some(saved)) => found.kept.push((id, saved)),
+            Ok(None) => found.unfinished.push(id),
+            Err(_) => found.unreadable.push(id),
         }
     }
-    Ok((found, unreadable))
+    Ok(found)
 }
 fn ids(dir: &Path) -> Result<Vec<String>> {
     if disk::vacant(&all(dir)) {
         return Ok(vec![]);
     }
     let mut ids = vec![];
+    // Botmop names each copy after its receipt, and leaves anything else.
     for e in fs::read_dir(all(dir))? {
-        ids.extend(e?.file_name().into_string().ok());
+        let name = e?.file_name().into_string().ok();
+        ids.extend(name.filter(|id| journal::receipt_id(id)));
     }
     ids.sort();
     Ok(ids)
@@ -467,12 +476,21 @@ pub fn put_back(dir: &Path, id: &str, root: &Path) -> Result<usize> {
     if done {
         // The disk has to keep every name before the copy goes, so this comes
         // before any folder gets settings that would keep Botmop from reading it.
-        let parents = saved
-            .items
-            .iter()
-            .filter_map(|i| root.join(&i.path).parent().map(Path::to_path_buf));
-        for parent in parents.collect::<std::collections::BTreeSet<_>>() {
-            synced &= disk::sync_folder(&parent)?;
+        // That is each folder on the way to a file, Git's too, and the worktree's
+        // own name, which Git gave it again.
+        let mut folders = std::collections::BTreeSet::new();
+        for item in &saved.items {
+            let place = root.join(&item.path);
+            let above = place.ancestors().skip(1);
+            folders.extend(
+                above
+                    .take_while(|a| a.starts_with(root))
+                    .map(Path::to_path_buf),
+            );
+        }
+        folders.extend(root.parent().map(Path::to_path_buf));
+        for folder in folders {
+            synced &= disk::sync_folder(&folder)?;
         }
     }
     for (Made { path, folder }, mode, group) in made.into_iter().rev() {

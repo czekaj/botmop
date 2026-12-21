@@ -440,6 +440,11 @@ pub fn load(dir: &Path) -> Result<State> {
     }
     Ok(state)
 }
+/// Whether this has the form Botmop gives a receipt, which is also the name of
+/// its folders, such as R000001.
+pub fn receipt_id(id: &str) -> bool {
+    id.starts_with('R') && id.bytes().all(|c| c.is_ascii_alphanumeric())
+}
 fn read(dir: &Path) -> Result<State> {
     if !disk::vacant(dir) {
         validate(dir)?;
@@ -458,10 +463,7 @@ fn read(dir: &Path) -> Result<State> {
         "unsupported journal version"
     );
     for r in &mut state.receipts {
-        ensure!(
-            r.id.starts_with('R') && r.id.bytes().all(|c| c.is_ascii_alphanumeric()),
-            "invalid receipt"
-        );
+        ensure!(receipt_id(&r.id), "invalid receipt");
         // The folder itself goes last. If it's gone, Botmop only stopped
         // before it could save the result.
         if r.phase == Phase::Removing && disk::vacant(&dir.join(&r.id)) {

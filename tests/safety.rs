@@ -6050,6 +6050,37 @@ fn a_copy_that_no_receipt_has_can_be_found_and_discarded() {
     assert!(status.contains("R000009  Copy with no receipt"), "{status}");
     let asked = show(&["discard", "R000009"]);
     assert!(asked.contains("No receipt has it"), "{asked}");
+
+    // And one that stopped before its record, while copying the files.
+    let j = f.command_journal();
+    let partial = copies::folder(&j.dir, "R000010").join("files");
+    close(j);
+    fs::create_dir_all(&partial).unwrap();
+    fs::write(partial.join(".env"), "TOKEN=hunter2").unwrap();
+    let status = show(&["status"]);
+    assert!(status.contains("R000010  Unfinished copy"), "{status}");
+    let saved: serde_json::Value = serde_json::from_str(&show(&["status", "--json"])).unwrap();
+    assert_eq!(saved["copies"]["unfinished"][0], "R000010");
+    let asked = show(&["discard", "R000010"]);
+    assert!(asked.contains("an unfinished copy"), "{asked}");
+    assert!(partial.join(".env").is_file());
+
+    // Only a receipt's number names a copy, and nothing else is listed or
+    // deleted, even with a record that looks like one.
+    let j = f.command_journal();
+    let record = copies::folder(&j.dir, "R000009").join("record.json");
+    let other = copies::folder(&j.dir, "notes");
+    close(j);
+    let tmp = disposable::folder().unwrap();
+    let outside = fs::canonicalize(tmp.path()).unwrap();
+    for folder in [&other, &outside] {
+        fs::create_dir_all(folder).unwrap();
+        fs::copy(&record, folder.join("record.json")).unwrap();
+    }
+    assert!(!show(&["status"]).contains("notes"));
+    let refused = show(&["discard", outside.to_str().unwrap()]);
+    assert!(refused.contains("receipt not found"), "{refused}");
+    assert!(outside.join("record.json").is_file() && other.join("record.json").is_file());
 }
 #[test]
 fn commands_say_what_is_kept_without_naming_it() {

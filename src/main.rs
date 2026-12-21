@@ -1064,14 +1064,15 @@ fn secret(prompt: &str) -> Result<String> {
 /// What people need to know about the copies, without what is in them.
 /// A copy that can't be read is listed by its receipt, and doesn't hide the rest.
 fn copies_json(dir: &Path) -> Result<serde_json::Value> {
-    let (kept, unreadable) = copies::list(dir)?;
-    let kept = kept.iter().map(
+    let listing = copies::list(dir)?;
+    let kept = listing.kept.iter().map(
         |(id, c)| serde_json::json!({"receipt":id,"at":c.at,"files":c.files(),"bytes":c.bytes()}),
     );
     Ok(serde_json::json!({
         "days":copies::limit(dir)?,
         "kept":kept.collect::<Vec<_>>(),
-        "unreadable":unreadable,
+        "unreadable":listing.unreadable,
+        "unfinished":listing.unfinished,
     }))
 }
 fn keep_copies(days: Option<u64>, structured: bool) -> Result<()> {
@@ -1229,13 +1230,23 @@ fn launchd() -> Result<()> {
 /// A copy that no receipt has, such as one a removal made just before it
 /// stopped, or one from a journal that someone deleted and started again.
 fn discard_unclaimed(cli: &Cli, dir: &Path, id: &str) -> Result<()> {
-    let kept = copies::load(dir, id)?.context("receipt not found")?;
+    // Anything else could name a folder outside the copies.
+    ensure!(journal::receipt_id(id), "receipt not found");
+    let kept = copies::load(dir, id)?;
+    // One without a record is a copy that stopped before anything was removed.
+    let there = || !disk::vacant(&copies::folder(dir, id));
+    ensure!(kept.is_some() || there(), "receipt not found");
     ensure!(!cli.json, "discarding a folder requires a terminal");
     println!("{id}  No receipt");
-    println!(
-        "Permanently delete the copy of {}. No receipt has it, so restore can't use it. No undo.",
-        console::local_files(&kept)
-    );
+    match &kept {
+        Some(kept) => println!(
+            "Permanently delete the copy of {}. No receipt has it, so restore can't use it. No undo.",
+            console::local_files(kept)
+        ),
+        None => println!(
+            "Permanently delete an unfinished copy of local files. Restore can't use it. No undo."
+        ),
+    }
     if !confirm(&format!("DISCARD {id}"))? {
         return Ok(());
     }
@@ -1243,7 +1254,7 @@ fn discard_unclaimed(cli: &Cli, dir: &Path, id: &str) -> Result<()> {
     // A removal may have given the number to a receipt meanwhile.
     let unclaimed = j.data.receipts.iter().all(|r| r.id != id);
     ensure!(
-        unclaimed && copies::load(&j.dir, id)?.as_ref() == Some(&kept),
+        unclaimed && copies::load(&j.dir, id)? == kept && there(),
         "{id} changed while you decided. Nothing was deleted"
     );
     copies::remove(&j.dir, id)?;
@@ -1402,24 +1413,31 @@ fn execute(cli: Cli) -> Result<()> {
                         .default_method
                         .map_or("Choose at first cleanup", Method::label)
                 );
-                let (kept, unreadable) = copies::list(&dir).unwrap_or_else(|e| {
+                let listing = copies::list(&dir).unwrap_or_else(|e| {
                     println!("Copies of local files  Cannot read them. {e}");
-                    (vec![], vec![])
+                    copies::Listing::default()
                 });
+                let (kept, unreadable) = (&listing.kept, &listing.unreadable);
                 if !unreadable.is_empty() {
                     println!(
                         "Copies of local files  Cannot read the copy for {}",
                         unreadable.join(", ")
                     );
                 }
-                for (id, saved) in &kept {
-                    if state.receipts.iter().all(|r| r.id != *id) {
+                let unclaimed = |id: &str| state.receipts.iter().all(|r| r.id != id);
+                for (id, saved) in kept {
+                    if unclaimed(id) {
                         println!(
                             "{id}  Copy with no receipt  ·  {}  ·  kept until {}  ·  botmop discard {id}",
                             console::local_files(saved),
                             console::date(saved.at + copies::limit(&dir)? * DAY)
                         );
                     }
+                }
+                for id in listing.unfinished.iter().filter(|id| unclaimed(id)) {
+                    println!(
+                        "{id}  Unfinished copy  ·  restore can't use it  ·  botmop discard {id}"
+                    );
                 }
                 if !kept.is_empty() {
                     println!(
