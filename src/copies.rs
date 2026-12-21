@@ -461,9 +461,24 @@ fn keep(to: &Path, name: &str, value: &impl Serialize) -> Result<()> {
 /// any that are there. The copy goes once the worktree has everything in it
 /// and the disk is sure to keep it. Returns how many files were missing.
 pub fn put_back(dir: &Path, id: &str, root: &Path) -> Result<usize> {
+    put_back_into(dir, id, root, &disk::identity(root)?)
+}
+/// As `put_back`, only while `root` is the folder `into` names. Botmop looks
+/// again before each file, so another folder put in its place gets no more,
+/// and the copy stays.
+pub fn put_back_into(dir: &Path, id: &str, root: &Path, into: &disk::Identity) -> Result<usize> {
+    let still = || -> Result<()> {
+        ensure!(
+            disk::identity(root)? == *into,
+            "another folder took the place of {}",
+            root.display()
+        );
+        Ok(())
+    };
     let Some(mut saved) = load(dir, id)? else {
         return Ok(0);
     };
+    still()?;
     // Before any file is back, nobody may get further into the worktree than
     // the folders around the files let them before.
     for a in &saved.around {
@@ -473,7 +488,7 @@ pub fn put_back(dir: &Path, id: &str, root: &Path) -> Result<usize> {
         }
     }
     let (mut made, mut found) = (vec![], vec![]);
-    let (walked, back) = replay(dir, id, root, &mut saved, &mut made, &mut found);
+    let (walked, back) = replay(dir, id, root, &mut saved, &mut made, &mut found, &still);
     // A folder can refuse new files, so its own settings come last. If this
     // stopped partway, a folder that can't refuse them gets them already. The
     // record keeps every folder a restore made for the one that finishes.
@@ -511,14 +526,17 @@ pub fn put_back(dir: &Path, id: &str, root: &Path) -> Result<usize> {
     }
     let other = walked?;
     ensure!(other == 0, "{other} local files there are different");
+    // The files have to be in that worktree, and the disk has to keep them.
     // Without that, the copy stays until it's too old.
+    still()?;
     if synced {
         remove(dir, id)?;
     }
     Ok(back)
 }
 /// Returns how many entries differ, and how many files were missing. `found`
-/// gets each file that was there already and matches the copy.
+/// gets each file that was there already and matches the copy. `still` says
+/// whether the worktree is the same one.
 fn replay(
     dir: &Path,
     id: &str,
@@ -526,11 +544,13 @@ fn replay(
     saved: &mut Saved,
     made: &mut Vec<(Made, u32, Option<u32>)>,
     found: &mut Vec<PathBuf>,
+    still: &dyn Fn() -> Result<()>,
 ) -> (Result<usize>, usize) {
     let mut back = 0;
     let walked = (|| -> Result<usize> {
         let mut other = 0;
         for k in 0..saved.items.len() {
+            still()?;
             // A copy, so that the record can change on the way.
             let item = saved.items[k].clone();
             let Item {

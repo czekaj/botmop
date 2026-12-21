@@ -5876,6 +5876,27 @@ fn restore_puts_files_into_a_folder_it_may_write_to_but_not_read() {
     assert!(copies::folder(&f.j.dir, "R000001").exists());
 }
 #[test]
+fn restore_puts_files_only_into_the_worktree_it_named() {
+    let f = with_local_files();
+    let rebuilt = |rel: &Path| copies::rebuilt(&f.tree, rel);
+    copies::save(&f.j.dir, "R000001", &f.tree, &rebuilt, f.now).unwrap();
+    let tmp = disposable::folder().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    // Another folder is at the path of the worktree Botmop named.
+    let named = botmop::disk::identity(&f.tree.path).unwrap();
+    let e = copies::put_back_into(&f.j.dir, "R000001", &root, &named).unwrap_err();
+    assert!(
+        format!("{e:#}").contains("another folder took the place"),
+        "{e:#}"
+    );
+    assert!(!root.join(".env").exists());
+    assert!(
+        copies::folder(&f.j.dir, "R000001")
+            .join("files/.env")
+            .is_file()
+    );
+}
+#[test]
 fn a_restore_tried_again_and_again_notes_each_folder_once() {
     let f = with_local_files();
     let rebuilt = |rel: &Path| copies::rebuilt(&f.tree, rel);

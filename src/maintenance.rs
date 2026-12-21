@@ -1347,7 +1347,8 @@ fn local_files(j: &Journal, id: &str, removed: &Tree, now: u64) -> Result<usize>
         copies::folder(&j.dir, id).display()
     );
     copies::hand_to(&j.dir, id, removed, &made, now)?;
-    copies::put_back(&j.dir, id, root).with_context(|| {
+    // Only into the worktree just named, also if another takes its place.
+    copies::put_back_into(&j.dir, id, root, &made.root_id).with_context(|| {
         format!(
             "Restored the worktree, but not all of its local files. Their copy is in {}. Run botmop restore {id} again to finish",
             copies::folder(&j.dir, id).display()
@@ -1483,7 +1484,9 @@ fn bring_back(j: &mut Journal, i: usize, now: u64) -> Result<()> {
             // files, which no later restore could put right.
             made.check().with_context(|| {
                 let at = staged.display();
-                format!("Git didn't finish the worktree in {at}. Remove it with git worktree remove --force --force {at}, then run botmop restore {id} again")
+                // Quoted for a shell, so it can be pasted as it is.
+                let quoted = at.to_string().replace('\'', r"'\''");
+                format!("Git didn't finish the worktree in {at}. Remove it with git worktree remove --force --force '{quoted}', then run botmop restore {id} again")
             })?;
             if files_gone && copies::of(&j.dir, &j.data.receipts[i])?.is_some() {
                 copies::hand_to(&j.dir, id, &r.tree, &made, now)?;
