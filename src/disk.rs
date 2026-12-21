@@ -654,13 +654,12 @@ fn denied(e: &anyhow::Error) -> bool {
     e.downcast_ref::<rustix::io::Errno>() == Some(&rustix::io::Errno::ACCESS)
 }
 /// Make sure the disk keeps a folder's names, such as a file just put in it.
-/// Nothing on the way is followed. A folder that this user may write to but
-/// not read, here or above, can't be opened for this, so it relies on the
-/// disk's own order.
-pub(crate) fn sync_folder(path: &Path) -> Result<()> {
+/// Nothing on the way is followed. False for a folder that this user may write
+/// to but not read, here or above, which can't be opened for this.
+pub(crate) fn sync_folder(path: &Path) -> Result<bool> {
     match open_folder(path) {
-        Ok(open) => Ok(open.sync_all()?),
-        Err(e) if denied(&e) => Ok(()),
+        Ok(open) => Ok(open.sync_all().map(|()| true)?),
+        Err(e) if denied(&e) => Ok(false),
         Err(e) => Err(e),
     }
 }

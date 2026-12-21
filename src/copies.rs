@@ -296,8 +296,8 @@ pub fn hand_to(dir: &Path, id: &str, removed: &Tree, to: &Tree, now: u64) -> Res
 }
 
 /// Put the files back into a worktree that was just restored, without changing
-/// any that are there. The copy goes once the worktree has everything in it.
-/// Returns how many files were missing.
+/// any that are there. The copy goes once the worktree has everything in it
+/// and the disk is sure to keep it. Returns how many files were missing.
 pub fn put_back(dir: &Path, id: &str, root: &Path) -> Result<usize> {
     let Some(mut saved) = load(dir, id)? else {
         return Ok(0);
@@ -308,6 +308,7 @@ pub fn put_back(dir: &Path, id: &str, root: &Path) -> Result<usize> {
     // stopped partway, a folder that can't refuse them gets them already. The
     // record keeps every folder a restore made for the one that finishes.
     let done = walked.as_ref().is_ok_and(|other| *other == 0);
+    let mut synced = true;
     if done {
         // The disk has to keep every name before the copy goes, so this comes
         // before any folder gets settings that would keep Botmop from reading it.
@@ -316,7 +317,7 @@ pub fn put_back(dir: &Path, id: &str, root: &Path) -> Result<usize> {
             .iter()
             .filter_map(|i| root.join(&i.path).parent().map(Path::to_path_buf));
         for parent in parents.collect::<std::collections::BTreeSet<_>>() {
-            disk::sync_folder(&parent)?;
+            synced &= disk::sync_folder(&parent)?;
         }
     }
     for (Made { path, folder }, mode) in made.into_iter().rev() {
@@ -326,7 +327,10 @@ pub fn put_back(dir: &Path, id: &str, root: &Path) -> Result<usize> {
     }
     let other = walked?;
     ensure!(other == 0, "{other} local files there are different");
-    remove(dir, id)?;
+    // Without that, the copy stays until it's too old.
+    if synced {
+        remove(dir, id)?;
+    }
     Ok(back)
 }
 /// Returns how many entries differ, and how many files were missing.
@@ -364,6 +368,8 @@ fn replay(
                             path: path.clone(),
                             folder: which,
                         };
+                        // One for each place, also when it's made again.
+                        saved.made.retain(|m| m.path != *path);
                         saved.made.push(new.clone());
                         journal::store(&folder(dir, id), RECORD, saved)?;
                         made.push((new, *mode));

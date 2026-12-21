@@ -5657,6 +5657,32 @@ fn restore_puts_files_into_a_folder_it_may_write_to_but_not_read() {
     assert_eq!(mode(&root.join("data/empty")), empty);
     chmod(&root.join("data"), 0o700);
     assert!(root.join("data/app.sqlite").is_file());
+    // Botmop can't make sure the disk keeps names in it, so the copy stays
+    // until the time limit.
+    assert!(copies::folder(&f.j.dir, "R000001").exists());
+}
+#[test]
+fn a_restore_tried_again_and_again_notes_each_folder_once() {
+    let f = with_local_files();
+    let rebuilt = |rel: &Path| copies::rebuilt(&f.tree, rel);
+    copies::save(&f.j.dir, "R000001", &f.tree, &rebuilt, f.now).unwrap();
+    let copy = copies::folder(&f.j.dir, "R000001");
+    let kept = copy.join("files/data/app.sqlite");
+    chmod(&kept, 0o640);
+    fs::write(&kept, "damaged").unwrap();
+    let tmp = disposable::folder().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    let made = || {
+        let record = fs::read(copy.join("record.json")).unwrap();
+        let record: serde_json::Value = serde_json::from_slice(&record).unwrap();
+        record["made"].as_array().unwrap().len()
+    };
+    for _ in 0..3 {
+        copies::put_back(&f.j.dir, "R000001", &root).unwrap_err();
+        assert_eq!(made(), 1);
+        // Someone deletes the folder it made, which has nothing in it yet.
+        fs::remove_dir(root.join("data")).unwrap();
+    }
 }
 #[test]
 fn a_second_restore_gives_files_only_to_the_worktree_it_made() {
