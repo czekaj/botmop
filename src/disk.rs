@@ -655,6 +655,43 @@ pub(crate) fn set_mode(
     let mode = shared(regroup(&open, group), mode);
     Ok(open.set_permissions(Permissions::from_mode(mode))?)
 }
+/// Take away any access to a folder that it didn't give before, and nothing
+/// else. This user keeps all of theirs, and another group gets none.
+pub(crate) fn narrow(folder: &Path, mode: u32, group: u32) -> Result<()> {
+    let narrowed = |m: &Metadata| {
+        let mut gave = mode | 0o700;
+        if m.gid() != group {
+            gave &= !0o070;
+        }
+        let now = m.mode() & 0o7777;
+        (now, now & !(0o777 & !gave))
+    };
+    let open = match open_folder(folder) {
+        Ok(open) => open,
+        // A folder this user may write to but not read, here or above.
+        Err(e) if denied(&e) => {
+            let m = fs::symlink_metadata(folder)?;
+            ensure!(
+                m.is_dir() && m.uid() == uid(),
+                "Cannot change {}",
+                folder.display()
+            );
+            let (now, to) = narrowed(&m);
+            if to != now {
+                fs::set_permissions(folder, Permissions::from_mode(to))?;
+            }
+            return Ok(());
+        }
+        Err(e) => return Err(e),
+    };
+    let m = open.metadata()?;
+    ensure!(m.uid() == uid(), "Cannot change {}", folder.display());
+    let (now, to) = narrowed(&m);
+    if to != now {
+        open.set_permissions(Permissions::from_mode(to))?;
+    }
+    Ok(())
+}
 /// Give something restored the group it had. False when this user can't.
 fn regroup(open: &File, group: Option<u32>) -> bool {
     group.is_some_and(|g| at::fchown(open, None, Some(at::Gid::from_raw(g))).is_ok())

@@ -8,7 +8,7 @@
 
 ### Local files
 
-Before Botmop removes a whole worktree, it copies the files in it that Git doesn’t have, such as `.env`, a local database or a file you left in a build folder. `botmop restore` puts them back with the commit, and only into the worktree it restored. It never replaces a file that is already there. If it can’t put every file back, it says where the copy is, and running `botmop restore` again finishes the job. Files keep their group when you belong to it. Otherwise Botmop takes away the group’s access, so set the group again for a service that reads the file through it.
+Before Botmop removes a whole worktree, it copies the files in it that Git doesn’t have, such as `.env`, a local database or a file you left in a build folder. `botmop restore` puts them back with the commit, and only into the worktree it restored. It never replaces a file that is already there. If it can’t put every file back, it says where the copy is, and running `botmop restore` again finishes the job. Files keep their group when you belong to it. Otherwise Botmop takes away the group’s access, so set the group again for a service that reads the file through it. Before any file is back, the worktree and the folders around the files give nobody more access than they did before.
 
 | Copied | Not copied |
 | --- | --- |

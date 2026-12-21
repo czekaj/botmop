@@ -5816,6 +5816,31 @@ fn a_link_in_a_tracked_folder_comes_back() {
     assert_eq!(link, Path::new("/nowhere/shared"));
 }
 #[test]
+fn restored_files_are_no_easier_to_reach_than_before() {
+    let mut f = with_local_files();
+    f.put("config/app.toml", "tracked");
+    git(&f.tree.path, &["add", "config/app.toml"]);
+    git(&f.tree.path, &["commit", "-m", "Config"]);
+    let branch = f.tree.branch.clone().unwrap();
+    git(&f.tree.repo, &["merge", "--ff-only", &branch]);
+    f.tree = f.tree.refresh().unwrap();
+    let exclude = f.tree.repo.join(".git/info/exclude");
+    let ignored = fs::read_to_string(&exclude).unwrap() + "config/secret\n";
+    fs::write(&exclude, ignored).unwrap();
+    f.put("config/secret", "TOKEN=hunter3");
+    chmod(&f.tree.path.join("config/secret"), 0o644);
+    // The folders kept others out, and Git makes them again without that.
+    chmod(&f.tree.path.join("config"), 0o700);
+    chmod(&f.tree.path, 0o750);
+
+    let plan = f.review().unwrap();
+    let id = maintenance::remove_checkout(&mut f.j, plan, &Idle, f.now).unwrap();
+    assert_eq!(maintenance::restore(&mut f.j, &id, f.now).unwrap(), 4);
+    assert_eq!(mode(&f.tree.path.join("config")), 0o700);
+    assert_eq!(mode(&f.tree.path) & 0o007, 0);
+    assert_eq!(mode(&f.tree.path.join("config/secret")), 0o644);
+}
+#[test]
 fn a_copy_that_a_restore_is_using_stops_a_removal() {
     let f = with_local_files();
     let rebuilt = |rel: &Path| copies::rebuilt(&f.tree, rel);

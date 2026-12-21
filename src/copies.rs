@@ -43,6 +43,14 @@ struct Made {
     path: PathBuf,
     folder: disk::Identity,
 }
+/// The worktree, or a folder Git has that holds what the copy has, with the
+/// access it gave. Git makes these again with its own settings.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct Around {
+    path: PathBuf,
+    mode: u32,
+    group: u32,
+}
 /// One file, link or folder, with its place in the worktree.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct Item {
@@ -66,6 +74,8 @@ pub struct Saved {
     /// would refuse new files. The restore that finishes gives them those.
     #[serde(default)]
     made: Vec<Made>,
+    #[serde(default)]
+    around: Vec<Around>,
     items: Vec<Item>,
 }
 impl Saved {
@@ -235,11 +245,13 @@ pub fn save(
             });
         }
     }
+    let around = around(t, &items)?;
     let mut saved = Saved {
         at: now,
         worktree,
         restored: None,
         made: vec![],
+        around,
         items,
     };
     // An empty folder can matter too, such as one a program writes into.
@@ -295,6 +307,43 @@ pub fn save(
         );
     }
     Ok(Some(saved))
+}
+/// The worktree and each folder above an item that the copy doesn't have.
+fn around(t: &Tree, items: &[Item]) -> Result<Vec<Around>> {
+    let folder = |i: &&Item| matches!(i.content, Content::Folder);
+    let copied: std::collections::BTreeSet<_> = items
+        .iter()
+        .filter(folder)
+        .map(|i| i.path.as_path())
+        .collect();
+    let mut found = std::collections::BTreeMap::new();
+    for item in items {
+        for above in item.path.ancestors().skip(1) {
+            if copied.contains(above) || found.contains_key(above) {
+                continue;
+            }
+            let m = fs::symlink_metadata(place(&t.path, above))?;
+            ensure!(m.is_dir(), "Cannot copy {}", item.path.display());
+            let (mode, group) = (m.mode() & 0o777, m.gid());
+            found.insert(
+                above,
+                Around {
+                    path: above.into(),
+                    mode,
+                    group,
+                },
+            );
+        }
+    }
+    Ok(found.into_values().collect())
+}
+/// Where a path in the worktree is. An empty one is the worktree itself.
+fn place(root: &Path, rel: &Path) -> PathBuf {
+    if rel.as_os_str().is_empty() {
+        root.to_path_buf()
+    } else {
+        root.join(rel)
+    }
 }
 /// Whether the record stays readable as restores add to it: the worktree that
 /// gets the files, and each folder they make.
@@ -362,6 +411,14 @@ pub fn put_back(dir: &Path, id: &str, root: &Path) -> Result<usize> {
     let Some(mut saved) = load(dir, id)? else {
         return Ok(0);
     };
+    // Before any file is back, nobody may get further into the worktree than
+    // the folders around the files let them before.
+    for a in &saved.around {
+        let place = place(root, &a.path);
+        if !disk::vacant(&place) {
+            disk::narrow(&place, a.mode, a.group)?;
+        }
+    }
     let mut made = vec![];
     let (walked, back) = replay(dir, id, root, &mut saved, &mut made);
     // A folder can refuse new files, so its own settings come last. If this
@@ -531,6 +588,7 @@ mod tests {
             worktree: crate::id(b"removed"),
             restored: None,
             made: vec![],
+            around: vec![],
             items: (0..20).map(folder).collect(),
         };
         let grown = |n: u64| Saved {
