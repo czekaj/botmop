@@ -86,7 +86,7 @@
       <p>Press <kbd>c</kbd> on the card to review this worktree’s folders. Press <kbd>i</kbd> to include verified installs. Check unfamiliar entries individually with <kbd>Space</kbd>, then press <kbd>Enter</kbd> to review the selection.</p>
       <p>To remove entire worktrees, press <kbd>w</kbd> in the list. Botmop groups finished worktrees and shows the combined estimate. It checks for complete merges, including squash merges, using local Git history. Omit a row with <kbd>Space</kbd> before review, or open a card first to remove only that worktree.</p>
       <p>Before your first whole-worktree removal, update any scheduled jobs and agent session hooks to Botmop 0.3.0 or later.</p>
-      <p><strong>Press <kbd>y</kbd> to confirm.</strong> Git keeps the branches. Botmop keeps a copy of local files, such as <code>.env</code> or a database, for 30 days, and <a href="https://github.com/czekaj/botmop/blob/main/docs/safety.md#local-files">restores them with the worktree</a>. Builds and packages are permanently deleted and bypass Trash.</p>
+      <p><strong>Press <kbd>y</kbd> to confirm.</strong> Git keeps the branches. Botmop keeps a copy of local files, such as <code>.env</code> or a database, for 30 days or the time you choose, and <a href="https://github.com/czekaj/botmop/blob/main/docs/safety.md#local-files">restores them with the worktree</a>. Builds, packages and caches marked with <code>CACHEDIR.TAG</code> are permanently deleted and bypass Trash.</p>
 
       <h2 id="recovery">Folder cleanup with Trash or permanent deletion</h2>
       <p>Check the full paths before you confirm. A hand edit inside a build folder can look like generated code.</p>

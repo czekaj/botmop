@@ -1443,18 +1443,34 @@ fn bring_back(j: &mut Journal, i: usize, now: u64) -> Result<()> {
             // names it before anyone can put another one in its place.
             let branch = format!("botmop/recover-{id}");
             if disk::vacant(&staged) {
-                git::run(
-                    &r.tree.repo,
-                    &[
+                let to = staged.to_str().unwrap();
+                // Git keeps the branch when it stops before the worktree is
+                // ready. One that is still at the saved commit is used again.
+                let full = format!("refs/heads/{branch}");
+                let refs = ["for-each-ref", "--format=%(objectname) %(refname)", &full];
+                let refs = git::run(&r.tree.repo, &refs)?;
+                let left = refs
+                    .lines()
+                    .find_map(|l| l.strip_suffix(full.as_str())?.strip_suffix(' '));
+                let add = match left {
+                    None => vec![
                         "worktree",
                         "add",
                         "-b",
                         &branch,
                         "--",
-                        staged.to_str().unwrap(),
+                        to,
                         &retirement.recovery_ref,
                     ],
-                )?;
+                    Some(tip) => {
+                        ensure!(
+                            tip == r.tree.head,
+                            "Branch {branch} is at another commit. Rename or delete it, then run botmop restore {id} again"
+                        );
+                        vec!["worktree", "add", "--", to, &branch]
+                    }
+                };
+                git::run(&r.tree.repo, &add)?;
             }
             let made = git::lookup(&r.tree.repo, &staged)?;
             ensure!(

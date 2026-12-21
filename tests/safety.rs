@@ -5724,6 +5724,28 @@ fn a_restore_that_stopped_after_git_made_the_worktree_finishes() {
     assert!(!copies::folder(&f.j.dir, &id).exists());
 }
 #[test]
+fn a_restore_uses_the_branch_that_a_stopped_one_left() {
+    let mut f = with_local_files();
+    let plan = f.review().unwrap();
+    let id = maintenance::remove_checkout(&mut f.j, plan, &Idle, f.now).unwrap();
+    let branch = format!("botmop/recover-{id}");
+    // One at another commit stays as it is, and so does the copy.
+    git(&f.tree.repo, &["commit", "--allow-empty", "-m", "Later"]);
+    git(&f.tree.repo, &["branch", &branch, "main"]);
+    let e = maintenance::restore(&mut f.j, &id, f.now).unwrap_err();
+    assert!(format!("{e:#}").contains("is at another commit"), "{e:#}");
+    assert_eq!(f.j.data.receipts[0].phase, Phase::Removed);
+    assert!(copies::folder(&f.j.dir, &id).exists());
+
+    // Git stopped after it made the branch, before the worktree was ready.
+    let saved = format!("refs/botmop/recovery/{id}");
+    git(&f.tree.repo, &["branch", "--force", &branch, &saved]);
+    maintenance::restore(&mut f.j, &id, f.now).unwrap();
+    assert_eq!(f.j.data.receipts[0].phase, Phase::Restored);
+    let env = fs::read_to_string(f.tree.path.join(".env")).unwrap();
+    assert_eq!(env, "TOKEN=hunter2");
+}
+#[test]
 fn a_restore_names_the_worktree_before_it_leaves_staging() {
     let mut f = with_local_files();
     let plan = f.review().unwrap();
