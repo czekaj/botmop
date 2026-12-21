@@ -29,7 +29,7 @@ Run `botmop` to start. The list updates as each worktree is checked.
 | [Review finished worktrees](docs/first-run.md#remove-a-finished-worktree) | `w`, then `y` to remove the listed checkouts |
 | [Clean folders](docs/first-run.md#choose-folders) and keep the checkout | `c` |
 
-**Removing a whole worktree deletes builds, packages and caches marked with `CACHEDIR.TAG` for good.** Botmop [keeps a copy of other local files](docs/safety.md#local-files), such as `.env`, for 30 days or the time you choose. Before your first removal, [update any scheduled jobs and agent hooks](docs/safety.md#remove-a-worktree) to 0.3.0 or later.
+**Removing a whole worktree deletes builds, packages and caches marked with `CACHEDIR.TAG` for good.** Botmop [keeps a copy of other local files](docs/safety.md#local-files), such as `.env`, for 30 days or the time you choose. Before your first removal, [update any scheduled jobs and agent hooks](docs/safety.md#remove-a-worktree) to 0.3.4 or later.
 
 ## Demo
 
