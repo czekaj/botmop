@@ -41,7 +41,7 @@ Time asleep counts as idle. After more than two hours without a check, Botmop wa
 
 ### Agent sessions
 
-Before the first interactive worktree removal, check that both session hooks and the scheduler point to Botmop 0.3.0 or later. An older hook cannot record starts or ends after the journal upgrade. Updating it later cannot recover missed events.
+Before the first interactive worktree removal, and before you approve a rule for [merges on this computer](#merges-on-this-computer), check that both session hooks and the scheduler point to Botmop 0.3.0 or later. Either can upgrade the journal: removal by hand when it starts, and such a rule at its first scheduled removal. An older hook cannot record starts or ends after the journal upgrade. Updating it later cannot recover missed events.
 
 **Codex and Claude Code worktrees need session hooks for automatic cleanup.** In the agent’s settings, configure both `SessionStart` and `SessionEnd` to run `botmop hook` using the absolute path to the executable. See [Codex hooks](https://developers.openai.com/codex/hooks/) or [Claude Code hooks](https://code.claude.com/docs/en/hooks).
 

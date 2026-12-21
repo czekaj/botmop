@@ -4,7 +4,7 @@
 
 [Whole-worktree removal](first-run.md#remove-a-finished-worktree) uses Git’s own removal command. Botmop checks the idle period, sessions, locks and local changes. A complete squash or rebase can qualify even when the original commit is absent. Botmop rechecks each checkout and its base before deletion. One confirmation covers the listed worktrees, including ignored files. Git keeps the branches and recovery references to the commits. Botmop keeps a copy of the [local files](#local-files) that Git doesn’t have.
 
-**Upgrade the executables used by scheduled jobs and both agent session hooks to 0.3.0 or later before your first interactive worktree removal.** That operation upgrades the journal to version 2. Older versions cannot read the new receipts or record session events. Version 0.3.0 reads both journal versions.
+**Upgrade the executables used by scheduled jobs and both agent session hooks to 0.3.0 or later before your first interactive worktree removal, and before you approve a rule for [merges on this computer](automation.md#merges-on-this-computer).** Either upgrades the journal to version 2: removal by hand when it starts, and such a rule at its first scheduled removal. Older versions cannot read the new receipts or record session events. Version 0.3.0 reads both journal versions.
 
 ### Local files
 
