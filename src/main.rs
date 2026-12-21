@@ -1447,6 +1447,12 @@ fn execute(cli: Cli) -> Result<()> {
                     );
                 }
                 if r.pending() {
+                    if let Some(kept) = copies::of(&dir, r)? {
+                        println!(
+                            "         {}  ·  kept until this cleanup ends",
+                            console::local_files(&kept)
+                        );
+                    }
                     let left = dir.join(&r.id);
                     if !disk::vacant(&left) {
                         println!("         Review {}", console::human_path(&left));

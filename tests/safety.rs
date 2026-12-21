@@ -6025,6 +6025,15 @@ fn commands_say_what_is_kept_without_naming_it() {
     }
     let refused = show(&["discard", "R000001"]);
     assert!(refused.contains("copy of 3 local files"), "{refused}");
+
+    // A cleanup that didn't finish keeps its copy, and says so.
+    let mut j = f.command_journal();
+    j.data.receipts[0].phase = Phase::Held;
+    j.save().unwrap();
+    close(j);
+    let status = show(&["status"]);
+    let kept = "3 local files  ·  19 B  ·  kept until this cleanup ends";
+    assert!(status.contains(kept), "{status}");
 }
 
 #[test]

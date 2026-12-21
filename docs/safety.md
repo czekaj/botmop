@@ -8,7 +8,9 @@
 
 ### Local files
 
-Before Botmop removes a whole worktree, it copies the files in it that Git doesn’t have, such as `.env`, a local database or a file you left in a build folder. `botmop restore` puts them back with the commit, and only into the worktree it restored. It never replaces a file that is already there. If it can’t put every file back, it says where the copy is, and running `botmop restore` again finishes the job. Files keep their group when you belong to it. Otherwise Botmop takes away the group’s access, so set the group again for a service that reads the file through it. Before any file is back, the worktree and the folders around the files give nobody more access than they did before. A copied folder that someone replaced between two restores keeps the replacement’s settings, so check those before you run `botmop restore` again.
+Before Botmop removes a whole worktree, it copies the files in it that Git doesn’t have, such as `.env`, a local database or a file you left in a build folder. **Keep every Botmop you run, including the one your schedule runs, on 0.3.3 or later while copies or moved-aside worktrees remain.** An earlier one doesn’t know about the copies.
+
+`botmop restore` puts them back with the commit, and only into the worktree it restored. It never replaces a file that is already there. If a different file is in the way, restore says how many and keeps the copy. Compare the two, move yours aside if you want the saved one, and run `botmop restore` again. If you keep yours, the copy goes at its time limit. If restore stops for another reason, it says where the copy is, and running `botmop restore` again finishes the job. Files keep their group when you belong to it. Otherwise Botmop takes away the group’s access, so set the group again for a service that reads the file through it. Before any file is back, the worktree and the folders around the files give nobody more access than they did before. A copied folder that someone replaced between two restores keeps the replacement’s settings, so check those before you run `botmop restore` again.
 
 | Copied | Not copied |
 | --- | --- |
@@ -19,6 +21,8 @@ Before Botmop removes a whole worktree, it copies the files in it that Git doesn
 **If Botmop can’t make the copy and read it back, it doesn’t remove the worktree.** The error names the file.
 
 `botmop restore` deletes the copy once every file is back and saved to disk. Botmop deletes any other copy 30 days after the removal or the last restore, at the next scheduled run or whole-worktree removal. Choose another time, see how much space the copies use, or delete one now.
+
+A copy for a cleanup that didn’t finish stays past that time, because it may be the only one. `botmop status` lists it with what you can do: `botmop restore <ID>` brings the worktree back, or `botmop discard <ID>` [finishes the cleanup](#finish-an-interrupted-cleanup). Then the copy goes like any other.
 
 ```sh
 botmop config copies --days 14
