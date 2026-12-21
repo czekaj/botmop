@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.4
+
+- Nothing changes for users. A test of how Botmop sees running programs on Linux could fail now and then and stop a release. It now waits for a brief copy of the test program to go before it looks.
+
 ## 0.3.3
 
 - Clean a Swift `.build` folder whose package ships a resource named like local data, such as a test’s `cert.pem` or `fixtures.sqlite`. Such a folder used to stay with “Local data or credentials inside”. A copy in the build passes when Git tracks a file of the same name in the package with the same contents. An edited copy, one whose original Git doesn’t track, and any other file under such a name still keep the folder.
