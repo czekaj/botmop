@@ -5899,6 +5899,26 @@ fn a_restore_that_cannot_change_the_copy_changes_nothing() {
     assert!(!copy.exists());
 }
 #[test]
+fn a_worktree_whose_settings_change_during_removal_stays() {
+    // The owner keeps others out after Botmop copied the files.
+    struct Tighten(PathBuf);
+    impl Host for Tighten {
+        fn snapshot(&self) -> Activity {
+            if self.0.exists() {
+                fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            Activity::default()
+        }
+    }
+    let mut f = with_local_files();
+    chmod(&f.tree.path, 0o755);
+    let plan = f.review().unwrap();
+    let host = Tighten(f.j.stage("R000001"));
+    let e = maintenance::remove_checkout(&mut f.j, plan, &host, f.now).unwrap_err();
+    assert!(format!("{e:#}").contains("settings"), "{e:#}");
+    assert!(f.j.stage("R000001").join(".env").is_file());
+}
+#[test]
 fn a_copy_that_names_no_worktree_is_given_to_none() {
     let mut f = with_local_files();
     let plan = f.review().unwrap();
@@ -6027,13 +6047,29 @@ fn commands_say_what_is_kept_without_naming_it() {
     assert!(refused.contains("copy of 3 local files"), "{refused}");
 
     // A cleanup that didn't finish keeps its copy, and says so.
-    let mut j = f.command_journal();
-    j.data.receipts[0].phase = Phase::Held;
-    j.save().unwrap();
-    close(j);
+    let set = |phase: Phase| {
+        let mut j = f.command_journal();
+        j.data.receipts[0].phase = phase;
+        j.save().unwrap();
+        let record = copies::folder(&j.dir, "R000001").join("record.json");
+        close(j);
+        record
+    };
+    set(Phase::Held);
     let status = show(&["status"]);
     let kept = "3 local files  ·  19 B  ·  kept until this cleanup ends";
     assert!(status.contains(kept), "{status}");
+    // So is a restore that didn't put every file back.
+    set(Phase::Restored);
+    let status = show(&["status"]);
+    assert!(status.contains("not all back yet"), "{status}");
+
+    // A copy that can't be read doesn't hide the rest.
+    let record = set(Phase::Held);
+    fs::write(&record, "{").unwrap();
+    let status = show(&["status"]);
+    assert!(status.contains("R000001  Held"), "{status}");
+    assert!(status.contains("Cannot read the copy"), "{status}");
 }
 
 #[test]

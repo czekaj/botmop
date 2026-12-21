@@ -337,6 +337,23 @@ fn around(t: &Tree, items: &[Item]) -> Result<Vec<Around>> {
     }
     Ok(found.into_values().collect())
 }
+/// Whether the worktree and the folders around the files still give what the
+/// copy noted. A restore would bring back the older settings otherwise.
+pub fn unchanged(dir: &Path, id: &str, root: &Path) -> Result<()> {
+    let Some(saved) = load(dir, id)? else {
+        return Ok(());
+    };
+    for a in &saved.around {
+        let place = place(root, &a.path);
+        let m = fs::symlink_metadata(&place)?;
+        ensure!(
+            m.is_dir() && m.mode() & 0o777 == a.mode && m.gid() == a.group,
+            "The settings of {} changed after Botmop copied the local files",
+            place.display()
+        );
+    }
+    Ok(())
+}
 /// Where a path in the worktree is. An empty one is the worktree itself.
 fn place(root: &Path, rel: &Path) -> PathBuf {
     if rel.as_os_str().is_empty() {

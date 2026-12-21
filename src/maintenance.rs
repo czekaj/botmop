@@ -877,6 +877,8 @@ fn finish_checkout(
         "--",
         staged.to_str().context("invalid worktree path")?,
     ];
+    copies::unchanged(&j.dir, &r.id, &staged)
+        .with_context(|| format!("Recover with botmop restore {}", r.id))?;
     match retire.evidence {
         // A person chose this one. A rule has shown the merge again already.
         Evidence::Integrated { base, tip, days } if retire.grant.is_none() => {

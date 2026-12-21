@@ -1372,7 +1372,10 @@ fn execute(cli: Cli) -> Result<()> {
                         .default_method
                         .map_or("Choose at first cleanup", Method::label)
                 );
-                let kept = copies::list(&dir)?;
+                let kept = copies::list(&dir).unwrap_or_else(|e| {
+                    println!("Copies of local files  Cannot read them. {e}");
+                    vec![]
+                });
                 if !kept.is_empty() {
                     println!(
                         "Copies of local files  {}  ·  {}  ·  kept for {}",
@@ -1413,12 +1416,13 @@ fn execute(cli: Cli) -> Result<()> {
                 }
             }
             let mut shown = 0;
-            for r in state
-                .receipts
-                .iter()
-                .rev()
-                .filter(|r| r.pending() || matches!(cli.cmd, Some(Cmd::History)))
-            {
+            for r in state.receipts.iter().rev() {
+                let read = copies::of(&dir, r);
+                // A restore that hasn't put back every local file isn't done.
+                let unfinished = r.phase == journal::Phase::Restored && matches!(read, Ok(Some(_)));
+                if !(r.pending() || unfinished || matches!(cli.cmd, Some(Cmd::History))) {
+                    continue;
+                }
                 shown += 1;
                 println!(
                     "{}  {:?}  {}  {}",
@@ -1436,21 +1440,39 @@ fn execute(cli: Cli) -> Result<()> {
                         println!("         {}", console::human_path(path));
                     }
                 }
+                // One copy that can't be read doesn't hide the others.
+                let kept = match read {
+                    Ok(kept) => kept,
+                    Err(e) => {
+                        println!("         Cannot read the copy of its local files. {e}");
+                        None
+                    }
+                };
                 if r.phase == journal::Phase::Removed
-                    && let Some(kept) = copies::of(&dir, r)?
+                    && let Some(kept) = &kept
                 {
                     println!(
                         "         {}  ·  kept until {}  ·  botmop restore {}",
-                        console::local_files(&kept),
+                        console::local_files(kept),
+                        console::date(kept.at + copies::limit(&dir)? * DAY),
+                        r.id
+                    );
+                }
+                if r.phase == journal::Phase::Restored
+                    && let Some(kept) = &kept
+                {
+                    println!(
+                        "         {}  ·  not all back yet  ·  kept until {}  ·  botmop restore {}",
+                        console::local_files(kept),
                         console::date(kept.at + copies::limit(&dir)? * DAY),
                         r.id
                     );
                 }
                 if r.pending() {
-                    if let Some(kept) = copies::of(&dir, r)? {
+                    if let Some(kept) = &kept {
                         println!(
                             "         {}  ·  kept until this cleanup ends",
-                            console::local_files(&kept)
+                            console::local_files(kept)
                         );
                     }
                     let left = dir.join(&r.id);
