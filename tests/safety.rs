@@ -1349,6 +1349,19 @@ fn a_changed_pnpm_install_keeps_its_worktree_and_says_why() {
         assert_eq!(reason(path), "unknown_package", "{file}");
         fs::remove_file(f.tree.path.join(file)).unwrap();
     }
+    // A package names its folders as it likes, such as `dist/db` for its
+    // database code. A file named like local data still keeps the install.
+    let package = "node_modules/.pnpm/vue@3.5.22/node_modules/vue";
+    for (file, verdict) in [
+        ("dist/db/index.js", "ready"),
+        ("dist/notes.db", "sensitive_file"),
+    ] {
+        let added = f.put(&format!("{package}/{file}"), "export {}");
+        age(&added);
+        assert_eq!(reason(top), verdict, "{file}");
+        fs::remove_file(&added).unwrap();
+    }
+    fs::remove_dir(vue.join("dist/db")).unwrap();
     // A link to anything but a package of the install or a project of the
     // workspace.
     let link = f.tree.path.join("packages/web/node_modules/elsewhere");

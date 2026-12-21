@@ -51,11 +51,14 @@ impl Install {
     fn modules(&self) -> PathBuf {
         self.workspace.join("node_modules")
     }
-    /// Whether an entry whose name means local data elsewhere is pnpm's own,
-    /// in a store kept inside the install: its index, or one of the folders
-    /// it sorts files into by the first two characters of their hash, such
-    /// as `db`.
+    /// Whether an entry whose name means local data elsewhere is pnpm's or a
+    /// package's own. A store kept inside the install has its index, and
+    /// sorts files into folders by the first two characters of their hash,
+    /// such as `db`. A package names its folders as it likes, such as
+    /// `dist/db` for its database code. The check still reads every file in
+    /// them.
     pub(super) fn keeps(&self, root: &Path, e: &Entry) -> bool {
+        let named = |name: &str| e.directory && !name.starts_with('.');
         root == self.modules()
             && match parts(&e.relative)[..] {
                 [
@@ -64,6 +67,8 @@ impl Install {
                     "index.db" | "index.db-wal" | "index.db-shm",
                 ] => numbered(v) && !e.directory,
                 [".pnpm-store", v, "files", dir] => numbered(v) && e.directory && hex(dir, 2),
+                [".pnpm-store", v, "links", .., name] => numbered(v) && named(name),
+                [".pnpm", dir, "node_modules", .., name] => dir != "node_modules" && named(name),
                 _ => false,
             }
     }
