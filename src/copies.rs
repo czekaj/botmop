@@ -175,11 +175,20 @@ pub fn save(
     let to = folder(dir, id);
     // A removal that stopped before it began can leave a copy of files that
     // this worktree still has. Any other copy may be the last one.
-    ensure!(
-        load(dir, id)?.is_none_or(|left| left.worktree == worktree),
-        "{} has a copy from another worktree. Move it somewhere else first",
-        to.display()
-    );
+    if let Some(left) = load(dir, id)? {
+        ensure!(
+            left.worktree == worktree,
+            "{} has a copy from another worktree. Move it somewhere else first",
+            to.display()
+        );
+        // So may one that a restore began to put back, which a journal that
+        // was started again can give this number.
+        ensure!(
+            left.restored.is_none(),
+            "{} has local files that a restore didn't finish putting back. Move it somewhere else first",
+            to.display()
+        );
+    }
     remove(dir, id)?;
     let mut items = vec![];
     for top in t.untracked()? {

@@ -1445,13 +1445,15 @@ fn bring_back(j: &mut Journal, i: usize, now: u64) -> Result<()> {
 }
 /// Whether this is the worktree that a restore was making when Botmop stopped.
 fn remade(r: &Receipt, t: &Tree, staged: &Path) -> bool {
-    let made = if r.phase == Phase::Removed {
-        let branch = format!("botmop/recover-{}", r.id);
-        t.branch.as_deref() == Some(branch.as_str()) && t.head == r.tree.head
-    } else {
-        t.root_id == r.tree.root_id && t.admin_id == r.tree.admin_id && disk::vacant(staged)
-    };
-    made && t.repo_id == r.tree.repo_id
+    // Git moved the same worktree back. The journal reads a cleanup whose
+    // staging is empty as finished, so this can also be a Removed receipt.
+    let moved =
+        t.root_id == r.tree.root_id && t.admin_id == r.tree.admin_id && disk::vacant(staged);
+    let branch = format!("botmop/recover-{}", r.id);
+    let added = r.phase == Phase::Removed
+        && t.branch.as_deref() == Some(branch.as_str())
+        && t.head == r.tree.head;
+    (moved || added) && t.repo_id == r.tree.repo_id
 }
 /// Note that the worktree is back.
 fn back(

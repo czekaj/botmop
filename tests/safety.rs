@@ -3126,19 +3126,25 @@ fn a_local_merge_undone_while_the_worktree_is_moved_aside_keeps_it() {
 }
 #[test]
 fn a_restore_that_stopped_after_git_moved_the_worktree_back_finishes() {
-    let mut f = worked(CLAUDE, Some(3));
-    on_main(&f, 0, &MERGE);
-    for hour in &CHECKS[..3] {
-        check_here(&mut f, &Idle, *hour);
+    // The journal reads a cleanup whose staging is empty as finished.
+    for removed in [false, true] {
+        let mut f = worked(CLAUDE, Some(3));
+        on_main(&f, 0, &MERGE);
+        for hour in &CHECKS[..3] {
+            check_here(&mut f, &Idle, *hour);
+        }
+        assert_eq!(f.j.data.receipts[0].phase, Phase::Staged);
+        // Botmop stopped after Git moved it back, before noting that.
+        let staged = f.j.stage("R000001");
+        let (from, to) = (staged.to_str().unwrap(), f.tree.path.to_str().unwrap());
+        git(&f.tree.repo, &["worktree", "move", "--", from, to]);
+        if removed {
+            f.j.data.receipts[0].phase = Phase::Removed;
+        }
+        maintenance::restore(&mut f.j, "R000001", f.now).unwrap();
+        assert_eq!(f.j.data.receipts[0].phase, Phase::Restored, "{removed}");
+        assert!(f.tree.path.join("feature.js").is_file(), "{removed}");
     }
-    assert_eq!(f.j.data.receipts[0].phase, Phase::Staged);
-    // Botmop stopped after Git moved it back, before noting that.
-    let staged = f.j.stage("R000001");
-    let (from, to) = (staged.to_str().unwrap(), f.tree.path.to_str().unwrap());
-    git(&f.tree.repo, &["worktree", "move", "--", from, to]);
-    maintenance::restore(&mut f.j, "R000001", f.now).unwrap();
-    assert_eq!(f.j.data.receipts[0].phase, Phase::Restored);
-    assert!(f.tree.path.join("feature.js").is_file());
 }
 /// Links in Git to a file beside them, to one outside and to nothing.
 fn with_links(path: &str, agent_days: Option<u64>) -> (Fixture, PathBuf) {
@@ -5742,6 +5748,22 @@ fn a_link_in_a_tracked_folder_comes_back() {
     assert_eq!(maintenance::restore(&mut f.j, &id, f.now).unwrap(), 1);
     let link = fs::read_link(f.tree.path.join("a/b/shared")).unwrap();
     assert_eq!(link, Path::new("/nowhere/shared"));
+}
+#[test]
+fn a_copy_that_a_restore_is_using_stops_a_removal() {
+    let f = with_local_files();
+    let rebuilt = |rel: &Path| copies::rebuilt(&f.tree, rel);
+    copies::save(&f.j.dir, "R000001", &f.tree, &rebuilt, f.now).unwrap();
+    // A restore of the same worktree began to put files back. Then a journal
+    // started again gives the number to its next removal.
+    copies::hand_to(&f.j.dir, "R000001", &f.tree, &f.tree, f.now).unwrap();
+    let e = copies::save(&f.j.dir, "R000001", &f.tree, &rebuilt, f.now).unwrap_err();
+    assert!(
+        format!("{e:#}").contains("didn't finish putting back"),
+        "{e:#}"
+    );
+    let kept = copies::folder(&f.j.dir, "R000001").join("files/.env");
+    assert_eq!(fs::read_to_string(kept).unwrap(), "TOKEN=hunter2");
 }
 #[test]
 fn a_second_restore_gives_files_only_to_the_worktree_it_made() {
