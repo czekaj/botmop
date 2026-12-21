@@ -5689,6 +5689,19 @@ fn a_restore_tried_again_and_again_notes_each_folder_once() {
     }
 }
 #[test]
+fn a_copy_of_only_a_link_comes_back() {
+    let mut f = Fixture::new();
+    f.site();
+    fs::write(f.tree.repo.join(".git/info/exclude"), "shared\n").unwrap();
+    symlink("/nowhere/shared", f.tree.path.join("shared")).unwrap();
+    let plan = f.review().unwrap();
+    let id = maintenance::remove_checkout(&mut f.j, plan, &Idle, f.now).unwrap();
+    assert!(copies::folder(&f.j.dir, &id).exists());
+    assert_eq!(maintenance::restore(&mut f.j, &id, f.now).unwrap(), 1);
+    let link = fs::read_link(f.tree.path.join("shared")).unwrap();
+    assert_eq!(link, Path::new("/nowhere/shared"));
+}
+#[test]
 fn a_second_restore_gives_files_only_to_the_worktree_it_made() {
     let mut f = with_local_files();
     let plan = f.review().unwrap();

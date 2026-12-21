@@ -251,6 +251,8 @@ pub fn save(
     // The copy has to outlast a crash before anything goes: each folder in
     // it, the record's name, and the folders that hold the copy.
     let files = to.join(FILES);
+    // A copy of links alone has no folder for files yet.
+    disk::private_folder(&files)?;
     let mut folders = std::collections::BTreeSet::from([files.clone()]);
     for item in &saved.items {
         let place = files.join(&item.path);
