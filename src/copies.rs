@@ -69,6 +69,10 @@ pub struct Saved {
     items: Vec<Item>,
 }
 impl Saved {
+    /// Whether a restore named the worktree that gets the files.
+    pub fn handed(&self) -> bool {
+        self.restored.is_some()
+    }
     /// Files and links. The folders only hold them.
     pub fn files(&self) -> usize {
         let held = |i: &&Item| !matches!(i.content, Content::Folder);
@@ -334,6 +338,13 @@ pub fn hand_to(dir: &Path, id: &str, removed: &Tree, to: &Tree, now: u64) -> Res
         folder(dir, id).display()
     );
     (saved.at, saved.restored) = (now, Some(recipient));
+    journal::store(&folder(dir, id), RECORD, &saved)
+}
+
+/// Start the time limit again, because someone is restoring the worktree.
+pub fn renew(dir: &Path, id: &str, now: u64) -> Result<()> {
+    let mut saved = load(dir, id)?.context("the copy is gone")?;
+    saved.at = now;
     journal::store(&folder(dir, id), RECORD, &saved)
 }
 

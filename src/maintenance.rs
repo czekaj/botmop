@@ -1301,6 +1301,10 @@ pub fn restore(j: &mut Journal, id: &str, now: u64) -> Result<usize> {
         // earlier Botmop also restores without them.
         return local_files(j, id, &r.tree, now);
     }
+    if kept && matches!(r.phase, Phase::Removed | Phase::Removing) {
+        // A restore that stops partway still leaves the copy its full time.
+        copies::renew(&j.dir, id, now)?;
+    }
     bring_back(j, i, now)?;
     if !kept {
         return Ok(0);
@@ -1410,16 +1414,41 @@ fn bring_back(j: &mut Journal, i: usize, now: u64) -> Result<()> {
                     .any(|s| s.starts_with("filter.") || s.starts_with("include")),
                 "custom Git configuration"
             );
+            // Git makes the worktree where only Botmop works, so the copy
+            // names it before anyone can put another one in its place.
+            let branch = format!("botmop/recover-{id}");
+            if disk::vacant(&staged) {
+                git::run(
+                    &r.tree.repo,
+                    &[
+                        "worktree",
+                        "add",
+                        "-b",
+                        &branch,
+                        "--",
+                        staged.to_str().unwrap(),
+                        &retirement.recovery_ref,
+                    ],
+                )?;
+            }
+            let made = git::lookup(&r.tree.repo, &staged)?;
+            ensure!(
+                made.branch.as_deref() == Some(branch.as_str())
+                    && made.head == r.tree.head
+                    && made.repo_id == r.tree.repo_id,
+                "staging changed"
+            );
+            if files_gone && copies::of(&j.dir, &j.data.receipts[i])?.is_some() {
+                copies::hand_to(&j.dir, id, &r.tree, &made, now)?;
+            }
             git::run(
                 &r.tree.repo,
                 &[
                     "worktree",
-                    "add",
-                    "-b",
-                    &format!("botmop/recover-{id}"),
+                    "move",
                     "--",
+                    staged.to_str().unwrap(),
                     original.to_str().unwrap(),
-                    &retirement.recovery_ref,
                 ],
             )?;
         } else {
@@ -1449,6 +1478,7 @@ fn remade(r: &Receipt, t: &Tree, staged: &Path) -> bool {
     // staging is empty as finished, so this can also be a Removed receipt.
     let moved =
         t.root_id == r.tree.root_id && t.admin_id == r.tree.admin_id && disk::vacant(staged);
+    // Or Git made it from the recovery branch.
     let branch = format!("botmop/recover-{}", r.id);
     let added = r.phase == Phase::Removed
         && t.branch.as_deref() == Some(branch.as_str())
@@ -1464,15 +1494,29 @@ fn back(
     files_gone: bool,
     now: u64,
 ) -> Result<()> {
+    let id = j.data.receipts[i].id.clone();
+    let kept = match files_gone {
+        true => copies::of(&j.dir, &j.data.receipts[i])?,
+        false => None,
+    };
+    if let Some(saved) = &kept {
+        // Botmop names a worktree it makes before the worktree leaves staging.
+        // One that got to the path another way may be someone else's.
+        let same = t.root_id == removed.root_id && t.admin_id == removed.admin_id;
+        ensure!(
+            same || saved.handed(),
+            "Botmop can't tell whether {} is the worktree it restored, so it didn't put back its local files. They are in {}",
+            t.path.display(),
+            copies::folder(&j.dir, &id).display()
+        );
+    }
     j.data.pins.insert(t.id());
-    // Name the worktree that gets the local files before the receipt says it's
-    // back, so a restore that stops in between can't give them to another one.
-    // If that fails, the receipt stays as it was, and the next restore checks
-    // again that the worktree is the one it made. The pin keeps the schedule
-    // away from the worktree meanwhile.
-    if files_gone && copies::of(&j.dir, &j.data.receipts[i])?.is_some() {
+    if kept.is_some() {
+        // Name the worktree that gets the local files before the receipt says
+        // it's back. If that fails, the receipt stays as it was, and the next
+        // restore checks the worktree again. The pin keeps the schedule away
+        // from the worktree meanwhile.
         j.save()?;
-        let id = j.data.receipts[i].id.clone();
         copies::hand_to(&j.dir, &id, removed, t, now)?;
     }
     j.mark(i, Phase::Restored, now)

@@ -6,7 +6,7 @@
 - Remove finished worktrees on a schedule in projects that keep symbolic links in Git, such as `CLAUDE.md` pointing to `AGENTS.md`. Botmop never follows a link, so a file outside the worktree that one points to stays. A changed link, or one Git doesn’t track, keeps the worktree.
 - Cover agent worktrees on every branch with one rule, whatever the agent called the branch. `botmop init` asks, and `botmop auto merged --agents` takes `--any-branch` in place of `--prefix`. The work in each worktree still has to be merged, and one on the target branch stays. Rules you approved with a prefix keep it.
 - Recover local files such as `.env` or a database with a removed worktree. Botmop copies them before it removes anything, and `botmop restore` brings them back with the commit. It makes no copy of `node_modules`, builds it recognizes or caches that carry the standard `CACHEDIR.TAG`. If it can’t make and check the copy, the worktree stays.
-- Keep those copies for 30 days, or choose another time with `botmop config copies --days 14`. `botmop status` shows how much space they use, and `botmop discard <RECEIPT>` deletes one right away.
+- Keep those copies for 30 days after the removal or the last restore, or choose another time with `botmop config copies --days 14`. `botmop status` shows how much space they use, and `botmop discard <RECEIPT>` deletes one right away.
 - Stay on this version or a later one while Botmop keeps copies or has worktrees moved aside. An earlier Botmop doesn’t know about the copies. Its `botmop restore` brings back only what Git has. Its schedule can remove a worktree that was moved aside without copying its local files, and can delete a removed worktree’s commit after 30 days even when you keep copies longer.
 
 ## 0.3.2

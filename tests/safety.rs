@@ -5631,28 +5631,84 @@ fn a_restore_that_stopped_after_git_made_the_worktree_finishes() {
     let plan = f.review().unwrap();
     let id = maintenance::remove_checkout(&mut f.j, plan, &Idle, f.now).unwrap();
     let path = f.tree.path.to_str().unwrap().to_owned();
-    let add = |branch: &str, from: &str| {
-        git(
-            &f.tree.repo,
-            &["worktree", "add", "-b", branch, "--", &path, from],
-        );
+    let branch = format!("botmop/recover-{id}");
+    let add = |at: &str, branch: &[&str], from: &str| {
+        let add = [&["worktree", "add"], branch, &["--", at, from]].concat();
+        git(&f.tree.repo, &add);
     };
     // Someone else's worktree in its place still stops it.
-    add("other", "main");
+    add(&path, &["-b", "other"], "main");
     maintenance::restore(&mut f.j, &id, f.now).unwrap_err();
     git(&f.tree.repo, &["worktree", "remove", "--force", &path]);
 
-    // Botmop stopped after Git made it, before noting that.
+    // So does one from the recovery branch that Botmop didn't name, because
+    // it can't tell that from a worktree someone put there.
     add(
-        &format!("botmop/recover-{id}"),
+        &path,
+        &["-b", &branch],
         &format!("refs/botmop/recovery/{id}"),
     );
+    let e = maintenance::restore(&mut f.j, &id, f.now).unwrap_err();
+    assert!(format!("{e:#}").contains("can't tell whether"), "{e:#}");
+    assert!(!f.tree.path.join(".env").exists());
     assert_eq!(f.j.data.receipts[0].phase, Phase::Removed);
+    git(&f.tree.repo, &["worktree", "remove", "--force", &path]);
+
+    // Botmop stopped after Git made it in staging, before or after naming it.
+    let staged = f.j.stage(&id);
+    add(staged.to_str().unwrap(), &[], &branch);
     maintenance::restore(&mut f.j, &id, f.now).unwrap();
     assert_eq!(f.j.data.receipts[0].phase, Phase::Restored);
     let env = fs::read_to_string(f.tree.path.join(".env")).unwrap();
     assert_eq!(env, "TOKEN=hunter2");
     assert!(!copies::folder(&f.j.dir, &id).exists());
+}
+#[test]
+fn a_restore_names_the_worktree_before_it_leaves_staging() {
+    let mut f = with_local_files();
+    let plan = f.review().unwrap();
+    let id = maintenance::remove_checkout(&mut f.j, plan, &Idle, f.now).unwrap();
+    // Botmop made the worktree, named it and moved it into place, then
+    // stopped before the receipt said so.
+    let staged = f.j.stage(&id);
+    let (staged, path) = (staged.to_str().unwrap(), f.tree.path.to_str().unwrap());
+    let branch = format!("botmop/recover-{id}");
+    let from = format!("refs/botmop/recovery/{id}");
+    git(
+        &f.tree.repo,
+        &["worktree", "add", "-b", &branch, "--", staged, &from],
+    );
+    let made = git::lookup(&f.tree.repo, Path::new(staged)).unwrap();
+    copies::hand_to(&f.j.dir, &id, &f.tree, &made, f.now).unwrap();
+    git(&f.tree.repo, &["worktree", "move", "--", staged, path]);
+
+    // Someone removes it and makes another from the same branch.
+    git(&f.tree.repo, &["worktree", "remove", "--force", path]);
+    git(&f.tree.repo, &["worktree", "add", "--", path, &branch]);
+    let e = maintenance::restore(&mut f.j, &id, f.now).unwrap_err();
+    assert!(
+        format!("{e:#}").contains("isn't the worktree Botmop restored"),
+        "{e:#}"
+    );
+    assert!(!f.tree.path.join(".env").exists());
+    assert!(copies::folder(&f.j.dir, &id).join("files/.env").is_file());
+}
+#[test]
+fn a_restore_gives_the_copy_its_full_time_again() {
+    let mut f = with_local_files();
+    let plan = f.review().unwrap();
+    let id = maintenance::remove_checkout(&mut f.j, plan, &Idle, f.now).unwrap();
+    // A restore the day before the limit doesn't finish.
+    let path = f.tree.path.to_str().unwrap();
+    git(
+        &f.tree.repo,
+        &["worktree", "add", "-b", "other", "--", path, "main"],
+    );
+    let late = f.now + (copies::DAYS - 1) * DAY;
+    maintenance::restore(&mut f.j, &id, late).unwrap_err();
+    let after = f.now + (copies::DAYS + 1) * DAY;
+    copies::expire(&f.j.dir, &f.j.data.receipts, after).unwrap();
+    assert!(copies::folder(&f.j.dir, &id).join("files/.env").is_file());
 }
 #[test]
 fn restore_puts_files_into_a_folder_it_may_write_to_but_not_read() {
@@ -5791,36 +5847,21 @@ fn a_second_restore_gives_files_only_to_the_worktree_it_made() {
     assert!(!f.tree.path.join(".env").exists() && kept.is_file());
 }
 #[test]
-fn a_restore_that_cannot_note_the_worktree_it_made_stays_unfinished() {
+fn a_restore_that_cannot_change_the_copy_changes_nothing() {
     let mut f = with_local_files();
     let plan = f.review().unwrap();
     let id = maintenance::remove_checkout(&mut f.j, plan, &Idle, f.now).unwrap();
-    let pinned = |f: &Fixture, t: &Tree| {
-        let saved = fs::read(f.j.dir.join("journal.json")).unwrap();
-        let saved: serde_json::Value = serde_json::from_slice(&saved).unwrap();
-        saved["pins"].as_array().unwrap().contains(&t.id().into())
-    };
-    // Botmop can't note which worktree gets the local files.
+    // Botmop can't note that a restore began, or which worktree gets the files.
     let copy = copies::folder(&f.j.dir, &id);
     let access = mode(&copy);
     chmod(&copy, 0o500);
     maintenance::restore(&mut f.j, &id, f.now).unwrap_err();
     chmod(&copy, access);
     assert_eq!(f.j.data.receipts[0].phase, Phase::Removed);
-    let made = git::lookup(&f.tree.repo, &f.tree.path).unwrap();
-    assert!(pinned(&f, &made));
+    assert!(disk::vacant(&f.tree.path) && disk::vacant(&f.j.stage(&id)));
 
-    // Someone moves it away and makes another worktree in its place.
-    let path = f.tree.path.to_str().unwrap().to_owned();
-    let away = format!("{path}-moved");
-    git(&f.tree.repo, &["worktree", "move", &path, &away]);
-    git(
-        &f.tree.repo,
-        &["worktree", "add", "-b", "next", &path, "main"],
-    );
-    maintenance::restore(&mut f.j, &id, f.now).unwrap_err();
-    assert!(!f.tree.path.join(".env").exists());
-    assert!(copy.join("files/.env").is_file());
+    assert_eq!(maintenance::restore(&mut f.j, &id, f.now).unwrap(), 3);
+    assert!(!copy.exists());
 }
 #[test]
 fn another_worktrees_copy_under_the_same_number_stays() {
