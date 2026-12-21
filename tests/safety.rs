@@ -3098,7 +3098,7 @@ fn a_local_merge_undone_in_the_undo_hour_brings_the_worktree_back() {
 #[test]
 fn a_local_merge_undone_while_the_worktree_is_moved_aside_keeps_it() {
     // At each look at running programs in the hour that moves it aside.
-    for at in 1..=2 {
+    for at in 1..=3 {
         let mut f = worked(CLAUDE, Some(3));
         on_main(&f, 0, &MERGE);
         for hour in &CHECKS[..2] {
@@ -3113,10 +3113,14 @@ fn a_local_merge_undone_while_the_worktree_is_moved_aside_keeps_it() {
         let log = check_here(&mut f, &host, CHECKS[2]);
         assert!(host.looks.get() >= at, "{at}: {log}");
         let staged = f.j.data.receipts.iter().any(|r| r.phase == Phase::Staged);
-        assert!(
-            !staged && f.tree.path.join("feature.js").is_file(),
-            "{at}: {log}"
-        );
+        assert!(!staged, "{at}: {log}");
+        // The last look comes after the move. Then it waits aside for restore.
+        let aside = at == 3;
+        assert_eq!(!f.tree.path.exists(), aside, "{at}: {log}");
+        if aside {
+            maintenance::restore(&mut f.j, "R000001", now).unwrap();
+        }
+        assert!(f.tree.path.join("feature.js").is_file(), "{at}: {log}");
     }
 }
 #[test]

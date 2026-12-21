@@ -552,7 +552,7 @@ fn stage_checkout(
         t,
         Retirement {
             grant: Some(rule.id.clone()),
-            evidence: proof.evidence,
+            evidence: proof.evidence.clone(),
             digest: digest.clone(),
             generated: generated.clone(),
             recovery_ref: String::new(),
@@ -569,6 +569,15 @@ fn stage_checkout(
     );
     check_idle(j, ctx.processes, &current, &t.path)?;
     still_quiet(j, rule, t)?;
+    // And after this look too. If it changed, the worktree waits aside for
+    // botmop restore, as after any check here.
+    if proof.tip.is_some() {
+        let again = merge_proof(&current, rule, ctx.provider, now)?;
+        ensure!(
+            again.evidence == proof.evidence && again.waiting(now).is_none(),
+            "merge changed"
+        );
+    }
     // The undo hour starts here. The check may have begun long before.
     j.mark(i, Phase::Staged, ctx.processes.now(now))?;
     Ok(id)
