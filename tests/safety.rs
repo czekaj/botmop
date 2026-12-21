@@ -5791,6 +5791,38 @@ fn a_second_restore_gives_files_only_to_the_worktree_it_made() {
     assert!(!f.tree.path.join(".env").exists() && kept.is_file());
 }
 #[test]
+fn a_restore_that_cannot_note_the_worktree_it_made_stays_unfinished() {
+    let mut f = with_local_files();
+    let plan = f.review().unwrap();
+    let id = maintenance::remove_checkout(&mut f.j, plan, &Idle, f.now).unwrap();
+    let pinned = |f: &Fixture, t: &Tree| {
+        let saved = fs::read(f.j.dir.join("journal.json")).unwrap();
+        let saved: serde_json::Value = serde_json::from_slice(&saved).unwrap();
+        saved["pins"].as_array().unwrap().contains(&t.id().into())
+    };
+    // Botmop can't note which worktree gets the local files.
+    let copy = copies::folder(&f.j.dir, &id);
+    let access = mode(&copy);
+    chmod(&copy, 0o500);
+    maintenance::restore(&mut f.j, &id, f.now).unwrap_err();
+    chmod(&copy, access);
+    assert_eq!(f.j.data.receipts[0].phase, Phase::Removed);
+    let made = git::lookup(&f.tree.repo, &f.tree.path).unwrap();
+    assert!(pinned(&f, &made));
+
+    // Someone moves it away and makes another worktree in its place.
+    let path = f.tree.path.to_str().unwrap().to_owned();
+    let away = format!("{path}-moved");
+    git(&f.tree.repo, &["worktree", "move", &path, &away]);
+    git(
+        &f.tree.repo,
+        &["worktree", "add", "-b", "next", &path, "main"],
+    );
+    maintenance::restore(&mut f.j, &id, f.now).unwrap_err();
+    assert!(!f.tree.path.join(".env").exists());
+    assert!(copy.join("files/.env").is_file());
+}
+#[test]
 fn another_worktrees_copy_under_the_same_number_stays() {
     // A journal that someone deleted and started again reuses the number.
     let mut f = with_local_files();

@@ -724,9 +724,16 @@ fn write_new(
         .set_permissions(Permissions::from_mode(mode))?;
     file.as_file().sync_all()?;
     ensure!(digest(file.path())? == digest_of, "the copy differs");
-    match at::linkat(at::CWD, file.path(), at::CWD, to, AtFlags::empty()) {
+    // A move leaves no second name in the copy. One left there by a restore
+    // that stopped would keep the copy from being deleted.
+    let temporary = file.into_temp_path();
+    match at::renameat_with(at::CWD, &*temporary, at::CWD, to, RenameFlags::NOREPLACE) {
         Err(rustix::io::Errno::EXIST) => anyhow::bail!("another file is in the way"),
-        linked => Ok(linked?),
+        moved => {
+            moved?;
+            temporary.keep()?;
+            Ok(())
+        }
     }
 }
 /// Copy a file to a new place and read both to be sure that they match.

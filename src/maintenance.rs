@@ -1467,10 +1467,13 @@ fn back(
     j.data.pins.insert(t.id());
     // Name the worktree that gets the local files before the receipt says it's
     // back, so a restore that stops in between can't give them to another one.
-    // If this fails, the step that puts them back tries again.
-    if files_gone {
+    // If that fails, the receipt stays as it was, and the next restore checks
+    // again that the worktree is the one it made. The pin keeps the schedule
+    // away from the worktree meanwhile.
+    if files_gone && copies::of(&j.dir, &j.data.receipts[i])?.is_some() {
+        j.save()?;
         let id = j.data.receipts[i].id.clone();
-        copies::hand_to(&j.dir, &id, removed, t, now).ok();
+        copies::hand_to(&j.dir, &id, removed, t, now)?;
     }
     j.mark(i, Phase::Restored, now)
 }
