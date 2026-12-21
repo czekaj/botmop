@@ -27,7 +27,7 @@ A copy for a cleanup that didn’t finish stays past that time, because it may b
 - If any of the worktree is still in Botmop’s staging folder, or nothing was moved yet, run `botmop restore <ID>`. If you don’t want the worktree back, remove it afterwards with `git worktree remove`.
 - If nothing is left in staging, `botmop discard <ID>` [finishes the cleanup](#finish-an-interrupted-cleanup).
 
-After either, the copy goes as described above.
+After either, the copy goes as described above. A copy that no receipt has, such as one from a removal that stopped right after copying, also shows in `botmop status`, and `botmop discard <ID>` deletes it.
 
 ```sh
 botmop config copies --days 14

@@ -5910,13 +5910,16 @@ fn a_worktree_whose_settings_change_during_removal_stays() {
             Activity::default()
         }
     }
-    let mut f = with_local_files();
-    chmod(&f.tree.path, 0o755);
-    let plan = f.review().unwrap();
-    let host = Tighten(f.j.stage("R000001"));
-    let e = maintenance::remove_checkout(&mut f.j, plan, &host, f.now).unwrap_err();
-    assert!(format!("{e:#}").contains("settings"), "{e:#}");
-    assert!(f.j.stage("R000001").join(".env").is_file());
+    // The worktree, then a folder the copy has.
+    for rel in ["", "data"] {
+        let mut f = with_local_files();
+        chmod(&f.tree.path, 0o755);
+        let plan = f.review().unwrap();
+        let host = Tighten(f.j.stage("R000001").join(rel));
+        let e = maintenance::remove_checkout(&mut f.j, plan, &host, f.now).unwrap_err();
+        assert!(format!("{e:#}").contains("settings"), "{rel}: {e:#}");
+        assert!(f.j.stage("R000001").join(".env").is_file());
+    }
 }
 #[test]
 fn a_copy_that_names_no_worktree_is_given_to_none() {
@@ -6010,6 +6013,22 @@ fn copies_go_after_the_limit_a_person_chose() {
     assert_eq!(expire(&f).unwrap().len(), 1);
 }
 #[test]
+fn a_copy_that_no_receipt_has_can_be_found_and_discarded() {
+    // A removal stopped after it copied the files, before it noted itself.
+    let f = with_local_files();
+    let j = f.command_journal();
+    copies::save(&j.dir, "R000009", &f.tree, &|_| false, f.now).unwrap();
+    close(j);
+    let show = |args: &[&str]| {
+        let out = botmop(&f, args).output().unwrap();
+        String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).into_owned()
+    };
+    let status = show(&["status"]);
+    assert!(status.contains("R000009  Copy with no receipt"), "{status}");
+    let asked = show(&["discard", "R000009"]);
+    assert!(asked.contains("No receipt has it"), "{asked}");
+}
+#[test]
 fn commands_say_what_is_kept_without_naming_it() {
     let f = with_local_files();
     let show = |args: &[&str]| {
@@ -6070,6 +6089,12 @@ fn commands_say_what_is_kept_without_naming_it() {
     let status = show(&["status"]);
     assert!(status.contains("R000001  Held"), "{status}");
     assert!(status.contains("Cannot read the copy"), "{status}");
+    let saved: serde_json::Value = serde_json::from_str(&show(&["status", "--json"])).unwrap();
+    assert_eq!(saved["copies"]["unreadable"][0], "R000001");
+    // Nor a restore that didn't put every file back.
+    set(Phase::Restored);
+    let status = show(&["status"]);
+    assert!(status.contains("R000001  Restored"), "{status}");
 }
 
 #[test]

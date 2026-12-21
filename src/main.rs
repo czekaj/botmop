@@ -1062,12 +1062,17 @@ fn secret(prompt: &str) -> Result<String> {
     result
 }
 /// What people need to know about the copies, without what is in them.
+/// A copy that can't be read is listed by its receipt, and doesn't hide the rest.
 fn copies_json(dir: &Path) -> Result<serde_json::Value> {
-    let kept = copies::list(dir)?;
+    let (kept, unreadable) = copies::list(dir)?;
     let kept = kept.iter().map(
         |(id, c)| serde_json::json!({"receipt":id,"at":c.at,"files":c.files(),"bytes":c.bytes()}),
     );
-    Ok(serde_json::json!({"days":copies::limit(dir)?,"kept":kept.collect::<Vec<_>>()}))
+    Ok(serde_json::json!({
+        "days":copies::limit(dir)?,
+        "kept":kept.collect::<Vec<_>>(),
+        "unreadable":unreadable,
+    }))
 }
 fn keep_copies(days: Option<u64>, structured: bool) -> Result<()> {
     let dir = journal::location()?;
@@ -1221,11 +1226,36 @@ fn launchd() -> Result<()> {
     );
     Ok(())
 }
+/// A copy that no receipt has, such as one a removal made just before it
+/// stopped, or one from a journal that someone deleted and started again.
+fn discard_unclaimed(cli: &Cli, dir: &Path, id: &str) -> Result<()> {
+    let kept = copies::load(dir, id)?.context("receipt not found")?;
+    ensure!(!cli.json, "discarding a folder requires a terminal");
+    println!("{id}  No receipt");
+    println!(
+        "Permanently delete the copy of {}. No receipt has it, so restore can't use it. No undo.",
+        console::local_files(&kept)
+    );
+    if !confirm(&format!("DISCARD {id}"))? {
+        return Ok(());
+    }
+    let j = Journal::open(dir.to_path_buf())?;
+    // A removal may have given the number to a receipt meanwhile.
+    let unclaimed = j.data.receipts.iter().all(|r| r.id != id);
+    ensure!(
+        unclaimed && copies::load(&j.dir, id)?.as_ref() == Some(&kept),
+        "{id} changed while you decided. Nothing was deleted"
+    );
+    copies::remove(&j.dir, id)?;
+    write_log(&[format!("Discarded the copy for {id}")], false)
+}
 fn discard(cli: &Cli, id: &str) -> Result<()> {
     let dir = journal::location()?;
     let state = journal::load(&dir)?;
     let receipt = state.receipts.iter().find(|r| r.id == id);
-    let receipt = receipt.context("receipt not found")?;
+    let Some(receipt) = receipt else {
+        return discard_unclaimed(cli, &dir, id);
+    };
     ensure!(!cli.json, "discarding a folder requires a terminal");
     if !receipt.pending()
         && let Some(kept) = copies::of(&dir, receipt)?
@@ -1372,10 +1402,25 @@ fn execute(cli: Cli) -> Result<()> {
                         .default_method
                         .map_or("Choose at first cleanup", Method::label)
                 );
-                let kept = copies::list(&dir).unwrap_or_else(|e| {
+                let (kept, unreadable) = copies::list(&dir).unwrap_or_else(|e| {
                     println!("Copies of local files  Cannot read them. {e}");
-                    vec![]
+                    (vec![], vec![])
                 });
+                if !unreadable.is_empty() {
+                    println!(
+                        "Copies of local files  Cannot read the copy for {}",
+                        unreadable.join(", ")
+                    );
+                }
+                for (id, saved) in &kept {
+                    if state.receipts.iter().all(|r| r.id != *id) {
+                        println!(
+                            "{id}  Copy with no receipt  ·  {}  ·  kept until {}  ·  botmop discard {id}",
+                            console::local_files(saved),
+                            console::date(saved.at + copies::limit(&dir)? * DAY)
+                        );
+                    }
+                }
                 if !kept.is_empty() {
                     println!(
                         "Copies of local files  {}  ·  {}  ·  kept for {}",
@@ -1419,7 +1464,7 @@ fn execute(cli: Cli) -> Result<()> {
             for r in state.receipts.iter().rev() {
                 let read = copies::of(&dir, r);
                 // A restore that hasn't put back every local file isn't done.
-                let unfinished = r.phase == journal::Phase::Restored && matches!(read, Ok(Some(_)));
+                let unfinished = r.phase == journal::Phase::Restored && !matches!(read, Ok(None));
                 if !(r.pending() || unfinished || matches!(cli.cmd, Some(Cmd::History))) {
                     continue;
                 }

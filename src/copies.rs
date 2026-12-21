@@ -129,15 +129,18 @@ pub fn of(dir: &Path, r: &Receipt) -> Result<Option<Saved>> {
 fn owner(t: &Tree) -> Result<String> {
     Ok(crate::id(&serde_json::to_vec(&(&t.admin_id, &t.root_id))?))
 }
-/// Every copy with its receipt's ID.
-pub fn list(dir: &Path) -> Result<Vec<(String, Saved)>> {
-    let mut found = vec![];
+/// Every copy with its receipt's ID, and the IDs of any that can't be read.
+pub type Listing = (Vec<(String, Saved)>, Vec<String>);
+pub fn list(dir: &Path) -> Result<Listing> {
+    let (mut found, mut unreadable) = (vec![], vec![]);
     for id in ids(dir)? {
-        if let Some(saved) = load(dir, &id)? {
-            found.push((id, saved));
+        match load(dir, &id) {
+            Ok(Some(saved)) => found.push((id, saved)),
+            Ok(None) => {}
+            Err(_) => unreadable.push(id),
         }
     }
-    Ok(found)
+    Ok((found, unreadable))
 }
 fn ids(dir: &Path) -> Result<Vec<String>> {
     if disk::vacant(&all(dir)) {
@@ -349,6 +352,24 @@ pub fn unchanged(dir: &Path, id: &str, root: &Path) -> Result<()> {
         ensure!(
             m.is_dir() && m.mode() & 0o777 == a.mode && m.gid() == a.group,
             "The settings of {} changed after Botmop copied the local files",
+            place.display()
+        );
+    }
+    // So do the files and folders it copied. One that already went, such as
+    // a copy of the main checkout's settings, has nothing left to change.
+    for item in &saved.items {
+        if matches!(item.content, Content::Link(_)) {
+            continue;
+        }
+        let place = root.join(&item.path);
+        let m = match fs::symlink_metadata(&place) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+        };
+        ensure!(
+            m.mode() & 0o7777 == item.mode && item.group.is_none_or(|g| g == m.gid()),
+            "The settings of {} changed after Botmop copied it",
             place.display()
         );
     }
