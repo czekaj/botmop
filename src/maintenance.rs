@@ -227,7 +227,18 @@ pub fn clean_with(
     }
     // How many folders have had their turn.
     let mut reached = 0;
-    'all: for (_, batch) in groups {
+    'all: for (_, mut batch) in groups {
+        // A pnpm project's install links into its workspace's, and its check
+        // reads the workspace's record. So the installs deeper in the
+        // worktree take the turns that installs have, before the workspace's.
+        let slots: Vec<usize> = (0..batch.len())
+            .filter(|i| batch[*i].kind == Kind::Npm)
+            .collect();
+        let mut installs: Vec<&Target> = slots.iter().map(|i| batch[*i]).collect();
+        installs.sort_by_key(|t| std::cmp::Reverse(t.rel.components().count()));
+        for (i, t) in slots.into_iter().zip(installs) {
+            batch[i] = t;
+        }
         let mut checked = None;
         for t in batch.iter().copied() {
             if control.stop.load(Relaxed) {

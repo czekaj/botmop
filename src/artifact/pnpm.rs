@@ -122,8 +122,8 @@ impl Install {
         );
         // pnpm writes its record and the copy of the lockfile as the install
         // ends. It writes nothing else after them.
-        let written = |name: &str| modules.join(name).symlink_metadata().map(|m| m.mtime());
-        let end = written(".modules.yaml")?.max(written(".pnpm/lock.yaml")?);
+        let end = written(&modules.join(".modules.yaml"))?;
+        let end = end.max(written(&modules.join(".pnpm/lock.yaml"))?);
         let kept = own.then(|| kept_store(&record, &modules)).flatten();
         let caches = caches(t, pkg, root, meta, m)?;
         for e in m.entries.iter().skip(1) {
@@ -167,12 +167,20 @@ impl Install {
                 _ => None,
             };
             let timed = known.context("unknown_package")?;
-            ensure!(!timed || e.mtime <= end, "later_writes");
+            // Many files share the install's last second, so a file from
+            // that second is compared to the nanosecond.
+            let later = e.mtime > end.0 || e.mtime == end.0 && written(&place)? > end;
+            ensure!(!timed || !later, "later_writes");
         }
         Ok(())
     }
 }
 
+/// When a file was last written, to the nanosecond.
+fn written(path: &Path) -> Result<(i64, i64)> {
+    let m = path.symlink_metadata()?;
+    Ok((m.mtime(), m.mtime_nsec()))
+}
 /// The store that pnpm keeps inside the install when it can't use the one in
 /// the home folder, as for an agent that can't write there. The record names
 /// it by its whole path, so a worktree that moved keeps it.

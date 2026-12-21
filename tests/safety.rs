@@ -1351,17 +1351,30 @@ fn a_changed_pnpm_install_keeps_its_worktree_and_says_why() {
     }
     // A package names its folders as it likes, such as `dist/db` for its
     // database code. A file named like local data still keeps the install.
-    let package = "node_modules/.pnpm/vue@3.5.22/node_modules/vue";
-    for (file, verdict) in [
-        ("dist/db/index.js", "ready"),
-        ("dist/notes.db", "sensitive_file"),
-    ] {
-        let added = f.put(&format!("{package}/{file}"), "export {}");
-        age(&added);
-        assert_eq!(reason(top), verdict, "{file}");
-        fs::remove_file(&added).unwrap();
-    }
+    fs::create_dir(vue.join("dist/db")).unwrap();
+    assert_eq!(reason(top), "ready");
     fs::remove_dir(vue.join("dist/db")).unwrap();
+    let data = f.put(
+        "node_modules/.pnpm/vue@3.5.22/node_modules/vue/dist/notes.db",
+        "mine",
+    );
+    age(&data);
+    assert_eq!(reason(top), "sensitive_file");
+    fs::remove_file(&data).unwrap();
+    // A write in the second the install ended, after pnpm's record.
+    let index = vue.join("index.js");
+    let lock = f.tree.path.join("node_modules/.pnpm/lock.yaml");
+    let end = lock.metadata().unwrap().modified().unwrap();
+    let before = index.metadata().unwrap().modified().unwrap();
+    let set = |at: SystemTime| {
+        let file = fs::File::options().write(true).open(&index).unwrap();
+        file.set_modified(at).unwrap();
+    };
+    set(end + Duration::from_nanos(1));
+    assert_eq!(reason(top), "later_writes");
+    set(end);
+    assert_eq!(reason(top), "ready");
+    set(before);
     // A link to anything but a package of the install or a project of the
     // workspace.
     let link = f.tree.path.join("packages/web/node_modules/elsewhere");
@@ -1438,6 +1451,22 @@ fn cleaning_a_pnpm_install_leaves_what_its_links_lead_to() {
     assert!(!f.tree.path.join("node_modules").exists());
     assert!(f.tree.path.join("packages/util/index.js").is_file());
     assert!(f.tree.path.join("pnpm-lock.yaml").is_file());
+    f.tree.check().unwrap();
+
+    // Chosen together, the workspace's install comes first in a list sorted
+    // by size. The project's still goes first, while its check can read the
+    // workspace's record.
+    let Some(mut f) = Fixture::pnpm() else {
+        return;
+    };
+    let mut chosen = targets(&f, "node_modules");
+    chosen.extend(targets(&f, "packages/web/node_modules"));
+    let log = maintenance::clean(&mut f.j, &chosen, Method::Permanent, 3, &Idle, f.now).unwrap();
+    assert_eq!(log.len(), 2, "{log:?}");
+    assert!(log[0].contains("Removed") && log[0].ends_with("packages/web/node_modules"));
+    assert!(log[1].contains("Removed") && log[1].ends_with("/node_modules"));
+    assert!(!f.tree.path.join("node_modules").exists());
+    assert!(!f.tree.path.join("packages/web/node_modules").exists());
     f.tree.check().unwrap();
 }
 /// The Codex app's own files, and the notes Git leaves when a merge or
