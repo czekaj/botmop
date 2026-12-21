@@ -43,9 +43,13 @@ struct Item {
 }
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Saved {
+    /// When it was made, or when a restore last began to use it.
     pub at: u64,
     /// Tells the worktree apart from any other, also after it moved.
     worktree: String,
+    /// The worktree that a restore made from the commit, which gets the files.
+    #[serde(default)]
+    restored: Option<String>,
     items: Vec<Item>,
 }
 impl Saved {
@@ -204,6 +208,7 @@ pub fn save(
     let mut saved = Saved {
         at: now,
         worktree,
+        restored: None,
         items,
     };
     // An empty folder can matter too, such as one a program writes into.
@@ -227,6 +232,21 @@ pub fn save(
     Ok(Some(saved))
 }
 
+/// Note the worktree a restore made, which is the only one that may get these
+/// files, and give the person the whole time limit again from now.
+pub fn hand_to(dir: &Path, id: &str, to: &Tree, now: u64) -> Result<()> {
+    let mut saved = load(dir, id)?.context("the copy is gone")?;
+    let recipient = owner(to)?;
+    ensure!(
+        saved.restored.as_ref().is_none_or(|was| *was == recipient),
+        "{} isn't the worktree Botmop restored. Its local files are in {}",
+        to.path.display(),
+        folder(dir, id).display()
+    );
+    (saved.at, saved.restored) = (now, Some(recipient));
+    journal::store(&folder(dir, id), RECORD, &saved)
+}
+
 /// Put the files back into a worktree that was just restored, without changing
 /// any that are there. The copy goes once the worktree has everything in it.
 /// Returns how many files were missing.
@@ -234,53 +254,73 @@ pub fn put_back(dir: &Path, id: &str, root: &Path) -> Result<usize> {
     let Some(saved) = load(dir, id)? else {
         return Ok(0);
     };
-    let (mut back, mut other) = (0, 0);
     let mut made = vec![];
-    for Item {
-        path,
-        mode,
-        content,
-    } in &saved.items
-    {
-        ensure!(
-            disk::valid_path(path) && path.is_relative(),
-            "unexpected path in the copy"
-        );
-        let place = root.join(path);
-        // This also refuses a folder that became a link to somewhere else.
-        disk::identity(place.parent().context("missing parent")?)?;
-        let missing = disk::vacant(&place);
-        let same = match content {
-            Content::Folder if missing => {
-                // Another program may make it first. Then it stays as it is.
-                if disk::new_folder(&place)? {
-                    made.push((place, *mode));
-                }
-                continue;
-            }
-            Content::Folder => disk::identity(&place).is_ok(),
-            Content::File { digest, .. } if missing => {
-                let from = folder(dir, id).join(FILES).join(path);
-                ensure!(disk::digest(&from)? == *digest, "the copy is damaged");
-                disk::restore_file(&from, &place, &folder(dir, id))? == *digest
-            }
-            Content::File { digest, .. } => disk::digest(&place).is_ok_and(|d| d == *digest),
-            Content::Link(to) if missing => {
-                std::os::unix::fs::symlink(to, &place)?;
-                true
-            }
-            Content::Link(to) => disk::read_link(&place).is_ok_and(|now| now == *to),
-        };
-        back += usize::from(missing);
-        other += usize::from(!same);
-    }
-    // A folder can refuse new files, so its own settings come last.
+    let (walked, back) = replay(dir, id, root, &saved, &mut made);
+    // A folder can refuse new files, so its own settings come last. If this
+    // stopped partway, a folder that can't refuse them gets them already,
+    // because a second restore doesn't know which folders it made.
+    let done = walked.as_ref().is_ok_and(|other| *other == 0);
     for (place, mode) in made.into_iter().rev() {
-        disk::set_mode(&place, mode)?;
+        if done || mode & 0o700 == 0o700 {
+            disk::set_mode(&place, mode)?;
+        }
     }
+    let other = walked?;
     ensure!(other == 0, "{other} local files there are different");
     remove(dir, id)?;
     Ok(back)
+}
+/// Returns how many entries differ, and how many files were missing.
+fn replay(
+    dir: &Path,
+    id: &str,
+    root: &Path,
+    saved: &Saved,
+    made: &mut Vec<(PathBuf, u32)>,
+) -> (Result<usize>, usize) {
+    let mut back = 0;
+    let walked = (|| -> Result<usize> {
+        let mut other = 0;
+        for Item {
+            path,
+            mode,
+            content,
+        } in &saved.items
+        {
+            ensure!(
+                disk::valid_path(path) && path.is_relative(),
+                "unexpected path in the copy"
+            );
+            let place = root.join(path);
+            // This also refuses a folder that became a link to somewhere else.
+            disk::identity(place.parent().context("missing parent")?)?;
+            let missing = disk::vacant(&place);
+            let same = match content {
+                // Another program may make it first. Then it stays as it is.
+                Content::Folder if missing && disk::new_folder(&place)? => {
+                    made.push((place, *mode));
+                    continue;
+                }
+                // That has to be a folder, and not a link to one.
+                Content::Folder => disk::identity(&place).is_ok(),
+                Content::File { digest, .. } if missing => {
+                    let from = folder(dir, id).join(FILES).join(path);
+                    ensure!(disk::digest(&from)? == *digest, "the copy is damaged");
+                    disk::restore_file(&from, &place, &folder(dir, id))? == *digest
+                }
+                Content::File { digest, .. } => disk::digest(&place).is_ok_and(|d| d == *digest),
+                Content::Link(to) if missing => {
+                    std::os::unix::fs::symlink(to, &place)?;
+                    true
+                }
+                Content::Link(to) => disk::read_link(&place).is_ok_and(|now| now == *to),
+            };
+            back += usize::from(missing);
+            other += usize::from(!same);
+        }
+        Ok(other)
+    })();
+    (walked, back)
 }
 
 /// Delete one copy for good.
@@ -307,7 +347,13 @@ pub fn expire(dir: &Path, receipts: &[Receipt], now: u64) -> Result<Vec<String>>
                 continue;
             }
         };
-        if !old || receipts.iter().any(|r| r.id == id && r.pending()) {
+        // A cleanup that hasn't finished keeps its own copy, but not one
+        // that another worktree left under the same number.
+        let own = |r: &Receipt| match load(dir, &id) {
+            Ok(Some(saved)) => owner(&r.tree).map_or(true, |o| o == saved.worktree),
+            _ => true,
+        };
+        if !old || receipts.iter().any(|r| r.id == id && r.pending() && own(r)) {
             continue;
         }
         log.push(match remove(dir, &id) {

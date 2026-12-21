@@ -88,7 +88,7 @@ botmop auto merged --root ~/worktrees/beacon \
 The preview reads local Git settings. To enable the rule, you need a `github.com` origin and a signed-in GitHub CLI (`gh`) with read access. By default, only future merges count. Add `--include-existing` to consider older merges. Both start a new observation period.
 
 1. Botmop checks the origin and GitHub repository ID. Exactly one merged PR into `main` must match the local `agent/` branch and its final source commit. Squash merges can qualify.
-2. Botmop skips forks, open PRs on the same branch, reused branches, checkouts created after the merge, incomplete history and failed or ambiguous lookups. [Build and package folders](safety.md#supported-outputs) that pass Botmop’s checks go with the worktree. So do symbolic links that Git tracks, and whatever they point to stays. Any other ignored file, such as `.env`, or an extra empty directory blocks removal.
+2. Botmop skips forks, open PRs on the same branch, reused branches, checkouts created after the merge, incomplete history and failed or ambiguous lookups. [Build and package folders](safety.md#supported-outputs) that pass Botmop’s checks go with the worktree. So do symbolic links that Git tracks. A file outside the worktree that one points to stays. Any other ignored file, such as `.env`, or an extra empty directory blocks removal.
 3. After 24 quiet hours, Botmop checks again, saves a recovery reference and moves the checkout into private storage. **The original path is now vacant.** You have at least an hour to [restore the checkout](safety.md#recovery).
 4. On the next check after that hour, Botmop verifies the PR, branch, paths and files again. If they match, Botmop removes the build and package folders and Git removes the rest. Otherwise Botmop holds the checkout for review.
 
@@ -108,7 +108,7 @@ The worktree’s last commit has to be in your local `main` and stay there for t
 Botmop reads the log that Git keeps of each change to `main`. It keeps the worktree and says why in each of these cases.
 
 - **The last commit isn’t in `main`.** A squash, a rebase onto `main` or a cherry-pick makes new commits, so a worktree with the old ones stays. [Review it yourself](first-run.md#remove-a-finished-worktree) to remove it.
-- **The merge was undone.** A reset takes the commit out of `main`, and merging it again starts the three days again. After a `git revert`, its message names the commit it undid, so the worktree stays for you to [review](first-run.md#remove-a-finished-worktree), also once the revert is reverted.
+- **The merge was undone.** A reset takes the commit out of `main`, and merging it again starts the three days again. After a `git revert`, the message Git writes names the commit it undid, so the worktree stays for you to [review](first-run.md#remove-a-finished-worktree), also once the revert is reverted. Botmop can’t tell a revert with a message of your own, so pin that worktree with `botmop keep <WORKTREE_ID>`.
 - **The log doesn’t show when the commit arrived.** Git drops old entries after a while, usually 90 days, and a new clone starts a new log.
 - **`main` changed while Botmop checked,** or nobody has committed anything in the worktree.
 

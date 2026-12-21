@@ -5494,21 +5494,57 @@ fn restore_finishes_the_local_files_when_run_again() {
     let mut f = with_local_files();
     let plan = f.review().unwrap();
     let id = maintenance::remove_checkout(&mut f.j, plan, &Idle, f.now).unwrap();
-    let kept = copies::folder(&f.j.dir, &id).join("files/.env");
+    let kept = copies::folder(&f.j.dir, &id).join("files/data/app.sqlite");
+    let saved = fs::read(&kept).unwrap();
+    let writable = |mode| fs::set_permissions(&kept, fs::Permissions::from_mode(mode)).unwrap();
+    writable(0o640);
     fs::write(&kept, "damaged").unwrap();
-    let e = maintenance::restore(&mut f.j, &id, f.now).unwrap_err();
+    // Late in the time limit, which then starts again.
+    let late = f.now + 29 * DAY;
+    let e = maintenance::restore(&mut f.j, &id, late).unwrap_err();
     assert!(
         format!("{e:#}").contains("botmop restore R000001 again"),
         "{e:#}"
     );
     assert_eq!(f.j.data.receipts[0].phase, Phase::Restored);
-    assert!(!f.tree.path.join(".env").exists());
+    assert_eq!(copies::load(&f.j.dir, &id).unwrap().unwrap().at, late);
+    let at = |rel: &str| f.tree.path.join(rel);
+    assert!(at(".env").is_file() && !at("data/app.sqlite").exists());
 
-    fs::write(&kept, "TOKEN=hunter2").unwrap();
-    assert_eq!(maintenance::restore(&mut f.j, &id, f.now).unwrap(), 3);
-    let env = fs::read_to_string(f.tree.path.join(".env")).unwrap();
-    assert_eq!(env, "TOKEN=hunter2");
+    fs::write(&kept, saved).unwrap();
+    writable(0o440);
+    assert_eq!(maintenance::restore(&mut f.j, &id, late).unwrap(), 2);
+    let data = fs::read(at("data/app.sqlite")).unwrap();
+    assert_eq!(data, [0, 159, 146, 150, 10, 0]);
+    assert_eq!(mode(&at("data")), 0o750);
+    assert_eq!(mode(&at("data/app.sqlite")), 0o440);
+    assert!(fs::read_link(at("shared")).is_ok());
     assert!(!copies::folder(&f.j.dir, &id).exists());
+}
+#[test]
+fn a_second_restore_gives_files_only_to_the_worktree_it_made() {
+    let mut f = with_local_files();
+    let plan = f.review().unwrap();
+    let id = maintenance::remove_checkout(&mut f.j, plan, &Idle, f.now).unwrap();
+    let kept = copies::folder(&f.j.dir, &id).join("files/.env");
+    fs::write(&kept, "damaged").unwrap();
+    maintenance::restore(&mut f.j, &id, f.now).unwrap_err();
+    fs::write(&kept, "TOKEN=hunter2").unwrap();
+
+    // Someone moves it away and makes another worktree in its place.
+    let path = f.tree.path.to_str().unwrap().to_owned();
+    let away = format!("{path}-moved");
+    git(&f.tree.repo, &["worktree", "move", &path, &away]);
+    git(
+        &f.tree.repo,
+        &["worktree", "add", "-b", "next", &path, "main"],
+    );
+    let e = maintenance::restore(&mut f.j, &id, f.now).unwrap_err();
+    assert!(
+        format!("{e:#}").contains("isn't the worktree Botmop restored"),
+        "{e:#}"
+    );
+    assert!(!f.tree.path.join(".env").exists() && kept.is_file());
 }
 #[test]
 fn another_worktrees_copy_under_the_same_number_stays() {
@@ -5534,7 +5570,13 @@ fn another_worktrees_copy_under_the_same_number_stays() {
     assert!(f.tree.path.join(".git").is_file());
     assert!(!f.tree.path.join(".env").exists());
     let kept = copies::folder(&f.j.dir, &id).join("files/.env");
-    assert_eq!(fs::read_to_string(kept).unwrap(), "last copy");
+    assert_eq!(fs::read_to_string(&kept).unwrap(), "last copy");
+
+    // A cleanup of this worktree that hasn't finished doesn't keep it longer.
+    f.j.data.receipts[0].phase = Phase::Held;
+    let later = f.now + (copies::DAYS + 1) * DAY;
+    copies::expire(&f.j.dir, &f.j.data.receipts, later).unwrap();
+    assert!(!kept.exists());
 }
 #[test]
 fn copies_go_after_the_limit_a_person_chose() {
@@ -5567,6 +5609,7 @@ fn copies_go_after_the_limit_a_person_chose() {
     let mut f = with_local_files();
     copies::save(&f.j.dir, "R000001", &f.tree, &|_| false, f.now).unwrap();
     f.j.data.receipts = interrupted().j.data.receipts.clone();
+    f.j.data.receipts[0].tree = f.tree.clone();
     assert_eq!(f.j.data.receipts[0].phase, Phase::Held);
     let expire = |f: &Fixture| copies::expire(&f.j.dir, &f.j.data.receipts, f.now + 90 * DAY);
     assert!(expire(&f).unwrap().is_empty());
