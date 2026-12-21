@@ -5,14 +5,15 @@ mod ui;
 use anyhow::{Context, Result, ensure};
 use botmop::removal::Method;
 use botmop::{
+    arrival,
     artifact::Kind,
-    disk, git,
+    copies, disk, git,
     inventory::{Options, Scan},
     journal::{self, Action, Agents, Check, Event, Journal, Rule, Target},
     maintenance::{self, System},
-    policy::{DAY, UNDO},
+    policy::{self, DAY, UNDO},
     projects,
-    provider::{self, Github, Provider},
+    provider::{self, Github, Provider, Remote},
     report::{self, Channel},
     safe,
 };
@@ -134,7 +135,8 @@ enum Cmd {
     Resume,
     /// Recover a folder from Trash, undo a staged move or recover a checkout.
     Restore { receipt: String },
-    /// Delete a folder that an unfinished cleanup left behind. No undo.
+    /// Delete a folder that an unfinished cleanup left behind, or the copy of
+    /// a removed worktree's local files. No undo.
     Discard { receipt: String },
     /// Record a session lifecycle event from JSON on stdin.
     Hook,
@@ -178,16 +180,23 @@ enum Auto {
         #[arg(long)]
         downloads: bool,
     },
-    /// Remove clean worktrees after a verified GitHub merge. Branches stay.
+    /// Remove clean worktrees after their work is merged. Branches stay.
     Merged {
         #[command(flatten)]
         grant: Grant,
+        /// Accept a merge into the target branch on this computer, without a
+        /// pull request. It has to stay there for three days.
+        #[arg(long)]
+        local: bool,
         /// Trusted destination branch.
         #[arg(long, default_value = "main")]
         base: String,
-        /// Required source branch prefix, such as agent/.
-        #[arg(long)]
-        prefix: String,
+        /// Source branch prefix, such as agent/.
+        #[arg(long, required_unless_present = "any_branch")]
+        prefix: Option<String>,
+        /// With --agents, cover every branch, whatever its name.
+        #[arg(long, requires = "agents", conflicts_with = "prefix")]
+        any_branch: bool,
         /// Include already merged branches in this observation period.
         #[arg(long)]
         include_existing: bool,
@@ -217,6 +226,12 @@ enum Setting {
         /// Stop searching these folders.
         #[arg(long, requires = "dirs")]
         remove: bool,
+    },
+    /// Show or change how long to keep the local files of removed worktrees.
+    Copies {
+        /// Delete each copy after this many days (default 30).
+        #[arg(long, value_parser=clap::value_parser!(u64).range(1..=3650))]
+        days: Option<u64>,
     },
     /// Send scheduled cleanup reports to a Discord or Fluxer channel.
     Reports {
@@ -386,6 +401,10 @@ fn show(cli: &Cli) -> Result<()> {
                 let host = maintenance::WithoutApps(&System);
                 let count = plans.len();
                 let mut failures = 0;
+                // Copies get old without a schedule too.
+                for line in copies::expire(&j.dir, &j.data.receipts, botmop::now())? {
+                    println!("{}", safe(&line));
+                }
                 for (i, plan) in plans.into_iter().enumerate() {
                     let now = botmop::now();
                     ensure!(
@@ -395,7 +414,11 @@ fn show(cli: &Cli) -> Result<()> {
                     println!("[{}/{}] {}", i + 1, count, console::human_path(plan.path()));
                     match maintenance::remove_checkout(&mut j, plan, &host, now) {
                         Ok(id) => {
-                            println!("Removed · Recover committed files with botmop restore {id}")
+                            println!("Removed · Recover it with botmop restore {id}");
+                            if let Some(kept) = copies::load(&j.dir, &id)? {
+                                let days = console::days(copies::limit(&j.dir)?);
+                                println!("Kept {} for {days}", console::local_files(&kept));
+                            }
                         }
                         Err(e) => {
                             failures += 1;
@@ -769,15 +792,18 @@ fn auto(cli: &Cli, auto: &Auto, mut form: Option<ui::Wizard>) -> Result<()> {
             include_existing,
             agents,
             days,
+            local,
             ..
         } => {
+            let prefix = prefix.as_deref();
             ensure!(
-                !base.is_empty() && safe(base) == *base && safe(prefix) == *prefix,
+                !base.is_empty() && safe(base) == *base && prefix.is_none_or(|p| safe(p) == p),
                 "use plain branch names"
             );
             // Claude Code names some branches worktree-example.
             ensure!(
-                prefix.len() > 1 && (prefix.ends_with('/') || (*agents && prefix.ends_with('-'))),
+                prefix.map_or(*agents, |p| p.len() > 1
+                    && (p.ends_with('/') || (*agents && p.ends_with('-')))),
                 if *agents {
                     "use a branch prefix ending in / or -, such as claude/ or worktree-"
                 } else {
@@ -788,7 +814,26 @@ fn auto(cli: &Cli, auto: &Auto, mut form: Option<ui::Wizard>) -> Result<()> {
                 *agents || git::agent_folder(&root) == (false, false),
                 "choose a Git-owned root outside agent storage, or add --agents"
             );
-            let origin = provider::origin(&repo)?;
+            let proof = if *local {
+                arrival::readable(&repo, base).map_err(|e| {
+                    anyhow::anyhow!(
+                        "Can't use {base} in this repository. {}",
+                        policy::reason(&e)
+                    )
+                })?;
+                format!(
+                    "Read merges into {base} on this computer. GitHub isn't asked. The worktree's last commit has to stay in {base} for 3 days. A squashed or rebased copy of it doesn't count.\n"
+                )
+            } else {
+                format!(
+                    "Read PRs from github.com/{} via gh. ",
+                    provider::origin(&repo).map_err(|_| {
+                        anyhow::anyhow!(
+                            "Merged pull requests need an origin on github.com. Merges on this computer (--local) don't."
+                        )
+                    })?
+                )
+            };
             let past = if *include_existing {
                 "Includes past merges"
             } else {
@@ -796,12 +841,14 @@ fn auto(cli: &Cli, auto: &Auto, mut form: Option<ui::Wizard>) -> Result<()> {
             };
             if *agents {
                 let days = days.unwrap_or(AGENT_DAYS);
+                let branches = prefix.map_or("every branch".into(), |p| format!("{p}* branches"));
                 format!(
-                    "Read PRs from github.com/{origin} via gh. Remove finished Codex and Claude Code worktrees for {prefix}* branches merged into {base}.\nBuild and package folders that Botmop can verify go with them. So do Claude settings and a node_modules link that match the main checkout. Any other ignored file blocks removal.\nEvery recorded session in a worktree has to end first. The app can stay open.\n{past}  ·  {days} quiet days  ·  1 hour to undo  ·  branches kept"
+                    "{proof}Remove finished Codex and Claude Code worktrees for {branches} merged into {base}.\nBuild and package folders that Botmop can verify go with them. So do Claude settings and a node_modules link that match the main checkout. Any other ignored file blocks removal.\nEvery recorded session in a worktree has to end first. The app can stay open.\n{past}  ·  {days} quiet days  ·  1 hour to undo  ·  branches kept"
                 )
             } else {
+                let prefix = prefix.unwrap_or_default();
                 format!(
-                    "Read PRs from github.com/{origin} via gh. Retire clean checkouts for {prefix}* branches merged into {base}.\nBuild and package folders that Botmop can verify go with them. Any other ignored file blocks removal.\n{past}  ·  24 quiet hours  ·  1 hour to undo  ·  branches kept"
+                    "{proof}Retire clean checkouts for {prefix}* branches merged into {base}.\nBuild and package folders that Botmop can verify go with them. Any other ignored file blocks removal.\n{past}  ·  24 quiet hours  ·  1 hour to undo  ·  branches kept"
                 )
             }
         }
@@ -876,19 +923,21 @@ fn auto(cli: &Cli, auto: &Auto, mut form: Option<ui::Wizard>) -> Result<()> {
             include_existing,
             agents,
             days,
+            local,
             ..
         } => Action::Merged {
-            remote: Github.identify(&repo)?,
-            base: base.clone(),
-            prefix: if *agents {
-                String::new()
+            remote: if *local {
+                Remote::default()
             } else {
-                prefix.clone()
+                Github.identify(&repo)?
             },
+            local: *local,
+            base: base.clone(),
+            prefix: prefix.clone().filter(|_| !agents).unwrap_or_default(),
             existing: *include_existing,
             generated: true,
             agents: agents.then(|| Agents {
-                prefix: prefix.clone(),
+                prefix: prefix.clone().unwrap_or_default(),
                 days: days.unwrap_or(AGENT_DAYS),
             }),
         },
@@ -1011,6 +1060,39 @@ fn secret(prompt: &str) -> Result<String> {
     disable_raw_mode()?;
     println!();
     result
+}
+/// What people need to know about the copies, without what is in them.
+/// A copy that can't be read is listed by its receipt, and doesn't hide the rest.
+fn copies_json(dir: &Path) -> Result<serde_json::Value> {
+    let listing = copies::list(dir)?;
+    let kept = listing.kept.iter().map(
+        |(id, c)| serde_json::json!({"receipt":id,"at":c.at,"files":c.files(),"bytes":c.bytes()}),
+    );
+    Ok(serde_json::json!({
+        "days":copies::limit(dir)?,
+        "kept":kept.collect::<Vec<_>>(),
+        "unreadable":listing.unreadable,
+        "unfinished":listing.unfinished,
+    }))
+}
+fn keep_copies(days: Option<u64>, structured: bool) -> Result<()> {
+    let dir = journal::location()?;
+    if let Some(days) = days {
+        // Opening the journal creates the private folder and keeps others out.
+        let j = Journal::open(dir.clone())?;
+        copies::set_limit(&j.dir, days)?;
+    }
+    if structured {
+        return json(&copies_json(&dir)?);
+    }
+    println!(
+        "Copies of local files  Kept for {}",
+        console::days(copies::limit(&dir)?)
+    );
+    if days.is_some() {
+        println!("The next cleanup deletes the older ones.");
+    }
+    Ok(())
 }
 fn reports(remove: bool) -> Result<()> {
     // Opening the journal creates the private folder and keeps others out.
@@ -1145,13 +1227,70 @@ fn launchd() -> Result<()> {
     );
     Ok(())
 }
+/// A copy that no receipt has, such as one a removal made just before it
+/// stopped, or one from a journal that someone deleted and started again.
+fn discard_unclaimed(cli: &Cli, dir: &Path, id: &str) -> Result<()> {
+    // Anything else could name a folder outside the copies.
+    ensure!(journal::receipt_id(id), "receipt not found");
+    let kept = copies::load(dir, id)?;
+    // One without a record is a copy that stopped before anything was removed.
+    let there = || !disk::vacant(&copies::folder(dir, id));
+    ensure!(kept.is_some() || there(), "receipt not found");
+    ensure!(!cli.json, "discarding a folder requires a terminal");
+    println!("{id}  No receipt");
+    match &kept {
+        Some(kept) => println!(
+            "Permanently delete the copy of {}. No receipt has it, so restore can't use it. No undo.",
+            console::local_files(kept)
+        ),
+        None => println!(
+            "Permanently delete an unfinished copy of local files. Restore can't use it. No undo."
+        ),
+    }
+    if !confirm(&format!("DISCARD {id}"))? {
+        return Ok(());
+    }
+    let j = Journal::open(dir.to_path_buf())?;
+    // A removal may have given the number to a receipt meanwhile.
+    let unclaimed = j.data.receipts.iter().all(|r| r.id != id);
+    ensure!(
+        unclaimed && copies::load(&j.dir, id)? == kept && there(),
+        "{id} changed while you decided. Nothing was deleted"
+    );
+    copies::remove(&j.dir, id)?;
+    write_log(&[format!("Discarded the copy for {id}")], false)
+}
 fn discard(cli: &Cli, id: &str) -> Result<()> {
     let dir = journal::location()?;
     let state = journal::load(&dir)?;
     let receipt = state.receipts.iter().find(|r| r.id == id);
-    let receipt = receipt.context("receipt not found")?;
-    let left = maintenance::leftover(&dir, receipt)?;
+    let Some(receipt) = receipt else {
+        return discard_unclaimed(cli, &dir, id);
+    };
     ensure!(!cli.json, "discarding a folder requires a terminal");
+    if !receipt.pending()
+        && let Some(kept) = copies::of(&dir, receipt)?
+    {
+        println!("{id}  {}", console::human_path(&receipt.source()));
+        println!(
+            "Permanently delete the copy of {}. No undo. Restore can still recover the commit.",
+            console::local_files(&kept)
+        );
+        if !confirm(&format!("DISCARD {id}"))? {
+            return Ok(());
+        }
+        let j = Journal::open(dir)?;
+        // The journal or the copy may have changed while the person decided.
+        let now = j.data.receipts.iter().find(|r| r.id == id);
+        let same = now.is_some_and(|r| r.tree == receipt.tree && !r.pending());
+        ensure!(
+            same && copies::of(&j.dir, receipt)?.as_ref() == Some(&kept),
+            "{id} changed while you decided. Nothing was deleted"
+        );
+        copies::remove(&j.dir, id)?;
+        return write_log(&[format!("Discarded the copy for {id}")], false);
+    }
+    let left = maintenance::leftover(&dir, receipt)?;
     println!("{id}  {}", console::human_path(&receipt.source()));
     if left {
         println!(
@@ -1230,6 +1369,9 @@ fn execute(cli: Cli) -> Result<()> {
             setting: Setting::Folders { dirs, remove },
         }) => setup::folders(&cli, dirs, *remove),
         Some(Cmd::Config {
+            setting: Setting::Copies { days },
+        }) => keep_copies(*days, cli.json),
+        Some(Cmd::Config {
             setting: Setting::Reports { remove },
         }) => reports(*remove),
         Some(Cmd::Run) => run(cli.json),
@@ -1248,6 +1390,7 @@ fn execute(cli: Cli) -> Result<()> {
                 let mut value = serde_json::to_value(&state)?;
                 if status {
                     value["last_check"] = serde_json::to_value(&check)?;
+                    value["copies"] = copies_json(&dir)?;
                 }
                 return json(&value);
             }
@@ -1270,6 +1413,43 @@ fn execute(cli: Cli) -> Result<()> {
                         .default_method
                         .map_or("Choose at first cleanup", Method::label)
                 );
+                let listing = copies::list(&dir).unwrap_or_else(|e| {
+                    println!("Copies of local files  Cannot read them. {e}");
+                    copies::Listing::default()
+                });
+                let (kept, unreadable) = (&listing.kept, &listing.unreadable);
+                if !unreadable.is_empty() {
+                    println!(
+                        "Copies of local files  Cannot read the copy for {}",
+                        unreadable.join(", ")
+                    );
+                }
+                let unclaimed = |id: &str| state.receipts.iter().all(|r| r.id != id);
+                for (id, saved) in kept {
+                    if unclaimed(id) {
+                        println!(
+                            "{id}  Copy with no receipt  ·  {}  ·  kept until {}  ·  botmop discard {id}",
+                            console::local_files(saved),
+                            console::date(saved.at + copies::limit(&dir)? * DAY)
+                        );
+                    }
+                }
+                for id in listing.unfinished.iter().filter(|id| unclaimed(id)) {
+                    println!(
+                        "{id}  Unfinished copy  ·  restore can't use it  ·  botmop discard {id}"
+                    );
+                }
+                if !kept.is_empty() {
+                    println!(
+                        "Copies of local files  {}  ·  {}  ·  kept for {}",
+                        match kept.len() {
+                            1 => "1 worktree".into(),
+                            n => format!("{n} worktrees"),
+                        },
+                        console::bytes(kept.iter().map(|(_, c)| c.bytes()).sum()),
+                        console::days(copies::limit(&dir)?)
+                    );
+                }
                 if let Some(channel) = Channel::load(&dir)? {
                     println!("Reports  {}", safe(channel.host()));
                 }
@@ -1299,12 +1479,13 @@ fn execute(cli: Cli) -> Result<()> {
                 }
             }
             let mut shown = 0;
-            for r in state
-                .receipts
-                .iter()
-                .rev()
-                .filter(|r| r.pending() || matches!(cli.cmd, Some(Cmd::History)))
-            {
+            for r in state.receipts.iter().rev() {
+                let read = copies::of(&dir, r);
+                // A restore that hasn't put back every local file isn't done.
+                let unfinished = r.phase == journal::Phase::Restored && !matches!(read, Ok(None));
+                if !(r.pending() || unfinished || matches!(cli.cmd, Some(Cmd::History))) {
+                    continue;
+                }
                 shown += 1;
                 println!(
                     "{}  {:?}  {}  {}",
@@ -1322,7 +1503,54 @@ fn execute(cli: Cli) -> Result<()> {
                         println!("         {}", console::human_path(path));
                     }
                 }
+                // One copy that can't be read doesn't hide the others.
+                let kept = match read {
+                    Ok(kept) => kept,
+                    Err(e) => {
+                        println!("         Cannot read the copy of its local files. {e}");
+                        // Restore needs it for the files that a removal took.
+                        if matches!(
+                            r.phase,
+                            journal::Phase::Removed
+                                | journal::Phase::Removing
+                                | journal::Phase::Restored
+                        ) {
+                            println!(
+                                "         Copy in {}  ·  botmop restore {} after Botmop can read it",
+                                console::human_path(&copies::folder(&dir, &r.id)),
+                                r.id
+                            );
+                        }
+                        None
+                    }
+                };
+                if r.phase == journal::Phase::Removed
+                    && let Some(kept) = &kept
+                {
+                    println!(
+                        "         {}  ·  kept until {}  ·  botmop restore {}",
+                        console::local_files(kept),
+                        console::date(kept.at + copies::limit(&dir)? * DAY),
+                        r.id
+                    );
+                }
+                if r.phase == journal::Phase::Restored
+                    && let Some(kept) = &kept
+                {
+                    println!(
+                        "         {}  ·  not all back yet  ·  kept until {}  ·  botmop restore {}",
+                        console::local_files(kept),
+                        console::date(kept.at + copies::limit(&dir)? * DAY),
+                        r.id
+                    );
+                }
                 if r.pending() {
+                    if let Some(kept) = &kept {
+                        println!(
+                            "         {}  ·  kept until this cleanup ends",
+                            console::local_files(kept)
+                        );
+                    }
                     let left = dir.join(&r.id);
                     if !disk::vacant(&left) {
                         println!("         Review {}", console::human_path(&left));
@@ -1351,9 +1579,15 @@ fn execute(cli: Cli) -> Result<()> {
             let mut j = Journal::open(journal::location()?)?;
             match &cli.cmd {
                 Some(Cmd::Restore { receipt }) => {
-                    maintenance::restore(&mut j, receipt, botmop::now())?;
+                    let files = match maintenance::restore(&mut j, receipt, botmop::now())? {
+                        0 => "",
+                        1 => " with 1 local file",
+                        n => &format!(" with {n} local files"),
+                    };
                     write_log(
-                        &[format!("Restored {receipt}. The checkout is pinned.")],
+                        &[format!(
+                            "Restored {receipt}{files}. The checkout is pinned."
+                        )],
                         cli.json,
                     )
                 }

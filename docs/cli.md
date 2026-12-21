@@ -83,13 +83,14 @@ With `--json`, a worktree carries a `commits` object when its project has a main
 | `config deletion permanent` | Choose permanent deletion |
 | `config folders` | List your project folders and suggest common ones that hold worktrees |
 | `config folders ~/Code` | Include projects in `~/Code` in every scan. Add `--remove` to stop. |
+| `config copies` | Show how long Botmop keeps the [local files of removed worktrees](safety.md#local-files). Change it with `--days 14`. |
 | `config reports` | Send [scheduled cleanup reports](automation.md#get-reports-in-discord-or-fluxer) to a Discord or Fluxer channel. Add `--remove` to stop. |
 | `keep <ID>` | Protect a worktree and cancel its queued cleanup |
 | `unkeep <ID>` | Remove a Botmop pin |
 | `clear-sessions <ID>` | Clear [sessions that crashed](automation.md#agent-sessions) without reporting their end |
 | `history` | List receipts and the change in free space the disk reported |
 | `restore <RECEIPT>` | [Recover files or a worktree](safety.md#recovery) and pin the checkout |
-| `discard <RECEIPT>` | Permanently delete the folder an [interrupted cleanup](safety.md#finish-an-interrupted-cleanup) left behind |
+| `discard <RECEIPT>` | Permanently delete the folder an [interrupted cleanup](safety.md#finish-an-interrupted-cleanup) left behind, or the copy of a removed worktree’s [local files](safety.md#local-files) |
 
 `--trash` and `--delete` apply only to the requested cleanup or rule. Existing rules and queued items keep the method you approved.
 
@@ -103,7 +104,8 @@ Worktree IDs start with `W`. A unique prefix works. Use full IDs for receipts (`
 | `init --preview` | List detected worktree directories and existing rules |
 | `auto outputs --root DIR --path PATH` | Preview a generated-file rule |
 | `auto merged --root DIR --prefix agent/ --base main` | Preview a GitHub merge rule |
-| `auto merged --agents --days 3 …` | Preview one for [Codex and Claude Code worktrees](automation.md#finished-codex-and-claude-code-worktrees) |
+| `auto merged --local …` | Preview one for [merges on this computer](automation.md#merges-on-this-computer), without pull requests |
+| `auto merged --agents --any-branch --days 3 …` | Preview one for [Codex and Claude Code worktrees](automation.md#finished-codex-and-claude-code-worktrees) on every branch. Use `--prefix` to cover only some. |
 | `auto disable <RULE_ID>` | Revoke a rule and hold its staged worktrees |
 | `status` | See the last run and any failure, rules, queued folders, pins and pending receipts |
 | `run` | Process all queued folders and enabled rules once |
@@ -127,7 +129,7 @@ botmop plan --json | jq '[.rows[].outputs[] | select(.reason == "ready")]'
 - `scan` and `plan` use `schema: 1`. Reports include `scanned_at` in Unix seconds, `ready_bytes`, `waiting_bytes`, `estimated_bytes`, `allocated_bytes`, `unknown_bytes`, `warnings` and `rows`.
 - Each row separates `exclusive`, `unknown`, `shared_links` and `shared_copies` in `usage`. `shared_copies` is the space that files share with other full copies on APFS. The report’s totals count it when every copy can be cleaned. Each output has a path, type, size and reason. `other_bytes` is the space outside the folders Botmop cleans, and `other_folders` lists the largest folders at the top of the worktree in that space, each with its `path`, its `bytes` and whether Git ignores it (`ignored`). Check `warnings` for incomplete scans.
 - `clean` adds `method`. Values are `trash`, `permanent` or `null` if you haven’t specified a method. `config deletion --json` reports `default_method`. `config folders --json` reports `folders` and `suggested`.
-- `status --json` and `history --json` return the full local journal. Expect `version: 1` until the first interactive worktree removal records its intent, then `version: 2`. In version 2, a worktree receipt’s `retirement` can also have a null `grant` and an `evidence` object with `base`, `tip` and `days`. Update JSON readers to handle both forms. `status` adds `last_check` with the time (`at`), `failure` and `events` of the last `botmop run`, or `null` before the first one. Reports and journals can contain private paths.
+- `status --json` and `history --json` return the full local journal. Expect `version: 1` until the first interactive worktree removal, or the first scheduled removal under a rule for [merges on this computer](automation.md#merges-on-this-computer), records its intent, then `version: 2`. In version 2, a worktree receipt’s `retirement` can also have a null `grant` and an `evidence` object with `base`, `tip` and `days`. Update JSON readers to handle both forms. `status` adds `last_check` with the time (`at`), `failure` and `events` of the last `botmop run`, or `null` before the first one. It also adds `copies` with the `days` Botmop keeps local files. `kept` has one entry for each copy Botmop can read, with its `receipt`, time (`at`), number of `files` and `bytes`. It isn’t a list of removals: a removed worktree with nothing to copy has no entry, and a removal that stopped after its copy can have one. `unreadable` lists the receipts whose copy Botmop can’t read, and `unfinished` lists copies that stopped before Botmop wrote their record. `config copies --json` reports the same. Reports and journals can contain private paths.
 
 Only `ready` means a folder can be cleaned now. Other reasons include `recent`, `locked`, `local_changes`, `app_open`, `in_use`, `kept`, `unverified` and `activity_unavailable`. Treat unknown codes as not cleanable.
 

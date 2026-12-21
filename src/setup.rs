@@ -322,7 +322,7 @@ fn paths(input: &str, choices: &[PathBuf]) -> Result<Vec<PathBuf>> {
     Ok(selected.into_iter().collect())
 }
 
-const RETIRE: &str = "Retire clean worktrees after a verified GitHub merge";
+const RETIRE: &str = "Remove finished worktrees after their work is merged";
 /// Whether an agent's worktrees are under this root, or will be.
 fn managed_root(root: &Path, trees: &[&Tree]) -> bool {
     git::agent_folder(root) != (false, false) || trees.iter().any(|t| t.owner != Owner::Git)
@@ -418,15 +418,47 @@ fn interactive_rule(
         return Ok(None);
     };
     if kind[0] == 1 {
-        let prefix = if !managed {
-            "agent/"
-        } else if git::agent_folder(&grant.root).0 {
-            "codex/"
-        } else {
-            "claude/"
-        };
-        let Some(prefix) = form.input("Source branch prefix", prefix)? else {
+        let Some(how) = form.select(
+            "How do you merge finished work?",
+            &[
+                "With pull requests on GitHub".into(),
+                "Into a branch on this computer".into(),
+            ],
+            false,
+            "Choose the second if you merge here, whether or not you push afterwards.",
+        )?
+        else {
             return Ok(None);
+        };
+        let local = how[0] == 1;
+        let every = if managed {
+            let Some(branches) = form.select(
+                "Which branches count?",
+                &["Every branch".into(), "Only branches with a prefix".into()],
+                false,
+                "The work in each worktree still has to be merged.",
+            )?
+            else {
+                return Ok(None);
+            };
+            branches[0] == 0
+        } else {
+            false
+        };
+        let prefix = if every {
+            None
+        } else {
+            let example = if !managed {
+                "agent/"
+            } else if git::agent_folder(&grant.root).0 {
+                "codex/"
+            } else {
+                "claude/"
+            };
+            let Some(prefix) = form.input("Source branch prefix", example)? else {
+                return Ok(None);
+            };
+            Some(prefix)
         };
         let Some(base) = form.input("Destination branch", "main")? else {
             return Ok(None);
@@ -454,6 +486,8 @@ fn interactive_rule(
         };
         return Ok(Some(Auto::Merged {
             grant,
+            local,
+            any_branch: prefix.is_none(),
             prefix,
             base,
             include_existing: past[0] == 1,
@@ -578,8 +612,14 @@ pub fn init(cli: &Cli, preview: bool) -> Result<()> {
         preview: false,
     };
     let request = if choice == "2" {
+        println!("\n  1  Merged with pull requests on GitHub");
+        println!("  2  Merged into a branch on this computer, whether or not you push it");
+        let Some(how) = ask("How do you merge finished work? [1]")? else {
+            return Ok(());
+        };
+        ensure!(matches!(how.as_str(), "" | "1" | "2"), "choose 1 or 2");
         let Some(prefix) = ask(if managed {
-            "Source branch prefix, such as claude/ or codex/"
+            "Source branch prefix, such as claude/, or return for every branch"
         } else {
             "Source branch prefix, such as agent/"
         })?
@@ -604,8 +644,11 @@ pub fn init(cli: &Cli, preview: bool) -> Result<()> {
         } else {
             None
         };
+        let prefix = Some(prefix).filter(|p| !(managed && p.is_empty()));
         Auto::Merged {
             grant,
+            local: how == "2",
+            any_branch: prefix.is_none(),
             prefix,
             base: if base.is_empty() { "main".into() } else { base },
             include_existing: past.eq_ignore_ascii_case("y"),

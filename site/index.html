@@ -234,7 +234,7 @@ botmop</code></pre>
         </details>
         <details>
           <summary>Can Botmop delete a worktree or branch?</summary>
-          <p>Folder cleanup keeps both. Press <kbd>w</kbd> to review finished worktrees together, including squash merges. Open one with <kbd>Enter</kbd> first to limit the review to that worktree. Press <kbd>y</kbd> to remove the listed checkouts permanently. Branches stay. Ignored files cannot be recovered. A separate <a href="guides/automation/#merged-prs">merged PR rule</a> can remove worktrees on a schedule, including those from Codex and Claude Code. It keeps the branch and gives you at least an hour to undo the move.</p>
+          <p>Folder cleanup keeps both. Press <kbd>w</kbd> to review finished worktrees together, including squash merges. Open one with <kbd>Enter</kbd> first to limit the review to that worktree. Press <kbd>y</kbd> to remove the listed checkouts. Branches stay, and Botmop keeps a copy of local files such as <code>.env</code> for 30 days, or <a href="https://github.com/czekaj/botmop/blob/main/docs/safety.md#local-files">the time you choose</a>. Builds, packages and caches marked with <code>CACHEDIR.TAG</code> are gone. A separate <a href="guides/automation/#merged-prs">merged PR rule</a> can remove worktrees on a schedule, including those from Codex and Claude Code. It keeps the branch and gives you at least an hour to undo the move.</p>
         </details>
         <details>
           <summary>How do I automate cleanup?</summary>

@@ -4,6 +4,9 @@ pub const HOUR: u64 = 3600;
 pub const DAY: u64 = 24 * HOUR;
 pub const OUTPUT_WAIT: u64 = 3 * DAY;
 pub const MERGE_WAIT: u64 = DAY;
+/// How long work has to stay in a branch on this computer. Until then a
+/// person may still undo the merge.
+pub const LOCAL_WAIT: u64 = 3 * DAY;
 pub const UNDO: u64 = HOUR;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -112,13 +115,21 @@ fn explain(code: &str) -> Option<&'static str> {
         "head_changed" => "The checked-out commit changed",
         "owner_or_branch" => "Agent worktree, or no branch checked out",
         "other_owner" => "Not recognized as a Codex or Claude Code worktree",
+        "target_branch" => "On the branch that others merge into",
+        "no_local_target" => "The target branch isn't on this computer",
+        "target_moved" => "The target branch changed during the check",
+        "not_in_target" => "Its last commit isn't in the target branch on this computer",
+        "no_branch_log" => "Git has no log of when this branch changed",
+        "unclear_branch_log" => "Git's log doesn't show when the target branch got this work",
+        "reverted" => "The target branch reverted this work",
+        "no_own_work" => "No commits were made here yet",
         "session_ran" => "A session just ran here, so the quiet period starts again",
         "copy_changed" => "A file copied from the main checkout no longer matches it",
         "incomplete_rule" => {
-            "An earlier Botmop saved this rule without its agent scope. Disable it and add it again"
+            "An earlier Botmop saved only part of this rule. Disable it and add it again"
         }
         "no_branch" => "No branch checked out",
-        "non_regular_tracked_file" => "Git tracks a symbolic link or submodule here",
+        "non_regular_tracked_file" => "Git tracks a submodule or an unusual file here",
         "tracked_content_changed" => "Tracked files changed",
         "generated_files_changed" => "Build or package files changed",
         "missing_files" => "Tracked files are missing",

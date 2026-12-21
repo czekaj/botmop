@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.4
+
+- Remove finished worktrees on a schedule when you merge on your own computer, with no pull request. `botmop init` asks how you merge, and `botmop auto merged` takes `--local`. The worktree’s exact last commit has to stay in the local target branch for three days. A squashed or rebased copy, an undone merge or a branch log that doesn’t show the merge keeps the worktree. Update the Botmop that your schedule and session hooks run before you approve such a rule.
+- Remove finished worktrees on a schedule in projects that keep symbolic links in Git, such as `CLAUDE.md` pointing to `AGENTS.md`. Botmop never follows a link, so a file outside the worktree that one points to stays. A changed link, or one Git doesn’t track, keeps the worktree.
+- Cover agent worktrees on every branch with one rule, whatever the agent called the branch. `botmop init` asks, and `botmop auto merged --agents` takes `--any-branch` in place of `--prefix`. The work in each worktree still has to be merged, and one on the target branch stays. Rules you approved with a prefix keep it.
+- Recover local files such as `.env` or a database with a removed worktree. Botmop copies them before it removes anything, and `botmop restore` brings them back with the commit. It makes no copy of `node_modules`, builds it recognizes or caches that carry the standard `CACHEDIR.TAG`. If it can’t make and check the copy, the worktree stays.
+- Keep those copies for 30 days, or choose another time with `botmop config copies --days 14`. A restore that puts every file back deletes the copy. One that doesn’t finish starts the time again. `botmop status` shows how much space they use, and `botmop discard <RECEIPT>` deletes one right away.
+- Stay on this version or a later one while Botmop keeps copies or has worktrees moved aside. An earlier Botmop doesn’t know about the copies. Its `botmop restore` brings back only what Git has, and this version then only says where the copy of the local files is. Its schedule can remove a worktree that was moved aside without copying its local files, and can delete a removed worktree’s commit after 30 days even when you keep copies longer.
+- Fix a Linux test of how Botmop sees running programs, which failed now and then and stopped a release. It now waits for a brief copy of the test program to go before it looks. Botmop itself works as before.
+
 ## 0.3.3
 
 - Clean a Swift `.build` folder whose package ships a resource named like local data, such as a test’s `cert.pem` or `fixtures.sqlite`. Such a folder used to stay with “Local data or credentials inside”. A copy in the build passes when Git tracks a file of the same name in the package with the same contents. An edited copy, one whose original Git doesn’t track, and any other file under such a name still keep the folder.

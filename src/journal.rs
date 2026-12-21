@@ -102,11 +102,17 @@ pub enum Action {
         /// field can't take the rule for one about ordinary worktrees.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         agents: Option<Agents>,
+        /// The work has to reach the base branch on this computer. Otherwise
+        /// GitHub has to show a merged PR. An earlier Botmop that doesn't
+        /// know this field finds no repository in `remote` and skips the rule.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        local: bool,
     },
 }
 /// The Codex and Claude Code worktrees that a merged rule covers.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Agents {
+    /// Empty for every branch, whatever its name.
     pub prefix: String,
     /// Quiet days before a worktree goes.
     pub days: u64,
@@ -143,17 +149,23 @@ impl Rule {
     /// know. The rule covers nothing then.
     pub fn incomplete(&self) -> bool {
         match &self.action {
-            Action::Merged { prefix, agents, .. } => {
-                agents.as_ref().map_or(prefix, |a| &a.prefix).is_empty()
-            }
+            Action::Merged {
+                remote,
+                prefix,
+                agents,
+                local,
+                ..
+            } => (agents.is_none() && prefix.is_empty()) || (!local && remote.name.is_empty()),
             Action::Outputs { .. } => false,
         }
     }
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(untagged)]
 pub enum Evidence {
     PullRequest(Merge),
+    /// For a person's own removal, `tip` is where the base was. For a rule
+    /// it's the commit the base moved to when it took the work.
     Integrated {
         base: String,
         tip: String,
@@ -428,6 +440,11 @@ pub fn load(dir: &Path) -> Result<State> {
     }
     Ok(state)
 }
+/// Whether this has the form Botmop gives a receipt, which is also the name of
+/// its folders, such as R000001.
+pub fn receipt_id(id: &str) -> bool {
+    id.starts_with('R') && id.bytes().all(|c| c.is_ascii_alphanumeric())
+}
 fn read(dir: &Path) -> Result<State> {
     if !disk::vacant(dir) {
         validate(dir)?;
@@ -446,10 +463,7 @@ fn read(dir: &Path) -> Result<State> {
         "unsupported journal version"
     );
     for r in &mut state.receipts {
-        ensure!(
-            r.id.starts_with('R') && r.id.bytes().all(|c| c.is_ascii_alphanumeric()),
-            "invalid receipt"
-        );
+        ensure!(receipt_id(&r.id), "invalid receipt");
         // The folder itself goes last. If it's gone, Botmop only stopped
         // before it could save the result.
         if r.phase == Phase::Removing && disk::vacant(&dir.join(&r.id)) {

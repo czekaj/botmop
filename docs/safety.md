@@ -2,9 +2,40 @@
 
 ## Remove a worktree
 
-[Whole-worktree removal](first-run.md#remove-a-finished-worktree) uses Git’s own removal command. Botmop checks the idle period, sessions, locks and local changes. A complete squash or rebase can qualify even when the original commit is absent. Botmop rechecks each checkout and its base before deletion. One confirmation covers the listed worktrees, including ignored files. Git keeps the branches and recovery references to the commits. It cannot recover ignored files.
+[Whole-worktree removal](first-run.md#remove-a-finished-worktree) uses Git’s own removal command. Botmop checks the idle period, sessions, locks and local changes. A complete squash or rebase can qualify even when the original commit is absent. Botmop rechecks each checkout and its base before deletion. One confirmation covers the listed worktrees, including ignored files. Git keeps the branches and recovery references to the commits. Botmop keeps a copy of the [local files](#local-files) that Git doesn’t have.
 
-**Upgrade the executables used by scheduled jobs and both agent session hooks to 0.3.0 or later before your first interactive worktree removal.** That operation upgrades the journal to version 2. Older versions cannot read the new receipts or record session events. Version 0.3.0 reads both journal versions.
+**Upgrade the executables used by scheduled jobs and both agent session hooks to 0.3.4 or later before your first interactive worktree removal, and before you approve a rule for [merges on this computer](automation.md#merges-on-this-computer).** Either upgrades the journal to version 2: removal by hand when it starts, and such a rule at its first scheduled removal. A version before 0.3.0 can’t read the new receipts or record session events. One before 0.3.4 reads both journal versions but doesn’t know about the [copies of local files](#local-files).
+
+### Local files
+
+Before Botmop removes a whole worktree, it copies the files in it that Git doesn’t have, such as `.env`, a local database or a file you left in a build folder. **Keep every Botmop you run, including the one your schedule runs, on 0.3.4 or later while copies or moved-aside worktrees remain.** An earlier one doesn’t know about the copies.
+
+`botmop restore` puts them back with the commit, and only into the worktree it restored. It never replaces a file that is already there. If a different file is in the way, restore says how many and keeps the copy. Compare the two, move yours aside if you want the saved one, and run `botmop restore` again. If you keep yours, the copy goes at its time limit. If restore stops for another reason, fix what the error names, then run `botmop restore` again. Until every file is back, `botmop status` lists the restore with the copy’s time limit. Files keep their group when you belong to it. Otherwise Botmop takes away the group’s access, so set the group again for a service that reads the file through it. Before any file is back, the worktree and the folders around the files give nobody more access than they did before. A copied folder that someone replaced between two restores keeps the replacement’s settings, so check those before you run `botmop restore` again.
+
+| Copied | Not copied |
+| --- | --- |
+| Ignored files, folders and symbolic links, with their permissions | `node_modules`, and sockets and pipes, which hold no data |
+| A build folder that Botmop [doesn’t recognize](#supported-outputs) | Builds and caches that pass Botmop’s checks |
+| Where a link points, but not what is there | Folders that their tool marks as a cache with [`CACHEDIR.TAG`](https://bford.info/cachedir/), such as Cargo’s `target` |
+
+**If Botmop can’t make the copy and read it back, it doesn’t remove the worktree.** The error names the file.
+
+`botmop restore` deletes the copy once every file is back and saved to disk. Botmop deletes any other copy 30 days after the removal or the last restore, at the next scheduled run or whole-worktree removal. Choose another time, see how much space the copies use, or delete one now.
+
+A copy for a cleanup that didn’t finish stays past that time, because it may be the only one. `botmop status` lists it with what you can do:
+
+- If any of the worktree is still in Botmop’s staging folder, or nothing was moved yet, run `botmop restore <ID>`. If you don’t want the worktree back, remove it afterwards with `git worktree remove`.
+- If nothing is left in staging, `botmop discard <ID>` [finishes the cleanup](#finish-an-interrupted-cleanup).
+
+After either, the copy goes as described above. A copy that no receipt has, such as one from a removal that stopped right after copying, also shows in `botmop status`, and `botmop discard <ID>` deletes it. So does an unfinished copy from a removal that stopped while copying. Nothing was removed for it, so the files are still in the worktree.
+
+```sh
+botmop config copies --days 14
+botmop status
+botmop discard R000001
+```
+
+The copies are in the [state directory](#state-and-privacy), in folders that only your user account can open. `botmop status` and `botmop history` show how many files there are and their size, not their names or contents.
 
 ### On a schedule
 
@@ -12,7 +43,7 @@ A [merged PR rule](automation.md#merged-pull-requests) removes finished worktree
 
 | Botmop removes it when | Botmop keeps it and says why when |
 | --- | --- |
-| Exactly one merged PR matches its branch and last commit | It has another commit, no matching PR, or no branch |
+| Its work is merged: one merged PR matches its branch and last commit, or that commit has been in the target branch on this computer for three days, [whichever the rule asks for](automation.md#choose-how-you-merge) | It has another commit, no matching PR or local merge, a merge that was undone, or no branch |
 | Every recorded session in it ended, at least one of them since you approved the rule | A session is open, or none was recorded |
 | Nothing changed for the idle period you approved, and no program is using it | Something changed, or a program runs in it or has a file open there |
 | Everything in it is in Git, can be rebuilt, or exactly matches the main checkout | It has a local change, an untracked file, an ignored file that Botmop doesn’t recognize, or a Swift `.build` folder with a dependency’s repository |
@@ -92,7 +123,7 @@ botmop history
 | `Held` | Inspect the staging path in history, then restore the folder or [finish the cleanup](#finish-an-interrupted-cleanup). |
 | `Trashed` | Restore the folder while it remains in Trash. |
 | `Removing` | Restore what remains, which may be only part of the folder, or [finish the cleanup](#finish-an-interrupted-cleanup). |
-| `Removed` | Rebuild generated files. You can recover a whole worktree while its Git recovery reference exists. |
+| `Removed` | Rebuild generated files. You can recover a whole worktree while its Git recovery reference exists, with its [local files](#local-files) while Botmop keeps the copy. |
 | `Restored` | The worktree stays pinned until you run `botmop unkeep <ID>`. |
 
 Replace `R000001` with the receipt ID from your history.
@@ -125,12 +156,12 @@ Botmop stages each folder under its receipt ID before moving it to Trash. It nev
 
 ### After Git removes a worktree
 
-Both interactive removal and the [merged PR rule](automation.md#merged-pull-requests) keep the original branch when it exists. Restore checks out the saved commit on a new branch such as `botmop/recover-R000001`. Botmop keeps the reference under `refs/botmop/recovery/` for at least 30 days. A later run can remove it only if it’s unchanged and a local branch still contains the commit.
+Both interactive removal and the [merged PR rule](automation.md#merged-pull-requests) keep the original branch when it exists. Restore checks out the saved commit on a new branch such as `botmop/recover-R000001` and puts the [local files](#local-files) back. Botmop keeps the reference under `refs/botmop/recovery/` for at least 30 days, and as long as it has a copy of the local files. A later run can remove it only if it’s unchanged and a local branch still contains the commit.
 
 ## State and privacy
 
-**Keep the state directory while receipts are pending.** It can contain staged files. The default is `~/.local/state/botmop`, or `$XDG_STATE_HOME/botmop` when set. The journal stores paths, file identities, commit IDs, content hashes, rules, hashed session IDs and decisions.
+**Keep the state directory while receipts are pending.** It can contain staged files and [copies of local files](#local-files), which may include secrets. The default is `~/.local/state/botmop`, or `$XDG_STATE_HOME/botmop` when set. The journal stores paths, file identities, commit IDs, content hashes, rules, hashed session IDs and decisions.
 
-The scanner runs locally without telemetry, agent transcripts or builds. Only the merged PR rule contacts GitHub. It uses `gh` to read repository and PR metadata, including source branch names.
+The scanner runs locally without telemetry, agent transcripts or builds. Only a rule for merged PRs contacts GitHub. It uses `gh` to read repository and PR metadata, including source branch names.
 
-Before uninstalling, [stop the hourly job](automation.md#change-or-stop-automation), remove hooks you configured and resolve pending receipts.
+Before uninstalling, [stop the hourly job](automation.md#change-or-stop-automation), remove hooks you configured and resolve pending receipts. Restore any worktree whose local files you still need first. Deleting the state directory deletes their copies.

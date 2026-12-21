@@ -504,6 +504,13 @@ impl Tree {
         let list = run(&self.path, &["ls-files", "-z", "--", scope])?;
         Ok(list.split_terminator('\0').map(PathBuf::from).collect())
     }
+    /// Everything here that Git doesn't have, ignored or not. A folder without
+    /// a tracked file is one entry.
+    pub fn untracked(&self) -> Result<Vec<PathBuf>> {
+        let list = run(&self.path, &["ls-files", "--others", "--directory", "-z"])?;
+        let names = list.split_terminator('\0');
+        Ok(names.map(|s| s.trim_end_matches('/').into()).collect())
+    }
     /// The same base for the list, confirmation and final check. A local
     /// branch can include work that hasn't reached the remote yet.
     pub(crate) fn base(&self, listed: &str) -> Option<(String, String)> {
@@ -553,15 +560,25 @@ impl Tree {
         self.check_beside(carried)?;
         let expected = run(&self.path, &["ls-tree", "-r", "-z", "HEAD"])?;
         let mut files = BTreeSet::new();
+        let mut links = BTreeSet::new();
         let mut dirs = BTreeSet::new();
         for line in expected.split_terminator('\0') {
             let (meta, name) = line.split_once('\t').context("invalid Git tree")?;
             let rel = Path::new(name);
+            let link = meta.starts_with("120000 ");
             ensure!(
-                disk::valid_path(rel) && !rel.is_absolute() && meta.starts_with("100"),
+                disk::valid_path(rel) && !rel.is_absolute() && (link || meta.starts_with("100")),
                 "non_regular_tracked_file"
             );
-            let content = disk::read(&self.path.join(rel), 128 * 1024 * 1024)?;
+            let path = self.path.join(rel);
+            let content = if link {
+                links.insert(rel);
+                // Git records the path that a link says it points to.
+                let target = disk::read_link(&path).context("tracked_content_changed")?;
+                target.into_os_string().into_encoded_bytes()
+            } else {
+                disk::read(&path, 128 * 1024 * 1024)?
+            };
             let mut h = Sha1::new();
             h.update(format!("blob {}\0", content.len()));
             h.update(content);
@@ -583,9 +600,11 @@ impl Tree {
             let mut all = carried.entries.iter();
             all.any(|e| e.relative == rel && e.directory == directory)
         };
-        let manifest = disk::checkout(&self.path, &|rel| {
-            generated.contains_key(rel) || spare(rel, false)
-        })?;
+        let manifest = disk::checkout(
+            &self.path,
+            &|rel| generated.contains_key(rel) || spare(rel, false),
+            &|rel| links.contains(rel),
+        )?;
         for e in &manifest.entries {
             if !e.relative.as_os_str().is_empty() {
                 ensure!(

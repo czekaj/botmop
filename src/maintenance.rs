@@ -2,16 +2,17 @@
 use crate::removal::Method;
 use crate::{
     activity::Activity,
+    arrival::Arrival,
     artifact::Kind,
-    carried,
+    carried, copies,
     disk::{self, Manifest},
     git::{self, Owner, Tree},
     inventory::{self, Options},
     journal::{
         Action, Agents, Evidence, Journal, Left, Pending, Phase, Receipt, Retirement, Rule, Target,
     },
-    policy::{self, DAY, MERGE_WAIT, OUTPUT_WAIT, UNDO, Watch},
-    provider::{Merge, Provider},
+    policy::{self, DAY, LOCAL_WAIT, MERGE_WAIT, OUTPUT_WAIT, UNDO, Watch},
+    provider::Provider,
 };
 use anyhow::{Context, Result, bail, ensure};
 use std::{
@@ -370,28 +371,71 @@ fn queued(j: &mut Journal, p: &dyn Host, now: u64, log: &mut Vec<String>) -> Res
     Ok(())
 }
 
-fn merge_proof(t: &Tree, rule: &Rule, provider: &dyn Provider, now: u64) -> Result<Merge> {
+/// Whether a merged rule is about this branch. Only a rule for agent worktrees
+/// can be about every one.
+fn takes(agents: Option<&Agents>, prefix: &str, branch: &str) -> bool {
+    match agents {
+        Some(a) => branch.starts_with(&a.prefix),
+        None => !prefix.is_empty() && branch.starts_with(prefix),
+    }
+}
+/// What shows that a worktree's work was merged, and since when.
+#[derive(PartialEq)]
+struct Proof {
+    evidence: Evidence,
+    merged: u64,
+    /// Where a branch on this computer was. It can't move during a check.
+    tip: Option<String>,
+}
+impl Proof {
+    /// Whole days so far of the wait for work merged on this computer, or
+    /// nothing when that is over. A PR stays merged, so it has no wait.
+    fn waiting(&self, now: u64) -> Option<u64> {
+        let held = now.saturating_sub(self.merged);
+        (self.tip.is_some() && held < LOCAL_WAIT).then_some(held / DAY)
+    }
+}
+fn merge_proof(t: &Tree, rule: &Rule, provider: &dyn Provider, now: u64) -> Result<Proof> {
     rule.valid()?;
+    ensure!(!rule.incomplete(), "incomplete_rule");
     let Action::Merged {
         remote,
         base,
         prefix,
         existing,
         agents,
+        local,
         ..
     } = &rule.action
     else {
         bail!("wrong grant")
     };
-    let prefix = agents.as_ref().map_or(prefix, |a| &a.prefix);
     let branch = t.branch.as_ref().context("detached checkout")?;
     ensure!(
-        branch.starts_with(prefix) && !prefix.is_empty() && branch != base,
+        takes(agents.as_ref(), prefix, branch) && branch != base,
         "outside rule"
     );
-    let evidence = provider.check(t, remote, base)?;
+    let proof = if *local {
+        let arrival = Arrival::find(t, base)?;
+        Proof {
+            merged: arrival.at,
+            tip: Some(arrival.tip),
+            evidence: Evidence::Integrated {
+                base: base.clone(),
+                tip: arrival.commit,
+                days: agents.as_ref().map_or(MERGE_WAIT / DAY, |a| a.days),
+            },
+        }
+    } else {
+        let merge = provider.check(t, remote, base)?;
+        Proof {
+            merged: merge.merged,
+            tip: None,
+            evidence: Evidence::PullRequest(merge),
+        }
+    };
     ensure!(
-        now >= evidence.merged && (*existing || evidence.merged > rule.created),
+        now >= proof.merged && (*existing || proof.merged > rule.created),
         "merge outside rule"
     );
     if rule.covers(t) {
@@ -402,7 +446,7 @@ fn merge_proof(t: &Tree, rule: &Rule, provider: &dyn Provider, now: u64) -> Resu
             .created()?
             .duration_since(std::time::UNIX_EPOCH)?
             .as_secs();
-        ensure!(created <= evidence.merged, "checkout created after merge");
+        ensure!(created <= proof.merged, "checkout created after merge");
     }
     let log = git::run(
         &t.path,
@@ -422,8 +466,8 @@ fn merge_proof(t: &Tree, rule: &Rule, provider: &dyn Provider, now: u64) -> Resu
         .1
         .trim_end_matches('}')
         .parse()?;
-    ensure!(changed <= evidence.merged, "branch reused since merge");
-    Ok(evidence)
+    ensure!(changed <= proof.merged, "branch reused since merge");
+    Ok(proof)
 }
 fn reference(t: &Tree, name: &str) -> Result<()> {
     ensure!(
@@ -475,7 +519,7 @@ fn stage_checkout(
     j: &mut Journal,
     t: &Tree,
     rule: &Rule,
-    proof: Merge,
+    proof: Proof,
     digest: String,
     generated: BTreeMap<PathBuf, String>,
     ctx: &Contexts<'_>,
@@ -496,12 +540,19 @@ fn stage_checkout(
     );
     check_idle(j, ctx.processes, t, &t.path)?;
     still_quiet(j, rule, t)?;
+    // A merge on this computer can be undone while that looks.
+    if proof.tip.is_some() {
+        ensure!(
+            merge_proof(t, rule, ctx.provider, now)? == proof,
+            "merge changed"
+        );
+    }
     let i = move_checkout(
         j,
         t,
         Retirement {
             grant: Some(rule.id.clone()),
-            evidence: Evidence::PullRequest(proof),
+            evidence: proof.evidence.clone(),
             digest: digest.clone(),
             generated: generated.clone(),
             recovery_ref: String::new(),
@@ -518,6 +569,15 @@ fn stage_checkout(
     );
     check_idle(j, ctx.processes, &current, &t.path)?;
     still_quiet(j, rule, t)?;
+    // And after this look too. If it changed, the worktree waits aside for
+    // botmop restore, as after any check here.
+    if proof.tip.is_some() {
+        let again = merge_proof(&current, rule, ctx.provider, now)?;
+        ensure!(
+            again.evidence == proof.evidence && again.waiting(now).is_none(),
+            "merge changed"
+        );
+    }
     // The undo hour starts here. The check may have begun long before.
     j.mark(i, Phase::Staged, ctx.processes.now(now))?;
     Ok(id)
@@ -612,6 +672,10 @@ pub fn remove_checkout(
     );
     check_idle(j, host, t, &t.path)?;
     check_quiet(j, t, plan.days, now)?;
+    // A change after this still stops the removal, because every file has to
+    // match the review once more at the end.
+    copies::save(&j.dir, &j.new_id(), t, &|rel| copies::rebuilt(t, rel), now)
+        .context("Nothing was removed, because Botmop couldn't copy the files Git doesn't have")?;
     let i = move_checkout(
         j,
         t,
@@ -644,7 +708,11 @@ pub fn remove_checkout(
     let before = disk::settled(&j.dir)?;
     let ended = j.data.release_time(t);
     j.mark(i, Phase::Removing, now)?;
-    finish_checkout(j, i, &current, host, (before, ended), now)?;
+    let checks = Final {
+        host,
+        merged: &|| Ok(()),
+    };
+    finish_checkout(j, i, &current, &checks, (before, ended), now)?;
     Ok(id)
 }
 /// A session that starts once the files have begun to go can't hold the
@@ -712,9 +780,10 @@ fn purge(j: &mut Journal, i: usize, ctx: &Contexts<'_>) -> Result<()> {
             && read_files(&current, t.owner, &retire.generated)?.0 == retire.digest,
         "staged checkout changed"
     );
+    let proof = merge_proof(&current, &rule, ctx.provider, ctx.now)?;
     ensure!(
-        matches!(retire.evidence, Evidence::PullRequest(ref proof) if merge_proof(&current, &rule, ctx.provider, ctx.now)? == *proof),
-        "PR changed"
+        proof.evidence == retire.evidence && proof.waiting(ctx.now).is_none(),
+        "merge changed"
     );
     reference(&current, &retire.recovery_ref)?;
     let (digest, carried) = read_files(&current, t.owner, &retire.generated)?;
@@ -723,10 +792,27 @@ fn purge(j: &mut Journal, i: usize, ctx: &Contexts<'_>) -> Result<()> {
         "checkout changed"
     );
     check_idle(j, ctx.processes, &current, &t.path)?;
+    // Anyone can move a branch on this computer at any moment, up to the last
+    // look before Git removes the worktree. Work that left the branch and came
+    // back waits again. A merged PR stays merged.
+    let merged = || -> Result<()> {
+        if proof.tip.is_some() {
+            let again = merge_proof(&current, &rule, ctx.provider, ctx.now)?;
+            ensure!(
+                again.evidence == retire.evidence && again.waiting(ctx.now).is_none(),
+                "merge changed"
+            );
+        }
+        Ok(())
+    };
+    merged()?;
     ensure!(
         j.data.receipts[i].phase == Phase::Staged && disk::vacant(&t.path),
         "original path reused"
     );
+    // The main checkout has these files too, but may not have them for long.
+    let generated = |rel: &Path| retire.generated.contains_key(rel);
+    copies::save(&j.dir, &r.id, &current, &generated, ctx.now)?;
     // Scheduled removal covers only the generated folders in the rule.
     let before = disk::settled(&j.dir)?;
     let ended = j.data.release_time(t);
@@ -737,20 +823,34 @@ fn purge(j: &mut Journal, i: usize, ctx: &Contexts<'_>) -> Result<()> {
         ensure!(frozen.matches(digest), "generated_files_changed");
         check_idle(j, ctx.processes, &current, &t.path)?;
         no_session_since(j, t, ended)?;
+        merged()?;
         disk::discard(&folder, &frozen)?;
     }
     if !carried.entries.is_empty() {
         check_idle(j, ctx.processes, &current, &t.path)?;
         no_session_since(j, t, ended)?;
+        merged()?;
         // Deleting the folders above took a while. The main checkout must
         // still have each of these, because it keeps the only other one.
         ensure!(
             carried::find(&current)?.digest == carried.digest,
             "copy_changed"
         );
+        // The copy has these too, and the last look comes after they went.
+        copies::unchanged(&j.dir, &r.id, &staged)
+            .with_context(|| format!("Recover with botmop restore {}", r.id))?;
         disk::discard(&staged, &carried)?;
     }
-    finish_checkout(j, i, &current, ctx.processes, (before, ended), ctx.now)
+    let checks = Final {
+        host: ctx.processes,
+        merged: &merged,
+    };
+    finish_checkout(j, i, &current, &checks, (before, ended), ctx.now)
+}
+/// What the last look before Git removes a worktree checks again.
+struct Final<'a> {
+    host: &'a dyn Host,
+    merged: &'a dyn Fn() -> Result<()>,
 }
 
 /// It gets the free space and the end of the last session from just before
@@ -759,7 +859,7 @@ fn finish_checkout(
     j: &mut Journal,
     i: usize,
     current: &Tree,
-    host: &dyn Host,
+    checks: &Final<'_>,
     (before, ended): (u64, Option<u64>),
     now: u64,
 ) -> Result<()> {
@@ -771,7 +871,7 @@ fn finish_checkout(
         current.refresh()? == *current && disk::vacant(&t.path),
         "checkout changed"
     );
-    check_idle(j, host, current, &t.path)?;
+    check_idle(j, checks.host, current, &t.path)?;
     no_session_since(j, t, ended)?;
     let remove = [
         "worktree",
@@ -779,8 +879,11 @@ fn finish_checkout(
         "--",
         staged.to_str().context("invalid worktree path")?,
     ];
+    copies::unchanged(&j.dir, &r.id, &staged)
+        .with_context(|| format!("Recover with botmop restore {}", r.id))?;
     match retire.evidence {
-        Evidence::Integrated { base, tip, days } => {
+        // A person chose this one. A rule has shown the merge again already.
+        Evidence::Integrated { base, tip, days } if retire.grant.is_none() => {
             check_quiet(j, t, days, now)?;
             ensure!(
                 disk::checkout_stamp(&current.path)? == retire.digest
@@ -788,10 +891,13 @@ fn finish_checkout(
                 "Staged worktree or base changed. Recover with botmop restore {}",
                 r.id
             );
+            (checks.merged)()?;
             git::with_ignores(&t.repo, &staged, &remove)?;
         }
-        Evidence::PullRequest(_) => {
+        _ => {
             current.pristine(&BTreeMap::new())?;
+            // A branch can move at any moment, so this is the last look.
+            (checks.merged)()?;
             git::run(&t.repo, &remove)?;
         }
     }
@@ -900,16 +1006,18 @@ fn run_rule(
         }
         Action::Merged {
             prefix,
+            base,
             generated: allowed,
             agents,
             ..
         } => {
             ensure!(!rule.incomplete(), "incomplete_rule");
-            let prefix = agents.as_ref().map_or(prefix, |a| &a.prefix);
-            ensure!(agents.is_none() || t.branch.is_some(), "no_branch");
-            if !t.branch.as_ref().is_some_and(|b| b.starts_with(prefix)) {
+            let branch = t.branch.as_deref();
+            ensure!(agents.is_none() || branch.is_some(), "no_branch");
+            if !takes(agents.as_ref(), prefix, branch.unwrap_or_default()) {
                 return Ok(());
             }
+            ensure!(branch != Some(base), "target_branch");
             let wait = match agents {
                 None => {
                     ensure!(t.owner == Owner::Git, "owner_or_branch");
@@ -950,7 +1058,7 @@ fn run_rule(
             }
             let (digest, _) = read_files(t, t.owner, &generated)?;
             let proof = merge_proof(t, rule, ctx.provider, now)?;
-            let mut seen = serde_json::to_vec(&(t, &proof, &digest, &generated))?;
+            let mut seen = serde_json::to_vec(&(t, &proof.evidence, &digest, &generated))?;
             if agents.is_some() {
                 // Also notice a change that leaves every file as it was.
                 seen.extend(latest.to_le_bytes());
@@ -974,6 +1082,11 @@ fn run_rule(
                     "Quiet long enough. The next check decides".into()
                 };
                 log.push(format!("{}  Waiting · {progress}", t.id()));
+            } else if due && let Some(days) = proof.waiting(now) {
+                let (id, all) = (t.id(), LOCAL_WAIT / DAY);
+                log.push(format!(
+                    "{id}  Waiting · In {base} for {days} of {all} days"
+                ));
             } else if due {
                 let id = stage_checkout(j, t, rule, proof, digest, generated, ctx)?;
                 log.push(format!(
@@ -1055,9 +1168,16 @@ pub fn run(
         j.save()?;
         bail!("clock moved backwards, review held receipts")
     }
+    match copies::expire(&j.dir, &j.data.receipts, now) {
+        Ok(deleted) => log.extend(deleted),
+        Err(e) => log.push(format!("Cannot check the copies of local files. {e}")),
+    }
     for i in 0..j.data.receipts.len() {
         let r = &j.data.receipts[i];
-        if let Err(e) = expire_reference(r, now) {
+        // Restoring a copy needs the commit too.
+        if disk::vacant(&copies::folder(&j.dir, &r.id))
+            && let Err(e) = expire_reference(r, now)
+        {
             log.push(format!("{}  {e}", r.id));
         }
         if r.phase == Phase::Staged && now.saturating_sub(r.changed) >= UNDO {
@@ -1175,11 +1295,72 @@ fn position(j: &Journal, id: &str) -> Result<usize> {
         .position(|r| r.id == id)
         .context("receipt not found")
 }
-pub fn restore(j: &mut Journal, id: &str, now: u64) -> Result<()> {
+/// Put something back where it was. A whole worktree gets the local files that
+/// Botmop copied before it removed them. Returns how many.
+pub fn restore(j: &mut Journal, id: &str, now: u64) -> Result<usize> {
     let i = position(j, id)?;
     let r = j.data.receipts[i].clone();
+    // Another worktree's copy can have this number after the journal was
+    // deleted and started again.
+    let read = || {
+        copies::of(&j.dir, &r).with_context(|| {
+            format!(
+                "Cannot read the copy of its local files in {}. Nothing changed",
+                copies::folder(&j.dir, id).display()
+            )
+        })
+    };
+    let kept = r.output.is_none() && read()?.is_some();
+    if kept && matches!(r.phase, Phase::Removed | Phase::Removing | Phase::Restored) {
+        // A restore that stops partway still leaves the copy its full time.
+        copies::renew(&j.dir, id, now)?;
+    }
+    if r.phase == Phase::Restored && kept {
+        // The worktree came back before, but not all of its local files.
+        return local_files(j, id, &r.tree, now);
+    }
+    bring_back(j, i, now)?;
+    if !kept {
+        return Ok(0);
+    }
+    if !matches!(r.phase, Phase::Removed | Phase::Removing) {
+        // Nothing was deleted, so the worktree has the files themselves. A
+        // copy that can't go now goes when it's too old.
+        copies::remove(&j.dir, id).ok();
+        return Ok(0);
+    }
+    local_files(j, id, &r.tree, now)
+}
+/// Put the local files back into the worktree that restore made, and only that.
+fn local_files(j: &Journal, id: &str, removed: &Tree, now: u64) -> Result<usize> {
+    let root = &removed.path;
+    let made = git::lookup(&removed.repo, root).context("The restored worktree isn't there")?;
+    // Botmop names the worktree that gets them before the receipt says it's
+    // back. A copy without that name is of files the worktree kept, or it came
+    // back some other way, such as with an earlier Botmop. The worktree there
+    // now may be someone else's.
+    let named = copies::load(&j.dir, id)?.is_some_and(|saved| saved.handed());
+    ensure!(
+        named,
+        "Botmop can't tell whether {} is the worktree it restored, so it didn't put back its local files. They are in {}",
+        root.display(),
+        copies::folder(&j.dir, id).display()
+    );
+    copies::hand_to(&j.dir, id, removed, &made, now)?;
+    // Only into the worktree just named, also if another takes its place.
+    copies::put_back_into(&j.dir, id, root, &made.root_id).with_context(|| {
+        format!(
+            "Restored the worktree, but not all of its local files. Their copy is in {}. Run botmop restore {id} again to finish",
+            copies::folder(&j.dir, id).display()
+        )
+    })
+}
+fn bring_back(j: &mut Journal, i: usize, now: u64) -> Result<()> {
+    let r = j.data.receipts[i].clone();
+    let id = r.id.as_str();
     let original = r.source();
     let staged = j.stage(id);
+    let files_gone = r.output.is_none() && matches!(r.phase, Phase::Removed | Phase::Removing);
     if r.phase == Phase::Intent && disk::vacant(&staged) && !disk::vacant(&original) {
         ensure!(r.tree.refresh()? == r.tree, "original checkout changed");
         if let Some(ref target) = r.output {
@@ -1190,6 +1371,15 @@ pub fn restore(j: &mut Journal, id: &str, now: u64) -> Result<()> {
         }
         j.data.pins.insert(r.tree.id());
         return j.mark(i, Phase::Restored, now);
+    }
+    // Git may have made the worktree again before Botmop could note that.
+    if r.output.is_none()
+        && r.phase != Phase::Restored
+        && !disk::vacant(&original)
+        && let Ok(t) = git::lookup(&r.tree.repo, &original)
+        && remade(&r, &t, &staged)
+    {
+        return back(j, i, &r.tree, &t, files_gone, now);
     }
     ensure!(
         r.phase != Phase::Restored && disk::vacant(&original),
@@ -1250,16 +1440,65 @@ pub fn restore(j: &mut Journal, id: &str, now: u64) -> Result<()> {
                     .any(|s| s.starts_with("filter.") || s.starts_with("include")),
                 "custom Git configuration"
             );
+            // Git makes the worktree where only Botmop works, so the copy
+            // names it before anyone can put another one in its place.
+            let branch = format!("botmop/recover-{id}");
+            if disk::vacant(&staged) {
+                let to = staged.to_str().unwrap();
+                // Git keeps the branch when it stops before the worktree is
+                // ready. One that is still at the saved commit is used again.
+                let full = format!("refs/heads/{branch}");
+                let refs = ["for-each-ref", "--format=%(objectname) %(refname)", &full];
+                let refs = git::run(&r.tree.repo, &refs)?;
+                let left = refs
+                    .lines()
+                    .find_map(|l| l.strip_suffix(full.as_str())?.strip_suffix(' '));
+                let add = match left {
+                    None => vec![
+                        "worktree",
+                        "add",
+                        "-b",
+                        &branch,
+                        "--",
+                        to,
+                        &retirement.recovery_ref,
+                    ],
+                    Some(tip) => {
+                        ensure!(
+                            tip == r.tree.head,
+                            "Branch {branch} is at another commit. Rename or delete it, then run botmop restore {id} again"
+                        );
+                        vec!["worktree", "add", "--", to, &branch]
+                    }
+                };
+                git::run(&r.tree.repo, &add)?;
+            }
+            let made = git::lookup(&r.tree.repo, &staged)?;
+            ensure!(
+                made.branch.as_deref() == Some(branch.as_str())
+                    && made.head == r.tree.head
+                    && made.repo_id == r.tree.repo_id,
+                "staging changed"
+            );
+            // Git that was stopped hard leaves a worktree without all of its
+            // files, which no later restore could put right.
+            made.check().with_context(|| {
+                let at = staged.display();
+                // Quoted for a shell, so it can be pasted as it is.
+                let quoted = at.to_string().replace('\'', r"'\''");
+                format!("Git didn't finish the worktree in {at}. Remove it with git worktree remove --force --force '{quoted}', then run botmop restore {id} again")
+            })?;
+            if files_gone && copies::of(&j.dir, &j.data.receipts[i])?.is_some() {
+                copies::hand_to(&j.dir, id, &r.tree, &made, now)?;
+            }
             git::run(
                 &r.tree.repo,
                 &[
                     "worktree",
-                    "add",
-                    "-b",
-                    &format!("botmop/recover-{id}"),
+                    "move",
                     "--",
+                    staged.to_str().unwrap(),
                     original.to_str().unwrap(),
-                    &retirement.recovery_ref,
                 ],
             )?;
         } else {
@@ -1281,6 +1520,56 @@ pub fn restore(j: &mut Journal, id: &str, now: u64) -> Result<()> {
         }
     }
     let t = git::lookup(&r.tree.repo, &r.tree.path)?;
+    back(j, i, &r.tree, &t, files_gone, now)
+}
+/// Whether this is the worktree that a restore was making when Botmop stopped.
+fn remade(r: &Receipt, t: &Tree, staged: &Path) -> bool {
+    // Git moved the same worktree back. The journal reads a cleanup whose
+    // staging is empty as finished, so this can also be a Removed receipt.
+    let moved =
+        t.root_id == r.tree.root_id && t.admin_id == r.tree.admin_id && disk::vacant(staged);
+    // Or Git made it from the recovery branch.
+    let branch = format!("botmop/recover-{}", r.id);
+    let added = r.phase == Phase::Removed
+        && t.branch.as_deref() == Some(branch.as_str())
+        && t.head == r.tree.head;
+    (moved || added) && t.repo_id == r.tree.repo_id
+}
+/// Note that the worktree is back.
+fn back(
+    j: &mut Journal,
+    i: usize,
+    removed: &Tree,
+    t: &Tree,
+    files_gone: bool,
+    now: u64,
+) -> Result<()> {
+    let id = j.data.receipts[i].id.clone();
+    let kept = match files_gone {
+        true => copies::of(&j.dir, &j.data.receipts[i])?,
+        false => None,
+    };
+    if let Some(saved) = &kept {
+        // Botmop names a worktree it makes before the worktree leaves staging.
+        // One that got to the path another way may be someone else's.
+        let same = t.root_id == removed.root_id && t.admin_id == removed.admin_id;
+        ensure!(
+            same || saved.handed(),
+            "Botmop can't tell whether {} is the worktree it restored, so it didn't put back its local files. They are in {}",
+            t.path.display(),
+            copies::folder(&j.dir, &id).display()
+        );
+        // Another worktree in its place gets no pin either.
+        copies::recipient(&j.dir, &id, removed, t)?;
+    }
     j.data.pins.insert(t.id());
+    if kept.is_some() {
+        // Name the worktree that gets the local files before the receipt says
+        // it's back. If that fails, the receipt stays as it was, and the next
+        // restore checks the worktree again. The pin keeps the schedule away
+        // from the worktree meanwhile.
+        j.save()?;
+        copies::hand_to(&j.dir, &id, removed, t, now)?;
+    }
     j.mark(i, Phase::Restored, now)
 }
