@@ -4304,12 +4304,14 @@ fn an_unwanted_held_folder_can_be_discarded() {
     fs::remove_dir(&staged).unwrap();
     fs::rename(&aside, &staged).unwrap();
     // A link to somewhere else could be anything, so a person should look.
-    symlink(&f.tree.repo, staged.join("elsewhere")).unwrap();
-    let error = maintenance::discard(&mut f.j, "R000001", &Idle, f.now).unwrap_err();
-    assert!(error.to_string().contains("yourself"), "{error:#}");
-    assert!(staged.join("index.html").exists());
-    assert_eq!(f.j.data.receipts[0].phase, Phase::Held);
-    fs::remove_file(staged.join("elsewhere")).unwrap();
+    for to in [f.tree.repo.clone(), PathBuf::from("../../elsewhere")] {
+        symlink(&to, staged.join("elsewhere")).unwrap();
+        let error = maintenance::discard(&mut f.j, "R000001", &Idle, f.now).unwrap_err();
+        assert!(error.to_string().contains("yourself"), "{to:?}: {error:#}");
+        assert!(staged.join("index.html").exists());
+        assert_eq!(f.j.data.receipts[0].phase, Phase::Held);
+        fs::remove_file(staged.join("elsewhere")).unwrap();
+    }
 
     fs::write(staged.join("index.html"), "edited").unwrap();
     maintenance::discard(&mut f.j, "R000001", &Idle, f.now).unwrap();

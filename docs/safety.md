@@ -148,7 +148,7 @@ botmop discard R000001
 
 **This permanently deletes the copy, including any edits.** Type `DISCARD R000001` to confirm. The folder in your worktree stays as it is.
 
-Botmop refuses while a program uses the copy, or if the copy contains something Botmop doesn’t delete, such as a link to another folder. It never discards a whole worktree. Restore that and remove it with `git worktree remove`.
+Botmop refuses while a program uses the copy, or if the copy contains something Botmop doesn’t delete, such as a link to another folder. The links of a pnpm install are the exception: its check said where each one goes when you chose it, and deleting a link never touches what it leads to. It never discards a whole worktree. Restore that and remove it with `git worktree remove`.
 
 ### If macOS blocks access to Trash
 
