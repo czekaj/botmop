@@ -624,16 +624,25 @@ pub(crate) fn private_folder(path: &Path) -> Result<()> {
     let mut make = fs::DirBuilder::new();
     Ok(make.recursive(true).mode(0o700).create(path)?)
 }
-pub(crate) fn set_mode(folder: &Path, mode: u32) -> Result<()> {
-    identity(folder)?;
-    Ok(fs::set_permissions(folder, Permissions::from_mode(mode))?)
+/// Give a folder that Botmop made its saved settings. Nothing on the way is
+/// followed, and a folder that took its place keeps its own.
+pub(crate) fn set_mode(folder: &Path, made: &Identity, mode: u32) -> Result<()> {
+    let (dir, name) = parent(folder)?;
+    let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::DIRECTORY;
+    let open = File::from(at::openat(&dir, name, flags, Mode::empty())?);
+    let m = open.metadata()?;
+    ensure!(
+        m.uid() == uid() && Identity::from(&m) == *made,
+        "another folder took its place"
+    );
+    Ok(open.set_permissions(Permissions::from_mode(mode))?)
 }
-/// Make a folder that only this user can open. False when something else made
+/// Make a folder that only this user can open. None when something else made
 /// it first.
-pub(crate) fn new_folder(path: &Path) -> Result<bool> {
+pub(crate) fn new_folder(path: &Path) -> Result<Option<Identity>> {
     match fs::DirBuilder::new().mode(0o700).create(path) {
-        Ok(()) => Ok(true),
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Ok(()) => Ok(Some(identity(path)?)),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(None),
         Err(e) => Err(e.into()),
     }
 }

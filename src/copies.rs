@@ -34,6 +34,13 @@ enum Content {
     /// Where a symbolic link points. Nothing is followed or copied.
     Link(PathBuf),
 }
+/// A folder that a restore made, and which one it is, so that one that
+/// takes its place keeps its own settings.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct Made {
+    path: PathBuf,
+    folder: disk::Identity,
+}
 /// One file, link or folder, with its place in the worktree.
 #[derive(Debug, Serialize, Deserialize)]
 struct Item {
@@ -53,7 +60,7 @@ pub struct Saved {
     /// Folders that a restore which stopped partway made, whose own settings
     /// would refuse new files. The restore that finishes gives them those.
     #[serde(default)]
-    made: Vec<PathBuf>,
+    made: Vec<Made>,
     items: Vec<Item>,
 }
 impl Saved {
@@ -267,13 +274,17 @@ pub fn put_back(dir: &Path, id: &str, root: &Path) -> Result<usize> {
     let done = walked.as_ref().is_ok_and(|other| *other == 0);
     let now = |mode: u32| done || mode & 0o700 == 0o700;
     if !done {
-        let later = made.iter().filter(|(_, mode)| !now(*mode));
-        saved.made = later.map(|(path, _)| path.clone()).collect();
+        // Also the ones that this run stopped before.
+        for (made, _) in made.iter().filter(|(_, mode)| !now(*mode)) {
+            if !saved.made.contains(made) {
+                saved.made.push(made.clone());
+            }
+        }
         journal::store(&folder(dir, id), RECORD, &saved)?;
     }
-    for (path, mode) in made.into_iter().rev() {
+    for (Made { path, folder }, mode) in made.into_iter().rev() {
         if now(mode) {
-            disk::set_mode(&root.join(path), mode)?;
+            disk::set_mode(&root.join(path), &folder, mode)?;
         }
     }
     let other = walked?;
@@ -287,7 +298,7 @@ fn replay(
     id: &str,
     root: &Path,
     saved: &Saved,
-    made: &mut Vec<(PathBuf, u32)>,
+    made: &mut Vec<(Made, u32)>,
 ) -> (Result<usize>, usize) {
     let mut back = 0;
     let walked = (|| -> Result<usize> {
@@ -307,19 +318,34 @@ fn replay(
             disk::identity(place.parent().context("missing parent")?)?;
             let missing = disk::vacant(&place);
             let same = match content {
-                // Another program may make it first. Then it stays as it is.
-                Content::Folder if missing && disk::new_folder(&place)? => {
-                    made.push((path.clone(), *mode));
+                Content::Folder if missing => {
+                    if let Some(folder) = disk::new_folder(&place)? {
+                        made.push((
+                            Made {
+                                path: path.clone(),
+                                folder,
+                            },
+                            *mode,
+                        ));
+                    } else {
+                        // Another program made it first. Then it has to be a
+                        // folder, and it stays as it is.
+                        other += usize::from(disk::identity(&place).is_err());
+                    }
                     continue;
                 }
-                // That has to be a folder, and not a link to one.
-                Content::Folder => {
-                    let real = disk::identity(&place).is_ok();
-                    if real && saved.made.contains(path) {
-                        made.push((path.clone(), *mode));
+                // That has to be a folder, and not a link to one. One that an
+                // earlier restore made gets its settings with the rest.
+                Content::Folder => disk::identity(&place).is_ok_and(|folder| {
+                    let earlier = Made {
+                        path: path.clone(),
+                        folder,
+                    };
+                    if saved.made.contains(&earlier) {
+                        made.push((earlier, *mode));
                     }
-                    real
-                }
+                    true
+                }),
                 Content::File { digest, .. } if missing => {
                     let from = folder(dir, id).join(FILES).join(path);
                     ensure!(disk::digest(&from)? == *digest, "the copy is damaged");

@@ -5521,18 +5521,19 @@ fn restore_finishes_the_local_files_when_run_again() {
     assert!(fs::read_link(at("shared")).is_ok());
     assert!(!copies::folder(&f.j.dir, &id).exists());
 }
-#[test]
-fn a_folder_that_refuses_files_gets_its_settings_when_restore_finishes() {
+fn chmod(path: &Path, mode: u32) {
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+}
+/// A copy whose `data/` refuses new files, after a restore that stopped
+/// inside it. The copy is whole again.
+fn restore_stopped_in_read_only_data() -> (Fixture, tempfile::TempDir, PathBuf) {
     let f = with_local_files();
-    let set =
-        |path: &Path, mode| fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
-    set(&f.tree.path.join("data"), 0o550);
+    chmod(&f.tree.path.join("data"), 0o550);
     let rebuilt = |rel: &Path| copies::rebuilt(&f.tree, rel);
     copies::save(&f.j.dir, "R000001", &f.tree, &rebuilt, f.now).unwrap();
-    set(&f.tree.path.join("data"), 0o750);
+    chmod(&f.tree.path.join("data"), 0o750);
     let kept = copies::folder(&f.j.dir, "R000001").join("files/data/app.sqlite");
-    let saved = fs::read(&kept).unwrap();
-    set(&kept, 0o640);
+    chmod(&kept, 0o640);
     fs::write(&kept, "damaged").unwrap();
 
     let tmp = disposable::folder().unwrap();
@@ -5540,12 +5541,35 @@ fn a_folder_that_refuses_files_gets_its_settings_when_restore_finishes() {
     copies::put_back(&f.j.dir, "R000001", &root).unwrap_err();
     // It still has to take the files that are left.
     assert_eq!(mode(&root.join("data")), 0o700);
-    fs::write(&kept, saved).unwrap();
-    set(&kept, 0o440);
-    assert_eq!(copies::put_back(&f.j.dir, "R000001", &root).unwrap(), 2);
+    fs::write(&kept, [0, 159, 146, 150, 10, 0]).unwrap();
+    chmod(&kept, 0o440);
+    (f, tmp, root)
+}
+#[test]
+fn a_folder_that_refuses_files_gets_its_settings_when_restore_finishes() {
+    let (f, _tmp, root) = restore_stopped_in_read_only_data();
+    // Another try stops before it gets to that folder.
+    let env = copies::folder(&f.j.dir, "R000001").join("files/.env");
+    fs::remove_file(root.join(".env")).unwrap();
+    fs::write(&env, "damaged").unwrap();
+    copies::put_back(&f.j.dir, "R000001", &root).unwrap_err();
+    fs::write(&env, "TOKEN=hunter2").unwrap();
+
+    assert_eq!(copies::put_back(&f.j.dir, "R000001", &root).unwrap(), 3);
     assert_eq!(mode(&root.join("data")), 0o550);
     assert!(root.join("data/app.sqlite").is_file());
-    set(&root.join("data"), 0o750);
+    chmod(&root.join("data"), 0o750);
+}
+#[test]
+fn a_folder_put_in_its_place_between_restores_keeps_its_settings() {
+    let (f, _tmp, root) = restore_stopped_in_read_only_data();
+    fs::rename(root.join("data"), root.join("moved")).unwrap();
+    fs::create_dir(root.join("data")).unwrap();
+    chmod(&root.join("data"), 0o770);
+
+    assert_eq!(copies::put_back(&f.j.dir, "R000001", &root).unwrap(), 2);
+    assert_eq!(mode(&root.join("data")), 0o770);
+    assert!(root.join("data/app.sqlite").is_file());
 }
 #[test]
 fn a_second_restore_gives_files_only_to_the_worktree_it_made() {
