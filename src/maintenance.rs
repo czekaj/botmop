@@ -836,6 +836,9 @@ fn purge(j: &mut Journal, i: usize, ctx: &Contexts<'_>) -> Result<()> {
             carried::find(&current)?.digest == carried.digest,
             "copy_changed"
         );
+        // The copy has these too, and the last look comes after they went.
+        copies::unchanged(&j.dir, &r.id, &staged)
+            .with_context(|| format!("Recover with botmop restore {}", r.id))?;
         disk::discard(&staged, &carried)?;
     }
     let checks = Final {
@@ -1297,7 +1300,15 @@ pub fn restore(j: &mut Journal, id: &str, now: u64) -> Result<usize> {
     let r = j.data.receipts[i].clone();
     // Another worktree's copy can have this number after the journal was
     // deleted and started again.
-    let kept = r.output.is_none() && copies::of(&j.dir, &r)?.is_some();
+    let read = || {
+        copies::of(&j.dir, &r).with_context(|| {
+            format!(
+                "Cannot read the copy of its local files in {}. Nothing changed",
+                copies::folder(&j.dir, id).display()
+            )
+        })
+    };
+    let kept = r.output.is_none() && read()?.is_some();
     if kept && matches!(r.phase, Phase::Removed | Phase::Removing | Phase::Restored) {
         // A restore that stops partway still leaves the copy its full time.
         copies::renew(&j.dir, id, now)?;

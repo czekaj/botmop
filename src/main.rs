@@ -1490,6 +1490,19 @@ fn execute(cli: Cli) -> Result<()> {
                     Ok(kept) => kept,
                     Err(e) => {
                         println!("         Cannot read the copy of its local files. {e}");
+                        // Restore needs it for the files that a removal took.
+                        if matches!(
+                            r.phase,
+                            journal::Phase::Removed
+                                | journal::Phase::Removing
+                                | journal::Phase::Restored
+                        ) {
+                            println!(
+                                "         Copy in {}  ·  botmop restore {} after Botmop can read it",
+                                console::human_path(&copies::folder(&dir, &r.id)),
+                                r.id
+                            );
+                        }
                         None
                     }
                 };

@@ -5920,6 +5920,29 @@ fn a_worktree_whose_settings_change_during_removal_stays() {
         assert!(format!("{e:#}").contains("settings"), "{rel}: {e:#}");
         assert!(f.j.stage("R000001").join(".env").is_file());
     }
+    // A scheduled removal deletes what an agent tool copied from the main
+    // checkout before its last look, so it checks those first.
+    struct After(PathBuf, PathBuf);
+    impl Host for After {
+        fn snapshot(&self) -> Activity {
+            if self.0.exists() && self.1.exists() {
+                fs::set_permissions(&self.1, fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            Activity::default()
+        }
+    }
+    let mut f = with_copies(CLAUDE);
+    let writes = f.j.stage("R000001").join(".claude/.cc-writes");
+    chmod(&f.tree.path.join(".claude/.cc-writes"), 0o755);
+    let host = After(
+        copies::folder(&f.j.dir, "R000001").join("record.json"),
+        writes.clone(),
+    );
+    for hour in CHECKS {
+        check_at(&mut f, &host, hour);
+    }
+    assert_eq!(f.j.data.receipts[0].phase, Phase::Removing);
+    assert!(writes.is_dir() && f.j.stage("R000001").join(SETTINGS).is_file());
 }
 #[test]
 fn a_copy_that_names_no_worktree_is_given_to_none() {
@@ -6095,6 +6118,14 @@ fn commands_say_what_is_kept_without_naming_it() {
     set(Phase::Restored);
     let status = show(&["status"]);
     assert!(status.contains("R000001  Restored"), "{status}");
+    let hint = "botmop restore R000001 after Botmop can read it";
+    assert!(status.contains(hint), "{status}");
+    // And restore says which copy stopped it, without changing anything.
+    let refused = show(&["restore", "R000001"]);
+    assert!(refused.contains("Cannot read the copy"), "{refused}");
+    let j = f.command_journal();
+    assert_eq!(j.data.receipts[0].phase, Phase::Restored);
+    close(j);
 }
 
 #[test]
