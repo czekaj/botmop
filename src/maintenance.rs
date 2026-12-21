@@ -1479,6 +1479,12 @@ fn bring_back(j: &mut Journal, i: usize, now: u64) -> Result<()> {
                     && made.repo_id == r.tree.repo_id,
                 "staging changed"
             );
+            // Git that was stopped hard leaves a worktree without all of its
+            // files, which no later restore could put right.
+            made.check().with_context(|| {
+                let at = staged.display();
+                format!("Git didn't finish the worktree in {at}. Remove it with git worktree remove --force --force {at}, then run botmop restore {id} again")
+            })?;
             if files_gone && copies::of(&j.dir, &j.data.receipts[i])?.is_some() {
                 copies::hand_to(&j.dir, id, &r.tree, &made, now)?;
             }
@@ -1550,6 +1556,8 @@ fn back(
             t.path.display(),
             copies::folder(&j.dir, &id).display()
         );
+        // Another worktree in its place gets no pin either.
+        copies::recipient(&j.dir, &id, removed, t)?;
     }
     j.data.pins.insert(t.id());
     if kept.is_some() {

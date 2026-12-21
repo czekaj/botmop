@@ -5764,6 +5764,37 @@ fn a_restore_uses_the_branch_that_a_stopped_one_left() {
     assert_eq!(env, "TOKEN=hunter2");
 }
 #[test]
+fn a_restore_refuses_a_worktree_that_git_did_not_finish() {
+    let mut f = with_local_files();
+    let plan = f.review().unwrap();
+    let id = maintenance::remove_checkout(&mut f.j, plan, &Idle, f.now).unwrap();
+    let branch = format!("botmop/recover-{id}");
+    let saved = format!("refs/botmop/recovery/{id}");
+    let at = f.j.stage(&id).to_str().unwrap().to_owned();
+    // Git was stopped hard before it had every file in place.
+    git(
+        &f.tree.repo,
+        &["worktree", "add", "-b", &branch, "--", &at, &saved],
+    );
+    fs::remove_file(Path::new(&at).join("package.json")).unwrap();
+    let e = maintenance::restore(&mut f.j, &id, f.now).unwrap_err();
+    assert!(format!("{e:#}").contains("Git didn't finish"), "{e:#}");
+    assert_eq!(f.j.data.receipts[0].phase, Phase::Removed);
+    assert!(!f.tree.path.exists());
+    assert!(copies::folder(&f.j.dir, &id).exists());
+
+    // What the message says to do lets the next restore finish.
+    git(
+        &f.tree.repo,
+        &["worktree", "remove", "--force", "--force", &at],
+    );
+    maintenance::restore(&mut f.j, &id, f.now).unwrap();
+    assert_eq!(f.j.data.receipts[0].phase, Phase::Restored);
+    assert!(f.tree.path.join("package.json").is_file());
+    let env = fs::read_to_string(f.tree.path.join(".env")).unwrap();
+    assert_eq!(env, "TOKEN=hunter2");
+}
+#[test]
 fn a_restore_names_the_worktree_before_it_leaves_staging() {
     let mut f = with_local_files();
     let plan = f.review().unwrap();
@@ -5792,6 +5823,9 @@ fn a_restore_names_the_worktree_before_it_leaves_staging() {
     );
     assert!(!f.tree.path.join(".env").exists());
     assert!(copies::folder(&f.j.dir, &id).join("files/.env").is_file());
+    // Nor does it keep the schedule away from that one.
+    let other = git::lookup(&f.tree.repo, &f.tree.path).unwrap();
+    assert!(!f.j.data.pins.contains(&other.id()));
 }
 #[test]
 fn a_restore_gives_the_copy_its_full_time_again() {

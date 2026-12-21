@@ -421,7 +421,14 @@ fn fits(saved: &Saved, limit: u64) -> Result<()> {
 /// Note the worktree a restore made, which is the only one that may get these
 /// files, and give the person the whole time limit again from now.
 pub fn hand_to(dir: &Path, id: &str, removed: &Tree, to: &Tree, now: u64) -> Result<()> {
-    let mut saved = load(dir, id)?.context("the copy is gone")?;
+    let (mut saved, recipient) = recipient(dir, id, removed, to)?;
+    (saved.at, saved.restored) = (now, Some(recipient));
+    keep(&folder(dir, id), RECORD, &saved)
+}
+/// The copy and the name `hand_to` gives it, when that worktree may get it.
+/// Nothing changes.
+pub fn recipient(dir: &Path, id: &str, removed: &Tree, to: &Tree) -> Result<(Saved, String)> {
+    let saved = load(dir, id)?.context("the copy is gone")?;
     ensure!(
         saved.worktree == owner(removed)?,
         "the copy is of another worktree"
@@ -433,8 +440,7 @@ pub fn hand_to(dir: &Path, id: &str, removed: &Tree, to: &Tree, now: u64) -> Res
         to.path.display(),
         folder(dir, id).display()
     );
-    (saved.at, saved.restored) = (now, Some(recipient));
-    keep(&folder(dir, id), RECORD, &saved)
+    Ok((saved, recipient))
 }
 
 /// Start the time limit again, because someone is restoring the worktree.
