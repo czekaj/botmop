@@ -625,25 +625,25 @@ pub(crate) fn private_folder(path: &Path) -> Result<()> {
     Ok(make.recursive(true).mode(0o700).create(path)?)
 }
 /// Give a folder that Botmop made its saved settings. Nothing on the way is
-/// followed, and a folder that took its place keeps its own.
+/// followed, and a folder that took its place keeps its own. True once the
+/// disk is sure to keep them.
 pub(crate) fn set_mode(
     folder: &Path,
     made: &Identity,
     mode: u32,
     group: Option<u32>,
-) -> Result<()> {
+) -> Result<bool> {
     let open = match open_folder(folder) {
         Ok(open) => open,
         // A folder this user may write to but not read, here or above. Then
-        // it has to be checked by its path.
+        // it has to be checked by its path, and the disk can't be told to
+        // keep what changed.
         Err(e) if denied(&e) => {
             ensure!(identity(folder)? == *made, "another folder took its place");
             let kept =
                 group.is_some_and(|g| std::os::unix::fs::lchown(folder, None, Some(g)).is_ok());
-            return Ok(fs::set_permissions(
-                folder,
-                Permissions::from_mode(shared(kept, mode)),
-            )?);
+            fs::set_permissions(folder, Permissions::from_mode(shared(kept, mode)))?;
+            return Ok(false);
         }
         Err(e) => return Err(e),
     };
@@ -653,7 +653,11 @@ pub(crate) fn set_mode(
         "another folder took its place"
     );
     let mode = shared(regroup(&open, group), mode);
-    Ok(open.set_permissions(Permissions::from_mode(mode))?)
+    open.set_permissions(Permissions::from_mode(mode))?;
+    // It's still open, so this works also when the settings keep this user
+    // from reading it.
+    open.sync_all()?;
+    Ok(true)
 }
 /// Take away any access to a folder that it didn't give before, and nothing
 /// else. This user keeps all of theirs, and another group gets none.
@@ -721,6 +725,16 @@ fn denied(e: &anyhow::Error) -> bool {
 pub(crate) fn sync_folder(path: &Path) -> Result<bool> {
     match open_folder(path) {
         Ok(open) => Ok(open.sync_all().map(|()| true)?),
+        Err(e) if denied(&e) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+/// Make sure the disk keeps a file's contents. Nothing on the way is followed.
+/// False for a file that this user may not read, or one in a folder they may
+/// not read.
+pub(crate) fn sync_file(path: &Path) -> Result<bool> {
+    match parent(path).and_then(|(dir, name)| regular(&dir, name)) {
+        Ok(file) => Ok(file.sync_all().map(|()| true)?),
         Err(e) if denied(&e) => Ok(false),
         Err(e) => Err(e),
     }

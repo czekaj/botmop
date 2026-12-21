@@ -466,14 +466,19 @@ pub fn put_back(dir: &Path, id: &str, root: &Path) -> Result<usize> {
             disk::narrow(&place, a.mode, a.group)?;
         }
     }
-    let mut made = vec![];
-    let (walked, back) = replay(dir, id, root, &mut saved, &mut made);
+    let (mut made, mut found) = (vec![], vec![]);
+    let (walked, back) = replay(dir, id, root, &mut saved, &mut made, &mut found);
     // A folder can refuse new files, so its own settings come last. If this
     // stopped partway, a folder that can't refuse them gets them already. The
     // record keeps every folder a restore made for the one that finishes.
     let done = walked.as_ref().is_ok_and(|other| *other == 0);
     let mut synced = true;
     if done {
+        // A file that matches the copy may have been written just now by
+        // another program, and the disk has to keep it too.
+        for file in &found {
+            synced &= disk::sync_file(file)?;
+        }
         // The disk has to keep every name before the copy goes, so this comes
         // before any folder gets settings that would keep Botmop from reading it.
         // That is each folder on the way to a file, Git's too, and the worktree's
@@ -495,7 +500,7 @@ pub fn put_back(dir: &Path, id: &str, root: &Path) -> Result<usize> {
     }
     for (Made { path, folder }, mode, group) in made.into_iter().rev() {
         if done || mode & 0o700 == 0o700 {
-            disk::set_mode(&root.join(path), &folder, mode, group)?;
+            synced &= disk::set_mode(&root.join(path), &folder, mode, group)?;
         }
     }
     let other = walked?;
@@ -506,13 +511,15 @@ pub fn put_back(dir: &Path, id: &str, root: &Path) -> Result<usize> {
     }
     Ok(back)
 }
-/// Returns how many entries differ, and how many files were missing.
+/// Returns how many entries differ, and how many files were missing. `found`
+/// gets each file that was there already and matches the copy.
 fn replay(
     dir: &Path,
     id: &str,
     root: &Path,
     saved: &mut Saved,
     made: &mut Vec<(Made, u32, Option<u32>)>,
+    found: &mut Vec<PathBuf>,
 ) -> (Result<usize>, usize) {
     let mut back = 0;
     let walked = (|| -> Result<usize> {
@@ -571,7 +578,13 @@ fn replay(
                     ensure!(disk::digest(&from)? == *digest, "the copy is damaged");
                     disk::restore_file(&from, &place, &folder(dir, id), *group)? == *digest
                 }
-                Content::File { digest, .. } => disk::digest(&place).is_ok_and(|d| d == *digest),
+                Content::File { digest, .. } => {
+                    let same = disk::digest(&place).is_ok_and(|d| d == *digest);
+                    if same {
+                        found.push(place.clone());
+                    }
+                    same
+                }
                 Content::Link(to) if missing => {
                     std::os::unix::fs::symlink(to, &place)?;
                     true
