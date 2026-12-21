@@ -659,10 +659,12 @@ pub(crate) fn set_mode(
 /// else. This user keeps all of theirs, and another group gets none.
 pub(crate) fn narrow(folder: &Path, mode: u32, group: u32) -> Result<()> {
     let narrowed = |m: &Metadata| {
-        let mut gave = mode | 0o700;
-        if m.gid() != group {
-            gave &= !0o070;
-        }
+        let gave = mode | 0o700;
+        let gave = if m.gid() == group {
+            gave
+        } else {
+            shared(false, gave)
+        };
         let now = m.mode() & 0o7777;
         (now, now & !(0o777 & !gave))
     };
@@ -696,9 +698,14 @@ pub(crate) fn narrow(folder: &Path, mode: u32, group: u32) -> Result<()> {
 fn regroup(open: &File, group: Option<u32>) -> bool {
     group.is_some_and(|g| at::fchown(open, None, Some(at::Gid::from_raw(g))).is_ok())
 }
-/// Without its own group, no group may get what that one had.
+/// Without its own group, no group may get what that one had. Its members
+/// then count as others, so others get only what both had.
 fn shared(kept: bool, mode: u32) -> u32 {
-    if kept { mode } else { mode & !0o2070 }
+    if kept {
+        mode
+    } else {
+        (mode & !0o2077) | (mode & (mode >> 3) & 0o007)
+    }
 }
 fn open_folder(path: &Path) -> Result<File> {
     let (dir, name) = parent(path)?;
@@ -873,6 +880,28 @@ mod tests {
             }
             self.1.read(buf)
         }
+    }
+    #[test]
+    fn a_lost_group_gets_nothing_and_others_no_more_than_it_had() {
+        // Its members count as others then.
+        assert_eq!(shared(false, 0o604), 0o600);
+        assert_eq!(shared(false, 0o644), 0o604);
+        assert_eq!(shared(false, 0o2750), 0o700);
+        assert_eq!(shared(true, 0o604), 0o604);
+
+        let dir = crate::disposable::folder().unwrap();
+        let folder = dir.path().canonicalize().unwrap().join("config");
+        fs::DirBuilder::new().mode(0o755).create(&folder).unwrap();
+        fs::set_permissions(&folder, Permissions::from_mode(0o755)).unwrap();
+        let access = || fs::metadata(&folder).unwrap().mode() & 0o777;
+        let gid = fs::metadata(&folder).unwrap().gid();
+        narrow(&folder, 0o707, gid).unwrap();
+        assert_eq!(access(), 0o705);
+        narrow(&folder, 0o707, u32::MAX - 7).unwrap();
+        assert_eq!(access(), 0o700);
+        // It never gives more.
+        narrow(&folder, 0o777, gid).unwrap();
+        assert_eq!(access(), 0o700);
     }
     #[test]
     fn a_restore_that_stops_partway_leaves_nothing_half_written() {

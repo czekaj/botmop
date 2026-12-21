@@ -1301,8 +1301,7 @@ pub fn restore(j: &mut Journal, id: &str, now: u64) -> Result<usize> {
         copies::renew(&j.dir, id, now)?;
     }
     if r.phase == Phase::Restored && kept {
-        // The worktree came back before, but not all of its local files. An
-        // earlier Botmop also restores without them.
+        // The worktree came back before, but not all of its local files.
         return local_files(j, id, &r.tree, now);
     }
     bring_back(j, i, now)?;
@@ -1321,6 +1320,17 @@ pub fn restore(j: &mut Journal, id: &str, now: u64) -> Result<usize> {
 fn local_files(j: &Journal, id: &str, removed: &Tree, now: u64) -> Result<usize> {
     let root = &removed.path;
     let made = git::lookup(&removed.repo, root).context("The restored worktree isn't there")?;
+    // Botmop names the worktree that gets them before the receipt says it's
+    // back. A copy without that name is of files the worktree kept, or it came
+    // back some other way, such as with an earlier Botmop. The worktree there
+    // now may be someone else's.
+    let named = copies::load(&j.dir, id)?.is_some_and(|saved| saved.handed());
+    ensure!(
+        named,
+        "Botmop can't tell whether {} is the worktree it restored, so it didn't put back its local files. They are in {}",
+        root.display(),
+        copies::folder(&j.dir, id).display()
+    );
     copies::hand_to(&j.dir, id, removed, &made, now)?;
     copies::put_back(&j.dir, id, root).with_context(|| {
         format!(

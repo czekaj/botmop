@@ -5899,6 +5899,25 @@ fn a_restore_that_cannot_change_the_copy_changes_nothing() {
     assert!(!copy.exists());
 }
 #[test]
+fn a_copy_that_names_no_worktree_is_given_to_none() {
+    let mut f = with_local_files();
+    let plan = f.review().unwrap();
+    let id = maintenance::remove_checkout(&mut f.j, plan, &Idle, f.now).unwrap();
+    // A cleanup stopped before it deleted anything, and restore brought the
+    // worktree back with its files. The copy stayed and named none. Then the
+    // worktree went, and someone made another one there.
+    f.j.data.receipts[0].phase = Phase::Restored;
+    let path = f.tree.path.to_str().unwrap();
+    git(
+        &f.tree.repo,
+        &["worktree", "add", "-b", "next", "--", path, "main"],
+    );
+    let e = maintenance::restore(&mut f.j, &id, f.now).unwrap_err();
+    assert!(format!("{e:#}").contains("can't tell whether"), "{e:#}");
+    assert!(!f.tree.path.join(".env").exists());
+    assert!(copies::folder(&f.j.dir, &id).join("files/.env").is_file());
+}
+#[test]
 fn another_worktrees_copy_under_the_same_number_stays() {
     // A journal that someone deleted and started again reuses the number.
     let mut f = with_local_files();
