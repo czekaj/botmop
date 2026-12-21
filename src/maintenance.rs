@@ -873,7 +873,6 @@ fn finish_checkout(
     );
     check_idle(j, checks.host, current, &t.path)?;
     no_session_since(j, t, ended)?;
-    (checks.merged)()?;
     let remove = [
         "worktree",
         "remove",
@@ -892,10 +891,13 @@ fn finish_checkout(
                 "Staged worktree or base changed. Recover with botmop restore {}",
                 r.id
             );
+            (checks.merged)()?;
             git::with_ignores(&t.repo, &staged, &remove)?;
         }
         _ => {
             current.pristine(&BTreeMap::new())?;
+            // A branch can move at any moment, so this is the last look.
+            (checks.merged)()?;
             git::run(&t.repo, &remove)?;
         }
     }
