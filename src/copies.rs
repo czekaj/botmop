@@ -21,9 +21,11 @@ use std::{
 pub const DAYS: u64 = 30;
 const LIMIT: &str = "copies.json";
 const RECORD: &str = "record.json";
+/// The largest record that restore and expiry read.
+const RECORD_LIMIT: u64 = 256 * 1024 * 1024;
 const FILES: &str = "files";
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Content {
     Folder,
@@ -42,13 +44,13 @@ struct Made {
     folder: disk::Identity,
 }
 /// One file, link or folder, with its place in the worktree.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct Item {
     path: PathBuf,
     mode: u32,
     content: Content,
 }
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub struct Saved {
     /// When it was made, or when a restore last began to use it.
     pub at: u64,
@@ -95,7 +97,7 @@ pub fn load(dir: &Path, id: &str) -> Result<Option<Saved>> {
     if disk::vacant(&record) {
         return Ok(None);
     }
-    let saved = disk::read(&record, 256 * 1024 * 1024)?;
+    let saved = disk::read(&record, RECORD_LIMIT)?;
     Ok(Some(serde_json::from_slice(&saved)?))
 }
 /// The copy for a receipt, when it holds that receipt's worktree. A journal
@@ -240,6 +242,11 @@ pub fn save(
         }
     }
     disk::private_folder(&to)?;
+    // Restore and expiry couldn't read a larger record, so nothing may go.
+    if serde_json::to_vec(&saved)?.len() as u64 > RECORD_LIMIT {
+        remove(dir, id)?;
+        anyhow::bail!("Too many local files to keep a copy of them");
+    }
     journal::store(&to, RECORD, &saved)?;
     Ok(Some(saved))
 }
@@ -283,6 +290,14 @@ pub fn put_back(dir: &Path, id: &str, root: &Path) -> Result<usize> {
     }
     let other = walked?;
     ensure!(other == 0, "{other} local files there are different");
+    // The disk has to keep every name before the copy goes.
+    let parents = saved
+        .items
+        .iter()
+        .filter_map(|i| root.join(&i.path).parent().map(Path::to_path_buf));
+    for parent in parents.collect::<std::collections::BTreeSet<_>>() {
+        disk::sync_folder(&parent)?;
+    }
     remove(dir, id)?;
     Ok(back)
 }

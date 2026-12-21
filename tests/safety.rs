@@ -5596,6 +5596,35 @@ fn a_folder_put_in_its_place_between_restores_keeps_its_settings() {
     assert!(root.join("data/app.sqlite").is_file());
 }
 #[test]
+fn a_restore_that_stopped_after_git_made_the_worktree_finishes() {
+    let mut f = with_local_files();
+    let plan = f.review().unwrap();
+    let id = maintenance::remove_checkout(&mut f.j, plan, &Idle, f.now).unwrap();
+    let path = f.tree.path.to_str().unwrap().to_owned();
+    let add = |branch: &str, from: &str| {
+        git(
+            &f.tree.repo,
+            &["worktree", "add", "-b", branch, "--", &path, from],
+        );
+    };
+    // Someone else's worktree in its place still stops it.
+    add("other", "main");
+    maintenance::restore(&mut f.j, &id, f.now).unwrap_err();
+    git(&f.tree.repo, &["worktree", "remove", "--force", &path]);
+
+    // Botmop stopped after Git made it, before noting that.
+    add(
+        &format!("botmop/recover-{id}"),
+        &format!("refs/botmop/recovery/{id}"),
+    );
+    assert_eq!(f.j.data.receipts[0].phase, Phase::Removed);
+    maintenance::restore(&mut f.j, &id, f.now).unwrap();
+    assert_eq!(f.j.data.receipts[0].phase, Phase::Restored);
+    let env = fs::read_to_string(f.tree.path.join(".env")).unwrap();
+    assert_eq!(env, "TOKEN=hunter2");
+    assert!(!copies::folder(&f.j.dir, &id).exists());
+}
+#[test]
 fn a_second_restore_gives_files_only_to_the_worktree_it_made() {
     let mut f = with_local_files();
     let plan = f.review().unwrap();

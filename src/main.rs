@@ -1239,6 +1239,13 @@ fn discard(cli: &Cli, id: &str) -> Result<()> {
             return Ok(());
         }
         let j = Journal::open(dir)?;
+        // The journal or the copy may have changed while the person decided.
+        let now = j.data.receipts.iter().find(|r| r.id == id);
+        let same = now.is_some_and(|r| r.tree == receipt.tree && !r.pending());
+        ensure!(
+            same && copies::of(&j.dir, receipt)?.as_ref() == Some(&kept),
+            "{id} changed while you decided. Nothing was deleted"
+        );
         copies::remove(&j.dir, id)?;
         return write_log(&[format!("Discarded the copy for {id}")], false);
     }

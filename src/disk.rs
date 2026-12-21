@@ -637,6 +637,13 @@ pub(crate) fn set_mode(folder: &Path, made: &Identity, mode: u32) -> Result<()> 
     );
     Ok(open.set_permissions(Permissions::from_mode(mode))?)
 }
+/// Make sure the disk keeps a folder's names, such as a file just put in it.
+/// Nothing on the way is followed.
+pub(crate) fn sync_folder(path: &Path) -> Result<()> {
+    let (dir, name) = parent(path)?;
+    let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::DIRECTORY;
+    Ok(File::from(at::openat(&dir, name, flags, Mode::empty())?).sync_all()?)
+}
 /// Make a folder that only this user can open. None when something else made
 /// it first.
 pub(crate) fn new_folder(path: &Path) -> Result<Option<Identity>> {

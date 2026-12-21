@@ -1333,6 +1333,15 @@ fn bring_back(j: &mut Journal, i: usize, now: u64) -> Result<()> {
         j.data.pins.insert(r.tree.id());
         return j.mark(i, Phase::Restored, now);
     }
+    // Git may have made the worktree again before Botmop could note that.
+    if r.output.is_none()
+        && r.phase != Phase::Restored
+        && !disk::vacant(&original)
+        && let Ok(t) = git::lookup(&r.tree.repo, &original)
+        && remade(&r, &t, &staged)
+    {
+        return back(j, i, &r.tree, &t, files_gone, now);
+    }
     ensure!(
         r.phase != Phase::Restored && disk::vacant(&original),
         "destination occupied or already restored"
@@ -1423,12 +1432,34 @@ fn bring_back(j: &mut Journal, i: usize, now: u64) -> Result<()> {
         }
     }
     let t = git::lookup(&r.tree.repo, &r.tree.path)?;
+    back(j, i, &r.tree, &t, files_gone, now)
+}
+/// Whether this is the worktree that a restore was making when Botmop stopped.
+fn remade(r: &Receipt, t: &Tree, staged: &Path) -> bool {
+    let made = if r.phase == Phase::Removed {
+        let branch = format!("botmop/recover-{}", r.id);
+        t.branch.as_deref() == Some(branch.as_str()) && t.head == r.tree.head
+    } else {
+        t.root_id == r.tree.root_id && t.admin_id == r.tree.admin_id && disk::vacant(staged)
+    };
+    made && t.repo_id == r.tree.repo_id
+}
+/// Note that the worktree is back.
+fn back(
+    j: &mut Journal,
+    i: usize,
+    removed: &Tree,
+    t: &Tree,
+    files_gone: bool,
+    now: u64,
+) -> Result<()> {
     j.data.pins.insert(t.id());
     // Name the worktree that gets the local files before the receipt says it's
     // back, so a restore that stops in between can't give them to another one.
     // If this fails, the step that puts them back tries again.
     if files_gone {
-        copies::hand_to(&j.dir, id, &r.tree, &t, now).ok();
+        let id = j.data.receipts[i].id.clone();
+        copies::hand_to(&j.dir, &id, removed, t, now).ok();
     }
     j.mark(i, Phase::Restored, now)
 }
