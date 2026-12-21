@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.3
+
+- Clean a Swift `.build` folder whose package ships a resource named like local data, such as a test’s `cert.pem` or `fixtures.sqlite`. Such a folder used to stay with “Local data or credentials inside”. A copy in the build passes when Git tracks a file of the same name in the package with the same contents. An edited copy, one whose original Git doesn’t track, and any other file under such a name still keep the folder.
+
 ## 0.3.2
 
 - Remove finished Codex and Claude Code worktrees on a schedule, also while the apps are open. Run `botmop init` and choose the merge option for the agent’s worktree directory, or add `--agents` to `botmop auto merged`. A worktree goes after its PR merges, every recorded session in it ends and at least three quiet days pass. You have an hour to undo it, and the branch stays. Update the Botmop that your schedule and session hooks run, and set up the hooks, before you approve the rule.

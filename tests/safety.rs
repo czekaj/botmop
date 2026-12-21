@@ -1682,17 +1682,77 @@ fn swift_build_folder_is_cleaned(mut f: Fixture) {
     assert!(output.usage.allocated > 1_000_000, "{:?}", output.usage);
     let fetched = f.tree.path.join(".build/checkouts/swift-dep/.git");
     assert!(fetched.is_dir(), "the dependency was not fetched");
+    // The package's certificate is named like local data. Its copies go.
+    assert!(!swift_copies(&f, "cert.pem").is_empty(), "no copy");
 
     f.clean(".build");
     for kept in [
         "Package.swift",
         "Package.resolved",
         "Sources/Lib/Lib.swift",
+        "Sources/Lib/cert.pem",
         "Tool.artifactbundle.zip",
     ] {
         assert!(f.tree.path.join(kept).is_file(), "{kept}");
     }
     f.tree.check().unwrap();
+}
+/// Where the build system put its copies of one of the package's resources,
+/// relative to the worktree.
+fn swift_copies(f: &Fixture, name: &str) -> Vec<String> {
+    let build = f.tree.path.join(".build");
+    let walk = walkdir::WalkDir::new(&build).into_iter();
+    let copies = walk.map(Result::unwrap).filter(|e| {
+        e.file_type().is_file()
+            && e.file_name() == name
+            && !e.path().starts_with(build.join("checkouts"))
+    });
+    let relative = |e: walkdir::DirEntry| {
+        let p = e.path().strip_prefix(&f.tree.path).unwrap();
+        p.to_str().unwrap().to_owned()
+    };
+    copies.map(relative).collect()
+}
+/// A package's resource named like local data goes with the build folder
+/// only as an unchanged copy of an original that Git tracks.
+#[test]
+fn swift_build_folder_takes_a_resource_named_like_local_data_only_as_a_copy() {
+    for project in ["swift", "swift-native"] {
+        let Some(mut f) = Fixture::swift(project) else {
+            return;
+        };
+        assert_eq!(f.reason(".build"), "ready", "{project}");
+        let copies = swift_copies(&f, "cert.pem");
+        let [copy, ..] = &copies[..] else {
+            panic!("{project}: no copy")
+        };
+        // An edit that keeps the size, and one that doesn't.
+        let original = fs::read_to_string(f.tree.path.join("Sources/Lib/cert.pem")).unwrap();
+        let same_size = original.replacen("real", "fake", 1);
+        assert_eq!(same_size.len(), original.len());
+        for edit in [same_size.as_str(), "edited"] {
+            assert_eq!(
+                f.reason_with(".build", copy, edit),
+                "sensitive_file",
+                "{project}: {edit}"
+            );
+        }
+        // A file under such a name that the package has no original for,
+        // even with the same contents as one it has.
+        let beside = Path::new(copy).with_file_name("fixtures.sqlite");
+        let beside = beside.to_str().unwrap();
+        assert_eq!(
+            f.reason_with(".build", beside, &original),
+            "sensitive_file",
+            "{project}"
+        );
+        // Once Git tracks the original under another name, the copy has none.
+        let renamed = ["Sources/Lib/cert.pem", "Sources/Lib/cert.txt"];
+        git(&f.tree.path, &["mv", renamed[0], renamed[1]]);
+        git(&f.tree.path, &["commit", "--quiet", "-m", "Rename"]);
+        f.tree = f.tree.refresh().unwrap();
+        assert_eq!(f.reason(".build"), "sensitive_file", "{project}");
+    }
 }
 #[test]
 fn swift_build_folder_stays_when_a_file_in_it_is_not_from_swiftpm() {
