@@ -103,6 +103,8 @@ botmop auto merged --local --root ~/worktrees/beacon \
   --prefix agent/ --base main --preview
 ```
 
+Before you approve such a rule, update the Botmop that your schedule and both [session hooks](#agent-sessions) run to 0.3.4 or later. An earlier version doesn’t know this kind of rule. The rule’s first scheduled removal also upgrades the journal, and a hook before 0.3.0 can’t record sessions after that.
+
 The worktree’s last commit has to be in your local `main` and stay there for three days. A merge commit and a fast-forward both count. Pushing `main` afterwards changes nothing. The other checks, the quiet period and the undo hour are the same as for [merged pull requests](#merged-pull-requests).
 
 Botmop reads the log that Git keeps of each change to `main`. It keeps the worktree and says why in each of these cases.
