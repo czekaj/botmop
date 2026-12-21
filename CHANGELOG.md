@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.5
+
+- Clean pnpm installs. Botmop reads pnpm’s record of the install and its copy of the lockfile, and never runs pnpm. Each package in `node_modules/.pnpm` has to be one that the tracked `pnpm-lock.yaml` lists with the same registry checksum. Links have to lead to those packages or to the workspace’s own projects, and each command in `.bin` has to run a file its package names. Cleaning removes the links and leaves the projects they lead to. A store that pnpm keeps inside `node_modules` goes with it. A file pnpm doesn’t write, a package the lockfile doesn’t list or a write after the install keeps the folder. Like npm installs, they start unselected, and `--downloads` checks them. A scheduled rule can now remove a finished worktree that holds one.
+- Leave a pnpm install alone when its files are hard links to a store in your home folder, as pnpm usually makes them on Linux. On macOS pnpm copies the files, and those pass.
+- Keep a worktree that the Codex app still manages. The app keeps a record of the thread in the worktree’s folder inside `.git`. While it is there, Botmop leaves the worktree and the folders in it to the app. Update the Botmop that your schedule runs to keep such worktrees.
+- Keep a worktree where Git left notes from a merge or rebase that may not be finished, such as a merge message still waiting for its commit. Its folders stay too, as during a merge in progress.
+- Name pnpm in the reasons Botmop gives for an install it can’t verify.
+
 ## 0.3.4
 
 - Remove finished worktrees on a schedule when you merge on your own computer, with no pull request. `botmop init` asks how you merge, and `botmop auto merged` takes `--local`. The worktree’s exact last commit has to stay in the local target branch for three days. A squashed or rebased copy, an undone merge or a branch log that doesn’t show the merge keeps the worktree. Update the Botmop that your schedule and session hooks run before you approve such a rule.

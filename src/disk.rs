@@ -128,6 +128,19 @@ pub fn resolve(link: &Path, target: &Path) -> Option<PathBuf> {
     valid_path(&path).then_some(path)
 }
 
+/// Whether a link names its target by the way there from the link, as the
+/// links that build tools and package managers make do.
+fn relative(to: &Path) -> bool {
+    let mut parts = to.components().peekable();
+    parts.peek().is_some()
+        && parts.all(|c| {
+            matches!(
+                c,
+                Component::Normal(_) | Component::ParentDir | Component::CurDir
+            )
+        })
+}
+
 /// Matches the digest a manifest records for the same contents.
 pub fn digest(path: &Path) -> Result<String> {
     let (dir, name) = parent(path)?;
@@ -366,7 +379,9 @@ pub fn settled(path: &Path) -> Result<u64> {
 pub struct Entry {
     pub relative: PathBuf,
     pub directory: bool,
-    /// Where a symbolic link points. It never leaves the manifest's folder.
+    /// Where a symbolic link points, from where it is. The check for each
+    /// kind of folder says where its links may go, and only a pnpm install's
+    /// leave the folder.
     pub link: Option<PathBuf>,
     /// The same file appears more than once, always inside this manifest.
     pub shared: bool,
@@ -551,10 +566,7 @@ fn record(
         } else {
             let (dir, name) = parent(e.path())?;
             let to = link(&dir, name)?;
-            ensure!(
-                checkout || resolve(rel, &to).is_some(),
-                "unsafe entry in manifest"
-            );
+            ensure!(checkout || relative(&to), "unsafe entry in manifest");
             let digest = format!("link to {}", to.display());
             target = Some(to);
             digest

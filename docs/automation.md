@@ -139,6 +139,7 @@ The [merge checks](#choose-how-you-merge) and the undo hour are the same as for 
 - **The sessions are over.** At least one session was recorded in the worktree after you approved the rule, and every recorded one has ended. A worktree without such a record stays.
 - **The worktree is quiet** for the number of days you chose. Three is the minimum and the default. A change or a new session starts the count again.
 - **Nothing is using it.** A program that runs in the worktree or has a file open there keeps it. Codex and Claude Code can stay open for other work.
+- **The Codex app is done with it.** The app keeps a record of each worktree it manages in the worktree’s folder inside `.git`. While that record is there, the worktree stays for the app to remove.
 
 A new session during the undo hour stops the removal. [Restore the worktree](safety.md#recovery) to continue in it.
 

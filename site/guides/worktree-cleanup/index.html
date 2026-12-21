@@ -77,9 +77,9 @@
       <p>On APFS, copies can share disk space. Botmop counts that space when you select every copy. If macOS doesn’t report what’s shared, the estimate can be higher than the space you’ll get back.</p>
 
       <h2 id="node-modules">Can I remove node_modules?</h2>
-      <p>Include <code>--downloads</code> to check npm installations and local Playwright browsers. Only remove packages you can install again. You may need network access, registry credentials or install scripts.</p>
+      <p>Include <code>--downloads</code> to check npm and pnpm installations and local Playwright browsers. Only remove packages you can install again. You may need network access, registry credentials or install scripts.</p>
       <pre><code>botmop clean --preview --repo . --downloads</code></pre>
-      <p>Botmop compares the tracked lockfile with npm’s installation record and checks package versions and integrity metadata. Cleaning <code>node_modules</code> also removes the Vite and Vitest caches inside it. Workspace links or later edits can block removal. Keep private packages and local patches you can’t replace. <a href="https://github.com/czekaj/botmop/blob/main/docs/safety.md#supported-outputs">See all supported folders</a>.</p>
+      <p>Botmop compares the tracked lockfile with npm’s or pnpm’s installation record and checks package versions and integrity metadata. Cleaning <code>node_modules</code> also removes the Vite and Vitest caches inside it. A pnpm install’s links to your workspace’s projects are fine, and cleaning leaves those projects in place. Other links or later edits can block removal. Keep private packages and local patches you can’t replace. <a href="https://github.com/czekaj/botmop/blob/main/docs/safety.md#supported-outputs">See all supported folders</a>.</p>
 
       <h2 id="review">Review what will change</h2>
       <p>Run <code>botmop</code> and press <kbd>p</kbd> to compare projects. Press <kbd>Enter</kbd> to focus on one project or run <code>botmop --repo .</code> for the current project. In the list, press <kbd>s</kbd> to group by state or <kbd>Enter</kbd> to inspect a worktree. Local changes, Git locks, open sessions and running apps can protect a checkout. Check for remote jobs yourself.</p>

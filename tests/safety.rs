@@ -151,6 +151,24 @@ impl Fixture {
         rewrite(&note, &here);
         Some(f)
     }
+    /// The sample pnpm workspace from the image. Its install keeps pnpm's
+    /// store inside it, and the record names the store by its whole path,
+    /// the one in the image. So it is pointed at this copy, as an install in
+    /// this place leaves it.
+    fn pnpm() -> Option<Self> {
+        let f = Self::real("pnpm", &["node_modules"])?;
+        let built = PathBuf::from(std::env::var_os("BOTMOP_REAL_OUTPUT")?).join("pnpm");
+        f.store_moved(&built, &f.tree.path);
+        Some(f)
+    }
+    /// Point the pnpm install's record at its store in the worktree's new place.
+    fn store_moved(&self, from: &Path, to: &Path) {
+        let record = self.tree.path.join("node_modules/.modules.yaml");
+        let text = fs::read_to_string(&record).unwrap();
+        let here = text.replace(from.to_str().unwrap(), to.to_str().unwrap());
+        assert_ne!(text, here, "the install keeps its store somewhere else");
+        rewrite(&record, &here);
+    }
     /// Keep timestamps, because some checks compare them.
     fn copy(&self, from: &Path, rel: &Path) {
         let parent = self.tree.path.join(rel).parent().unwrap().to_owned();
@@ -1237,6 +1255,238 @@ fn real_npm_installs_are_restored_from_trash_and_then_cleaned() {
         assert_eq!(f.tree.refresh().unwrap(), f.tree);
         f.tree.check().unwrap();
         assert!(f.tree.path.join("package-lock.json").is_file());
+    }
+}
+/// The installs in the sample pnpm workspace, with what their checks say.
+fn pnpm_installs(f: &Fixture) -> Vec<(String, String)> {
+    let row = f.downloads();
+    let installs = row.outputs.iter().filter(|o| o.kind == Kind::Npm);
+    let mut found: Vec<_> = installs
+        .map(|o| (o.path.display().to_string(), o.reason.clone()))
+        .collect();
+    found.sort();
+    found
+}
+/// Both installs of the sample pnpm workspace with the same verdict.
+fn both(reason: &str) -> Vec<(String, String)> {
+    ["node_modules", "packages/web/node_modules"]
+        .map(|path| (path.to_string(), reason.to_string()))
+        .to_vec()
+}
+/// Write a file in place, as an editor does, then put it back as it was.
+fn edited(file: &Path, content: &str, check: impl FnOnce()) {
+    let before = fs::read(file).unwrap();
+    let time = file.metadata().unwrap().modified().unwrap();
+    fs::write(file, content).unwrap();
+    check();
+    fs::write(file, before).unwrap();
+    let file = fs::File::options().write(true).open(file).unwrap();
+    file.set_modified(time).unwrap();
+}
+/// A finished agent worktree in a pnpm workspace goes with the workspace's
+/// install and its project's, and its branch stays.
+#[test]
+fn a_rule_removes_a_finished_agent_worktree_with_its_pnpm_installs() {
+    let Some(mut f) = Fixture::pnpm() else {
+        return;
+    };
+    let path = f.tree.repo.join(".claude/worktrees/pnpm");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let from = f.tree.path.clone();
+    let (old, new) = (from.to_str().unwrap(), path.to_str().unwrap());
+    git(&f.tree.repo, &["worktree", "move", old, new]);
+    f.tree = git::lookup(&f.tree.repo, &path).unwrap();
+    f.store_moved(&from, &path);
+    assert_eq!(pnpm_installs(&f), both("ready"));
+    f.enroll(merged_into_main(Some(3)));
+    f.j.data.session(&f.tree, "one".into(), true, f.now);
+    f.j.data.session(&f.tree, "one".into(), false, f.now);
+    let provider = Local {
+        merged: f.now,
+        failed: Cell::new(false),
+    };
+    for hour in CHECKS {
+        maintenance::run(&mut f.j, &Idle, &provider, f.now + hour * HOUR).unwrap();
+    }
+    assert_eq!(f.j.data.receipts[0].phase, Phase::Removed);
+    assert!(!f.tree.path.exists());
+    git(
+        &f.tree.repo,
+        &["rev-parse", "--verify", "refs/heads/agent/fix"],
+    );
+}
+/// A pnpm install with anything that pnpm didn't leave there keeps the
+/// worktree, and the check says why.
+#[test]
+fn a_changed_pnpm_install_keeps_its_worktree_and_says_why() {
+    let Some(f) = Fixture::pnpm() else {
+        return;
+    };
+    let (top, web) = ("node_modules", "packages/web/node_modules");
+    let reason = |path: &str| {
+        let installs = pnpm_installs(&f);
+        let found = installs.into_iter().find(|(p, _)| p == path);
+        found.unwrap_or_else(|| panic!("{path}")).1
+    };
+    assert_eq!(pnpm_installs(&f), both("ready"));
+    // A package's file edited after the install.
+    let vue = f
+        .tree
+        .path
+        .join("node_modules/.pnpm/vue@3.5.22/node_modules/vue");
+    edited(&vue.join("index.js"), "module.exports = {}", || {
+        assert_eq!(reason(top), "later_writes")
+    });
+    // Files that pnpm doesn't make. They look old, so only their names and
+    // places give them away.
+    for (path, file) in [
+        (top, "node_modules/notes.txt"),
+        (top, "node_modules/.pnpm/notes.txt"),
+        (web, "packages/web/node_modules/notes.txt"),
+        (web, "packages/web/node_modules/vue-copy/index.js"),
+    ] {
+        age(&f.put(file, "mine"));
+        assert_eq!(reason(path), "unknown_package", "{file}");
+        fs::remove_file(f.tree.path.join(file)).unwrap();
+    }
+    // A link to anything but a package of the install or a project of the
+    // workspace.
+    let link = f.tree.path.join("packages/web/node_modules/elsewhere");
+    for target in [
+        "../../../../outside",
+        "../src",
+        "/etc",
+        "../../util/index.js",
+    ] {
+        symlink(target, &link).unwrap();
+        assert_eq!(reason(web), "unsafe_entry", "{target}");
+        fs::remove_file(&link).unwrap();
+    }
+    // A command that runs another file than the one its package names.
+    let shim = f.tree.path.join("packages/web/node_modules/.bin/vite");
+    let text = fs::read_to_string(&shim).unwrap();
+    let other = text.replace("vite/bin/vite.js", "vite/package.json");
+    assert_ne!(text, other);
+    edited(&shim, &other, || assert_eq!(reason(web), "unsafe_entry"));
+
+    // A package that pnpm installed with another download than the one the
+    // lockfile Git tracks names. The copy pnpm keeps of what it installed
+    // says so, as it would after an install from an older lockfile.
+    let lock = f.tree.path.join("node_modules/.pnpm/lock.yaml");
+    let text = fs::read_to_string(&lock).unwrap();
+    let vue_line = "  vue@3.5.22:\n    resolution: {integrity: sha512-";
+    let other = text.replace(vue_line, &format!("{vue_line}0"));
+    assert_ne!(text, other);
+    edited(&lock, &other, || {
+        assert_eq!(pnpm_installs(&f), both("lock_mismatch"))
+    });
+
+    // Without pnpm's record nothing shows what the install holds.
+    let record = f.tree.path.join("node_modules/.modules.yaml");
+    let aside = f.tree.repo.join("aside");
+    fs::rename(&record, &aside).unwrap();
+    assert_eq!(pnpm_installs(&f), both("missing_install_record"));
+    fs::rename(&aside, &record).unwrap();
+
+    // A store that the record doesn't name is no part of the install. One in
+    // the home folder isn't in it at all.
+    let text = fs::read_to_string(&record).unwrap();
+    let store = f.tree.path.join("node_modules/.pnpm-store");
+    let home = text.replace(store.to_str().unwrap(), "/home/dev/.local/share/pnpm/store");
+    assert_ne!(text, home);
+    rewrite(&record, &home);
+    assert_eq!(reason(top), "unknown_package");
+    fs::remove_dir_all(&store).unwrap();
+    assert_eq!(pnpm_installs(&f), both("ready"));
+}
+/// A project's install holds links to the workspace's packages and to its
+/// other projects. Cleaning it removes the links and nothing they lead to.
+#[test]
+fn cleaning_a_pnpm_install_leaves_what_its_links_lead_to() {
+    let Some(mut f) = Fixture::pnpm() else {
+        return;
+    };
+    let targets = |f: &Fixture, rel: &str| -> Vec<Target> {
+        let row = f.downloads();
+        let found = row.outputs.into_iter().filter_map(|o| o.target);
+        found.filter(|t| t.rel == Path::new(rel)).collect()
+    };
+    let web = targets(&f, "packages/web/node_modules");
+    let log = maintenance::clean(&mut f.j, &web, Method::Permanent, 3, &Idle, f.now).unwrap();
+    assert!(log[0].contains("Removed"), "{log:?}");
+    assert!(!f.tree.path.join("packages/web/node_modules").exists());
+    assert!(f.tree.path.join("packages/util/index.js").is_file());
+    let vue = "node_modules/.pnpm/vue@3.5.22/node_modules/vue/package.json";
+    assert!(f.tree.path.join(vue).is_file());
+
+    let top = targets(&f, "node_modules");
+    let log = maintenance::clean(&mut f.j, &top, Method::Permanent, 3, &Idle, f.now).unwrap();
+    assert!(log[0].contains("Removed"), "{log:?}");
+    assert!(!f.tree.path.join("node_modules").exists());
+    assert!(f.tree.path.join("packages/util/index.js").is_file());
+    assert!(f.tree.path.join("pnpm-lock.yaml").is_file());
+    f.tree.check().unwrap();
+}
+/// The Codex app's own files, and the notes Git leaves when a merge or
+/// rebase stops for help, keep a finished worktree, by a rule and by hand,
+/// until they are gone.
+#[test]
+fn codex_files_and_merge_notes_keep_a_finished_worktree() {
+    let codex = "The Codex app still manages this worktree";
+    let notes = "Git left notes from a merge or rebase that may not be finished";
+    for (name, reason) in [
+        ("codex-thread.json", codex),
+        ("codex-synced-branch.json", codex),
+        ("AUTO_MERGE", notes),
+        ("MERGE_MSG", notes),
+        ("REBASE_HEAD", notes),
+    ] {
+        let mut f = finished(CODEX);
+        let note = f.tree.admin.join(name);
+        fs::write(&note, "{}").unwrap();
+        for hour in CHECKS {
+            let log = check_at(&mut f, &Idle, hour);
+            assert!(log.ends_with(reason), "{name}: {log}");
+        }
+        assert!(f.tree.path.exists() && f.j.data.receipts.is_empty());
+        fs::remove_file(&note).unwrap();
+        for hour in CHECKS {
+            check_at(&mut f, &Idle, 200 + hour);
+        }
+        assert!(!f.tree.path.exists(), "{name}");
+
+        let mut f = Fixture::new();
+        f.site();
+        let base = ["update-ref", "refs/remotes/origin/main", "agent/fix"];
+        git(&f.tree.repo, &base);
+        let plan = f.review().unwrap();
+        let note = f.tree.admin.join(name);
+        fs::write(&note, "{}").unwrap();
+        assert!(f.review().is_none());
+        assert_eq!(f.inspect().reasons, [policy_code(reason)]);
+        // A file new in Git's folder already makes the review stale.
+        let error = maintenance::remove_checkout(&mut f.j, plan, &Idle, f.now).unwrap_err();
+        let refused = [reason, "Worktree changed since review"];
+        assert!(
+            refused.contains(&error.to_string().as_str()),
+            "{name}: {error}"
+        );
+        assert!(
+            f.tree.path.exists() && f.j.data.receipts.is_empty(),
+            "{name}"
+        );
+        fs::remove_file(&note).unwrap();
+        let plan = f.review().unwrap();
+        maintenance::remove_checkout(&mut f.j, plan, &Idle, f.now).unwrap();
+        assert!(!f.tree.path.exists(), "{name}");
+    }
+}
+/// The code a screen shows as one of these sentences.
+fn policy_code(reason: &str) -> &'static str {
+    if reason.starts_with("The Codex app") {
+        "codex_app"
+    } else {
+        "git_notes"
     }
 }
 #[test]

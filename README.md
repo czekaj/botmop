@@ -44,7 +44,7 @@ In this sample, Atlas uses 6 GB. Two finished worktrees account for 4.20 GB. Wat
 
 ## What can I clean?
 
-Botmop checks [Vite and VitePress builds, Swift package builds, Vite caches and Vitest caches](docs/safety.md#supported-outputs). Reinstallable npm packages and Playwright browsers start unselected. Press `i` on the cleanup screen to add them, or start with `botmop --downloads`.
+Botmop checks [Vite and VitePress builds, Swift package builds, Vite caches and Vitest caches](docs/safety.md#supported-outputs). Reinstallable npm and pnpm packages and Playwright browsers start unselected. Press `i` on the cleanup screen to add them, or start with `botmop --downloads`.
 
 Botmop marks idle, clean worktrees **Finished** when Git confirms their changes reached the base, including a matching squash merge. Botmop uses your last fetch and rechecks the base before removal. Repeat scans reuse comparisons between unchanged commits.
 

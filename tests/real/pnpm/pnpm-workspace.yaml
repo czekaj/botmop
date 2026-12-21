@@ -1,0 +1,5 @@
+packages:
+  - "packages/*"
+# An agent that can't write to the home folder keeps the store in the
+# install, as this does.
+storeDir: node_modules/.pnpm-store

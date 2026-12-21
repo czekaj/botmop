@@ -3,6 +3,7 @@
 
 # Real output from the tools Botmop recognizes.
 FROM node:22-slim AS real
+RUN npm install --global --no-audit --no-fund pnpm@12.16.1
 COPY tests/real /real
 RUN sh /real/build.sh
 

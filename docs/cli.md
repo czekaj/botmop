@@ -30,7 +30,7 @@ The card shows the available actions and estimated savings. Press `d` for folder
 
 The interactive browser reuses Git comparisons from the last run when both commits match. Botmop keeps counts and merge results in `comparisons.json` beside the journal. A missing or unreadable cache just means another comparison. File changes, activity and the final removal check are always checked live.
 
-Press `c` as soon as the rows you want have finished. New results stay outside the review. On the folder screen, Space toggles a row. Folders marked **Check contents** start unchecked and need individual selection. Press `i` to check npm installations and Playwright browsers. Enter reviews the paths and method before anything moves.
+Press `c` as soon as the rows you want have finished. New results stay outside the review. On the folder screen, Space toggles a row. Folders marked **Check contents** start unchecked and need individual selection. Press `i` to check npm and pnpm installations and Playwright browsers. Enter reviews the paths and method before anything moves.
 
 Press `q` or Ctrl-C to quit. During folder cleanup Botmop finishes a folder it has already moved and leaves the rest in place.
 
@@ -62,9 +62,9 @@ Put filters after the command. They also work directly on the browser. The comma
 | Flag | Meaning |
 | --- | --- |
 | `--days N` | Minimum idle time in 24-hour periods, from 1 to 3650. Default 3. |
-| `--kind build,vite,vitest` | Filter by output type. Also `swift`, `npm` and `browsers`. |
+| `--kind build,vite,vitest` | Filter by output type. Also `swift`, `npm` (which covers pnpm installs) and `browsers`. |
 | `--path apps/web/dist` | Match an exact path relative to each checkout. Repeat for more paths. |
-| `--downloads` | Check supported npm installations and Playwright browsers during the scan and select them from the start. Without it, they wait on the cleanup screen until you press `i`. An eligible `node_modules` folder replaces the caches inside it in the list. |
+| `--downloads` | Check supported npm and pnpm installations and Playwright browsers during the scan and select them from the start. Without it, they wait on the cleanup screen until you press `i`. An eligible `node_modules` folder replaces the caches inside it in the list. |
 
 With `--json`, a worktree carries a `commits` object when its project has a main branch to compare with and Botmop could read the history. A worktree without the object has an unknown status, which is not the same as nothing missing.
 

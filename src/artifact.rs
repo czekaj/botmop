@@ -12,6 +12,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod pnpm;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
@@ -36,8 +38,8 @@ impl Kind {
     pub fn download(self) -> bool {
         matches!(self, Self::Npm | Self::Browsers)
     }
-    /// Whether the tool makes links of its own in the folder. None of them
-    /// leaves it: recording the folder fails on one that does.
+    /// Whether the tool makes links of its own in the folder. Only pnpm's
+    /// leave it, and its check says where each one goes.
     fn links(self) -> bool {
         self.download() || self == Self::Swift
     }
@@ -184,9 +186,12 @@ pub(crate) fn assess(t: &Tree, rel: &Path, kind: Kind) -> Result<(Manifest, Opti
         t.tracked(&file)?;
         json(&file)?
     };
+    let pnpm = (kind == Kind::Npm)
+        .then(|| pnpm::Install::find(t, pkg, &root))
+        .flatten();
     if kind == Kind::Npm {
         ensure!(
-            root.join(".package-lock.json").is_file(),
+            pnpm.is_some() || root.join(".package-lock.json").is_file(),
             "missing_install_record"
         );
     }
@@ -194,12 +199,14 @@ pub(crate) fn assess(t: &Tree, rel: &Path, kind: Kind) -> Result<(Manifest, Opti
     let m = disk::outline(&root)?;
     ensure!(m.entries.iter().any(|e| !e.directory), "empty");
     // SwiftPM gives some of its own files names that mean local data
-    // elsewhere, so its check applies this rule itself.
+    // elsewhere, so its check applies this rule itself. So does pnpm, for
+    // the index and folders of a store it keeps in the install.
+    let own = |e: &Entry| pnpm.as_ref().is_some_and(|p| p.keeps(&root, e));
     ensure!(
-        kind == Kind::Swift || !m.entries.iter().any(|e| suspect(&e.relative)),
+        kind == Kind::Swift || !m.entries.iter().any(|e| suspect(&e.relative) && !own(e)),
         "sensitive_file"
     );
-    let review = contents(t, pkg, &root, kind, &meta, &m)?;
+    let review = contents(t, pkg, &root, kind, &meta, &m, pnpm.as_ref())?;
     Ok((m, review))
 }
 fn contents(
@@ -209,9 +216,20 @@ fn contents(
     kind: Kind,
     meta: &Value,
     m: &Manifest,
+    pnpm: Option<&pnpm::Install>,
 ) -> Result<Option<Review>> {
     ensure!(
         kind.links() || !m.entries.iter().any(|e| e.link.is_some() || e.shared),
+        "unsafe_entry"
+    );
+    // pnpm links a project's packages from the workspace's install, and its
+    // check says where each link may go. Every other link stays inside.
+    let inside = |e: &Entry| {
+        let to = e.link.as_ref();
+        to.is_none_or(|to| disk::resolve(&e.relative, to).is_some())
+    };
+    ensure!(
+        pnpm.is_some() || m.entries.iter().all(inside),
         "unsafe_entry"
     );
     match kind {
@@ -225,7 +243,10 @@ fn contents(
             declared(t, pkg, meta, &["vitest"])?;
             return vitest(root, m);
         }
-        Kind::Npm => npm(t, pkg, root, meta, m)?,
+        Kind::Npm => match pnpm {
+            Some(install) => install.check(t, pkg, root, meta, m)?,
+            None => npm(t, pkg, root, meta, m)?,
+        },
         Kind::Browsers => browsers(root, pkg, m)?,
         Kind::Swift => swift(t, pkg, root, m)?,
     }
@@ -947,7 +968,7 @@ fn caches<'a>(
                 })
                 .collect(),
         };
-        if let Some(review) = contents(t, pkg, &path, kind, meta, &part)? {
+        if let Some(review) = contents(t, pkg, &path, kind, meta, &part, None)? {
             // Selecting the install must never approve the cache inside it.
             bail!(review.code)
         }
