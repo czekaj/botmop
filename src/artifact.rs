@@ -1089,8 +1089,27 @@ fn npm(t: &Tree, pkg: &Path, root: &Path, meta: &Value, m: &Manifest) -> Result<
 }
 
 fn browsers(root: &Path, pkg: &Path, m: &Manifest) -> Result<()> {
+    let installed = |dir: &Path| {
+        let done = dir.join("INSTALLATION_COMPLETE").symlink_metadata();
+        done.is_ok_and(|m| m.is_file())
+    };
+    // A browser complete in another checkout's folder, in a folder of its
+    // own there rather than a link to this one's.
+    let complete = |theirs: &Path, folder: &str| {
+        let dir = theirs.join(folder);
+        let ours = disk::identity(&root.join(folder)).ok();
+        disk::identity(&dir).is_ok_and(|id| Some(id) != ours) && installed(&dir)
+    };
+    let held: Vec<_> = m
+        .entries
+        .iter()
+        .skip(1)
+        .filter(|e| e.relative.components().count() == 1 && e.relative != Path::new(".links"))
+        .filter_map(|e| e.relative.to_str())
+        .collect();
     // Playwright lists in `.links` each copy of it that put browsers here. A
     // folder copied from another checkout still lists that checkout's.
+    let mut revisions: Option<Vec<String>> = None;
     let mut others = vec![];
     for e in m.entries.iter().skip(1) {
         if !e.relative.starts_with(".links") || e.relative == Path::new(".links") {
@@ -1101,31 +1120,41 @@ fn browsers(root: &Path, pkg: &Path, m: &Manifest) -> Result<()> {
         let named = std::str::from_utf8(&named).map(Path::new);
         let owner = named.ok().and_then(|n| playwright(n).map(|o| (n, o)));
         let (named, owner) = owner.context("browser_consumers")?;
-        if owner != pkg {
-            let theirs = copied(root, pkg, owner, e, named);
-            others.push(theirs.context("browser_consumers")?);
+        if owner == pkg {
+            // This checkout's Playwright, where npm or pnpm put it.
+            if let Some(uses) = used(named)? {
+                revisions.get_or_insert_default().extend(uses);
+            }
+            continue;
         }
+        let theirs = copied(root, pkg, owner, e, named).context("browser_consumers")?;
+        // That checkout's Playwright has to find each browser it uses that
+        // this folder holds in its own folder. One that is gone uses none.
+        let uses = used(named).ok().context("browser_consumers")?;
+        let missing = uses
+            .unwrap_or_default()
+            .iter()
+            .any(|r| held.contains(&r.as_str()) && !complete(&theirs, r));
+        ensure!(!missing, "browser_consumers");
+        others.push(theirs);
     }
     // The browsers this checkout's Playwright uses. A copied folder may hold
     // only the other checkout's.
-    let meta = json(&pkg.join("node_modules/playwright-core/browsers.json"));
-    let revisions = match meta {
-        Ok(meta) => meta["browsers"]
-            .as_array()
-            .context("missing_browser_index")?
-            .iter()
-            .map(|v| {
-                let name = v["name"].as_str().unwrap_or_default().replace('-', "_");
-                format!("{name}-{}", v["revision"].as_str().unwrap_or(""))
-            })
-            .collect(),
-        Err(e) if others.is_empty() => return Err(e),
-        Err(_) => vec![],
+    let revisions = match revisions {
+        Some(revisions) => revisions,
+        None => match index(&pkg.join("node_modules/playwright-core")) {
+            Ok(revisions) => revisions,
+            Err(e) if others.is_empty() => return Err(e),
+            Err(_) => vec![],
+        },
     };
-    let installed = |dir: &Path| {
-        let done = dir.join("INSTALLATION_COMPLETE").symlink_metadata();
-        done.is_ok_and(|m| m.is_file())
-    };
+    let known: Vec<_> = held
+        .iter()
+        .filter(|folder| {
+            revisions.iter().any(|r| r == *folder)
+                || others.iter().any(|theirs| complete(theirs, folder))
+        })
+        .collect();
     for e in m.entries.iter().skip(1) {
         let folder = e.relative.iter().next().unwrap().to_str().unwrap();
         if folder == ".links" {
@@ -1139,9 +1168,7 @@ fn browsers(root: &Path, pkg: &Path, m: &Manifest) -> Result<()> {
                 "unsafe_entry"
             );
         }
-        let known = revisions.iter().any(|r| r == folder)
-            || others.iter().any(|theirs| installed(&theirs.join(folder)));
-        ensure!(known, "unknown_browser");
+        ensure!(known.contains(&&folder), "unknown_browser");
         if e.relative.components().count() == 1 {
             ensure!(
                 e.directory && installed(&root.join(folder)),
@@ -1150,6 +1177,28 @@ fn browsers(root: &Path, pkg: &Path, m: &Manifest) -> Result<()> {
         }
     }
     Ok(())
+}
+/// The browser folders that the Playwright in `playwright-core` uses, by the
+/// names it gives them.
+fn index(playwright: &Path) -> Result<Vec<String>> {
+    let meta = json(&playwright.join("browsers.json"))?;
+    let listed = meta["browsers"]
+        .as_array()
+        .context("missing_browser_index")?;
+    let folder = |v: &Value| {
+        let name = v["name"].as_str().unwrap_or_default().replace('-', "_");
+        format!("{name}-{}", v["revision"].as_str().unwrap_or(""))
+    };
+    Ok(listed.iter().map(folder).collect())
+}
+/// What [`index`] says for a Playwright that a `.links` entry names, or
+/// nothing when that Playwright is gone.
+fn used(playwright: &Path) -> Result<Option<Vec<String>>> {
+    match index(playwright) {
+        Ok(revisions) => Ok(Some(revisions)),
+        Err(_) if disk::vacant(playwright) => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 /// The package whose Playwright a `.links` entry names: the part of its
 /// whole path before `node_modules/playwright-core`, or before

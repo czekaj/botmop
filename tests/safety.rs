@@ -1793,8 +1793,13 @@ fn a_browser_folder_copied_from_another_checkout_can_go() {
         row.outputs[0].clone()
     };
     assert_eq!(check(&f).reason, "ready");
-    // Without its own entry there, the main checkout may use the copy.
+    // The main checkout's Playwright uses a browser that this folder holds
+    // and its own folder has no complete copy of.
     let aside = main.join("aside");
+    fs::rename(main.join(&done), &aside).unwrap();
+    assert_eq!(check(&f).reason, "browser_consumers");
+    fs::rename(&aside, main.join(&done)).unwrap();
+    // Without its own entry there, the main checkout may use the copy.
     fs::rename(main.join(&entry), &aside).unwrap();
     assert_eq!(check(&f).reason, "browser_consumers");
     fs::rename(&aside, main.join(&entry)).unwrap();
@@ -1818,14 +1823,43 @@ fn a_browser_folder_copied_from_another_checkout_can_go() {
     fs::rename(&core, &core_aside).unwrap();
     assert_eq!(check(&f).reason, "ready");
     fs::rename(main.join(&done), &aside).unwrap();
+    assert_eq!(check(&f).reason, "browser_consumers");
+    fs::rename(&aside, main.join(&done)).unwrap();
+    // pnpm keeps Playwright in its own folder of packages. The copy of it
+    // that the entry names is gone from the main checkout, so it uses none
+    // of these browsers.
+    let pnpm_core = "node_modules/.pnpm/playwright-core@1.0.0/node_modules/playwright-core";
+    copy(pnpm_core);
+    assert_eq!(check(&f).reason, "ready");
+    fs::rename(main.join(&done), &aside).unwrap();
     assert_eq!(check(&f).reason, "unknown_browser");
     fs::rename(&aside, main.join(&done)).unwrap();
-    // pnpm keeps Playwright in its own folder of packages.
-    copy("node_modules/.pnpm/playwright-core@1.0.0/node_modules/playwright-core");
-    assert_eq!(check(&f).reason, "ready");
+    // The other folder's browser is a link to this one's.
+    let theirs = main.join(cache).join("chromium-123");
+    fs::rename(&theirs, &aside).unwrap();
+    symlink(f.tree.path.join(cache).join("chromium-123"), &theirs).unwrap();
+    assert_eq!(check(&f).reason, "unknown_browser");
+    fs::remove_file(&theirs).unwrap();
+    fs::rename(&aside, &theirs).unwrap();
     copy("node_modules/.pnpm/playwright-core@1.0.0/node_modules/other");
     assert_eq!(check(&f).reason, "browser_consumers");
-    copy("node_modules/.pnpm/playwright-core@1.0.0/node_modules/playwright-core");
+    copy(pnpm_core);
+    // This worktree's own Playwright, installed with pnpm, uses a browser
+    // that the main checkout doesn't have. Botmop reads its list where its
+    // entry says, not through the link pnpm makes to it.
+    f.put(&format!("{cache}/firefox-9/INSTALLATION_COMPLETE"), "");
+    assert_eq!(check(&f).reason, "unknown_browser");
+    let own =
+        r#"{"browsers":[{"name":"chromium","revision":"123"},{"name":"firefox","revision":"9"}]}"#;
+    f.put(&format!("{pnpm_core}/browsers.json"), own);
+    symlink(
+        ".pnpm/playwright-core@1.0.0/node_modules/playwright-core",
+        &core,
+    )
+    .unwrap();
+    let ours = f.tree.path.join(pnpm_core);
+    f.put(&format!("{cache}/.links/a1b2"), ours.to_str().unwrap());
+    assert_eq!(check(&f).reason, "ready");
 
     let target = check(&f).target.unwrap();
     maintenance::clean(&mut f.j, &[target], Method::Permanent, 3, &Idle, f.now).unwrap();
