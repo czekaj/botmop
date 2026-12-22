@@ -76,6 +76,7 @@ fn explain(code: &str) -> Option<&'static str> {
         "next_check" => "Botmop didn't run for a while. The next check decides",
         "put_back" => "It was just put back. The next check decides",
         "github_failed" => "GitHub didn't say whether its pull request was merged",
+        "disk_full" => "The disk is too full to copy local files first",
         "not_merged" => "Its commits aren't merged",
         "just_merged" => "Merged less than three days ago",
         "pull_request_open" => "Its pull request is still open",

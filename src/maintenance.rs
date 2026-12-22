@@ -1298,6 +1298,14 @@ pub struct Run {
     /// What keeps the setting from checking everything it covers.
     pub problems: Vec<String>,
 }
+impl Run {
+    fn problem(&mut self, code: &str) {
+        let text = policy::describe(code).to_string();
+        if !self.problems.contains(&text) {
+            self.problems.push(text);
+        }
+    }
+}
 pub fn run(
     j: &mut Journal,
     p: &dyn Host,
@@ -1307,21 +1315,18 @@ pub fn run(
     Ok(check(j, p, provider, now)?.log)
 }
 pub fn check(j: &mut Journal, p: &dyn Host, provider: &dyn Provider, now: u64) -> Result<Run> {
-    let mut log = vec![];
+    let mut run = Run::default();
     if j.off_asked() {
-        log.extend(turn_off(j, now)?);
+        run.log.extend(turn_off(j, now)?);
     }
     if j.data.paused {
-        log.push("Cleanup is paused.".into());
-        return Ok(Run {
-            log,
-            ..Run::default()
-        });
+        run.log.push("Cleanup is paused.".into());
+        return Ok(run);
     }
     let initial = p.snapshot();
     if !j.data.rules.is_empty() || !j.data.queue.is_empty() {
         // Automatic cleanup says so itself, because it waits then.
-        log.extend(initial.chats.note());
+        run.log.extend(initial.chats.note());
     }
     let ctx = Contexts {
         initial,
@@ -1347,8 +1352,10 @@ pub fn check(j: &mut Journal, p: &dyn Host, provider: &dyn Provider, now: u64) -
         bail!("clock moved backwards, review held receipts")
     }
     match copies::expire(&j.dir, &j.data.receipts, now) {
-        Ok(deleted) => log.extend(deleted),
-        Err(e) => log.push(format!("Cannot check the copies of local files. {e}")),
+        Ok(deleted) => run.log.extend(deleted),
+        Err(e) => run
+            .log
+            .push(format!("Cannot check the copies of local files. {e}")),
     }
     auto::follow(j, provider)?;
     let steady = auto::steady(&j.data, now);
@@ -1358,20 +1365,20 @@ pub fn check(j: &mut Journal, p: &dyn Host, provider: &dyn Provider, now: u64) -
         if disk::vacant(&copies::folder(&j.dir, &r.id))
             && let Err(e) = expire_reference(r, now)
         {
-            log.push(format!("{}  {e}", r.id));
+            run.log.push(format!("{}  {e}", r.id));
         }
         if r.auto() && j.off_asked() {
             continue;
         }
         if r.auto() && r.pending() && r.phase != Phase::Staged {
             // Someone held it, or an earlier check stopped partway.
-            log.push(auto::undo(j, i, None, now));
+            run.log.push(auto::undo(j, i, None, now));
             continue;
         }
         if auto::unfinished(j, r, now) {
             // The setting leaves it alone in this check.
             j.mark(i, Phase::Restored, now)?;
-            log.push(auto::undo(j, i, None, now));
+            run.log.push(auto::undo(j, i, None, now));
             continue;
         }
         if r.phase == Phase::Staged && now.saturating_sub(r.changed) >= UNDO {
@@ -1379,7 +1386,7 @@ pub fn check(j: &mut Journal, p: &dyn Host, provider: &dyn Provider, now: u64) -
             if r.auto() && !steady {
                 // Its undo hour may have passed while the computer slept.
                 let why = policy::describe("next_check");
-                log.push(format!("{id}  Waiting · {why}"));
+                run.log.push(format!("{id}  Waiting · {why}"));
                 continue;
             }
             // As before staging, not seeing what runs makes an agent's
@@ -1389,28 +1396,26 @@ pub fn check(j: &mut Journal, p: &dyn Host, provider: &dyn Provider, now: u64) -
                 && !r.auto()
                 && let Some(code @ ("app_open" | "activity_unavailable")) = waiting
             {
-                log.push(format!("{id}  Waiting · {}", policy::describe(code)));
+                let why = policy::describe(code);
+                run.log.push(format!("{id}  Waiting · {why}"));
                 continue;
             }
             if let Err(e) = purge(j, i, &past_apps) {
                 if j.data.receipts[i].auto() {
-                    log.push(auto::failed(j, i, &e, now)?);
+                    auto::failed(j, i, &e, now, &mut run)?;
                     continue;
                 }
                 if j.data.receipts[i].phase == Phase::Staged {
                     j.mark(i, Phase::Held, now)?
                 }
-                log.push(format!("{id}  Held · {}", policy::reason(&e)));
+                run.log.push(format!("{id}  Held · {}", policy::reason(&e)));
             } else {
-                log.push(format!("{id}  Removed checkout · branch kept"))
+                run.log
+                    .push(format!("{id}  Removed checkout · branch kept"))
             }
         }
     }
-    queued(j, p, now, &mut log)?;
-    let mut run = Run {
-        log,
-        ..Run::default()
-    };
+    queued(j, p, now, &mut run.log)?;
     auto::run(j, &past_apps, &mut run)?;
     let log = &mut run.log;
     for rule in j.data.rules.clone() {

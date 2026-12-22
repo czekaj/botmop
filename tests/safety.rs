@@ -10,6 +10,7 @@ use botmop::{
     copies, disk, disposable,
     git::{self, Tree},
     inventory::{self, Options},
+    job::{self, Scheduler},
     journal::{self, Action, Agents, Auto, Event, Journal, Phase, Project, Rule, Target},
     maintenance::{self, Host},
     policy::{DAY, HOUR},
@@ -8969,4 +8970,44 @@ fn a_project_that_moved_does_not_stop_the_others() {
     let run = hourly(&mut f, &agents, &hub, 0);
     assert!(run.log[0].contains("Staged"), "{run:?}");
     assert!(run.problems[0].contains("gone"), "{run:?}");
+}
+#[test]
+fn the_job_keeps_a_log_and_goes_once_nothing_needs_it() {
+    let f = Fixture::new();
+    let home = f.tree.repo.parent().unwrap().join("home");
+    let mut j = f.command_journal();
+    let dir = j.dir.clone();
+    let program = PathBuf::from(env!("CARGO_BIN_EXE_botmop"));
+    let answers = |_: &str, _: &[&str]| Ok(String::new());
+    let system = Scheduler::new(job::Kind::Cron, home.join("jobs"), Box::new(answers));
+    let auto = Auto {
+        since: botmop::now(),
+        days: 3,
+        projects: vec![],
+    };
+    job::turn_on(&mut j, auto, program, &system).unwrap();
+    drop(j);
+    let run = |started: bool| {
+        let mut run = botmop(&f, &["run"]);
+        run.env("HOME", &home).env_remove(job::STARTED);
+        if started {
+            run.env(job::STARTED, "1");
+        }
+        let out = run.output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    // Someone who runs it by hand sees the result, so that isn't logged.
+    run(false);
+    assert!(!job::log(&dir).exists());
+    run(true);
+    let text = fs::read_to_string(job::log(&dir)).unwrap();
+    assert!(text.ends_with("  Nothing to remove\n"), "{text}");
+    assert!(job::Job::load(&dir).is_some());
+
+    journal::ask_off(&dir).unwrap();
+    assert!(run(true).contains("Automatic cleanup is off."));
+    let text = fs::read_to_string(job::log(&dir)).unwrap();
+    assert!(text.ends_with("  Automatic cleanup is off.\n"), "{text}");
+    assert!(job::Job::load(&dir).is_none());
 }

@@ -57,6 +57,10 @@ jobs:
           systemctl --user is-active botmop.timer
           systemctl --user start botmop.service
           target/release/botmop status | grep 'Last run  20'
+          # The job that automatic cleanup installs takes the place of that one.
+          cargo +stable test --locked --lib real_system -- --ignored
       - name: Check the macOS schedule
         if: runner.os == 'macOS'
-        run: target/release/botmop launchd | plutil -lint -
+        run: |
+          target/release/botmop launchd | plutil -lint -
+          cargo +stable test --locked --lib real_system -- --ignored

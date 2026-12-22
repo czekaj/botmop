@@ -254,7 +254,18 @@ pub fn busy(error: &anyhow::Error) -> bool {
 }
 /// Explain a failed check without any folder names above the last one.
 pub fn failure(error: &anyhow::Error) -> String {
-    let reason = safe(&format!("{error:#}"))
+    let reason = short(&format!("{error:#}"));
+    format!("**Botmop’s scheduled check failed**\n{reason}\nRun `botmop run` to try again.")
+}
+/// Explain what keeps automatic cleanup from checking some worktrees.
+pub fn problem(text: &str) -> String {
+    let text = short(text);
+    format!(
+        "**Automatic cleanup needs a look**\n{text}.\nRun `botmop` to see which worktrees wait."
+    )
+}
+fn short(text: &str) -> String {
+    safe(text)
         .split(' ')
         .map(|word| {
             let start = word.find('/').unwrap_or(word.len());
@@ -267,6 +278,5 @@ pub fn failure(error: &anyhow::Error) -> String {
             }
         })
         .collect::<Vec<_>>()
-        .join(" ");
-    format!("**Botmop’s scheduled check failed**\n{reason}\nRun `botmop run` to try again.")
+        .join(" ")
 }

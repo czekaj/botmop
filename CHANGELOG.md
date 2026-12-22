@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.10
+
+- Nothing changes in how Botmop cleans up. This version prepares the background job for automatic cleanup, and no command or screen installs it yet.
+- On Linux with Homebrew, `botmop systemd service` now prints a path that stays the same after an upgrade. It printed the folder of one version before, which Homebrew deletes later, so the hourly check could stop. If you set up the timer with an earlier version, run `botmop systemd service > ~/.config/systemd/user/botmop.service` again and then `systemctl --user daemon-reload`.
+
 ## 0.3.9
 
 - Nothing changes for you in this version. It prepares automatic cleanup, one setting that will remove finished Codex and Claude Code worktrees without rules or session hooks. No command or screen turns it on yet, and rules you approved work as before.
