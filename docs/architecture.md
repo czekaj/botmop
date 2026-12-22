@@ -36,6 +36,8 @@ GitHub PR or local merge ─── merged rule only ─────────�
 | [clock](../src/clock.rs) | Show local dates and count the time the computer was awake |
 | [removal](../src/removal.rs) | Model the chosen method and ask macOS to move a staged folder to Trash |
 | [report](../src/report.rs) | Describe what a scheduled check changed and post it to a chat webhook |
+| [automatic](../src/automatic.rs) | Turn automatic cleanup on and off for both the screens and the commands, and read its state |
+| [commands](../src/commands.rs) | Run `botmop on`, `off` and `status` |
 | [setup](../src/setup.rs) | Collect and confirm cleanup preferences and repository rules |
 | [console](../src/console.rs) | Format plain reports, sizes and status explanations |
 | [ui](../src/ui.rs) | Render live results, the project chart, folder selection and worktree review with Ratatui |
@@ -61,7 +63,7 @@ Queued jobs and rules keep the method approved at setup.
 
 ## The automatic setting
 
-A person turns this on in [three screens](../src/ui/automatic.rs). The journal can hold one `auto` setting with the quiet days and the projects it covers, and it stands in for a rule for each project. It differs from a rule in these ways.
+A person turns this on in [three screens](../src/ui/automatic.rs) or with [`botmop on`](../src/commands.rs), which share their code. A coding agent or a command without a terminal needs a permission that only a person can give, saved in `scripts.json`. Botmop recognizes an agent by the variables it sets for its commands. The journal can hold one `auto` setting with the quiet days and the projects it covers, and it stands in for a rule for each project. It differs from a rule in these ways.
 
 - **What it covers.** It takes the worktrees that Codex and Claude Code made in those projects, wherever they are. It leaves a person’s own worktrees alone.
 - **Who uses a worktree.** It goes by the records both agents keep, not by session hooks. Without records it can read, that agent’s worktrees wait. So does a worktree without a record of any chat while a chat is open in the main checkout.

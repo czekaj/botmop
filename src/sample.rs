@@ -1,0 +1,205 @@
+//! A made-up computer for tests: real Git projects in a disposable folder,
+//! with a clock, chats and a job system that each test controls.
+#![allow(clippy::disallowed_methods)]
+use crate::automatic::World;
+use anyhow::{Result, ensure};
+use botmop::{
+    activity::Activity,
+    chats::Chats,
+    disposable, git,
+    job::{self, Kind, Scheduler},
+    journal::{self, State},
+    maintenance::{self, Host},
+    policy::{self, DAY},
+    provider::{Merge, Provider, Remote},
+};
+use std::{
+    collections::BTreeSet,
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
+    },
+    time::{Duration, SystemTime},
+};
+
+pub const HOUR: u64 = policy::HOUR;
+
+struct Programs {
+    claude: PathBuf,
+    busy: Arc<Mutex<BTreeSet<PathBuf>>>,
+}
+impl Host for Programs {
+    fn snapshot(&self) -> Activity {
+        let mut a = Activity::default();
+        a.paths = self.busy.lock().unwrap().clone();
+        a.chats = Chats::from(Some(&self.claude), None, &a.paths);
+        a
+    }
+}
+/// No project here is on GitHub.
+struct Offline;
+impl Provider for Offline {
+    fn identify(&self, _: &Path) -> Result<Remote> {
+        anyhow::bail!("offline")
+    }
+    fn check(&self, _: &git::Tree, _: &Remote, _: &str) -> Result<Merge> {
+        anyhow::bail!("offline")
+    }
+}
+
+pub struct Computer {
+    _tmp: tempfile::TempDir,
+    pub root: PathBuf,
+    pub now: Arc<AtomicU64>,
+    /// Where Botmop is, or why its place doesn't last.
+    pub program: Arc<Mutex<Result<PathBuf, String>>>,
+    pub busy: Arc<Mutex<BTreeSet<PathBuf>>>,
+    /// Whether the system starts jobs.
+    pub works: Arc<AtomicBool>,
+    kind: Kind,
+}
+impl Computer {
+    /// `atlas` with a merged worktree `checkout`, and one `coupons` that isn't.
+    pub fn new(kind: Kind) -> Self {
+        use std::os::unix::fs::DirBuilderExt;
+        let tmp = disposable::folder().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(root.join("state"))
+            .unwrap();
+        for dir in ["bin", "claude/projects", "claude/sessions"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        fs::write(root.join("bin/botmop"), "").unwrap();
+        let c = Self {
+            _tmp: tmp,
+            now: Arc::default(),
+            program: Arc::new(Mutex::new(Ok(root.join("bin/botmop")))),
+            busy: Arc::default(),
+            works: Arc::new(AtomicBool::new(true)),
+            kind,
+            root,
+        };
+        c.tree("atlas", "checkout", true);
+        c.tree("atlas", "coupons", false);
+        // Everything was made just now, so the time is a few days later.
+        c.at(4 * DAY + HOUR);
+        c
+    }
+    pub fn dir(&self) -> PathBuf {
+        self.root.join("state")
+    }
+    /// This computer, as a Botmop that starts now sees it.
+    pub fn world(&self) -> World {
+        let (now, program) = (self.now.clone(), self.program.clone());
+        let (works, on) = (self.works.clone(), self.root.join("timer-on"));
+        let call = move |_: &str, args: &[&str]| -> Result<String> {
+            let has = |word: &str| args.contains(&word);
+            if has("restart") && works.load(Relaxed) {
+                fs::write(&on, "")?;
+            } else if has("disable") {
+                fs::remove_file(&on).ok();
+            } else if has("is-active") {
+                ensure!(on.exists(), "inactive");
+            }
+            Ok(String::new())
+        };
+        World {
+            dir: self.dir(),
+            host: Box::new(Programs {
+                claude: self.root.join("claude"),
+                busy: self.busy.clone(),
+            }),
+            provider: Box::new(Offline),
+            system: Scheduler::new(self.kind, self.root.join("jobs"), Box::new(call)),
+            program: Box::new(move || {
+                let program = program.lock().unwrap().clone();
+                program.map_err(anyhow::Error::msg)
+            }),
+            now: Box::new(move || now.load(Relaxed)),
+            agent: None,
+        }
+    }
+    /// Set the clock to this long after the real time.
+    pub fn at(&self, later: u64) {
+        self.now.store(botmop::now() + later, Relaxed);
+    }
+    pub fn later(&self, more: u64) {
+        self.now.fetch_add(more, Relaxed);
+    }
+    pub fn git(&self, dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .args([
+                "-c",
+                "user.name=Sam",
+                "-c",
+                "user.email=sam@example.invalid",
+            ])
+            .args(args)
+            .current_dir(dir)
+            .env("HOME", &self.root)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{args:?}: {text}");
+        String::from_utf8(out.stdout).unwrap()
+    }
+    pub fn path(&self, project: &str, name: &str) -> PathBuf {
+        let repo = self.root.join("dev").join(project);
+        repo.join(".claude/worktrees").join(name)
+    }
+    /// A worktree that Claude Code made, with one commit.
+    pub fn tree(&self, project: &str, name: &str, merged: bool) -> PathBuf {
+        let repo = self.root.join("dev").join(project);
+        if !repo.exists() {
+            fs::create_dir_all(&repo).unwrap();
+            self.git(&repo, &["init", "-q", "-b", "main"]);
+            fs::write(repo.join(".gitignore"), ".claude/\n*.log\n.env\n").unwrap();
+            self.git(&repo, &["add", "."]);
+            self.git(&repo, &["commit", "-qm", "First version"]);
+        }
+        let (path, branch) = (self.path(project, name), format!("claude/{name}"));
+        let place = path.to_str().unwrap();
+        self.git(&repo, &["worktree", "add", "-qb", &branch, place]);
+        // A larger name makes a larger worktree, so the order is known.
+        fs::write(path.join("page.txt"), "x".repeat(name.len() * 10_000)).unwrap();
+        self.git(&path, &["add", "."]);
+        self.git(&path, &["commit", "-qm", "New page"]);
+        if merged {
+            self.git(&repo, &["merge", "-q", "--no-ff", "-m", "Merge", &branch]);
+            self.git(&repo, &["rm", "-q", "page.txt"]);
+            self.git(&repo, &["commit", "-qm", "Move the page"]);
+        }
+        path
+    }
+    /// A chat that last used this folder that long ago.
+    pub fn chat(&self, path: &Path, ago: u64) {
+        let plain = |c: char| if c.is_ascii_alphanumeric() { c } else { '-' };
+        let name: String = path.to_str().unwrap().chars().map(plain).collect();
+        let dir = self.root.join("claude/projects").join(name);
+        fs::create_dir_all(&dir).unwrap();
+        let file = fs::File::create(dir.join("one.jsonl")).unwrap();
+        let at = Duration::from_secs(self.now.load(Relaxed) - ago);
+        file.set_modified(SystemTime::UNIX_EPOCH + at).unwrap();
+    }
+    pub fn state(&self) -> State {
+        journal::load(&self.dir()).unwrap()
+    }
+    /// What the background job does when its time comes.
+    pub fn hourly(&self) {
+        self.later(HOUR);
+        let world = self.world();
+        let mut j = crate::automatic::open(&world).unwrap();
+        self.later(job::wait(&j.data, (world.now)()));
+        let now = (world.now)();
+        let result = maintenance::check(&mut j, &*world.host, &*world.provider, now);
+        let mut check = job::check(&world.dir, now, &result);
+        check.job = true;
+        check.save(&world.dir).unwrap();
+        result.unwrap();
+    }
+}

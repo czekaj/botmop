@@ -8331,6 +8331,7 @@ fn automatic(path: &str) -> (Fixture, Hub) {
         days: 3,
         projects: vec![Project::find(&repo).unwrap()],
         left_out: vec![],
+        by: None,
     };
     f.j.set_auto(Some(auto)).unwrap();
     let hub = Hub {
@@ -9033,6 +9034,7 @@ fn the_job_keeps_a_log_and_goes_once_nothing_needs_it() {
         days: 3,
         projects: vec![],
         left_out: vec![],
+        by: None,
     };
     job::turn_on(&mut j, auto, program, &system).unwrap();
     drop(j);
@@ -9059,4 +9061,87 @@ fn the_job_keeps_a_log_and_goes_once_nothing_needs_it() {
     let text = fs::read_to_string(job::log(&dir)).unwrap();
     assert!(text.ends_with("  Automatic cleanup is off.\n"), "{text}");
     assert!(job::Job::load(&dir).is_none());
+}
+#[test]
+fn an_agent_can_look_and_turn_it_off_but_not_turn_it_on() {
+    let home = Home::new();
+    home.project("dev/app");
+    let repo = home.1.join("dev/app");
+    let tree = repo.join(".claude/worktrees/nav");
+    let place = tree.to_str().unwrap();
+    git(&repo, &["worktree", "add", "-b", "claude/nav", place]);
+    let state = home.0.tree.repo.parent().unwrap().join("xdg/botmop");
+    for args in [&["on", "--yes"][..], &["on", "--yes", "--json"]] {
+        let (ok, text) = home.run(args);
+        assert!(!ok && text.contains("Only you can turn this on"), "{text}");
+    }
+    for args in [
+        &["config", "scripts", "allow"][..],
+        &["off", "--everything"],
+    ] {
+        let (ok, text) = home.run(args);
+        assert!(!ok && text.contains("Only you can"), "{text}");
+    }
+    let (ok, text) = home.run(&["config", "scripts"]);
+    assert!(ok && text.contains("Only you can turn on automatic cleanup."));
+    let (ok, text) = home.run(&["status"]);
+    assert!(ok && text.contains("Automatic cleanup is off. Turn it on with botmop on."));
+    let (ok, text) = home.run(&["off"]);
+    assert!(ok && text.contains("Automatic cleanup is off."), "{text}");
+    assert!(!state.join("journal.json").exists() && tree.exists());
+}
+#[test]
+fn status_fails_when_automatic_cleanup_does() {
+    let home = Home::new();
+    let mut j = home.0.command_journal();
+    let auto = Auto {
+        since: botmop::now(),
+        days: 3,
+        projects: vec![],
+        left_out: vec![],
+        by: Some("Codex".into()),
+    };
+    j.set_auto(Some(auto)).unwrap();
+    drop(j);
+    // It has no job, so it can't run.
+    let (ok, text) = home.run(&["status"]);
+    assert!(
+        !ok && text.contains("The background job is missing."),
+        "{text}"
+    );
+    assert!(text.contains("by Codex") && text.contains("Try botmop on"));
+    assert!(!text.contains("Monitoring settings"), "{text}");
+    let (ok, text) = home.run(&["status", "--json"]);
+    let (value, error) = text.split_once('\n').unwrap();
+    assert!(!ok && error.contains("Automatic cleanup needs you."));
+    let value: serde_json::Value = serde_json::from_str(value).unwrap();
+    assert!(value["automatic"]["on"] == true && value["automatic"]["problem"].is_string());
+    assert!(home.run(&["history"]).0);
+}
+#[test]
+fn older_setup_commands_name_the_new_one() {
+    let home = Home::new();
+    let tree = home.project("dev/app");
+    let root = tree.parent().unwrap().to_str().unwrap();
+    let hint = "botmop on cleans up finished Codex and Claude Code worktrees";
+    let repo = home.1.join("dev/app");
+    let repo = repo.to_str().unwrap();
+    let (_, text) = home.run(&["--repo", repo, "init", "--preview"]);
+    assert!(
+        text.contains(hint) && text.contains("Preview only."),
+        "{text}"
+    );
+    let merged = ["--repo", repo, "auto", "merged", "--root", root];
+    let agents = [&merged[..], &["--agents", "--any-branch"]].concat();
+    assert!(home.run(&agents).1.contains(hint));
+    let plain = [&merged[..], &["--prefix", "fix"]].concat();
+    assert!(!home.run(&plain).1.contains(hint));
+    // The job file on stdout stays one that a system can read.
+    let job = match cfg!(target_os = "macos") {
+        true => &["launchd"][..],
+        false => &["systemd", "service"],
+    };
+    let out = botmop(&home.0, job).output().unwrap();
+    assert!(!String::from_utf8_lossy(&out.stdout).contains(hint));
+    assert!(String::from_utf8_lossy(&out.stderr).contains(hint));
 }

@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.3.12
+
+- Turn automatic cleanup on, off and check on it from the command line with `botmop on`, `botmop off` and `botmop status`. They do what the screens do. `botmop on` shows the same list and asks once, `--project` and `--days` narrow it, and `botmop off` never asks.
+- See in `botmop status` whether automatic cleanup works, who turned it on, when it runs next, what it removed and why each worktree waits. The command fails when automatic cleanup does, so a script notices. `botmop status --json` has the same under `automatic`.
+- Decide whether agents and scripts may turn it on. `botmop on --yes` refuses there until you run `botmop config scripts allow` in your own terminal. Until then they can only look at the list. They can always turn cleanup off.
+- Delete everything Botmop keeps with `botmop off --everything`, after you type `DELETE`. It leaves files that aren’t Botmop’s, and refuses while a worktree is still set aside or came back without all of its local files.
+- See after a Homebrew install or upgrade how to turn automatic cleanup on, and that `botmop off` comes before uninstalling.
+- Find out about `botmop on` from `botmop init`, `botmop auto merged --agents`, `botmop launchd` and `botmop systemd`. They keep working as before.
+
 ## 0.3.11
 
 - Turn on automatic cleanup with three keys. Press `a` in `botmop`, choose your projects with Enter, look over the list and press `y`. Botmop then checks every hour and removes Codex and Claude Code worktrees that are merged, unused and quiet for three days. Your branches stay.

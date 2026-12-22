@@ -548,7 +548,7 @@ pub fn turn_off(j: &mut Journal, now: u64) -> Result<Vec<String>> {
     let mut log = vec![];
     for i in 0..j.data.receipts.len() {
         let r = &j.data.receipts[i];
-        if r.auto() && r.pending() {
+        if r.auto() && (r.pending() || copies::unfinished(&j.dir, r)) {
             // One that can't go back stays aside for `botmop restore`.
             if r.phase == Phase::Staged {
                 j.mark(i, Phase::Held, now)?;

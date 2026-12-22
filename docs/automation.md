@@ -18,7 +18,7 @@ Botmop moves those worktrees aside and deletes them an hour or two later. Press 
 
 **Only you can turn it on.** When a coding agent opens Botmop, it sees the same list but can’t say yes. This stops an accident or an agent’s own initiative. It can’t stop a program that sets out to pass for you.
 
-Press `a` again to see when it last ran, what it removed and what waits.
+Press `a` again to see when it last ran, what it removed and what waits. `botmop on`, `botmop off` and `botmop status` do the same [from the command line](cli.md#automatic-cleanup).
 
 | Key | What it does |
 | --- | --- |
@@ -28,9 +28,30 @@ Press `a` again to see when it last ran, what it removed and what waits.
 | `p` | Change the projects |
 | `x`, then `y` | Turn it off, put back what is aside and remove the background job. A line for cron is yours to delete |
 
-**The background job.** Botmop installs it for launchd on macOS or systemd on Linux. On a Linux system without systemd, the screen shows one line to add with `crontab -e`. If the job stops, such as after you moved Botmop, the first screen says so and `r` repairs it. Turn automatic cleanup off before you uninstall Botmop. If you added the line for cron, delete it with `crontab -e` as well, because Botmop can’t.
+**The background job.** Botmop installs it for launchd on macOS or systemd on Linux. On a Linux system without systemd, the screen shows one line to add with `crontab -e`. If the job stops, such as after you moved Botmop, the first screen says so and `r` repairs it. Turn automatic cleanup off [before you uninstall Botmop](#remove-botmop). If you added the line for cron, delete it with `crontab -e` as well, because Botmop can’t.
 
-Rules you approved before stay as they are, and the background job runs them too. The rest of this page is about such rules.
+Rules you approved before stay as they are, and the background job runs them too.
+
+### Let agents and scripts turn it on
+
+In a script or a coding agent, `botmop on` only shows the list. For cleanup that is already on, it can also wait longer with `--days` and repair what stopped. To let `botmop on --yes` work there, such as in the script that sets up your computers, run this in your own terminal and type `ALLOW`:
+
+```sh
+botmop config scripts allow
+```
+
+`botmop status` then says who turned automatic cleanup on. Take the permission back with `botmop config scripts deny`. An agent can always look at the status and turn cleanup off.
+
+### Remove Botmop
+
+Run `botmop off` before you uninstall Botmop, because Homebrew can’t remove the background job. `botmop off --everything` also deletes Botmop’s settings, history and copies of local files. Your branches and worktrees stay.
+
+If Botmop is already gone, remove the job yourself. It does nothing without Botmop.
+
+- **macOS:** `launchctl bootout gui/$(id -u)/dev.botmop.hourly`, then delete `~/Library/LaunchAgents/dev.botmop.hourly.plist`.
+- **Linux:** `systemctl --user disable --now botmop.timer`, then delete `botmop.timer` and `botmop.service` in `~/.config/systemd/user`.
+
+The rest of this page is about rules for single folders. You don’t need them for automatic cleanup.
 
 ## Set up a repository
 

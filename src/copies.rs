@@ -6,7 +6,7 @@ use crate::{
     artifact::{self, Kind},
     disk::{self, Manifest},
     git::Tree,
-    journal::{self, Receipt},
+    journal::{self, Phase, Receipt},
     policy::DAY,
 };
 use anyhow::{Context, Result, ensure};
@@ -126,6 +126,11 @@ pub fn of(dir: &Path, r: &Receipt) -> Result<Option<Saved>> {
     };
     Ok((saved.worktree == owner(&r.tree)?).then_some(saved))
 }
+/// Whether a worktree came back without all of its local files. Their copy goes
+/// once they're all back, so one that is there or can't be read says so.
+pub fn unfinished(dir: &Path, r: &Receipt) -> bool {
+    r.phase == Phase::Restored && !matches!(of(dir, r), Ok(None))
+}
 /// Tells the worktree apart from any other, also after it moved.
 fn owner(t: &Tree) -> Result<String> {
     Ok(crate::id(&serde_json::to_vec(&(&t.admin_id, &t.root_id))?))
@@ -150,7 +155,7 @@ pub fn list(dir: &Path) -> Result<Listing> {
     }
     Ok(found)
 }
-fn ids(dir: &Path) -> Result<Vec<String>> {
+pub(crate) fn ids(dir: &Path) -> Result<Vec<String>> {
     if disk::vacant(&all(dir)) {
         return Ok(vec![]);
     }

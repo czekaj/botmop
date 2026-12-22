@@ -956,6 +956,13 @@ pub(crate) fn unlink(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Remove one of Botmop's own folders. Fails unless it's empty.
+pub(crate) fn unlink_folder(path: &Path) -> Result<()> {
+    let (dir, name) = parent(path)?;
+    at::unlinkat(dir, name, AtFlags::REMOVEDIR)?;
+    Ok(())
+}
+
 /// Only the entries in the verified manifest can be unlinked. A newly added
 /// child causes rmdir to fail instead of being swept up by a recursive delete.
 pub(crate) fn discard(root: &Path, manifest: &Manifest) -> Result<()> {

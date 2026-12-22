@@ -1,13 +1,18 @@
+mod automatic;
+mod commands;
 mod console;
+#[cfg(test)]
+mod sample;
 mod setup;
 mod ui;
 
 use anyhow::{Context, Result, ensure};
+use automatic::Facts;
 use botmop::removal::Method;
 use botmop::{
     arrival,
     artifact::Kind,
-    caller, copies, disk, git,
+    copies, disk, git,
     inventory::{Options, Scan},
     job,
     journal::{self, Action, Agents, Check, Event, Journal, Rule, Target},
@@ -29,7 +34,7 @@ use std::{
 #[command(
     version,
     about = "Reclaim space from idle Git worktrees",
-    after_help = "botmop              Browse worktrees. Enter opens one, c reviews folders, w reviews removal.\nbotmop clean        Preview a batch. Add --yes, --repo and --trash or --delete to apply it.\nbotmop init         Set up automatic cleanup for this repository."
+    after_help = "botmop              Browse worktrees. Enter opens one, c reviews folders, w reviews removal.\nbotmop clean        Preview a batch. Add --yes, --repo and --trash or --delete to apply it.\nbotmop on           Clean up finished Codex and Claude Code worktrees every hour."
 )]
 struct Cli {
     /// Limit discovery to this repository. Repeat for multiple repositories.
@@ -107,7 +112,26 @@ enum Cmd {
     },
     /// Show the files and checks behind a worktree ID.
     Explain { id: String },
-    /// Set up future cleanup for one repository. No files are removed.
+    /// Turn on automatic cleanup of finished Codex and Claude Code worktrees.
+    On {
+        /// Cover only this project. Repeat for more. The default is all of them.
+        #[arg(long, value_name = "DIR")]
+        project: Vec<PathBuf>,
+        /// Required quiet days, at least three (default 3).
+        #[arg(long, value_parser=clap::value_parser!(u64).range(3..=3650))]
+        days: Option<u64>,
+        /// Say yes to the list. An agent or a script needs your permission,
+        /// see botmop config scripts.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Turn automatic cleanup off and put back what is set aside.
+    Off {
+        /// Also delete Botmop's settings, history and copies of local files.
+        #[arg(long)]
+        everything: bool,
+    },
+    /// Set up a rule for one repository. No files are removed.
     Init {
         /// List detected roots and existing rules without prompting.
         #[arg(long)]
@@ -120,7 +144,7 @@ enum Cmd {
     },
     /// Process approved rules and queued items once.
     Run,
-    /// Show rules, pending cleanup and protected worktrees.
+    /// Show automatic cleanup, rules and what waits. Fails when cleanup does.
     Status,
     /// Print the receipt log, including interrupted operations.
     History,
@@ -238,12 +262,24 @@ enum Setting {
         #[arg(long, value_parser=clap::value_parser!(u64).range(1..=3650))]
         days: Option<u64>,
     },
+    /// Show or change whether agents and scripts may turn on automatic cleanup.
+    Scripts {
+        #[arg(value_enum)]
+        change: Option<Scripts>,
+    },
     /// Send scheduled cleanup reports to a Discord or Fluxer channel.
     Reports {
         /// Stop sending reports and forget the webhook address.
         #[arg(long)]
         remove: bool,
     },
+}
+#[derive(Clone, Copy, Debug, PartialEq, clap::ValueEnum)]
+enum Scripts {
+    /// Let botmop on --yes work there. You confirm this in a terminal.
+    Allow,
+    /// Take that back.
+    Deny,
 }
 #[derive(Args, Debug, Default)]
 struct Removal {
@@ -400,15 +436,7 @@ fn show(cli: &Cli) -> Result<()> {
             saved: state.default_method,
             explicit: cli.removal.explicit(),
             when_quiet: cli.when_quiet,
-            world: Some(ui::World {
-                dir: dir.clone(),
-                host: Box::new(System),
-                provider: Box::new(Github),
-                system: job::Scheduler::here()?,
-                program: Box::new(job::program),
-                now: Box::new(botmop::now),
-                agent: caller::agent(),
-            }),
+            world: Some(automatic::World::here(dir.clone())?),
         };
         match ui::browse(&scan, !cli.no_motion, start)? {
             ui::Outcome::Quit => return Ok(()),
@@ -1396,6 +1424,36 @@ fn last_run(state: &journal::State, check: Option<&Check>) {
         println!("  {} more in botmop status --json", events.len() - SHOWN);
     }
 }
+const FAILING: &str = "Automatic cleanup needs you. Try botmop on";
+/// Point the older setup commands at the one that does it all.
+fn newer(cli: &Cli) {
+    if !cli.json {
+        eprintln!(
+            "botmop on cleans up finished Codex and Claude Code worktrees in every project and starts its own hourly job.\n"
+        );
+    }
+}
+fn with_shell(
+    cli: &Cli,
+    command: impl FnOnce(&automatic::World, &mut commands::Shell) -> Result<()>,
+) -> Result<()> {
+    let world = automatic::World::here(journal::location()?)?;
+    let find = || {
+        let found = projects::find(&world.dir, &mut |_| ())?;
+        for warning in found.warnings {
+            eprintln!("Skipped · {}", safe(&warning));
+        }
+        Ok(found.repos)
+    };
+    let mut shell = commands::Shell {
+        out: &mut io::stdout(),
+        json: cli.json,
+        terminal: tty(),
+        ask: &confirm,
+        find: &find,
+    };
+    command(&world, &mut shell)
+}
 fn execute(cli: Cli) -> Result<()> {
     ensure!(
         cli.cmd.is_none()
@@ -1441,45 +1499,107 @@ fn execute(cli: Cli) -> Result<()> {
         Some(Cmd::Config {
             setting: Setting::Reports { remove },
         }) => reports(*remove),
+        Some(Cmd::Config {
+            setting: Setting::Scripts { change },
+        }) => with_shell(&cli, |w, shell| {
+            commands::scripts(w, shell, change.map(|c| c == Scripts::Allow))
+        }),
+        Some(Cmd::On { project, days, yes }) => with_shell(&cli, |w, shell| {
+            let ask = commands::On {
+                projects: project,
+                days: *days,
+                yes: *yes,
+            };
+            commands::on(w, shell, &ask)
+        }),
+        Some(Cmd::Off { everything }) => {
+            with_shell(&cli, |w, shell| commands::off(w, shell, *everything))
+        }
         Some(Cmd::Run) => run(cli.json),
         Some(Cmd::Discard { receipt }) => discard(&cli, receipt),
-        Some(Cmd::Launchd) => launchd(),
-        Some(Cmd::Systemd { unit }) => systemd(*unit),
+        Some(Cmd::Launchd) => {
+            newer(&cli);
+            launchd()
+        }
+        Some(Cmd::Systemd { unit }) => {
+            newer(&cli);
+            systemd(*unit)
+        }
         Some(Cmd::Hook) => hook(),
-        Some(Cmd::Init { preview }) => setup::init(&cli, *preview),
-        Some(Cmd::Auto { rule }) => auto(&cli, rule, None),
+        Some(Cmd::Init { preview }) => {
+            newer(&cli);
+            setup::init(&cli, *preview)
+        }
+        Some(Cmd::Auto { rule }) => {
+            if matches!(rule, Auto::Merged { agents: true, .. }) {
+                newer(&cli);
+            }
+            auto(&cli, rule, None)
+        }
         Some(Cmd::History | Cmd::Status) => {
             let dir = journal::location()?;
-            let state = journal::load(&dir)?;
             let status = matches!(cli.cmd, Some(Cmd::Status));
-            let check = Check::load(&dir).filter(|_| status);
+            let facts = match status {
+                true => Some(automatic::World::here(dir.clone()).and_then(|w| Facts::read(&w))?),
+                false => None,
+            };
+            // Read once, so that every part of the answer is from one moment.
+            let history;
+            let state = match &facts {
+                Some(facts) => &facts.state,
+                None => {
+                    history = journal::load(&dir)?;
+                    &history
+                }
+            };
+            let check = facts.as_ref().and_then(|f| f.last.as_ref());
+            let on = facts.as_ref().is_some_and(|f| f.auto().is_some());
+            let trouble = facts.as_ref().and_then(|f| f.trouble.as_ref());
             if cli.json {
-                let mut value = serde_json::to_value(&state)?;
+                let mut value = serde_json::to_value(state)?;
                 if status {
-                    value["last_check"] = serde_json::to_value(&check)?;
+                    value["last_check"] = serde_json::to_value(check)?;
                     value["copies"] = copies_json(&dir)?;
                 }
-                return json(&value);
+                if let Some(facts) = &facts {
+                    value["automatic"] = commands::status_json(facts);
+                }
+                json(&value)?;
+                ensure!(trouble.is_none(), FAILING);
+                return Ok(());
+            }
+            if let Some(facts) = &facts {
+                for line in commands::status(facts) {
+                    println!("{}", safe(&line));
+                }
+                println!();
             }
             if status {
-                println!(
-                    "{}  ·  {} rules  ·  {} queued  ·  {} pinned",
-                    if state.paused {
-                        "Paused"
-                    } else {
-                        "Monitoring settings"
-                    },
-                    state.rules.len(),
-                    state.queue.len(),
-                    state.pins.len()
-                );
-                last_run(&state, check.as_ref());
-                println!(
-                    "Default for outputs  {}",
-                    state
-                        .default_method
-                        .map_or("Choose at first cleanup", Method::label)
-                );
+                let older = !state.rules.is_empty() || !state.queue.is_empty();
+                if !on || older || state.paused {
+                    println!(
+                        "{}  ·  {} rules  ·  {} queued  ·  {} pinned",
+                        if state.paused {
+                            "Paused"
+                        } else {
+                            "Monitoring settings"
+                        },
+                        state.rules.len(),
+                        state.queue.len(),
+                        state.pins.len()
+                    );
+                }
+                if !on {
+                    last_run(state, check);
+                }
+                if !on || state.default_method.is_some() {
+                    println!(
+                        "Default for outputs  {}",
+                        state
+                            .default_method
+                            .map_or("Choose at first cleanup", Method::label)
+                    );
+                }
                 let listing = copies::list(&dir).unwrap_or_else(|e| {
                     println!("Copies of local files  Cannot read them. {e}");
                     copies::Listing::default()
@@ -1549,7 +1669,11 @@ fn execute(cli: Cli) -> Result<()> {
             for r in state.receipts.iter().rev() {
                 let read = copies::of(&dir, r);
                 // A restore that hasn't put back every local file isn't done.
-                let unfinished = r.phase == journal::Phase::Restored && !matches!(read, Ok(None));
+                let unfinished = copies::unfinished(&dir, r);
+                // The lines about automatic cleanup already name this one.
+                if on && r.auto() && r.phase == journal::Phase::Staged {
+                    continue;
+                }
                 if !(r.pending() || unfinished || matches!(cli.cmd, Some(Cmd::History))) {
                     continue;
                 }
@@ -1640,6 +1764,7 @@ fn execute(cli: Cli) -> Result<()> {
             if shown == 0 && matches!(cli.cmd, Some(Cmd::History)) {
                 println!("No cleanup receipts yet.")
             }
+            ensure!(trouble.is_none(), FAILING);
             Ok(())
         }
         Some(Cmd::Pause | Cmd::Resume | Cmd::Restore { .. }) => {
