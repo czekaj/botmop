@@ -221,6 +221,7 @@ pub fn on(w: &World, shell: &mut Shell, ask: &On) -> Result<()> {
     if shell.json {
         let mut value = plan.json(w, true, true);
         value["cron"] = facts.cron().into();
+        value["notes"] = done.notes.into();
         shell.json(&value)?;
     } else {
         shell.say("\nAutomatic cleanup is on.")?;

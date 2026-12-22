@@ -382,7 +382,14 @@ impl Hooks {
         // the agent can't get lost.
         disk::swap(next.path(), file)?;
         if !now(next.path()) {
-            disk::swap(next.path(), file)?;
+            if let Err(e) = disk::swap(next.path(), file) {
+                // The agent's own version is only there now.
+                let (_, path) = next.keep()?;
+                bail!(
+                    "{CHANGED}. The agent's version is in {}, because it couldn't go back: {e:#}",
+                    path.display()
+                );
+            }
             bail!(CHANGED);
         }
         fs::File::open(folder)?.sync_all()?;

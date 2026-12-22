@@ -945,6 +945,16 @@ fn hooks_it_cannot_remove_are_left_with_their_lines() {
     assert!(codex.is_symlink() && fs::read_to_string(&real).unwrap() == CLEAN);
     // The hook still reports, so its word still counts.
     assert!(checkout.exists() && c.state().sessions.len() == 1);
+    // A script reads the same.
+    give(&c, PERSON, |w, s| off(w, s, false));
+    let json = Who {
+        json: true,
+        ..PERSON
+    };
+    let value = give(&c, json, |w, s| on(w, s, &YES)).json();
+    let notes = value["notes"].as_array().unwrap();
+    let text = notes[0].as_str().unwrap();
+    assert!(notes.len() == 1 && text.contains("isn't valid JSON"));
 }
 
 #[test]
