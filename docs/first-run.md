@@ -56,6 +56,7 @@ Each row shows the worktree’s [estimated size](safety.md#estimates). The actio
 | Can clean now | Press `c` to choose folders and keep the worktree. |
 | Review | Select a build or cache individually with Space in the folder list. |
 | Install, unselected | Press `i` in the folder list to [add verified installs](#installs). |
+| Open chat or In use | End the chat or quit the program that uses the worktree, then scan again. |
 | App open | Quit the app and its helpers, then scan again or [queue the folders](#finish-once-the-apps-quit). |
 
 Open a row with Enter and press `d` for all folder sizes, checks and commit messages.
@@ -87,7 +88,7 @@ A path matches **every linked worktree** in the selected repository. Use `botmop
 
 The list shows the count and estimated space of **Finished** worktrees. Press `w` to review them together. Use `/` to filter or Space to omit a row first. To remove just one, open it with Enter and press `w`. Only worktrees in the review can be removed, even if more results arrive.
 
-![The review lists two Atlas checkouts totaling 4.20 GB, each merged into origin/main. Esc goes back.](media/review.png)
+![The review lists two Atlas checkouts totaling 4.20 GB, each merged into main. Local files such as .env are kept for 30 days. Esc goes back.](media/review.png)
 
 [Upgrade scheduled jobs and agent hooks](safety.md#remove-a-worktree) before your first whole-worktree removal.
 

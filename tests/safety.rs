@@ -10,6 +10,7 @@ use botmop::{
     copies, disk, disposable,
     git::{self, Tree},
     inventory::{self, Options},
+    job::{self, Scheduler},
     journal::{self, Action, Agents, Auto, Event, Journal, Phase, Project, Rule, Target},
     maintenance::{self, Host},
     policy::{DAY, HOUR},
@@ -3106,6 +3107,9 @@ fn linux_schedule_runs_this_executable_every_hour() {
     let botmop = env!("CARGO_BIN_EXE_botmop");
     let print = |args: &[&str]| {
         let out = Command::new(botmop).args(args).output().unwrap();
+        // This one is in a build folder, which can go away.
+        let warned = String::from_utf8_lossy(&out.stderr).contains("a build folder");
+        assert_eq!(warned, out.status.success());
         (out.status.success(), String::from_utf8(out.stdout).unwrap())
     };
     let (ok, service) = print(&["systemd", "service"]);
@@ -8960,6 +8964,50 @@ fn the_setting_counts_local_merges_after_three_days_without_github() {
     assert!(f.tree.path.join("feature.js").is_file());
 }
 #[test]
+fn the_automatic_setting_covers_the_chosen_projects_and_no_other() {
+    let (mut f, hub) = automatic(CLAUDE);
+    let repo = f.tree.repo.clone();
+    let dir = repo.parent().unwrap().to_owned();
+    // Two more projects with the same merged commit in an agent's worktree.
+    let project = |name: &str, tree: &str| {
+        let (repo, tree) = (dir.join(name), dir.join(tree));
+        git(&dir, &["clone", "-q", "app", name]);
+        let url = "https://github.com/test/app.git";
+        git(&repo, &["remote", "set-url", "origin", url]);
+        let add = ["worktree", "add", "-q", "-b"];
+        let at = [tree.to_str().unwrap(), &f.tree.head];
+        git(&repo, &[&add[..], &["agent/done"], &at[..]].concat());
+        (repo, tree)
+    };
+    let (notes, chosen) = project("notes", ".codex/worktrees/3c4d/notes");
+    let (_, other) = project("studio", "studio/.claude/worktrees/done");
+    let own = dir.join("workers/notes");
+    let add = ["worktree", "add", "-q", "--detach"];
+    git(&notes, &[&add[..], &[own.to_str().unwrap()]].concat());
+
+    let agents = AgentRecords::new(&f);
+    agents.wrote(&f.tree.path, "before", f.now - 4 * DAY);
+    codex_chat(&agents.dir.join("codex"), &chosen, f.now - 4 * DAY);
+    let setting = f.j.data.auto.as_mut().unwrap();
+    setting.projects.push(Project::find(&notes).unwrap());
+
+    let run = hourly(&mut f, &agents, &hub, 0);
+    assert!(run.waiting.is_empty() && run.problems.is_empty(), "{run:?}");
+    assert!(!f.tree.path.exists() && !chosen.exists(), "{run:?}");
+    let run = hourly(&mut f, &agents, &hub, 1);
+    let removed = run.log.iter().filter(|l| l.contains("Removed checkout"));
+    assert_eq!(removed.count(), 2, "{run:?}");
+    assert_eq!(f.j.data.receipts.len(), 2);
+    for repo in [&repo, &notes] {
+        let branch = git_output(repo, &["rev-parse", "refs/heads/agent/done"]);
+        assert_eq!(branch.trim(), f.tree.head);
+    }
+    // The project nobody chose, and the worktrees people made themselves.
+    assert!(other.join("feature.js").is_file());
+    assert!(own.join("package.json").is_file());
+    assert!(dir.join("workers/fix/package.json").is_file());
+}
+#[test]
 fn a_project_that_moved_does_not_stop_the_others() {
     let (mut f, hub) = automatic(CLAUDE);
     let agents = quiet_chats(&f);
@@ -8969,4 +9017,44 @@ fn a_project_that_moved_does_not_stop_the_others() {
     let run = hourly(&mut f, &agents, &hub, 0);
     assert!(run.log[0].contains("Staged"), "{run:?}");
     assert!(run.problems[0].contains("gone"), "{run:?}");
+}
+#[test]
+fn the_job_keeps_a_log_and_goes_once_nothing_needs_it() {
+    let f = Fixture::new();
+    let home = f.tree.repo.parent().unwrap().join("home");
+    let mut j = f.command_journal();
+    let dir = j.dir.clone();
+    let program = PathBuf::from(env!("CARGO_BIN_EXE_botmop"));
+    let answers = |_: &str, _: &[&str]| Ok(String::new());
+    let system = Scheduler::new(job::Kind::Cron, home.join("jobs"), Box::new(answers));
+    let auto = Auto {
+        since: botmop::now(),
+        days: 3,
+        projects: vec![],
+    };
+    job::turn_on(&mut j, auto, program, &system).unwrap();
+    drop(j);
+    let run = |started: bool| {
+        let mut run = botmop(&f, &["run"]);
+        run.env("HOME", &home).env_remove(job::STARTED);
+        if started {
+            run.env(job::STARTED, "1");
+        }
+        let out = run.output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    // Someone who runs it by hand sees the result, so that isn't logged.
+    run(false);
+    assert!(!job::log(&dir).exists());
+    run(true);
+    let text = fs::read_to_string(job::log(&dir)).unwrap();
+    assert!(text.ends_with("  Nothing to remove\n"), "{text}");
+    assert!(job::Job::load(&dir).is_some());
+
+    journal::ask_off(&dir).unwrap();
+    assert!(run(true).contains("Automatic cleanup is off."));
+    let text = fs::read_to_string(job::log(&dir)).unwrap();
+    assert!(text.ends_with("  Automatic cleanup is off.\n"), "{text}");
+    assert!(job::Job::load(&dir).is_none());
 }

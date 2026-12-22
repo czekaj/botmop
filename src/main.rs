@@ -9,6 +9,7 @@ use botmop::{
     artifact::Kind,
     copies, disk, git,
     inventory::{Options, Scan},
+    job,
     journal::{self, Action, Agents, Check, Event, Journal, Rule, Target},
     maintenance::{self, System},
     policy::{self, DAY, UNDO},
@@ -1156,25 +1157,65 @@ fn run(structured: bool) -> Result<()> {
         run
     });
     let error = result.as_ref().err().filter(|e| !report::busy(e));
+    let mut failure = error.map(report::failure);
     if result.is_ok() || error.is_some() {
-        let check = Check {
+        let turn = Check::turn(&dir);
+        let mut check = Check {
             at: now,
             failure: error.map(|e| format!("{e:#}")),
-            events: result.as_ref().map_or(vec![], |r| r.log.clone()),
-            waiting: result.as_ref().map_or(vec![], |r| r.waiting.clone()),
-            problems: result.as_ref().map_or(vec![], |r| r.problems.clone()),
+            ..Check::default()
         };
+        if let Ok(run) = &result {
+            check.events.clone_from(&run.log);
+            check.waiting.clone_from(&run.waiting);
+            check.problems.clone_from(&run.problems);
+        }
+        check.follow(Check::load(&dir).as_ref());
+        if error.is_none() && check.failed_for() >= job::PATIENCE {
+            failure = check.trouble().map(|text| report::problem(&text));
+        }
+        if job::started()
+            && let Err(e) = job::finish(&dir, &mut check, job::notice)
+        {
+            eprintln!("botmop · log not written: {}", safe(&format!("{e:#}")));
+        }
         if let Err(e) = check.save(&dir) {
             eprintln!("botmop · result not saved: {}", safe(&format!("{e:#}")));
         }
+        drop(turn);
     }
-    let failure = error.map(report::failure);
     let sent = Channel::load(&dir)
         .and_then(|channel| channel.map_or(Ok(()), |mut c| c.deliver(&dir, &changes, failure)));
     if let Err(e) = sent {
         eprintln!("botmop · report not sent: {}", safe(&format!("{e:#}")));
     }
-    write_log(&result?.log, structured)
+    write_log(&result?.log, structured)?;
+    // Someone turned automatic cleanup off, and it couldn't remove the job.
+    if job::started()
+        && let Ok(j) = Journal::open(dir)
+        && job::idle(&j.data)
+    {
+        job::Scheduler::here()?.remove(&j.dir)?;
+    }
+    Ok(())
+}
+/// Where the job finds Botmop, also after an upgrade if there is such a path.
+/// A person sees what this prints and may know that the folder stays.
+fn program() -> Result<String> {
+    let path = match job::program() {
+        Ok(path) => path,
+        Err(e) => {
+            let path = std::env::current_exe()?;
+            if !path.is_file() {
+                return Err(e);
+            }
+            let e = safe(&format!("{e:#}"));
+            eprintln!("{e}. Without that, this job stops when the folder goes.");
+            path
+        }
+    };
+    let path = path.to_str().context("unsupported executable path")?;
+    Ok(path.into())
 }
 #[derive(Clone, Copy, Debug, clap::ValueEnum)]
 enum Unit {
@@ -1188,12 +1229,12 @@ fn systemd(unit: Unit) -> Result<()> {
         !cfg!(target_os = "macos"),
         "systemd is for Linux. Use botmop launchd on macOS"
     );
-    let path = std::env::current_exe()?;
-    let path = path
-        .to_str()
-        .filter(|s| disk::valid_path(Path::new(s)) && !s.contains(['$', '"', '\\']))
-        .context("unsupported executable path")?
-        .replace('%', "%%");
+    let path = program()?;
+    ensure!(
+        disk::valid_path(Path::new(&path)) && !path.contains(['$', '"', '\\']),
+        "unsupported executable path"
+    );
+    let path = path.replace('%', "%%");
     match unit {
         Unit::Service => println!(
             r#"[Unit]
@@ -1223,10 +1264,7 @@ fn launchd() -> Result<()> {
         cfg!(target_os = "macos"),
         "launchd is for macOS. Use botmop systemd on Linux"
     );
-    let path = std::env::current_exe()?;
-    let path = path
-        .to_str()
-        .context("unsupported executable path")?
+    let path = program()?
         .replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;");

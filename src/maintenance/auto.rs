@@ -282,13 +282,23 @@ pub(super) fn run(j: &mut Journal, ctx: &Contexts<'_>, out: &mut Run) -> Result<
             }
         }
     }
-    let words = |code| policy::describe(code).to_string();
     for code in ["claude_chats", "codex_chats", "github_failed"] {
         if out.waiting.iter().any(|w| w.code == code) {
-            out.problems.push(words(code));
+            out.problem(code);
         }
     }
     Ok(())
+}
+/// Whether something failed because the disk or the person's share of it is
+/// full.
+fn full(e: &anyhow::Error) -> bool {
+    e.chain().any(|e| {
+        let system = e.downcast_ref::<std::io::Error>();
+        let code = system.and_then(std::io::Error::raw_os_error);
+        let direct = e.downcast_ref::<rustix::io::Errno>();
+        code.or(direct.map(|e| e.raw_os_error()))
+            .is_some_and(|code| [libc::ENOSPC, libc::EDQUOT].contains(&code))
+    })
 }
 
 /// How long a worktree stays aside while Botmop can't make its last check, and
@@ -305,30 +315,36 @@ pub(super) fn unfinished(j: &Journal, r: &Receipt, now: u64) -> bool {
         && matches!(copies::of(&j.dir, r), Ok(Some(saved)) if saved.handed())
 }
 /// What to do with a worktree that was set aside and failed its last check.
-pub(super) fn failed(j: &mut Journal, i: usize, e: &anyhow::Error, now: u64) -> Result<String> {
+pub(super) fn failed(
+    j: &mut Journal,
+    i: usize,
+    e: &anyhow::Error,
+    now: u64,
+    out: &mut Run,
+) -> Result<()> {
     let r = &j.data.receipts[i];
     // These say nothing about the worktree, and may be over by the next check.
     let code = match e.to_string() {
         text if text == provider::UNREAD => "github_failed".into(),
+        _ if full(e) => "disk_full".into(),
         text => text,
     };
-    let passing = [
-        "github_failed",
-        "claude_chats",
-        "codex_chats",
-        "app_open",
-        "activity_unavailable",
-    ];
-    if r.phase == Phase::Staged
-        && passing.contains(&code.as_str())
-        && now.saturating_sub(r.created) < PATIENCE
-    {
-        return Ok(format!("{}  Waiting · {}", r.id, policy::describe(&code)));
+    let problems = ["github_failed", "claude_chats", "codex_chats", "disk_full"];
+    let problem = problems.contains(&code.as_str());
+    if problem {
+        out.problem(&code);
+    }
+    let passing = problem || ["app_open", "activity_unavailable"].contains(&code.as_str());
+    if r.phase == Phase::Staged && passing && now.saturating_sub(r.created) < PATIENCE {
+        let why = policy::describe(&code);
+        out.log.push(format!("{}  Waiting · {why}", r.id));
+        return Ok(());
     }
     if r.phase == Phase::Staged {
         j.mark(i, Phase::Held, now)?;
     }
-    Ok(undo(j, i, Some(e), now))
+    out.log.push(undo(j, i, Some(e), now));
+    Ok(())
 }
 /// Put it back and say so.
 pub(super) fn undo(j: &mut Journal, i: usize, why: Option<&anyhow::Error>, now: u64) -> String {
@@ -374,4 +390,17 @@ pub fn turn_off(j: &mut Journal, now: u64) -> Result<Vec<String>> {
     }
     j.off_done()?;
     Ok(log)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn a_full_disk_is_told_apart_from_other_errors() {
+        let system = |code| anyhow::Error::from(std::io::Error::from_raw_os_error(code));
+        assert!(full(&system(libc::ENOSPC).context("cannot copy")));
+        assert!(full(&system(libc::EDQUOT)));
+        assert!(full(&rustix::io::Errno::NOSPC.into()));
+        assert!(!full(&system(libc::EACCES)) && !full(&anyhow::anyhow!("merge changed")));
+    }
 }

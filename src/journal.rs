@@ -2,6 +2,7 @@
 //! intent before touching a checkout. Read-only commands never create state.
 use crate::{
     artifact::Kind,
+    clock::Awake,
     disk::{self, Copies, Identity, Stamp},
     git::{self, Owner, Tree},
     policy::Watch,
@@ -493,7 +494,7 @@ pub fn store(dir: &Path, name: &str, value: &impl Serialize) -> Result<()> {
 
 /// What the last `botmop run` did. A run can fail before it can change the
 /// journal, so this has its own file.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Check {
     pub at: u64,
     pub failure: Option<String>,
@@ -504,6 +505,15 @@ pub struct Check {
     /// What keeps automatic cleanup from checking everything it covers.
     #[serde(default)]
     pub problems: Vec<String>,
+    /// Since when each check has failed or had such a problem.
+    #[serde(default)]
+    pub failing: Option<u64>,
+    /// Whether the desktop showed a notice about that.
+    #[serde(default)]
+    pub told: bool,
+    /// How long the computer had been awake.
+    #[serde(default)]
+    pub awake: Awake,
 }
 /// A worktree that automatic cleanup covers and left for now.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -515,8 +525,36 @@ pub struct Waiting {
 }
 impl Check {
     const FILE: &str = "last-check.json";
+    /// Wait until no other run is between reading the last check and saving
+    /// its own. It's this one's turn until the file is dropped.
+    pub fn turn(dir: &Path) -> Result<File> {
+        let turn = File::open(dir)?;
+        turn.lock()?;
+        Ok(turn)
+    }
     pub fn save(&self, dir: &Path) -> Result<()> {
         store(dir, Self::FILE, self)
+    }
+    /// Go on from the check before this one.
+    pub fn follow(&mut self, before: Option<&Self>) {
+        self.awake = Awake::now();
+        if self.failure.is_none() && self.problems.is_empty() {
+            (self.failing, self.told) = (None, false);
+            return;
+        }
+        let since = before.and_then(|b| b.failing);
+        self.failing = since.filter(|at| *at <= self.at).or(Some(self.at));
+        self.told = since.is_some() && before.is_some_and(|b| b.told);
+    }
+    /// For how long the checks have failed.
+    pub fn failed_for(&self) -> u64 {
+        self.failing.map_or(0, |since| self.at - since)
+    }
+    /// What went wrong, in one line.
+    pub fn trouble(&self) -> Option<String> {
+        let failed = self.failure.iter().chain(&self.problems);
+        let all: Vec<&str> = failed.map(|s| s.trim_end_matches('.')).collect();
+        (!all.is_empty()).then(|| all.join(". "))
     }
     pub fn load(dir: &Path) -> Option<Self> {
         let saved = disk::read(&dir.join(Self::FILE), 16 * 1024 * 1024).ok()?;
