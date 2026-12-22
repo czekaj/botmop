@@ -936,6 +936,46 @@ fn browser_consumers_block_removal() {
     f.put("node_modules/.cache/playwright/.links/consumer", "other");
     assert!(candidate().is_none());
 }
+/// A package can bring others in its own download, and npm records no checksum
+/// for those.
+#[test]
+fn npm_accepts_packages_that_another_brings_in_its_download() {
+    let lock = |place: &str, mark: &str| {
+        format!(
+            r#"{{"lockfileVersion":3,"packages":{{"node_modules/demo":{{"version":"1.0.0","integrity":"sha512-ZGVtbw==","resolved":"https://example.invalid/demo.tgz"}},"{place}":{{"version":"2.0.0"{mark}}}}}}}"#
+        )
+    };
+    let inside = "node_modules/demo/node_modules/inner";
+    let brought = r#","inBundle":true"#;
+    for (place, tracked, installed, version, expected) in [
+        (inside, brought, brought, "2.0.0", "ready"),
+        (inside, brought, brought, "2.0.1", "installed_version"),
+        (inside, brought, "", "2.0.0", "lock_mismatch"),
+        (inside, "", brought, "2.0.0", "lock_mismatch"),
+        (inside, "", "", "2.0.0", "lock_mismatch"),
+        // Nothing around it has a checksum that covers it.
+        (
+            "node_modules/inner",
+            brought,
+            brought,
+            "2.0.0",
+            "lock_mismatch",
+        ),
+    ] {
+        let mut f = Fixture::new();
+        f.put("package-lock.json", &lock(place, tracked));
+        git(&f.tree.path, &["add", "package-lock.json"]);
+        git(&f.tree.path, &["commit", "-m", "Tracked package lock"]);
+        f.tree = f.tree.refresh().unwrap();
+        f.put("node_modules/demo/package.json", r#"{"version":"1.0.0"}"#);
+        let package = format!(r#"{{"version":"{version}"}}"#);
+        f.put(&format!("{place}/package.json"), &package);
+        let record = lock(place, installed);
+        f.put("node_modules/.package-lock.json", &record);
+        let found = f.downloads().outputs[0].reason.clone();
+        assert_eq!(found, expected, "{place} {tracked} {installed} {version}");
+    }
+}
 #[test]
 fn npm_accepts_its_own_links_and_caches_but_nothing_else() {
     let mut f = Fixture::new();
@@ -1025,6 +1065,29 @@ fn npm_accepts_its_own_links_and_caches_but_nothing_else() {
         assert_eq!(reason(), "sensitive_file");
         fs::remove_dir_all(root.join("mine")).unwrap();
     }
+    assert_eq!(reason(), "ready");
+
+    // A package names its folders as it likes. The files in them are still
+    // checked, and so is such a folder outside the packages.
+    for (folder, file, expected) in [
+        ("demo/Log", "read.js", "ready"),
+        ("demo/bin/key", "read.js", "ready"),
+        ("demo/Log", "notes.db", "sensitive_file"),
+        ("demo/.aws", "config", "sensitive_file"),
+        ("secrets", "notes.txt", "sensitive_file"),
+        (".tmp/secrets", "notes.txt", "sensitive_file"),
+    ] {
+        let path = format!("node_modules/{folder}/{file}");
+        let found = f.install_reason_with("node_modules", &path, "mine");
+        assert_eq!(found, expected, "{path}");
+        fs::remove_dir(root.join(folder)).unwrap();
+    }
+    let late = f.put("node_modules/demo/Log/read.js", "mine");
+    let file = fs::File::options().write(true).open(&late).unwrap();
+    file.set_modified(SystemTime::now() + Duration::from_secs(5))
+        .unwrap();
+    assert_eq!(reason(), "later_writes");
+    fs::remove_dir_all(root.join("demo/Log")).unwrap();
     assert_eq!(reason(), "ready");
 
     // Caches are written after the install and follow their own rules.
