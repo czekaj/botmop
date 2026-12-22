@@ -72,7 +72,8 @@ pub fn ignored(
             }
             ensure!(!rel.ends_with(PACKAGES), "extra_files");
             // An empty folder holds no data, whatever its name.
-            let named = !m.is_dir() && rel.ancestors().any(artifact::suspect);
+            let data = |p: &Path| artifact::suspect(p) && !built(p, rel);
+            let named = !m.is_dir() && rel.ancestors().any(data);
             ensure!(!named, "sensitive_file");
             let single = (m.is_file() || m.is_symlink()) && m.nlink() == 1;
             ensure!(
@@ -99,6 +100,14 @@ pub fn ignored(
         }
     }
     recorded(found)
+}
+/// Wrangler keeps local databases in `.wrangler`, so that name means data.
+/// What it bundles in `tmp` isn't data, and neither is the file that tells it
+/// where a build is.
+fn built(folder: &Path, rel: &Path) -> bool {
+    let below = rel.strip_prefix(folder);
+    folder.ends_with(".wrangler")
+        && below.is_ok_and(|p| p.starts_with("tmp") || p == Path::new("deploy/config.json"))
 }
 
 fn entry(t: &Tree, rel: &Path) -> Option<Entry> {

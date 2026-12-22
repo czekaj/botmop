@@ -200,14 +200,25 @@ pub(crate) fn assess(t: &Tree, rel: &Path, kind: Kind) -> Result<(Manifest, Opti
     ensure!(m.entries.iter().any(|e| !e.directory), "empty");
     // SwiftPM gives some of its own files names that mean local data
     // elsewhere, so its check applies this rule itself. So does pnpm, for
-    // the index and folders of a store it keeps in the install.
-    let own = |e: &Entry| pnpm.as_ref().is_some_and(|p| p.keeps(&root, e));
+    // the index and folders of a store it keeps in the install. A package can
+    // ship a sample of its settings, which its place and time have to fit too.
+    let own = |e: &Entry| {
+        pnpm.as_ref().is_some_and(|p| p.keeps(&root, e)) || kind == Kind::Npm && sample(&root, e)
+    };
     ensure!(
         kind == Kind::Swift || !m.entries.iter().any(|e| suspect(&e.relative) && !own(e)),
         "sensitive_file"
     );
     let review = contents(t, pkg, &root, kind, &meta, &m, pnpm.as_ref())?;
     Ok((m, review))
+}
+/// A sample of the settings a package reads, such as `.env.sample`, beside
+/// the package's own `package.json`.
+fn sample(root: &Path, e: &Entry) -> bool {
+    let named = [".env.sample", ".env.example"];
+    let name = e.relative.file_name().and_then(|s| s.to_str());
+    let package = root.join(&e.relative).with_file_name("package.json");
+    !e.directory && name.is_some_and(|n| named.contains(&n)) && package.is_file()
 }
 fn contents(
     t: &Tree,

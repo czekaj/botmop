@@ -981,6 +981,36 @@ fn npm_accepts_its_own_links_and_caches_but_nothing_else() {
     assert_eq!(reason(), "unsafe_entry");
     fs::remove_file(&outside).unwrap();
 
+    // A package can ship a sample of its settings. Real settings, a sample
+    // anywhere else and one written after the install stay.
+    for name in [".env.sample", ".env.example"] {
+        let shipped = f.put(&format!("node_modules/demo/{name}"), "KEY=");
+        let file = fs::File::options().write(true).open(&shipped).unwrap();
+        file.set_modified(SystemTime::now() + Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(reason(), "later_writes");
+        age(&shipped);
+        assert_eq!(reason(), "ready");
+        fs::remove_file(shipped).unwrap();
+        for file in [
+            "node_modules/demo/.env".into(),
+            "node_modules/demo/.env.local".into(),
+            format!("node_modules/{name}"),
+            format!("node_modules/demo/bin/{name}"),
+            format!("node_modules/demo/{name}/key.pem"),
+        ] {
+            let found = f.install_reason_with("node_modules", &file, "KEY=mine");
+            assert_eq!(found, "sensitive_file", "{file}");
+        }
+        fs::remove_dir(root.join("demo").join(name)).unwrap();
+        let mine = format!("node_modules/mine/{name}");
+        age(&f.put("node_modules/mine/package.json", "{}"));
+        age(&f.put(&mine, "KEY=mine"));
+        assert_eq!(reason(), "unknown_package");
+        fs::remove_dir_all(root.join("mine")).unwrap();
+    }
+    assert_eq!(reason(), "ready");
+
     // Caches are written after the install and follow their own rules.
     f.put(
         "node_modules/.tmp/tsconfig.app.tsbuildinfo",
@@ -1433,6 +1463,12 @@ fn a_changed_pnpm_install_keeps_its_worktree_and_says_why() {
     age(&data);
     assert_eq!(reason(top), "sensitive_file");
     fs::remove_file(&data).unwrap();
+    // It can also ship a sample of its settings, which real ones aren't.
+    for (name, expected) in [(".env.sample", "ready"), (".env", "sensitive_file")] {
+        let file = format!("node_modules/.pnpm/vue@3.5.22/node_modules/vue/{name}");
+        let found = f.install_reason_with(top, &file, "KEY=");
+        assert_eq!(found, expected, "{name}");
+    }
     // A write in the second the install ended, after pnpm's record.
     let index = vue.join("index.js");
     let lock = f.tree.path.join("node_modules/.pnpm/lock.yaml");
@@ -3731,18 +3767,21 @@ fn an_empty_folder_goes_with_a_finished_worktree() {
     }
 }
 /// Ignored files that Botmop can't verify: an extra page in a build, a build
-/// that no tool of its own names, and a file a script writes.
-const UNVERIFIED: [&str; 3] = [
+/// that no tool of its own names, a file a script writes, and what Wrangler
+/// writes beside its local databases.
+const UNVERIFIED: [&str; 5] = [
     "dist/notes.html",
     "tools/dist/lib/bin.js",
     "src/versions.generated.json",
+    "app/.wrangler/tmp/bundle-1/index.js",
+    "app/.wrangler/deploy/config.json",
 ];
 /// A finished worktree with those files, and a rule that copies them first
 /// or doesn't.
 fn with_unverified(path: &str, copies: bool) -> Fixture {
     let mut f = finished(path);
     let exclude = f.tree.repo.join(".git/info/exclude");
-    fs::write(exclude, "*.generated.json\ncache/\n").unwrap();
+    fs::write(exclude, "*.generated.json\ncache/\n.wrangler/\n").unwrap();
     for file in UNVERIFIED {
         f.put(file, file);
     }
@@ -3805,6 +3844,11 @@ fn a_rule_that_copies_ignored_files_still_keeps_what_it_must_not_take() {
         (".env", data),
         ("tools/dist/notes.db", data),
         ("tools/dist/secrets/key.txt", data),
+        ("app/.wrangler/state/v3/d1/notes.txt", data),
+        ("app/.wrangler/state/.wrangler/tmp/notes.txt", data),
+        ("app/.wrangler/tmp/notes.sqlite", data),
+        ("app/.wrangler/deploy/notes.txt", data),
+        ("app/.wrangler/notes.txt", data),
         ("tools/dist/clone/.git/HEAD", "Incomplete inventory"),
         ("notes.txt", "Local changes or untracked files"),
         ("node_modules/left-behind.js", extra),
@@ -4354,6 +4398,49 @@ fn changed_and_unknown_links_keep_the_worktree() {
         }
         assert!(f.tree.path.exists() && f.j.data.receipts.is_empty());
     }
+}
+/// A project can ask Git for Windows line endings, so a file on disk differs
+/// from the one Git keeps. It still goes, and comes back the same.
+#[test]
+fn a_file_that_git_writes_with_windows_line_endings_goes() {
+    let calendar = "BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n";
+    let with_calendar = |content: &str| {
+        let mut f = worked(CLAUDE, Some(3));
+        f.put(".gitattributes", "*.ics text eol=crlf\n");
+        f.put("launch.ics", content);
+        git(&f.tree.path, &["add", "."]);
+        git(&f.tree.path, &["commit", "-m", "Calendar"]);
+        f.tree = f.tree.refresh().unwrap();
+        on_main(&f, 0, &MERGE);
+        let kept = git_output(&f.tree.path, &["show", "HEAD:launch.ics"]);
+        assert_eq!(kept, calendar.replace('\r', ""));
+        f
+    };
+    let mut f = with_calendar(calendar);
+    for hour in CHECKS {
+        check_here(&mut f, &Idle, hour);
+    }
+    assert_eq!(f.j.data.receipts[0].phase, Phase::Removed);
+    assert!(!f.tree.path.exists());
+    maintenance::restore(&mut f.j, "R000001", f.now + 9999 * HOUR).unwrap();
+    let back = fs::read_to_string(f.tree.path.join("launch.ics")).unwrap();
+    assert_eq!(back, calendar);
+
+    // Git wouldn't write a file with both kinds of line ending, though it
+    // calls this one unchanged.
+    let mut f = with_calendar("BEGIN:VCALENDAR\r\nEND:VCALENDAR\n");
+    for hour in CHECKS {
+        let log = check_here(&mut f, &Idle, hour);
+        assert!(log.ends_with("Tracked files changed"), "{log}");
+    }
+    // An edit keeps the worktree as in any other file.
+    let mut f = with_calendar(calendar);
+    f.put("launch.ics", &calendar.replace("END", "MINE"));
+    for hour in CHECKS {
+        let log = check_here(&mut f, &Idle, hour);
+        assert!(log.ends_with("Local changes or untracked files"), "{log}");
+    }
+    assert!(f.tree.path.exists() && f.j.data.receipts.is_empty());
 }
 /// Let the fixture's rule for agent worktrees take every branch.
 fn every_branch(f: &mut Fixture) {

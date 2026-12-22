@@ -88,7 +88,7 @@ botmop auto merged --root ~/worktrees/beacon \
 The preview reads local Git settings. To enable the rule, you need a `github.com` origin and a signed-in GitHub CLI (`gh`) with read access. By default, only future merges count. Add `--include-existing` to consider older merges. Both start a new observation period.
 
 1. Botmop checks the origin and GitHub repository ID. Exactly one merged PR into `main` must match the local `agent/` branch and its final source commit. Squash merges can qualify.
-2. Botmop skips forks, open PRs on the same branch, reused branches, checkouts created after the merge, incomplete history and failed or ambiguous lookups. [Build and package folders](safety.md#supported-outputs) that pass Botmop’s checks go with the worktree. So do symbolic links that Git tracks. A file outside the worktree that one points to stays. Empty folders go too. Any other ignored file blocks removal, such as `.env` or your own build output. A rule can [copy build output first](#copy-other-ignored-files) and then remove it.
+2. Botmop skips forks, open PRs on the same branch, reused branches, checkouts created after the merge, incomplete history and failed or ambiguous lookups. [Build and package folders](safety.md#supported-outputs) that pass Botmop’s checks go with the worktree. So do symbolic links that Git tracks. A file outside the worktree that one points to stays. A tracked file can have Windows line endings when the project asks Git for them, as `eol=crlf` does. Empty folders go too. Any other ignored file blocks removal, such as `.env` or your own build output. A rule can [copy build output first](#copy-other-ignored-files) and then remove it.
 3. After 24 quiet hours, Botmop checks again, saves a recovery reference and moves the checkout into private storage. **The original path is now vacant.** You have at least an hour to [restore the checkout](safety.md#recovery).
 4. On the next check after that hour, Botmop verifies the PR, branch, paths and files again. If they match, Botmop removes the build and package folders and Git removes the rest. Otherwise Botmop holds the checkout for review.
 
@@ -168,7 +168,7 @@ Botmop copies the files and reads the copy back before it deletes anything. [`bo
 These still keep the worktree.
 
 - **A file that Git neither has nor ignores,** such as new code or notes.
-- **A file named like local data or credentials,** such as `.env`, `notes.db` or anything in a `secrets` folder. The [list of names](safety.md#local-data-names) also covers logs, test results and `.wrangler`.
+- **A file named like local data or credentials,** such as `.env`, `notes.db` or anything in a `secrets` folder. The [list of names](safety.md#local-data-names) also covers logs, test results and `.wrangler`, where Wrangler keeps local databases. What Wrangler bundles in `.wrangler/tmp`, and its `.wrangler/deploy/config.json`, are copied like other files.
 - **A `node_modules` folder that doesn’t pass Botmop’s checks.** Botmop makes no copy of those.
 - **A Git repository** inside the worktree.
 

@@ -385,6 +385,21 @@ fn parse(repo: &Path, record: &str) -> Result<Tree> {
         repo_id,
     })
 }
+/// The same text with Unix line endings, when every line of it ends the way
+/// Windows ends one. Git writes a file out like that for `eol=crlf`, so
+/// deleting it loses nothing.
+fn unix_lines(content: &[u8]) -> Option<Vec<u8>> {
+    let mut text = Vec::with_capacity(content.len());
+    let mut bytes = content.iter().copied();
+    while let Some(b) = bytes.next() {
+        match b {
+            b'\r' if bytes.next()? == b'\n' => text.push(b'\n'),
+            b'\r' | b'\n' => return None,
+            _ => text.push(b),
+        }
+    }
+    Some(text)
+}
 impl Tree {
     pub fn id(&self) -> String {
         format!("W{}", crate::id(self.admin.as_os_str().as_encoded_bytes()))
@@ -612,11 +627,15 @@ impl Tree {
             } else {
                 disk::read(&path, 128 * 1024 * 1024)?
             };
-            let mut h = Sha1::new();
-            h.update(format!("blob {}\0", content.len()));
-            h.update(content);
+            let recorded = |content: &[u8]| {
+                let mut h = Sha1::new();
+                h.update(format!("blob {}\0", content.len()));
+                h.update(content);
+                meta.ends_with(&format!("{:x}", h.finalize()))
+            };
             ensure!(
-                meta.ends_with(&format!("{:x}", h.finalize())),
+                recorded(&content)
+                    || !link && unix_lines(&content).is_some_and(|text| recorded(&text)),
                 "tracked_content_changed"
             );
             files.insert(rel);
