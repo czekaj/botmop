@@ -4,7 +4,8 @@ use super::*;
 use crate::sample::{Computer, HOUR};
 use botmop::{
     job::{Job, Kind},
-    journal::{Phase, Rule},
+    journal::{Action, Phase, Rule},
+    removal::Method,
 };
 use std::{cell::RefCell, fs, sync::atomic::Ordering::Relaxed};
 
@@ -240,7 +241,8 @@ fn a_permission_taken_back_meanwhile_does_not_count() {
         give(&c, PERSON, |w, s| scripts(w, s, Some(false)));
         let list = Looked::default();
         let before = &looked.state.auto;
-        automatic::turn_on(w, auto, before, BTreeSet::new(), &list, s.person(w)).map(drop)
+        let (kept, older, person) = (BTreeSet::new(), Older::default(), s.person(w));
+        automatic::turn_on(w, auto, before, kept, &list, &older, person).map(drop)
     });
     assert!(said.error.unwrap().starts_with("Only you can turn this on"));
     assert!(c.state().auto.is_none() && !c.root.join("timer-on").exists());
@@ -708,4 +710,254 @@ fn a_program_in_a_passing_place_or_a_pause_stops_on() {
     assert!(facts(&c).trouble.is_some());
     let said = give(&c, PERSON, |w, s| on(w, s, &ALL));
     assert!(said.error.unwrap().contains("Cleanup is paused"));
+}
+
+const CLEAN: &str = "{\n  \"model\": \"x\"\n}\n";
+
+#[test]
+fn a_yes_takes_over_the_older_rules_and_hooks() {
+    let c = Computer::new(Kind::Systemd);
+    c.tree("studio", "brand-colors", true);
+    let notes = c.tree("notes", "quick-search", true);
+    c.at(4 * DAY + HOUR);
+    c.rule("atlas", "", 3);
+    c.rule("studio", "", 7);
+    let files = c.hooks();
+    // A hook reported a chat that started, and nobody will report its end.
+    let mut j = open(&c.world()).unwrap();
+    j.data.sessions.insert(notes.clone(), ["one".into()].into());
+    j.save().unwrap();
+    drop(j);
+    let before = files.clone().map(|f| fs::read_to_string(f).unwrap());
+
+    let no = Who {
+        agrees: false,
+        ..PERSON
+    };
+    let said = give(&c, no, |w, s| on(w, s, &ALL));
+    said.has(&[
+        "Goes now: 2 worktrees",
+        "notes / claude/quick-search",
+        "Replaces your rules for atlas and studio. studio still waits 7 days.",
+        "Removes Botmop's old hooks from Claude Code and Codex.",
+    ]);
+    // Nothing changes without the yes.
+    let state = c.state();
+    assert!(state.rules.len() == 2 && state.sessions.len() == 1 && state.auto.is_none());
+    assert_eq!(
+        files.clone().map(|f| fs::read_to_string(f).unwrap()),
+        before
+    );
+    let json = Who {
+        json: true,
+        ..SCRIPT
+    };
+    let value = give(&c, json, |w, s| on(w, s, &ALL)).json();
+    assert_eq!(value["replaces"].as_array().unwrap().len(), 2);
+    assert_eq!(value["hooks"][1]["removes"], true);
+
+    let said = turn_on(&c);
+    said.has(&["Automatic cleanup is on."]);
+    assert!(!said.out.contains("commit"), "{}", said.out);
+    let state = c.state();
+    assert!(state.rules.is_empty() && state.sessions.is_empty());
+    let auto = state.auto.unwrap();
+    let own = |name: &str| {
+        let mut all = auto.projects.iter();
+        all.find(|p| p.repo.ends_with(name)).unwrap().days
+    };
+    assert_eq!(
+        (own("atlas"), own("studio"), own("notes")),
+        (None, Some(7), None)
+    );
+    assert_eq!(
+        files.map(|f| fs::read_to_string(f).unwrap()),
+        [CLEAN, CLEAN]
+    );
+    assert!(!notes.exists() && !c.path("atlas", "checkout").exists());
+    // The one with the longer wait goes when that is over.
+    let brand = c.path("studio", "brand-colors");
+    c.hourly();
+    assert!(brand.exists());
+    let text = status(&facts(&c)).join("\n");
+    assert!(text.contains("3 days without use, studio 7 days"), "{text}");
+    assert!(text.contains("4 of 7 days quiet"), "{text}");
+    c.at(8 * DAY);
+    c.hourly();
+    c.hourly();
+    assert!(!brand.exists());
+}
+
+#[test]
+fn rules_that_do_something_else_stay_with_their_hooks() {
+    let c = Computer::new(Kind::Systemd);
+    let some = c.rule("atlas", "claude/", 3);
+    let files = c.hooks();
+    let said = turn_on(&c);
+    assert!(
+        !said.out.contains("Replaces") && !said.out.contains("hooks"),
+        "{}",
+        said.out
+    );
+    assert_eq!(c.state().rules[0].id, some);
+    assert!(
+        fs::read_to_string(&files[0])
+            .unwrap()
+            .contains("botmop hook")
+    );
+    // Turning it off changes nothing about them either.
+    let said = give(&c, PERSON, |w, s| off(w, s, false));
+    said.has(&["Rules and folders you approved before still count."]);
+    assert!(c.state().rules.len() == 1 && c.root.join("jobs/botmop.timer").exists());
+    assert!(
+        fs::read_to_string(&files[0])
+            .unwrap()
+            .contains("botmop hook")
+    );
+
+    // So does a rule for another project, for another main branch or for
+    // build folders. Only the last one here needs no hooks.
+    let c = Computer::new(Kind::Systemd);
+    c.tree("studio", "brand-colors", true);
+    c.at(4 * DAY + HOUR);
+    let (atlas, studio) = (c.root.join("dev/atlas"), c.root.join("dev/studio"));
+    c.rule("studio", "", 3);
+    let base = c.add_rule(&atlas, &atlas.join(".claude"), |remote| Action::Merged {
+        remote,
+        base: "next".into(),
+        prefix: String::new(),
+        existing: true,
+        generated: true,
+        agents: Some(botmop::journal::Agents {
+            prefix: String::new(),
+            days: 3,
+        }),
+        local: true,
+        ignored: false,
+    });
+    let place = c.root.join("own");
+    fs::create_dir(&place).unwrap();
+    let builds = c.add_rule(&studio, &place, |_| Action::Outputs {
+        paths: vec!["dist".into()],
+        downloads: false,
+        method: Method::Permanent,
+        days: 3,
+    });
+    let files = c.hooks();
+    let one = [atlas];
+    let ask = On {
+        projects: &one,
+        ..ALL
+    };
+    let said = give(&c, PERSON, |w, s| on(w, s, &ask));
+    assert!(!said.out.contains("Replaces"), "{}", said.out);
+    let ids = |c: &Computer| {
+        let state = c.state();
+        state.rules.iter().map(|r| r.id.clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(ids(&c).len(), 3);
+    assert!(
+        fs::read_to_string(&files[0])
+            .unwrap()
+            .contains("botmop hook")
+    );
+    // Adding the other project takes over its rule.
+    let one = [studio];
+    let ask = On {
+        projects: &one,
+        ..ALL
+    };
+    let said = give(&c, PERSON, |w, s| on(w, s, &ask));
+    said.has(&["Replaces your rule for studio."]);
+    assert_eq!(ids(&c), [base, builds.clone()]);
+    assert!(
+        fs::read_to_string(&files[0])
+            .unwrap()
+            .contains("botmop hook")
+    );
+    // Without the rule that needs them, the hooks go too.
+    let mut j = open(&c.world()).unwrap();
+    j.data.rules.retain(|r| r.id == builds);
+    j.save().unwrap();
+    drop(j);
+    let said = give(&c, PERSON, |w, s| off(w, s, false));
+    said.has(&["Removed Botmop's old hooks from Claude Code and Codex."]);
+    assert_eq!(fs::read_to_string(&files[1]).unwrap(), CLEAN);
+}
+
+#[test]
+fn what_an_older_rule_set_aside_goes_back_first() {
+    let c = Computer::new(Kind::Systemd);
+    let checkout = c.path("atlas", "checkout");
+    let id = c.rule("atlas", "", 3);
+    turn_on(&c);
+    assert!(!checkout.exists());
+    // As if the older rule had taken it.
+    let mut j = open(&c.world()).unwrap();
+    j.set_auto(None).unwrap();
+    let retirement = j.data.receipts[0].retirement.as_mut().unwrap();
+    retirement.grant = Some(id.clone());
+    j.save().unwrap();
+    drop(j);
+    assert_eq!(c.rule("atlas", "", 3), id);
+    let said = turn_on(&c);
+    said.has(&["Replaces your rule for atlas.", "Goes now: nothing"]);
+    let state = c.state();
+    assert!(checkout.join("page.txt").is_file() && state.rules.is_empty());
+    assert!(state.receipts[0].phase == Phase::Restored && state.pins.is_empty());
+    // The setting takes it in its own time.
+    c.hourly();
+    c.hourly();
+    assert!(!checkout.exists());
+}
+
+#[test]
+fn hooks_it_cannot_remove_are_left_with_their_lines() {
+    let c = Computer::new(Kind::Systemd);
+    let checkout = c.path("atlas", "checkout");
+    let [claude, codex] = c.hooks();
+    let text = fs::read_to_string(&claude).unwrap() + "// mine\n";
+    fs::write(&claude, &text).unwrap();
+    // The other file is a link into a repository of dotfiles.
+    let dotfiles = c.root.join("dotfiles");
+    fs::create_dir(&dotfiles).unwrap();
+    let real = dotfiles.join("hooks.json");
+    fs::rename(&codex, &real).unwrap();
+    std::os::unix::fs::symlink(&real, &codex).unwrap();
+    for args in [&["init", "-q"][..], &["add", "."]] {
+        c.git(&dotfiles, args);
+    }
+    let mut j = open(&c.world()).unwrap();
+    j.data
+        .sessions
+        .insert(checkout.clone(), ["one".into()].into());
+    j.save().unwrap();
+    drop(j);
+    let said = turn_on(&c);
+    said.has(&[
+        "Removes Botmop's old hooks from Codex.",
+        "Botmop's old hooks stay in ",
+        "claude/settings.json, because it isn't valid JSON. Delete the entries in lines 4 and 5 yourself.",
+        "Automatic cleanup is on.",
+        "dotfiles has a change to commit, without Botmop's old hooks.",
+    ]);
+    assert_eq!(fs::read_to_string(&claude).unwrap(), text);
+    assert!(codex.is_symlink() && fs::read_to_string(&real).unwrap() == CLEAN);
+    // The hook still reports, so its word still counts.
+    assert!(checkout.exists() && c.state().sessions.len() == 1);
+}
+
+#[test]
+fn off_everything_removes_the_hooks_too() {
+    let c = Computer::new(Kind::Systemd);
+    c.rule("atlas", "claude/", 3);
+    let files = c.hooks();
+    let said = give(&c, PERSON, |w, s| off(w, s, true));
+    said.has(&["settings, 1 rule, its history of 0 cleanups.", "Deleted."]);
+    said.has(&["Removed Botmop's old hooks from Claude Code and Codex."]);
+    assert_eq!(
+        files.map(|f| fs::read_to_string(f).unwrap()),
+        [CLEAN, CLEAN]
+    );
+    assert!(!c.dir().exists());
 }

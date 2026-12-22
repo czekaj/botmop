@@ -12,6 +12,7 @@ pub mod copies;
 pub mod disk;
 pub mod disposable;
 pub mod git;
+pub mod hooks;
 pub mod inventory;
 pub mod job;
 pub mod journal;

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.13
+
+- Move over from rules and session hooks with the same `y`. When you turn automatic cleanup on, it replaces your rules for the agents’ worktrees in the projects you choose, and the list says which. A longer wait stays. Rules for some branches, for build folders or for your own worktrees stay as they are.
+- Let Botmop remove its old hooks from Claude Code and Codex, once no rule needs them. It takes out only entries that run `botmop hook`, keeps a private copy of the file and leaves everything else in its place and form. If the file is a link into a repository, the link stays and Botmop says that there is a change to commit.
+- See which lines to delete yourself when Botmop can’t edit a settings file, such as one that isn’t valid JSON or that the agent changed meanwhile. Botmop leaves the file alone then.
+- Stop waiting for sessions that a hook reported as open, once the hooks are gone. Nobody would report their end, and the agents’ own records show which chats are open.
+
 ## 0.3.12
 
 - Turn automatic cleanup on, off and check on it from the command line with `botmop on`, `botmop off` and `botmop status`. They do what the screens do. `botmop on` shows the same list and asks once, `--project` and `--days` narrow it, and `botmop off` never asks.

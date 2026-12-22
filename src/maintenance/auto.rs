@@ -543,6 +543,27 @@ pub fn put_back(j: &mut Journal, i: usize, now: u64) -> Result<()> {
     }
     result.map(drop)
 }
+/// Take away older rules that the setting stands in for. What they had set
+/// aside goes back first, and the setting decides about it from now on.
+/// Returns why something couldn't go back.
+pub fn replace(j: &mut Journal, rules: &BTreeSet<String>, now: u64) -> Result<Vec<String>> {
+    let mut held = vec![];
+    for i in 0..j.data.receipts.len() {
+        let r = &j.data.receipts[i];
+        let grant = r.retirement.as_ref().and_then(|r| r.grant.as_ref());
+        if r.phase == Phase::Staged && grant.is_some_and(|id| rules.contains(id)) {
+            let line = undo(j, i, None, now);
+            if j.data.receipts[i].pending() {
+                held.push(line);
+            }
+        }
+    }
+    j.data.rules.retain(|r| !rules.contains(&r.id));
+    let own = |key: &String| rules.iter().any(|id| key.starts_with(id));
+    j.data.watches.retain(|key, _| !own(key));
+    j.save()?;
+    Ok(held)
+}
 /// Turn the setting off and put back whatever is in its undo hour.
 pub fn turn_off(j: &mut Journal, now: u64) -> Result<Vec<String>> {
     let mut log = vec![];

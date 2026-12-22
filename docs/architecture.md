@@ -33,6 +33,7 @@ GitHub PR or local merge ─── merged rule only ─────────�
 | [auto](../src/maintenance/auto.rs) | Check the worktrees that the automatic setting covers, and put back what fails its last check |
 | [job](../src/job.rs) | Install, repair and remove the background job, keep its log and notice when it stops |
 | [caller](../src/caller.rs) | Tell whether a coding agent started this command |
+| [hooks](../src/hooks.rs) | Find the session hooks of an earlier setup and remove only those from the agents’ settings |
 | [clock](../src/clock.rs) | Show local dates and count the time the computer was awake |
 | [removal](../src/removal.rs) | Model the chosen method and ask macOS to move a staged folder to Trash |
 | [report](../src/report.rs) | Describe what a scheduled check changed and post it to a chat webhook |
@@ -73,6 +74,8 @@ A person turns this on in [three screens](../src/ui/automatic.rs) or with [`botm
 - **A gap.** After more than two hours without a check, the next one neither takes nor deletes a worktree. The check after that decides.
 
 **The first check.** The list before the `y` comes from the same checks as the hourly one and changes nothing. The `y` saves the setting, installs the job and sets aside the listed worktrees, each checked again in full. A worktree that became ready meanwhile waits for the next check, because nobody has seen it in the list. The work runs on another thread, and `q` stops it after the worktree being moved.
+
+**An older setup.** The setting replaces a rule only when it does all that the rule did: every branch of the agents’ worktrees, in the same project and with the same main branch. Hooks go when no remaining rule needs them, and with them the open sessions they reported, because nobody would report the end of those. To edit an agent’s settings, Botmop cuts its entries out of the text and checks that the result means the same as the original without them. The new file then trades places with the old one in a single step. If the old one isn’t what Botmop had read, they trade back.
 
 **The background job.** Turning the setting on installs a job for launchd on macOS or for systemd on Linux, and turning it off removes the job unless a rule still needs it. Botmop saves what it installed in `job.json` and compares the system’s job with that. The job starts at the same random minute of each hour, and on macOS also at login. It uses a path that stays the same after an upgrade. Botmop won’t point it at a download, a temporary folder, a build or one version’s Homebrew folder, or at a link to one of the first three. If the system refuses the job, the job and the setting from before come back. Turning it off leaves a job that a Botmop with another state folder set up since, and stops with an error while systemd doesn’t answer. On Linux without systemd, a person adds one line to cron.
 

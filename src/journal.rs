@@ -205,6 +205,36 @@ impl Auto {
         }
     }
 }
+impl Auto {
+    /// Whether this setting does all that an older rule does, for every
+    /// branch in the same project. A rule for some branches, another main
+    /// branch, build folders or a person's own worktrees stays.
+    pub fn replaces(&self, rule: &Rule) -> bool {
+        let Action::Merged {
+            base,
+            agents: Some(agents),
+            ..
+        } = &rule.action
+        else {
+            return false;
+        };
+        let same =
+            |p: &Project| (&p.repo, &p.repo_id, &p.base) == (&rule.repo, &rule.repo_id, base);
+        agents.prefix.is_empty() && !rule.auto && self.projects.iter().any(same)
+    }
+    /// Wait as long as the rules it replaces, where that is longer.
+    pub fn keep_waits(&mut self, rules: &[Rule]) {
+        let replaced: Vec<_> = rules.iter().filter(|r| self.replaces(r)).collect();
+        for project in &mut self.projects {
+            let own = replaced.iter().filter(|r| r.repo == project.repo);
+            let own = own.filter_map(|r| match &r.action {
+                Action::Merged { agents, .. } => agents.as_ref().map(|a| a.days),
+                Action::Outputs { .. } => None,
+            });
+            project.days = own.chain(project.days).max().filter(|days| *days > 3);
+        }
+    }
+}
 fn default_days() -> u64 {
     crate::policy::OUTPUT_WAIT / crate::policy::DAY
 }
@@ -232,6 +262,21 @@ impl Rule {
     /// it has a copy of them.
     pub fn copies_ignored(&self) -> bool {
         matches!(self.action, Action::Merged { ignored: true, .. })
+    }
+    /// Whether this rule goes by the sessions that hooks report. When the
+    /// repository can't say who made its worktrees, it might.
+    pub fn needs_hooks(&self) -> bool {
+        let agents = matches!(
+            self.action,
+            Action::Merged {
+                agents: Some(_),
+                ..
+            }
+        );
+        let made = |t: Result<Tree>| t.is_ok_and(|t| self.covers(&t) && t.owner != Owner::Git);
+        agents
+            || git::agent_folder(&self.root) != (false, false)
+            || git::list(&self.repo).map_or(true, |mut trees| trees.any(made))
     }
     /// Whether an earlier Botmop dropped a part of this rule that it doesn't
     /// know. The rule covers nothing then.
@@ -504,6 +549,10 @@ pub fn store(dir: &Path, name: &str, value: &impl Serialize) -> Result<()> {
     Ok(())
 }
 
+/// Copies of the agents' settings from before Botmop removed its hooks.
+pub const CLAUDE_COPY: &str = "claude-settings.json";
+pub const CODEX_COPY: &str = "codex-hooks.json";
+
 /// What the last `botmop run` did. A run can fail before it can change the
 /// journal, so this has its own file.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -646,7 +695,7 @@ fn read(dir: &Path) -> Result<State> {
 }
 const JOURNAL: &str = "journal.json";
 /// The other files that Botmop keeps beside it, and one that Finder leaves.
-const FILES: [&str; 11] = [
+const FILES: [&str; 13] = [
     "last-check.json",
     "sessions.jsonl",
     "folders.json",
@@ -656,6 +705,8 @@ const FILES: [&str; 11] = [
     "scripts.json",
     "job.json",
     "log.txt",
+    CLAUDE_COPY,
+    CODEX_COPY,
     OFF,
     ".DS_Store",
 ];
@@ -723,6 +774,15 @@ impl Journal {
         file.as_file().sync_all()?;
         file.persist(self.dir.join(JOURNAL))?;
         File::open(&self.dir)?.sync_all()?;
+        Ok(())
+    }
+    /// Keep a private copy of someone else's file.
+    pub fn keep_text(&self, name: &str, text: &str) -> Result<()> {
+        // Only the owner can read a temporary file, and renaming keeps that.
+        let mut file = tempfile::NamedTempFile::new_in(&self.dir)?;
+        file.write_all(text.as_bytes())?;
+        file.as_file().sync_all()?;
+        file.persist(self.dir.join(name))?;
         Ok(())
     }
     /// Delete everything Botmop keeps, and return what it didn't put there.

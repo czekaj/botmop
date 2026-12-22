@@ -912,3 +912,48 @@ fn the_commands_do_what_the_screens_do() {
     assert_eq!(said.trim(), a.ui.notice.clone().unwrap());
     both(&a, &b);
 }
+
+#[test]
+fn the_yes_names_the_older_setup_that_it_takes_over() {
+    let mut s = Sample::new();
+    s.rule("atlas", "", 7);
+    let files = s.hooks();
+    s.at(8 * DAY);
+    s.reopen();
+    s.ui.open();
+    s.press("⏎");
+    s.shows(&[
+        "Goes now: 1 worktree",
+        "Replaces your rule for atlas and keeps its 7 days.",
+        "Removes Botmop's old hooks from Claude Code and Codex.",
+        "Branches stay.",
+        "y turn on",
+    ]);
+    // With more days for all, that is nothing special.
+    s.press("++++");
+    s.shows(&["Replaces your rule for atlas.", "quiet for 7 days."]);
+    s.press("----");
+    // The agent saves its settings after the list was made.
+    let text = fs::read_to_string(&files[0]).unwrap() + "\n";
+    fs::write(&files[0], &text).unwrap();
+    s.press("y");
+    s.shows(&[
+        "● On",
+        "Set aside 1 worktree",
+        "it changed meanwhile",
+        "Delete the entries in lines 4 and 5",
+    ]);
+    assert_eq!(fs::read_to_string(&files[0]).unwrap(), text);
+    assert!(!fs::read_to_string(&files[1]).unwrap().contains("botmop"));
+    assert!(s.state().rules.is_empty());
+    s.press("u");
+    s.hides(&["it changed meanwhile"]);
+    // Turning it off gets the rest, each on its own line.
+    s.press("xy");
+    s.shows(&[
+        "Automatic cleanup is off.",
+        "Removed Botmop's old hooks from Claude Code.",
+    ]);
+    s.hides(&["\u{fffd}"]);
+    assert!(!fs::read_to_string(&files[0]).unwrap().contains("botmop"));
+}

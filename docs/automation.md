@@ -30,7 +30,19 @@ Press `a` again to see when it last ran, what it removed and what waits. `botmop
 
 **The background job.** Botmop installs it for launchd on macOS or systemd on Linux. On a Linux system without systemd, the screen shows one line to add with `crontab -e`. If the job stops, such as after you moved Botmop, the first screen says so and `r` repairs it. Turn automatic cleanup off [before you uninstall Botmop](#remove-botmop). If you added the line for cron, delete it with `crontab -e` as well, because Botmop can’t.
 
-Rules you approved before stay as they are, and the background job runs them too.
+### Move over from rules and session hooks
+
+Turn automatic cleanup on the same way. The list then also says which rules it replaces and which hooks it removes, and the same `y` covers both.
+
+| You have | What happens |
+| --- | --- |
+| A rule for every branch of an agent’s worktrees, in a project you choose | Automatic cleanup replaces it. A longer wait than three days stays for that project. Worktrees the rule had set aside go back first. |
+| A rule for only some branches, for another main branch, for build folders or for your own worktrees | It stays, and the background job runs it. |
+| Entries that run `botmop hook` in the settings of Claude Code or Codex | Botmop removes them once no rule needs them. |
+
+**How Botmop edits the settings.** It takes out only its own entries and leaves the order and formatting of everything else. It first saves a copy as `claude-settings.json` or `codex-hooks.json` in its [private folder](safety.md#state-and-privacy). When the file is a link, such as into a repository for your dotfiles, the link stays and Botmop tells you which repository has a change to commit.
+
+Botmop leaves a file alone when it can’t read it, when the agent changed it meanwhile or when it’s Codex’s `config.toml`. It then shows the lines for you to delete.
 
 ### Let agents and scripts turn it on
 

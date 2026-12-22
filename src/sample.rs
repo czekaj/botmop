@@ -6,9 +6,10 @@ use anyhow::{Result, ensure};
 use botmop::{
     activity::Activity,
     chats::Chats,
-    disposable, git,
+    disk, disposable, git,
+    hooks::Settings,
     job::{self, Kind, Scheduler},
-    journal::{self, State},
+    journal::{self, Action, Agents, Rule, State},
     maintenance::{self, Host},
     policy::{self, DAY},
     provider::{Merge, Provider, Remote},
@@ -115,6 +116,10 @@ impl Computer {
                 busy: self.busy.clone(),
             }),
             provider: Box::new(Offline),
+            agents: Settings {
+                claude: Some(self.root.join("claude")),
+                codex: Some(self.root.join("codex")),
+            },
             system: Scheduler::new(self.kind, self.root.join("jobs"), Box::new(call)),
             program: Box::new(move || {
                 let program = program.lock().unwrap().clone();
@@ -185,6 +190,53 @@ impl Computer {
         let file = fs::File::create(dir.join("one.jsonl")).unwrap();
         let at = Duration::from_secs(self.now.load(Relaxed) - ago);
         file.set_modified(SystemTime::UNIX_EPOCH + at).unwrap();
+    }
+    /// A rule from the older setup, for the agents' worktrees in a project.
+    pub fn rule(&self, project: &str, prefix: &str, days: u64) -> String {
+        let repo = self.root.join("dev").join(project);
+        let root = repo.join(".claude/worktrees");
+        self.add_rule(&repo, &root, |remote| Action::Merged {
+            remote,
+            base: "main".into(),
+            prefix: String::new(),
+            existing: true,
+            generated: true,
+            agents: Some(Agents {
+                prefix: prefix.into(),
+                days,
+            }),
+            local: true,
+            ignored: false,
+        })
+    }
+    pub fn add_rule(&self, repo: &Path, root: &Path, act: impl Fn(Remote) -> Action) -> String {
+        let mut j = crate::automatic::open(&self.world()).unwrap();
+        let id = format!("A00000{}", j.data.rules.len() + 1);
+        j.data.rules.push(Rule {
+            id: id.clone(),
+            created: self.now.load(Relaxed),
+            repo: repo.into(),
+            repo_id: disk::identity(&repo.join(".git")).unwrap(),
+            root: root.into(),
+            root_id: disk::identity(root).unwrap(),
+            action: act(Remote::default()),
+            auto: false,
+        });
+        j.save().unwrap();
+        id
+    }
+    /// Session hooks as the older guide described them, for Claude Code in
+    /// `claude/settings.json` and for Codex in `codex/hooks.json`.
+    pub fn hooks(&self) -> [PathBuf; 2] {
+        let entry = r#"[{"hooks": [{"type": "command", "command": "/usr/bin/botmop hook"}]}]"#;
+        let both = format!("\"SessionStart\": {entry},\n    \"SessionEnd\": {entry}");
+        ["claude/settings.json", "codex/hooks.json"].map(|name| {
+            let path = self.root.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let text = format!("{{\n  \"model\": \"x\",\n  \"hooks\": {{\n    {both}\n  }}\n}}\n");
+            fs::write(&path, text).unwrap();
+            path
+        })
     }
     pub fn state(&self) -> State {
         journal::load(&self.dir()).unwrap()

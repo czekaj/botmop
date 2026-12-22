@@ -192,4 +192,4 @@ Both interactive removal and the [merged PR rule](automation.md#merged-pull-requ
 
 The scanner runs locally, without telemetry or builds. It reads the folders and dates of your [Claude Code and Codex chats](#chats), and never what was said. Only [automatic cleanup](automation.md#turn-on-automatic-cleanup) and a rule for merged PRs contact GitHub. They use `gh` to read repository and PR metadata, including source branch names.
 
-Before uninstalling, [stop the hourly job](automation.md#change-or-stop-automation), remove hooks you configured and resolve pending receipts. Restore any worktree whose local files you still need first. Deleting the state directory deletes their copies.
+Before uninstalling, [run `botmop off`](automation.md#remove-botmop) and resolve pending receipts. If you set up rules without automatic cleanup, also [stop the hourly job](automation.md#change-or-stop-automation) and remove hooks you configured. Restore any worktree whose local files you still need first. Deleting the state directory deletes their copies.
