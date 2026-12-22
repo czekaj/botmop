@@ -937,17 +937,17 @@ fn the_yes_names_the_older_setup_that_it_takes_over() {
     let text = fs::read_to_string(&files[0]).unwrap() + "\n";
     fs::write(&files[0], &text).unwrap();
     s.press("y");
-    s.shows(&[
-        "● On",
-        "Set aside 1 worktree",
-        "it changed meanwhile",
-        "Delete the entries in lines 4 and 5",
-    ]);
+    s.shows(&["● On", "Set aside 1 worktree"]);
+    // The path is longer on some systems, so the lines break elsewhere.
+    let view = s.screen(80, 24);
+    let words = view.split_whitespace().collect::<Vec<_>>().join(" ");
+    let note = "because it changed meanwhile. Delete the entries in lines 4 and 5 yourself.";
+    assert!(words.contains(note), "{view}");
     assert_eq!(fs::read_to_string(&files[0]).unwrap(), text);
     assert!(!fs::read_to_string(&files[1]).unwrap().contains("botmop"));
     assert!(s.state().rules.is_empty());
     s.press("u");
-    s.hides(&["it changed meanwhile"]);
+    s.hides(&["old hooks"]);
     // Turning it off gets the rest, each on its own line.
     s.press("xy");
     s.shows(&[
