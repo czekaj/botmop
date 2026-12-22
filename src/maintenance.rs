@@ -841,11 +841,10 @@ fn purge(j: &mut Journal, i: usize, ctx: &Contexts<'_>) -> Result<()> {
     );
     // The main checkout has some of these files too, but may not have them for
     // long. Nothing else has the other ignored ones.
-    let rebuilt = |rel: &Path| {
-        retire.generated.contains_key(rel)
-            || (rule.copies_ignored() && copies::rebuilt(&current, rel))
-    };
-    copies::save(&j.dir, &r.id, &current, &rebuilt, ctx.now)?;
+    let caches = copies::caches(&current, &extras.ignored);
+    let rebuilt = |rel: &Path| retire.generated.contains_key(rel) || caches.contains(rel);
+    let saved = copies::save(&j.dir, &r.id, &current, &rebuilt, ctx.now)?;
+    copies::complete(saved.as_ref(), &extras.ignored, &caches)?;
     // Scheduled removal covers only the generated folders in the rule.
     let before = disk::settled(&j.dir)?;
     let ended = j.data.release_time(t);
@@ -875,7 +874,8 @@ fn purge(j: &mut Journal, i: usize, ctx: &Contexts<'_>) -> Result<()> {
         // went. A file that changed since it was read stops the deletion.
         copies::unchanged(&j.dir, &r.id, &staged)
             .with_context(|| format!("Recover with botmop restore {}", r.id))?;
-        for extra in [&ignored, &carried] {
+        // An ignored folder can hold a carried file, so the folder goes last.
+        for extra in [&carried, &ignored] {
             if !extra.entries.is_empty() {
                 disk::discard(&staged, extra)?;
             }

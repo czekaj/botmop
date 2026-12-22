@@ -20,19 +20,24 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// The folders that hold what an agent tool leaves.
+const FOLDERS: [&str; 2] = [".claude", ".claude/.cc-writes"];
 const SETTINGS: &str = ".claude/settings.local.json";
 const PACKAGES: &str = "node_modules";
 
-/// Record what matches the main checkout.
+/// Record what matches the main checkout. The digest also covers the folders
+/// it is in, as in 0.3.6, so a worktree that 0.3.6 set aside still matches.
 pub fn find(t: &Tree) -> Result<Manifest> {
     let mut found = Manifest::default();
-    for rel in [SETTINGS, PACKAGES] {
+    for rel in FOLDERS.into_iter().chain([SETTINGS, PACKAGES]) {
         if !t.files(&t.path.join(rel))?.is_empty() {
             continue;
         }
         found.entries.extend(entry(t, Path::new(rel)));
     }
-    recorded(found)
+    let mut found = recorded(found)?;
+    found.entries.retain(|e| !e.directory);
+    Ok(found)
 }
 fn recorded(mut found: Manifest) -> Result<Manifest> {
     let seen: Vec<_> = found
@@ -70,8 +75,9 @@ pub fn ignored(
                 }
                 continue;
             }
-            ensure!(!rel.ends_with(PACKAGES), "extra_files");
             // An empty folder holds no data, whatever its name.
+            let package = !m.is_dir() && rel.iter().any(|part| part == PACKAGES);
+            ensure!(!package, "extra_files");
             let data = |p: &Path| artifact::suspect(p) && !built(p, rel);
             let named = !m.is_dir() && rel.ancestors().any(data);
             ensure!(!named, "sensitive_file");
@@ -121,6 +127,8 @@ fn entry(t: &Tree, rel: &Path) -> Option<Entry> {
     let expected = if rel == Path::new(SETTINGS) {
         digest = disk::digest(&path).ok()?;
         m.nlink() == 1 && disk::digest(&original).ok()? == digest
+    } else if FOLDERS.iter().any(|folder| rel == Path::new(folder)) {
+        m.is_dir()
     } else {
         link = path.read_link().ok();
         link.as_ref() == Some(&original) && disk::identity(&original).is_ok()

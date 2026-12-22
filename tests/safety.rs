@@ -3710,10 +3710,22 @@ fn with_copies(path: &str) -> Fixture {
 const SETTINGS: &str = ".claude/settings.local.json";
 #[test]
 fn copies_from_the_main_checkout_go_with_an_agent_worktree() {
+    let ignored = [
+        "",
+        ".claude/settings.local.json\nnode_modules\n",
+        ".claude/\nnode_modules\n",
+    ];
     for path in [CLAUDE, CODEX] {
-        for ignored in ["", ".claude/settings.local.json\nnode_modules\n"] {
+        for (ignored, copies) in ignored.iter().flat_map(|i| [(i, false), (i, true)]) {
             let mut f = with_copies(path);
+            copy_ignored(&mut f, copies);
             fs::write(f.tree.repo.join(".git/info/exclude"), ignored).unwrap();
+            // The rule can take another file from the same folder along.
+            let other = ".claude/run/notes.json";
+            let more = copies && ignored.starts_with(".claude/\n");
+            if more {
+                f.put(other, "notes");
+            }
             for hour in &CHECKS[..3] {
                 check_at(&mut f, &Idle, *hour);
             }
@@ -3737,11 +3749,30 @@ fn copies_from_the_main_checkout_go_with_an_agent_worktree() {
             fs::write(f.tree.repo.join(SETTINGS), "changed").unwrap();
             let now = f.now + 9999 * HOUR;
             let back = maintenance::restore(&mut f.j, "R000002", now).unwrap();
-            assert_eq!(back, 1);
+            assert_eq!(back, 1 + usize::from(more));
             let settings = fs::read_to_string(f.tree.path.join(SETTINGS)).unwrap();
             assert_eq!(settings, r#"{"permissions":{}}"#);
+            assert_eq!(f.tree.path.join(other).is_file(), more);
         }
     }
+}
+/// An update can come between the two steps of a removal. 0.3.6 noted the
+/// folders that hold these files too, and the worktree has to match its note.
+#[test]
+fn copies_from_the_main_checkout_read_as_they_did_in_0_3_6() {
+    use std::os::unix::fs::MetadataExt;
+    let f = with_copies(CLAUDE);
+    let places = [".claude", ".claude/.cc-writes", SETTINGS, "node_modules"];
+    let seen = places.map(|rel| {
+        let path = f.tree.path.join(rel);
+        let m = path.symlink_metadata().unwrap();
+        let digest = m.is_file().then(|| disk::digest(&path).unwrap());
+        let link = path.read_link().ok();
+        let digest = digest.unwrap_or_default();
+        (rel, disk::Identity::from(&m), m.mtime(), link, digest)
+    });
+    let noted = botmop::id(&serde_json::to_vec(&seen).unwrap());
+    assert_eq!(botmop::carried::find(&f.tree).unwrap().digest, noted);
 }
 /// An agent tool leaves empty folders where it worked. They hold nothing, so
 /// they never keep a finished worktree. A file in one does.
@@ -3785,12 +3816,16 @@ fn with_unverified(path: &str, copies: bool) -> Fixture {
     for file in UNVERIFIED {
         f.put(file, file);
     }
+    copy_ignored(&mut f, copies);
+    f
+}
+/// Whether the fixture's rule copies ignored files and takes them along.
+fn copy_ignored(f: &mut Fixture, copies: bool) {
     let Action::Merged { ignored, .. } = &mut f.j.data.rules[0].action else {
         panic!("another rule")
     };
     *ignored = copies;
     f.j.save().unwrap();
-    f
 }
 #[test]
 fn a_rule_can_copy_ignored_files_and_then_remove_the_worktree() {
@@ -3810,6 +3845,8 @@ fn a_rule_can_copy_ignored_files_and_then_remove_the_worktree() {
             "Signature: 8a477f597d28d172789f06886806bc55",
         );
         f.put("cache/part", "again");
+        // An empty folder holds nothing, whatever its name.
+        fs::create_dir_all(f.tree.path.join("tools/dist/node_modules/none")).unwrap();
         for hour in &CHECKS[..3] {
             check_at(&mut f, &Idle, *hour);
         }
@@ -3920,6 +3957,56 @@ fn a_change_to_a_copied_file_stops_the_removal() {
         }
     }
     assert!(held >= 6, "{held}");
+}
+/// Someone's program writes to such a file while Botmop copies it, then puts
+/// the old contents and time back. The copy has the other version then, so
+/// the file has to stay.
+#[test]
+fn a_file_goes_only_when_the_copy_has_the_same_version() {
+    struct Swaps {
+        file: PathBuf,
+        looks: Cell<u32>,
+        at: u32,
+    }
+    impl Host for Swaps {
+        fn snapshot(&self) -> Activity {
+            self.looks.set(self.looks.get() + 1);
+            if self.file.exists() {
+                let other = self.looks.get() == self.at;
+                kept_time(&self.file, if other { "other" } else { "mine" });
+            }
+            Activity::default()
+        }
+    }
+    let mut held = 0;
+    for at in 1..=5 {
+        let mut f = with_unverified(CLAUDE, true);
+        let name = "tools/dist/lib/bin.js";
+        f.put(name, "mine");
+        for hour in &CHECKS[..3] {
+            check_at(&mut f, &Idle, *hour);
+        }
+        assert_eq!(f.j.data.receipts[0].phase, Phase::Staged);
+        let file = f.j.stage("R000001").join(name);
+        let looks = Cell::new(0);
+        let host = Swaps { file, looks, at };
+        let log = check_at(&mut f, &host, 102);
+        if f.j.data.receipts[0].phase != Phase::Removed {
+            held += 1;
+        }
+        // Whatever happened, the version that was there comes back.
+        kept_version(&mut f, name, &format!("{at}: {log}"));
+    }
+    assert!(held > 0);
+}
+fn kept_version(f: &mut Fixture, name: &str, about: &str) {
+    let staged = f.j.stage("R000001").join(name);
+    if staged.exists() {
+        kept_time(&staged, "mine");
+    }
+    maintenance::restore(&mut f.j, "R000001", f.now + 103 * HOUR).unwrap();
+    let back = fs::read_to_string(f.tree.path.join(name)).unwrap();
+    assert_eq!(back, "mine", "{about}");
 }
 #[test]
 fn a_copy_that_differs_from_the_main_checkout_keeps_the_worktree() {

@@ -128,6 +128,7 @@ fn explain(code: &str) -> Option<&'static str> {
         "no_own_work" => "No commits were made here yet",
         "session_ran" => "A session just ran here, so the quiet period starts again",
         "copy_changed" => "A file copied from the main checkout no longer matches it",
+        "copy_incomplete" => "A file changed while Botmop copied it",
         "incomplete_rule" => {
             "An earlier Botmop saved only part of this rule. Disable it and add it again"
         }

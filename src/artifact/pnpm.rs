@@ -600,7 +600,9 @@ impl Lockfile {
     /// pnpm writes its lockfile in a fixed shape: a key at the start of a
     /// line for each part, and two spaces before each entry of a part. Only
     /// that shape is read, line by line. The file may hold more than one
-    /// document, and a lockfile in any other shape can't be read at all.
+    /// document, and a lockfile in any other shape can't be read at all. A
+    /// part that was skipped would make a listed package look like one that
+    /// an earlier install left.
     fn parse(text: &str) -> Option<Self> {
         let mut found = Self::default();
         let mut version = false;
@@ -619,6 +621,13 @@ impl Lockfile {
                         return None;
                     }
                     version = true;
+                }
+                let known = |part: &str| {
+                    let rest = line.strip_prefix(part);
+                    !line.contains(part) || matches!(rest, Some(":" | ": {}"))
+                };
+                if !known("importers") || !known("packages") {
+                    return None;
                 }
                 part = line.strip_suffix(':').unwrap_or("");
                 package = None;
@@ -737,11 +746,17 @@ snapshots:
             "lockfileVersion: '6.0'\n\npackages:\n\n  a@1.0.0:\n    resolution: {integrity: sha512-A}\n",
             // An entry in another style.
             "lockfileVersion: '9.0'\n\npackages:\n\n  a@1.0.0: {resolution: {integrity: sha512-A}}\n",
+            // A whole part in another style, or under a quoted name.
+            "lockfileVersion: '9.0'\n\npackages: {a@1.0.0: {resolution: {integrity: sha512-A}}}\n",
+            "lockfileVersion: '9.0'\n\n'packages':\n\n  a@1.0.0:\n    resolution: {integrity: sha512-A}\n",
+            "lockfileVersion: '9.0'\n\nimporters: {.: {}}\n",
             // A key in double quotes.
             "lockfileVersion: '9.0'\n\npackages:\n\n  \"a@1.0.0\":\n    resolution: {integrity: sha512-A}\n",
         ] {
             assert!(Lockfile::parse(text).is_none(), "{text}");
         }
+        let empty = "lockfileVersion: '9.0'\n\nimporters:\n\n  .: {}\n\npackages: {}\n";
+        assert!(Lockfile::parse(empty).unwrap().packages.is_empty());
         let twice = format!(
             "{LOCK}---\nlockfileVersion: '9.0'\n\npackages:\n\n  vite@8.4.4:\n    resolution: {{integrity: sha512-DDDD}}\n"
         );
