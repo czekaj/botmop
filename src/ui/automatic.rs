@@ -1,20 +1,22 @@
 //! Automatic cleanup: choose the projects, say yes to one list, and see later
 //! what it did. The work happens on other threads, so the screen keeps up.
 use super::*;
+use crate::automatic::{
+    self, CHANGED, Facts, World, choice, count, did, open, set_aside, stamp, summary, waits,
+    worktrees,
+};
 use crate::console::{days as days_label, name, project};
-use anyhow::{Context, ensure};
+use anyhow::ensure;
 use botmop::{
     clock, copies,
     disk::Usage,
     git::Owner,
     inventory::Row,
-    job::{self, Job, Kind, Scheduler},
-    journal::{self, Auto, Check, Journal, Phase, Project, Receipt, State, Waiting},
-    maintenance::{self, Goes, Host, Looked, Step},
+    job::Kind,
+    journal::{Auto, Project, Receipt, Waiting},
+    maintenance::{self, Goes, Looked, Step},
     policy::{self, DAY},
-    projects,
-    provider::Provider,
-    report,
+    projects, report,
 };
 use std::{
     cmp::Reverse,
@@ -25,95 +27,10 @@ use std::{
         atomic::{AtomicBool, Ordering::Relaxed},
         mpsc::{self, TryRecvError},
     },
-    time::{Instant, SystemTime},
+    time::Instant,
 };
 use throbber_widgets_tui::ThrobberState;
 use unicode_width::UnicodeWidthStr;
-
-/// What these screens use of the computer. Tests bring their own.
-pub struct World {
-    pub dir: PathBuf,
-    pub host: Box<dyn Host + Send + Sync>,
-    pub provider: Box<dyn Provider + Send + Sync>,
-    pub system: Scheduler,
-    /// The program that the background job starts, if its place lasts.
-    pub program: Box<dyn Fn() -> Result<PathBuf> + Send + Sync>,
-    pub now: Box<dyn Fn() -> u64 + Send + Sync>,
-    /// The coding agent that opened Botmop. Only a person can turn this on.
-    pub agent: Option<&'static str>,
-}
-
-/// What Botmop has written down about automatic cleanup.
-struct Facts {
-    state: State,
-    last: Option<Check>,
-    job: Option<Job>,
-    trouble: Option<String>,
-    /// Until when Botmop keeps the local files of a removed worktree.
-    until: BTreeMap<String, u64>,
-    now: u64,
-    stamp: Stamp,
-    read: Instant,
-}
-type Stamp = [Option<SystemTime>; 2];
-fn stamp(dir: &Path) -> Stamp {
-    ["journal.json", "last-check.json"]
-        .map(|file| dir.join(file).metadata().and_then(|m| m.modified()).ok())
-}
-impl Facts {
-    fn read(w: &World) -> Result<Self> {
-        let stamp = stamp(&w.dir);
-        let state = journal::load(&w.dir)?;
-        let now = (w.now)();
-        let days = copies::limit(&w.dir)?;
-        let kept = copies::list(&w.dir)?.kept.into_iter();
-        let mut last = Check::load(&w.dir);
-        if let Some(last) = &mut last {
-            // The ones that can go soonest come first.
-            let all = &mut last.waiting;
-            all.sort_by_cached_key(|w| {
-                let why = waits(w).1;
-                let at = ORDER.iter().position(|one| *one == why);
-                (at.unwrap_or(ORDER.len()), Reverse(w.text.clone()))
-            });
-        }
-        Ok(Self {
-            trouble: w.system.health(&state, &w.dir, now),
-            state,
-            last,
-            job: Job::load(&w.dir),
-            until: kept.map(|(id, c)| (id, c.at + days * DAY)).collect(),
-            now,
-            stamp,
-            read: Instant::now(),
-        })
-    }
-    fn auto(&self) -> Option<&Auto> {
-        self.state.auto.as_ref()
-    }
-    /// Whether the background job doesn't start Botmop. Without a run, the job
-    /// is what's wrong.
-    fn stopped(&self) -> bool {
-        let trouble = self.trouble.as_ref();
-        trouble.is_some_and(|text| text.contains("hasn't run"))
-    }
-    /// The worktrees that are in their undo hour, newest first.
-    fn aside(&self) -> Vec<&Receipt> {
-        let all = self.state.receipts.iter().rev();
-        all.filter(|r| r.auto() && r.pending()).collect()
-    }
-    /// The ones that automatic cleanup removed, newest first.
-    fn removed(&self) -> Vec<&Receipt> {
-        let all = self.state.receipts.iter().rev();
-        all.filter(|r| r.auto() && r.phase == Phase::Removed)
-            .collect()
-    }
-    /// When a worktree that was set aside is deleted.
-    fn deletion(&self, r: &Receipt) -> Option<u64> {
-        let at = clock::next(self.job.as_ref()?.minute, r.due() - job::SPARE - 1);
-        (r.phase == Phase::Staged && at > self.now && !self.stopped()).then_some(at)
-    }
-}
 
 /// The line about automatic cleanup above the list of worktrees.
 #[derive(Default)]
@@ -230,46 +147,8 @@ struct On {
     message: Option<String>,
 }
 
-fn count(n: usize, one: &str, many: &str) -> String {
-    format!("{n} {}", if n == 1 { one } else { many })
-}
-fn worktrees(n: usize) -> String {
-    count(n, "worktree", "worktrees")
-}
 fn agent(row: &Row) -> bool {
     matches!(row.tree.owner, Owner::Codex | Owner::Claude)
-}
-const ORDER: [&str; 6] = [
-    "Next check",
-    "Recently used",
-    "In use",
-    "Not merged",
-    "Not checked",
-    "Local changes",
-];
-/// Why a worktree waits, in a few words for its line and in one or two for a
-/// count of all that wait.
-fn waits(w: &Waiting) -> (String, &'static str) {
-    let said = || w.text.clone();
-    match w.code.as_str() {
-        "recent" => (said(), "Recently used"),
-        "local_changes" => ("Local changes".into(), "Local changes"),
-        "chat_open" | "session_open" => ("A chat is open".into(), "In use"),
-        "in_use" => ("A program is using it".into(), "In use"),
-        "app_open" => ("An agent may be using it".into(), "In use"),
-        "main_chat" => ("A chat in the main folder may use it".into(), "In use"),
-        "not_merged" => (said(), "Not merged"),
-        "pull_request_open" => ("Its pull request is open".into(), "Not merged"),
-        "just_merged" => (said(), "Not merged"),
-        "github_failed" => ("GitHub couldn't be read".into(), "Not checked"),
-        "claude_chats" | "codex_chats" => (said(), "Not checked"),
-        "activity_unavailable" => (said(), "Not checked"),
-        "next_check" | "not_listed" | "put_back" => ("The next check decides".into(), "Next check"),
-        "kept" => ("Kept by you".into(), "Kept"),
-        "locked" => (said(), "Kept"),
-        "sensitive_file" => ("Has a .env file, a key or a database".into(), "Local data"),
-        _ => (said(), "Other"),
-    }
 }
 /// A list with one line each, and a bar beside it when there are more.
 fn table(f: &mut Frame, area: Rect, t: Theme, index: Option<usize>, lines: Vec<Line>) {
@@ -328,18 +207,15 @@ impl Automatic {
             return;
         }
         self.notice = None;
-        self.work("Starting automatic cleanup again", None, repair);
+        self.work("Starting automatic cleanup again", None, |w| {
+            Ok(After::Show(Some(automatic::repair(w)?.into())))
+        });
     }
     pub(super) fn banner(&self, rows: &[Row]) -> Banner {
         if !self.on() {
             return Banner::Off;
         }
-        if let Some(text) = &self.facts.trouble {
-            let fix = if self.facts.stopped() {
-                "Repair"
-            } else {
-                "Check again"
-            };
+        if let (Some(text), Some(fix)) = (&self.facts.trouble, self.facts.fix()) {
             return Banner::Trouble(text.clone(), fix);
         }
         let new: Vec<_> = self.items(rows).into_iter().filter(|p| p.new).collect();
@@ -543,7 +419,7 @@ impl Automatic {
                     });
                 }
                 Key::Char('y') if review.done && review.fits => {
-                    if self.world.agent.is_none() {
+                    if self.world.barred().is_none() {
                         self.say_yes()
                     }
                 }
@@ -570,7 +446,14 @@ impl Automatic {
             },
             View::Off => match key {
                 Key::Esc | Key::Char('n') => self.view = View::On(On::default()),
-                Key::Char('y') => self.work("Turning off automatic cleanup", None, turn_off),
+                Key::Char('y') => self.work("Turning off automatic cleanup", None, |w| {
+                    let off = automatic::turn_off(w)?;
+                    // A line to delete or a worktree to look at stays on the screen.
+                    Ok(match off.whole() && off.cron.is_none() {
+                        true => After::Leave(off.text()),
+                        false => After::Tell(off.text().lines().map(String::from).collect()),
+                    })
+                }),
                 _ => {}
             },
             View::Message(_) => match key {
@@ -633,6 +516,7 @@ impl Automatic {
             days: auto.as_ref().map_or(3, |a| a.days),
             projects: chosen,
             left_out: p.left_out.iter().cloned().collect(),
+            by: self.world.agent.map(String::from),
         };
         if auto.is_some() && adds.is_empty() {
             self.work("Saving your projects", None, move |w| {
@@ -651,29 +535,17 @@ impl Automatic {
         let at = (self.world.now)();
         let (tx, steps) = mpsc::channel();
         let (world, flag, state) = (self.world.clone(), stop.clone(), self.facts.state.clone());
-        let mut look = auto.clone();
         // The screen can ask for more days without another look.
-        look.days = 3;
-        let old: Vec<_> = if adds.is_empty() {
-            vec![]
-        } else {
-            let (new, old) = look
-                .projects
-                .into_iter()
-                .partition(|p| adds.contains(&p.repo));
-            look.projects = new;
-            old
+        let look = Auto {
+            days: 3,
+            ..auto.clone()
         };
+        let new = adds.to_vec();
         std::thread::spawn(move || {
             let each = |step| drop(tx.send(Found::Step(step)));
-            let (host, provider) = (&*world.host, &*world.provider);
-            maintenance::preview(&state, &mut look, host, provider, at, &flag, &each);
-            look.projects.extend(old);
-            tx.send(Found::End(look)).ok();
+            let seen = automatic::look(&world, &state, &look, &new, at, &flag, &each);
+            tx.send(Found::End(seen)).ok();
         });
-        // The others aren't checked again, so what waited there still does.
-        let last = self.facts.last.iter().flat_map(|c| &c.waiting);
-        let waits = last.filter(|w| !adds.is_empty() && !adds.contains(&w.tree.repo));
         Review {
             auto,
             before: Box::new(self.facts.state.auto.clone()),
@@ -684,7 +556,7 @@ impl Automatic {
             total: None,
             checked: 0,
             goes: vec![],
-            waits: waits.map(|w| (w.tree.id(), w.clone())).collect(),
+            waits: automatic::others(&self.facts, adds),
             problems: vec![],
             kept: BTreeSet::new(),
             done: false,
@@ -712,7 +584,8 @@ impl Automatic {
         let (auto, before) = (review.auto.clone(), review.before.take());
         let list = looked.clone();
         self.work(text, Some(looked), move |w| {
-            turn_on(w, auto, &before, kept, &list)
+            let failed = automatic::turn_on(w, auto, &before, kept, &list)?;
+            Ok(After::Show(failed))
         });
     }
     /// Bring back the selected worktree, or all that were just set aside.
@@ -771,126 +644,6 @@ impl Facts {
     }
 }
 
-/// How long a key press waits for another Botmop command to end.
-const PATIENCE: Duration = Duration::from_millis(if cfg!(test) { 500 } else { 3000 });
-fn open(w: &World) -> Result<Journal> {
-    let from = Instant::now();
-    loop {
-        match Journal::open(w.dir.clone()) {
-            Err(e) if report::busy(&e) && from.elapsed() < PATIENCE => {
-                std::thread::sleep(PATIENCE / 20)
-            }
-            j => return j,
-        }
-    }
-}
-/// What a person chose, without what Botmop finds out about each project.
-fn choice(auto: &Option<Auto>) -> impl PartialEq {
-    auto.as_ref().map(|a| {
-        let projects = a.projects.iter().map(|p| (p.repo.clone(), p.days));
-        let left_out = a.left_out.clone();
-        (a.since, a.days, projects.collect::<Vec<_>>(), left_out)
-    })
-}
-const CHANGED: &str =
-    "Automatic cleanup changed in another window meanwhile. Look at your projects again.";
-fn turn_on(
-    w: &World,
-    auto: Auto,
-    before: &Option<Auto>,
-    kept: BTreeSet<String>,
-    looked: &Looked,
-) -> Result<After> {
-    let program = (w.program)()?;
-    let mut j = open(w)?;
-    ensure!(
-        !j.data.paused,
-        "Cleanup is paused. Run botmop resume, then turn this on."
-    );
-    ensure!(choice(&j.data.auto) == choice(before), CHANGED);
-    j.data.pins.extend(kept);
-    job::turn_on(&mut j, auto, program, &w.system)?;
-    let now = (w.now)();
-    let result = maintenance::first(&mut j, &*w.host, &*w.provider, now, looked);
-    record(w, now, &result)?;
-    let failed = |e| format!("Automatic cleanup is on, but its first check failed. {e:#}");
-    Ok(After::Show(result.err().map(failed)))
-}
-/// Save what a check from this screen did, like one from the job.
-fn record(w: &World, now: u64, result: &Result<maintenance::Run>) -> Result<()> {
-    let _turn = Check::turn(&w.dir);
-    let mut check = job::check(&w.dir, now, result);
-    // The person sees the result here, so it needs no notice.
-    job::finish(&w.dir, &mut check, |_| false).ok();
-    check.save(&w.dir)
-}
-fn repair(w: &World) -> Result<After> {
-    let program = (w.program)()?;
-    let mut j = open(w)?;
-    let auto = j.data.auto.clone();
-    let auto = auto.context("Automatic cleanup was turned off")?;
-    ensure!(
-        !j.data.paused,
-        "Cleanup is paused. Run botmop resume, then repair this."
-    );
-    job::turn_on(&mut j, auto, program, &w.system)?;
-    let now = (w.now)();
-    let result = maintenance::check(&mut j, &*w.host, &*w.provider, now);
-    record(w, now, &result)?;
-    result?;
-    let text = match w.system.kind {
-        // Nobody but the person can repair that line.
-        Kind::Cron => "Checked just now. Cron goes on if your crontab has its line.",
-        _ => "Automatic cleanup runs again.",
-    };
-    Ok(After::Show(Some(text.into())))
-}
-fn turn_off(w: &World) -> Result<After> {
-    let mut asked = false;
-    let mut j = loop {
-        match Journal::open(w.dir.clone()) {
-            // The check that runs now stops before its next worktree.
-            Err(e) if report::busy(&e) => {
-                if !asked {
-                    journal::ask_off(&w.dir)?;
-                    asked = true;
-                }
-                std::thread::sleep(Duration::from_millis(200));
-            }
-            j => break j?,
-        }
-    };
-    let aside = |j: &Journal| {
-        let all = j.data.receipts.iter();
-        all.filter(|r| r.auto() && r.pending()).count()
-    };
-    let before = aside(&j);
-    let cron = Job::load(&w.dir).filter(|job| job.kind == Kind::Cron);
-    let log = job::turn_off(&mut j, (w.now)(), &w.system)?;
-    // A worktree can also be back without all of its local files.
-    let held = log.into_iter().filter(|line| line.contains("  Held"));
-    let held = held.collect::<Vec<_>>();
-    let cron = cron.filter(|_| job::idle(&j.data)).map(|job| {
-        let text = "Delete this line with crontab -e:";
-        [text.to_string(), job.cron()]
-    });
-    if aside(&j) > 0 || !held.is_empty() {
-        let mut lines = vec!["Automatic cleanup is off, but not everything went back.".into()];
-        lines.extend(held);
-        lines.push("See botmop history.".into());
-        lines.extend(cron.into_iter().flatten());
-        return Ok(After::Tell(lines));
-    }
-    let back = match before {
-        0 => String::new(),
-        n => format!(" {} went back.", worktrees(n)),
-    };
-    let text = format!("Automatic cleanup is off.{back}");
-    Ok(match cron {
-        Some([first, line]) => After::Tell(vec![text, first, line]),
-        None => After::Leave(text),
-    })
-}
 fn bring_back(w: &World, chosen: &[(String, String)]) -> Result<After> {
     let mut j = open(w)?;
     let mut failed = vec![];
@@ -1189,7 +942,7 @@ impl Review {
             let text = "This system starts jobs with cron, so the next screen has one line for you to add.";
             texts.push((text.into(), t.wait));
         }
-        if let Some(agent) = world.agent {
+        if let Some(agent) = world.barred() {
             let text = format!(
                 "{agent} opened this Botmop, and only you can say yes. Run botmop in your own terminal and press a."
             );
@@ -1292,7 +1045,7 @@ impl Review {
                 (
                     "y",
                     match (self.done, self.adds.is_empty()) {
-                        _ if world.agent.is_some() => "",
+                        _ if world.barred().is_some() => "",
                         (false, _) => "",
                         (_, true) => "turn on",
                         _ => "add",
@@ -1365,12 +1118,13 @@ impl On {
         if let Some(text) = &self.message {
             say(f, &mut y, safe(text), t.accent);
         } else if !aside.is_empty() {
-            say(
-                f,
-                &mut y,
-                set_aside(facts, &aside, removed.is_empty()),
-                t.title,
-            );
+            let undo = if removed.is_empty() {
+                " Press u to undo."
+            } else {
+                ""
+            };
+            let text = set_aside(facts, &aside) + undo;
+            say(f, &mut y, text, t.title);
         } else if facts
             .last
             .as_ref()
@@ -1475,11 +1229,7 @@ impl On {
             Some(c) => format!("{}   {}", clock::when(c.at, now), did(c)),
             None => "Not yet".into(),
         };
-        let next = match &facts.job {
-            _ if facts.stopped() => "Once it's repaired".into(),
-            Some(job) => clock::when(clock::next(job.minute, now), now),
-            None => "Unknown".into(),
-        };
+        let next = facts.next_run();
         let all = match removed {
             [] => {
                 let all = facts.state.auto.iter().flat_map(|a| &a.projects);
@@ -1497,52 +1247,6 @@ impl On {
         };
         vec![("Last run", last), ("Next run", next), all]
     }
-}
-impl Facts {
-    fn since(&self) -> u64 {
-        self.auto().map_or(0, |a| a.since)
-    }
-    /// The line for cron, until the first run that cron started.
-    fn cron(&self) -> Option<String> {
-        let job = self.job.as_ref().filter(|j| j.kind == Kind::Cron)?;
-        (!self.last.as_ref().is_some_and(|c| c.job)).then(|| job.cron())
-    }
-}
-/// What the last check did, in a few words.
-fn did(c: &Check) -> String {
-    if c.failure.is_some() {
-        return "Failed".into();
-    }
-    let count = |what: &str| c.events.iter().filter(|e| e.contains(what)).count();
-    let all = [
-        (count("  Staged "), "set aside"),
-        (count("  Removed checkout"), "removed"),
-        (count("  Put back "), "put back"),
-    ];
-    let some = all.iter().filter(|(n, _)| *n > 0);
-    let text = some
-        .map(|(n, what)| format!("{n} {what}"))
-        .collect::<Vec<_>>();
-    if text.is_empty() {
-        "Nothing to remove".into()
-    } else {
-        text.join(", ")
-    }
-}
-fn set_aside(facts: &Facts, aside: &[&Receipt], alone: bool) -> String {
-    let size: u64 = aside.iter().filter_map(|r| r.bytes).sum();
-    let they = if aside.len() == 1 { "It's" } else { "They're" };
-    let at = aside.iter().filter_map(|r| facts.deletion(r)).max();
-    let when = match at {
-        Some(at) => format!("at {}", clock::local(at).time()),
-        None => "at the next run".into(),
-    };
-    let undo = if alone { " Press u to undo." } else { "" };
-    format!(
-        "Set aside {} · {}. {they} deleted {when}.{undo}",
-        worktrees(aside.len()),
-        bytes(size)
-    )
 }
 /// The lines for what was removed, after what is in its undo hour.
 fn gone(
@@ -1608,21 +1312,6 @@ fn held(
         ])
     };
     waiting.iter().enumerate().map(line).collect()
-}
-/// How many wait for which reason, most first.
-fn summary(waiting: &[Waiting]) -> String {
-    let mut all: BTreeMap<&str, usize> = BTreeMap::new();
-    for w in waiting {
-        *all.entry(waits(w).1).or_default() += 1;
-    }
-    let mut all: Vec<_> = all.into_iter().collect();
-    all.sort_by_key(|(_, n)| Reverse(*n));
-    let all = all.iter().map(|(why, n)| format!("{why} {n}"));
-    let all = all.collect::<Vec<_>>().join(" · ");
-    match waiting.len() {
-        0 => "Nothing waits".into(),
-        n => format!("Waiting {n}   {all}"),
-    }
 }
 fn off(f: &mut Frame, area: Rect, t: Theme, facts: &Facts) {
     header(f, area, t, TITLE, Line::from(span("● On", t.accent)));

@@ -60,6 +60,15 @@ $linux_intel
     generate_completions_from_executable(bin/"botmop", "completions")
   end
 
+  def caveats
+    <<~EOS
+      Clean up finished Codex and Claude Code worktrees every hour:
+        botmop on
+      Before you uninstall Botmop, remove its background job:
+        botmop off
+    EOS
+  end
+
   test do
     system "git", "init", "-b", "main"
     (testpath/"README.md").write "Fixture"

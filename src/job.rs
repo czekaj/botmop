@@ -1019,6 +1019,7 @@ mod tests {
             days: 3,
             projects: vec![],
             left_out: vec![],
+            by: None,
         }
     }
     const NOW: u64 = 1_766_400_000;

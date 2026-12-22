@@ -150,7 +150,7 @@ pub fn list(dir: &Path) -> Result<Listing> {
     }
     Ok(found)
 }
-fn ids(dir: &Path) -> Result<Vec<String>> {
+pub(crate) fn ids(dir: &Path) -> Result<Vec<String>> {
     if disk::vacant(&all(dir)) {
         return Ok(vec![]);
     }

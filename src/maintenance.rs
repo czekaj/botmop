@@ -1262,8 +1262,25 @@ fn run_rule(
         .retain(|k, _| !k.starts_with(&key) || keys.contains(k));
     Ok(())
 }
+/// Delete the references that Botmop keeps in each project to bring removed
+/// worktrees back. One that alone holds a commit stays.
+pub fn forget(state: &State) -> Vec<String> {
+    let mut log = vec![];
+    for r in &state.receipts {
+        if let Err(e) = drop_reference(r) {
+            log.push(format!("{}  {e:#}", r.id));
+        }
+    }
+    log
+}
 fn expire_reference(r: &Receipt, now: u64) -> Result<()> {
-    if r.phase != Phase::Removed || now.saturating_sub(r.changed) < 30 * DAY {
+    if now.saturating_sub(r.changed) < 30 * DAY {
+        return Ok(());
+    }
+    drop_reference(r)
+}
+fn drop_reference(r: &Receipt) -> Result<()> {
+    if r.phase != Phase::Removed {
         return Ok(());
     }
     let Some(retire) = &r.retirement else {

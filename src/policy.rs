@@ -177,9 +177,12 @@ mod tests {
     #[test]
     fn every_reason_code_has_an_explanation() {
         let screens = [
+            "commands",
+            "commands.rs",
             "console.rs",
             "main.rs",
             "report.rs",
+            "sample.rs",
             "setup.rs",
             "ui",
             "ui.rs",

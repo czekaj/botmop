@@ -13,7 +13,6 @@ mod projects;
 
 use super::console::{SHARED, bytes, fit, fit_path, human_path};
 use anyhow::Result;
-pub use automatic::World;
 use botmop::{removal::Method, safe};
 pub use browser::{Outcome, Start, browse};
 pub use cleanup::Approved;

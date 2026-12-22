@@ -57,7 +57,7 @@ For folders, choose [macOS Trash or permanent deletion](docs/first-run.md#choose
 
 ## Can I automate it?
 
-**Press `a`, choose your projects and say yes to one list.** From then on, Botmop checks every hour and removes Codex and Claude Code worktrees that are merged, unused and quiet for three days. It sets up its own background job and reads which chats are open from the records both agents keep. [See how it works](docs/automation.md#turn-on-automatic-cleanup).
+**Press `a`, choose your projects and say yes to one list.** From then on, Botmop checks every hour and removes Codex and Claude Code worktrees that are merged, unused and quiet for three days. It sets up its own background job and reads which chats are open from the records both agents keep. `botmop on` does the same from the command line. [See how it works](docs/automation.md#turn-on-automatic-cleanup).
 
 `botmop clean --repo .` previews a scripted folder cleanup. Add `--yes` and an explicit method (`--delete` or macOS `--trash`) to apply it. This command never removes whole worktrees.
 

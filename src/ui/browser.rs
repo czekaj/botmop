@@ -1,4 +1,5 @@
 use super::*;
+use crate::automatic::World;
 use crate::console::{days as days_label, label, unmerged_brief, unmerged_short};
 use anyhow::Context;
 use automatic::{Automatic, Banner, Flow};

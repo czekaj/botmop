@@ -3,6 +3,7 @@
 use crate::{
     artifact::Kind,
     clock::Awake,
+    copies,
     disk::{self, Copies, Identity, Stamp},
     git::{self, Owner, Tree},
     policy::{UNDO, Watch},
@@ -12,7 +13,7 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::{DirBuilder, File, Metadata},
+    fs::{self, DirBuilder, File, Metadata},
     io::{Read, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
@@ -147,6 +148,9 @@ pub struct Auto {
     /// Projects a person saw and left out, so nobody mentions them again.
     #[serde(default)]
     pub left_out: Vec<PathBuf>,
+    /// The agent or script that turned it on, or nothing for a person.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Project {
@@ -616,7 +620,7 @@ fn read(dir: &Path) -> Result<State> {
     if !disk::vacant(dir) {
         validate(dir)?;
     }
-    let path = dir.join("journal.json");
+    let path = dir.join(JOURNAL);
     if disk::vacant(&path) {
         return Ok(State {
             version: 1,
@@ -639,6 +643,21 @@ fn read(dir: &Path) -> Result<State> {
     }
     Ok(state)
 }
+const JOURNAL: &str = "journal.json";
+/// The other files that Botmop keeps beside it, and one that Finder leaves.
+const FILES: [&str; 11] = [
+    "last-check.json",
+    "sessions.jsonl",
+    "folders.json",
+    "copies.json",
+    "comparisons.json",
+    "webhook.json",
+    "scripts.json",
+    "job.json",
+    "log.txt",
+    OFF,
+    ".DS_Store",
+];
 const OFF: &str = "off";
 /// Ask for automatic cleanup to be turned off. A run that has the journal
 /// open sees this before it takes the next worktree, and so does a later one.
@@ -701,9 +720,47 @@ impl Journal {
             "journal limit reached"
         );
         file.as_file().sync_all()?;
-        file.persist(self.dir.join("journal.json"))?;
+        file.persist(self.dir.join(JOURNAL))?;
         File::open(&self.dir)?.sync_all()?;
         Ok(())
+    }
+    /// Delete everything Botmop keeps, and return what it didn't put there.
+    /// The journal goes last, so a failure on the way loses no history.
+    pub fn erase(self) -> Result<Vec<PathBuf>> {
+        ensure!(
+            !self.data.receipts.iter().any(Receipt::pending),
+            "folders are still set aside"
+        );
+        validate(&self.dir)?;
+        for id in copies::ids(&self.dir)? {
+            copies::remove(&self.dir, &id)?;
+        }
+        let mut left = vec![];
+        for entry in fs::read_dir(&self.dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let old_job = name.starts_with("replaced-") && name.ends_with(".json");
+            if FILES.contains(&&*name) || old_job {
+                disk::unlink(&entry.path())?;
+            } else if name == "copies" {
+                // Fails when something else is in it.
+                if disk::unlink_folder(&entry.path()).is_err() {
+                    left.push(entry.path());
+                }
+            } else if !["lock", JOURNAL].contains(&&*name) {
+                left.push(entry.path());
+            }
+        }
+        let journal = self.dir.join(JOURNAL);
+        if !disk::vacant(&journal) {
+            disk::unlink(&journal)?;
+        }
+        if left.is_empty() {
+            disk::unlink(&self.dir.join("lock"))?;
+            disk::unlink_folder(&self.dir)?;
+        }
+        Ok(left)
     }
     pub fn stage(&self, id: &str) -> PathBuf {
         self.dir.join(id)

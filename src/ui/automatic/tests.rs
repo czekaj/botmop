@@ -1,200 +1,44 @@
-//! These screens on a made-up computer: real Git projects in a disposable
-//! folder, with a clock, chats and a job system that each test controls.
+//! These screens on a made-up computer.
 #![allow(clippy::disallowed_methods)]
 use super::*;
+use crate::{
+    automatic::open,
+    sample::{Computer, HOUR},
+};
 use botmop::{
     activity::Activity,
-    chats::Chats,
-    disposable, git,
+    git,
     inventory::{self, Options},
-    provider::{Merge, Remote},
+    job::{Job, Kind},
+    journal::{Check, Phase, State},
 };
 use ratatui::{Terminal, backend::TestBackend};
-use std::{fs, process::Command, sync::Mutex};
-
-const HOUR: u64 = policy::HOUR;
-
-struct Computer {
-    claude: PathBuf,
-    busy: Arc<Mutex<BTreeSet<PathBuf>>>,
-}
-impl Host for Computer {
-    fn snapshot(&self) -> Activity {
-        let mut a = Activity::default();
-        a.paths = self.busy.lock().unwrap().clone();
-        a.chats = Chats::from(Some(&self.claude), None, &a.paths);
-        a
-    }
-}
-/// No project here is on GitHub.
-struct Offline;
-impl Provider for Offline {
-    fn identify(&self, _: &Path) -> Result<Remote> {
-        anyhow::bail!("offline")
-    }
-    fn check(&self, _: &git::Tree, _: &Remote, _: &str) -> Result<Merge> {
-        anyhow::bail!("offline")
-    }
-}
+use std::{fs, ops::Deref, time::SystemTime};
 
 struct Sample {
-    _tmp: tempfile::TempDir,
-    root: PathBuf,
-    now: Arc<std::sync::atomic::AtomicU64>,
-    /// Where Botmop is, or why its place doesn't last.
-    program: Arc<Mutex<Result<PathBuf, String>>>,
-    busy: Arc<Mutex<BTreeSet<PathBuf>>>,
-    /// Whether the system starts jobs.
-    works: Arc<AtomicBool>,
-    kind: Kind,
+    computer: Computer,
     ui: Automatic,
 }
+impl Deref for Sample {
+    type Target = Computer;
+    fn deref(&self) -> &Computer {
+        &self.computer
+    }
+}
 impl Sample {
-    /// `atlas` with a merged worktree `checkout`, and one `coupons` that isn't.
     fn new() -> Self {
         Self::with(Kind::Systemd)
     }
     fn with(kind: Kind) -> Self {
-        use std::os::unix::fs::DirBuilderExt;
-        let tmp = disposable::folder().unwrap();
-        let root = tmp.path().canonicalize().unwrap();
-        fs::DirBuilder::new()
-            .mode(0o700)
-            .create(root.join("state"))
-            .unwrap();
-        for dir in ["bin", "claude/projects", "claude/sessions"] {
-            fs::create_dir_all(root.join(dir)).unwrap();
+        let computer = Computer::new(kind);
+        Self {
+            ui: Automatic::new(computer.world()).unwrap(),
+            computer,
         }
-        fs::write(root.join("bin/botmop"), "").unwrap();
-        let program = Arc::new(Mutex::new(Ok(root.join("bin/botmop"))));
-        let now = Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let (busy, works) = (Arc::default(), Arc::new(AtomicBool::new(true)));
-        let ui = Self::open(&root, &now, &program, &busy, &works, kind);
-        let s = Self {
-            _tmp: tmp,
-            root,
-            now,
-            program,
-            busy,
-            works,
-            kind,
-            ui,
-        };
-        s.tree("atlas", "checkout", true);
-        s.tree("atlas", "coupons", false);
-        // Everything was made just now, so the time is a few days later.
-        s.at(4 * DAY + HOUR);
-        s
-    }
-    fn open(
-        root: &Path,
-        now: &Arc<std::sync::atomic::AtomicU64>,
-        program: &Arc<Mutex<Result<PathBuf, String>>>,
-        busy: &Arc<Mutex<BTreeSet<PathBuf>>>,
-        works: &Arc<AtomicBool>,
-        kind: Kind,
-    ) -> Automatic {
-        let (now, program, works) = (now.clone(), program.clone(), works.clone());
-        let on = root.join("timer-on");
-        let call = move |_: &str, args: &[&str]| -> Result<String> {
-            let has = |word: &str| args.contains(&word);
-            if has("restart") && works.load(Relaxed) {
-                fs::write(&on, "")?;
-            } else if has("disable") {
-                fs::remove_file(&on).ok();
-            } else if has("is-active") {
-                ensure!(on.exists(), "inactive");
-            }
-            Ok(String::new())
-        };
-        Automatic::new(World {
-            dir: root.join("state"),
-            host: Box::new(Computer {
-                claude: root.join("claude"),
-                busy: busy.clone(),
-            }),
-            provider: Box::new(Offline),
-            system: Scheduler::new(kind, root.join("jobs"), Box::new(call)),
-            program: Box::new(move || {
-                let program = program.lock().unwrap().clone();
-                program.map_err(anyhow::Error::msg)
-            }),
-            now: Box::new(move || now.load(Relaxed)),
-            agent: None,
-        })
-        .unwrap()
     }
     /// Close Botmop and open it again.
     fn reopen(&mut self) {
-        self.ui = Self::open(
-            &self.root,
-            &self.now,
-            &self.program,
-            &self.busy,
-            &self.works,
-            self.kind,
-        );
-    }
-    /// Set the clock to this long after the real time.
-    fn at(&self, later: u64) {
-        self.now.store(botmop::now() + later, Relaxed);
-    }
-    fn later(&self, more: u64) {
-        self.now.fetch_add(more, Relaxed);
-    }
-    fn git(&self, dir: &Path, args: &[&str]) {
-        let out = Command::new("git")
-            .args([
-                "-c",
-                "user.name=Sam",
-                "-c",
-                "user.email=sam@example.invalid",
-            ])
-            .args(args)
-            .current_dir(dir)
-            .env("HOME", &self.root)
-            .output()
-            .unwrap();
-        let text = String::from_utf8_lossy(&out.stderr);
-        assert!(out.status.success(), "{args:?}: {text}");
-    }
-    fn path(&self, project: &str, name: &str) -> PathBuf {
-        let repo = self.root.join("dev").join(project);
-        repo.join(".claude/worktrees").join(name)
-    }
-    /// A worktree that Claude Code made, with one commit.
-    fn tree(&self, project: &str, name: &str, merged: bool) -> PathBuf {
-        let repo = self.root.join("dev").join(project);
-        if !repo.exists() {
-            fs::create_dir_all(&repo).unwrap();
-            self.git(&repo, &["init", "-q", "-b", "main"]);
-            fs::write(repo.join(".gitignore"), ".claude/\n*.log\n.env\n").unwrap();
-            self.git(&repo, &["add", "."]);
-            self.git(&repo, &["commit", "-qm", "First version"]);
-        }
-        let (path, branch) = (self.path(project, name), format!("claude/{name}"));
-        let place = path.to_str().unwrap();
-        self.git(&repo, &["worktree", "add", "-qb", &branch, place]);
-        // A larger name makes a larger worktree, so the order is known.
-        fs::write(path.join("page.txt"), "x".repeat(name.len() * 10_000)).unwrap();
-        self.git(&path, &["add", "."]);
-        self.git(&path, &["commit", "-qm", "New page"]);
-        if merged {
-            self.git(&repo, &["merge", "-q", "--no-ff", "-m", "Merge", &branch]);
-            self.git(&repo, &["rm", "-q", "page.txt"]);
-            self.git(&repo, &["commit", "-qm", "Move the page"]);
-        }
-        path
-    }
-    /// A chat that last used this folder that long ago.
-    fn chat(&self, path: &Path, ago: u64) {
-        let plain = |c: char| if c.is_ascii_alphanumeric() { c } else { '-' };
-        let name: String = path.to_str().unwrap().chars().map(plain).collect();
-        let dir = self.root.join("claude/projects").join(name);
-        fs::create_dir_all(&dir).unwrap();
-        let file = fs::File::create(dir.join("one.jsonl")).unwrap();
-        let at = Duration::from_secs(self.now.load(Relaxed) - ago);
-        file.set_modified(SystemTime::UNIX_EPOCH + at).unwrap();
+        self.ui = Automatic::new(self.world()).unwrap();
     }
     fn rows(&self) -> Vec<Row> {
         const LONG: &str = "a-project-with-quite-a-long-name";
@@ -280,22 +124,9 @@ impl Sample {
             assert!(!view.contains(part), "has {part:?}:\n{view}");
         }
     }
-    fn state(&self) -> State {
-        journal::load(&self.root.join("state")).unwrap()
-    }
-    /// What the background job does when its time comes.
     fn hourly(&mut self) {
-        self.later(HOUR);
-        let world = self.ui.world.clone();
-        let mut j = open(&world).unwrap();
-        self.later(job::wait(&j.data, (world.now)()));
-        let now = (world.now)();
-        let result = maintenance::check(&mut j, &*world.host, &*world.provider, now);
-        let mut check = job::check(&world.dir, now, &result);
-        check.job = true;
-        check.save(&world.dir).unwrap();
-        result.unwrap();
-        self.ui.facts = Facts::read(&world).unwrap();
+        self.computer.hourly();
+        self.ui.facts = Facts::read(&self.ui.world).unwrap();
     }
     fn banner(&self) -> String {
         match self.ui.banner(&self.rows()) {
@@ -986,4 +817,90 @@ fn every_screen_fits_small_and_large_windows() {
     s.hourly();
     s.hourly();
     check(&mut s, &["Last run", "Removed", "u bring back"]);
+}
+
+/// What someone would notice on this computer.
+fn result(s: &Computer) -> serde_json::Value {
+    let state = s.state();
+    let auto = state.auto.as_ref();
+    let names = |all: &[Project]| all.iter().map(|p| project(&p.repo)).collect::<Vec<_>>();
+    let last = Check::load(&s.dir());
+    let waiting = last.iter().flat_map(|c| &c.waiting);
+    let jobs = fs::read_dir(s.root.join("jobs")).into_iter().flatten();
+    let mut jobs: Vec<_> = jobs
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    jobs.sort();
+    let receipts = state.receipts.iter();
+    let receipts: Vec<_> = receipts
+        .map(|r| (&r.tree.branch, format!("{:?}", r.phase)))
+        .collect();
+    let waiting: Vec<_> = waiting.map(|w| (&w.tree.branch, &w.code)).collect();
+    let there = ["checkout", "coupons"].map(|name| s.path("atlas", name).exists());
+    serde_json::json!({
+        "days": auto.map(|a| a.days),
+        "by": auto.map(|a| &a.by),
+        "projects": auto.map(|a| names(&a.projects)),
+        "left_out": auto.map(|a| a.left_out.len()),
+        "receipts": receipts,
+        "waiting": waiting,
+        "pins": state.pins.len(),
+        "jobs": jobs,
+        "started": s.root.join("timer-on").exists(),
+        "there": there,
+    })
+}
+/// Give a command as the person who types `y`.
+fn give(
+    c: &Computer,
+    command: impl FnOnce(&World, &mut crate::commands::Shell) -> Result<()>,
+) -> String {
+    let mut out = vec![];
+    let mut shell = crate::commands::Shell {
+        out: &mut out,
+        json: false,
+        terminal: true,
+        ask: &|_| Ok(true),
+        find: &|| Ok([c.root.join("dev/atlas"), c.root.join("dev/studio")].into()),
+    };
+    command(&c.world(), &mut shell).unwrap();
+    String::from_utf8(out).unwrap()
+}
+
+#[test]
+fn the_commands_do_what_the_screens_do() {
+    use crate::commands::{On, off, on, status};
+    let (mut a, b) = (Sample::new(), Sample::new());
+    for s in [&a, &b] {
+        s.tree("studio", "brand-colors", true);
+        s.at(4 * DAY + HOUR);
+    }
+    a.turn_on();
+    let ask = On {
+        projects: &[],
+        days: None,
+        yes: false,
+    };
+    give(&b, |w, shell| on(w, shell, &ask));
+    let both = |a: &Sample, b: &Sample| assert_eq!(result(a), result(b));
+    both(&a, &b);
+    assert_eq!(result(&a)["receipts"].as_array().unwrap().len(), 2);
+    // Status has every line of the screen.
+    let text = status(&Facts::read(&a.world()).unwrap()).join("\n");
+    let view = a.screen(80, 24);
+    let aside = view.lines().find(|l| l.contains("Set aside 2")).unwrap();
+    let aside = aside.trim().trim_end_matches(" Press u to undo.");
+    assert!(text.contains(aside), "{aside:?} isn't in\n{text}");
+    for name in ["Last run", "Next run"] {
+        let line = view.lines().find(|l| l.contains(name)).unwrap().trim();
+        assert!(text.contains(line), "{line:?} isn't in\n{text}");
+    }
+    let waits = view.lines().find(|l| l.contains("coupons")).unwrap();
+    let waits = waits.trim().trim_start_matches("› ");
+    assert!(text.contains(waits), "{waits:?} isn't in\n{text}");
+
+    assert_eq!(a.press("xy"), Flow::List);
+    let said = give(&b, |w, shell| off(w, shell, false));
+    assert_eq!(said.trim(), a.ui.notice.clone().unwrap());
+    both(&a, &b);
 }
