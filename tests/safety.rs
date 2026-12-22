@@ -989,9 +989,24 @@ fn npm_accepts_its_own_links_and_caches_but_nothing_else() {
         file.set_modified(SystemTime::now() + Duration::from_secs(5))
             .unwrap();
         assert_eq!(reason(), "later_writes");
+        // Even in the same second.
+        let path = root.join(".package-lock.json");
+        let ended = path.metadata().unwrap().modified().unwrap();
+        let since = ended.duration_since(std::time::UNIX_EPOCH).unwrap();
+        let start = ended - Duration::from_nanos(since.subsec_nanos().into());
+        let record = fs::File::options().write(true).open(&path).unwrap();
+        record.set_modified(start).unwrap();
+        file.set_modified(start + Duration::from_nanos(1)).unwrap();
+        assert_eq!(reason(), "later_writes");
+        file.set_modified(start).unwrap();
+        assert_eq!(reason(), "ready");
+        record.set_modified(ended).unwrap();
         age(&shipped);
         assert_eq!(reason(), "ready");
         fs::remove_file(shipped).unwrap();
+        // A folder inside a package isn't one the install lists, even with a
+        // package file of its own.
+        age(&f.put("node_modules/demo/bin/package.json", "{}"));
         for file in [
             "node_modules/demo/.env".into(),
             "node_modules/demo/.env.local".into(),
@@ -1002,11 +1017,12 @@ fn npm_accepts_its_own_links_and_caches_but_nothing_else() {
             let found = f.install_reason_with("node_modules", &file, "KEY=mine");
             assert_eq!(found, "sensitive_file", "{file}");
         }
+        fs::remove_file(root.join("demo/bin/package.json")).unwrap();
         fs::remove_dir(root.join("demo").join(name)).unwrap();
         let mine = format!("node_modules/mine/{name}");
         age(&f.put("node_modules/mine/package.json", "{}"));
         age(&f.put(&mine, "KEY=mine"));
-        assert_eq!(reason(), "unknown_package");
+        assert_eq!(reason(), "sensitive_file");
         fs::remove_dir_all(root.join("mine")).unwrap();
     }
     assert_eq!(reason(), "ready");
@@ -1464,11 +1480,19 @@ fn a_changed_pnpm_install_keeps_its_worktree_and_says_why() {
     assert_eq!(reason(top), "sensitive_file");
     fs::remove_file(&data).unwrap();
     // It can also ship a sample of its settings, which real ones aren't.
-    for (name, expected) in [(".env.sample", "ready"), (".env", "sensitive_file")] {
+    let nested = "node_modules/.pnpm/vue@3.5.22/node_modules/vue/dist/package.json";
+    age(&f.put(nested, "{}"));
+    for (name, expected) in [
+        (".env.sample", "ready"),
+        (".env", "sensitive_file"),
+        ("dist/.env.sample", "sensitive_file"),
+        ("../.env.sample", "sensitive_file"),
+    ] {
         let file = format!("node_modules/.pnpm/vue@3.5.22/node_modules/vue/{name}");
         let found = f.install_reason_with(top, &file, "KEY=");
         assert_eq!(found, expected, "{name}");
     }
+    fs::remove_file(f.tree.path.join(nested)).unwrap();
     // A write in the second the install ended, after pnpm's record.
     let index = vue.join("index.js");
     let lock = f.tree.path.join("node_modules/.pnpm/lock.yaml");
@@ -3965,6 +3989,7 @@ fn a_change_to_a_copied_file_stops_the_removal() {
 fn a_file_goes_only_when_the_copy_has_the_same_version() {
     struct Swaps {
         file: PathBuf,
+        other: &'static str,
         looks: Cell<u32>,
         at: u32,
     }
@@ -3973,40 +3998,51 @@ fn a_file_goes_only_when_the_copy_has_the_same_version() {
             self.looks.set(self.looks.get() + 1);
             if self.file.exists() {
                 let other = self.looks.get() == self.at;
-                kept_time(&self.file, if other { "other" } else { "mine" });
+                kept_time(&self.file, if other { self.other } else { "mine" });
             }
             Activity::default()
         }
     }
-    let mut held = 0;
-    for at in 1..=5 {
-        let mut f = with_unverified(CLAUDE, true);
-        let name = "tools/dist/lib/bin.js";
-        f.put(name, "mine");
-        for hour in &CHECKS[..3] {
-            check_at(&mut f, &Idle, *hour);
+    // The tag of a cache says that its folder needs no copy, so another
+    // version of that can't count either.
+    let tag = "Signature: 8a477f597d28d172789f06886806bc55";
+    let notes = "cache/notes.txt";
+    for (name, other) in [
+        ("tools/dist/lib/bin.js", "other"),
+        ("cache/CACHEDIR.TAG", tag),
+    ] {
+        let mut held = 0;
+        for at in 1..=5 {
+            let mut f = with_unverified(CLAUDE, true);
+            f.put(name, "mine");
+            f.put(notes, "mine");
+            for hour in &CHECKS[..3] {
+                check_at(&mut f, &Idle, *hour);
+            }
+            assert_eq!(f.j.data.receipts[0].phase, Phase::Staged);
+            let file = f.j.stage("R000001").join(name);
+            let host = Swaps {
+                file: file.clone(),
+                other,
+                looks: Cell::new(0),
+                at,
+            };
+            let log = check_at(&mut f, &host, 102);
+            if f.j.data.receipts[0].phase != Phase::Removed {
+                held += 1;
+            }
+            if file.exists() {
+                kept_time(&file, "mine");
+            }
+            // Whatever happened, the versions that were there come back.
+            maintenance::restore(&mut f.j, "R000001", f.now + 103 * HOUR).unwrap();
+            for file in [name, notes] {
+                let back = fs::read_to_string(f.tree.path.join(file)).unwrap();
+                assert_eq!(back, "mine", "{name} {at} {file}: {log}");
+            }
         }
-        assert_eq!(f.j.data.receipts[0].phase, Phase::Staged);
-        let file = f.j.stage("R000001").join(name);
-        let looks = Cell::new(0);
-        let host = Swaps { file, looks, at };
-        let log = check_at(&mut f, &host, 102);
-        if f.j.data.receipts[0].phase != Phase::Removed {
-            held += 1;
-        }
-        // Whatever happened, the version that was there comes back.
-        kept_version(&mut f, name, &format!("{at}: {log}"));
+        assert!(held > 0, "{name}");
     }
-    assert!(held > 0);
-}
-fn kept_version(f: &mut Fixture, name: &str, about: &str) {
-    let staged = f.j.stage("R000001").join(name);
-    if staged.exists() {
-        kept_time(&staged, "mine");
-    }
-    maintenance::restore(&mut f.j, "R000001", f.now + 103 * HOUR).unwrap();
-    let back = fs::read_to_string(f.tree.path.join(name)).unwrap();
-    assert_eq!(back, "mine", "{about}");
 }
 #[test]
 fn a_copy_that_differs_from_the_main_checkout_keeps_the_worktree() {
@@ -4491,9 +4527,9 @@ fn changed_and_unknown_links_keep_the_worktree() {
 #[test]
 fn a_file_that_git_writes_with_windows_line_endings_goes() {
     let calendar = "BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n";
-    let with_calendar = |content: &str| {
+    let with_calendar = |content: &str, ending: &str| {
         let mut f = worked(CLAUDE, Some(3));
-        f.put(".gitattributes", "*.ics text eol=crlf\n");
+        f.put(".gitattributes", &format!("*.ics text eol={ending}\n"));
         f.put("launch.ics", content);
         git(&f.tree.path, &["add", "."]);
         git(&f.tree.path, &["commit", "-m", "Calendar"]);
@@ -4503,7 +4539,7 @@ fn a_file_that_git_writes_with_windows_line_endings_goes() {
         assert_eq!(kept, calendar.replace('\r', ""));
         f
     };
-    let mut f = with_calendar(calendar);
+    let mut f = with_calendar(calendar, "crlf");
     for hour in CHECKS {
         check_here(&mut f, &Idle, hour);
     }
@@ -4513,15 +4549,19 @@ fn a_file_that_git_writes_with_windows_line_endings_goes() {
     let back = fs::read_to_string(f.tree.path.join("launch.ics")).unwrap();
     assert_eq!(back, calendar);
 
-    // Git wouldn't write a file with both kinds of line ending, though it
-    // calls this one unchanged.
-    let mut f = with_calendar("BEGIN:VCALENDAR\r\nEND:VCALENDAR\n");
-    for hour in CHECKS {
-        let log = check_here(&mut f, &Idle, hour);
-        assert!(log.ends_with("Tracked files changed"), "{log}");
+    // Git calls these unchanged too, but a new checkout would have another
+    // file: one kind of line ending in place of two, or the other kind.
+    let mixed = "BEGIN:VCALENDAR\r\nEND:VCALENDAR\n";
+    for (content, ending) in [(mixed, "crlf"), (calendar, "lf")] {
+        let mut f = with_calendar(content, ending);
+        for hour in CHECKS {
+            let log = check_here(&mut f, &Idle, hour);
+            assert!(log.ends_with("Tracked files changed"), "{ending}: {log}");
+        }
+        assert!(f.tree.path.exists());
     }
     // An edit keeps the worktree as in any other file.
-    let mut f = with_calendar(calendar);
+    let mut f = with_calendar(calendar, "crlf");
     f.put("launch.ics", &calendar.replace("END", "MINE"));
     for hour in CHECKS {
         let log = check_here(&mut f, &Idle, hour);

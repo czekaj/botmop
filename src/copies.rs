@@ -190,11 +190,15 @@ pub fn rebuilt(t: &Tree, rel: &Path) -> bool {
 }
 
 /// The folders that say they are a cache, among files that a rule takes along.
-/// A copy leaves these out.
+/// A copy leaves these out, so the tag has to be the recorded one, not one
+/// that a program just wrote.
 pub fn caches(t: &Tree, found: &Manifest) -> BTreeSet<PathBuf> {
+    let recorded = |e: &disk::Entry, text: &[u8]| {
+        artifact::tags_cache(text) && blake3::hash(text).to_hex().as_str() == e.digest
+    };
     let tagged = found.entries.iter().filter(|e| {
         e.relative.ends_with("CACHEDIR.TAG")
-            && artifact::cache_tag(&t.path.join(&e.relative)).is_ok()
+            && disk::read(&t.path.join(&e.relative), 8192).is_ok_and(|text| recorded(e, &text))
     });
     let folders = tagged.filter_map(|e| e.relative.parent());
     let inside = folders.filter(|p| !p.as_os_str().is_empty());

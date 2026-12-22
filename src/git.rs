@@ -386,8 +386,7 @@ fn parse(repo: &Path, record: &str) -> Result<Tree> {
     })
 }
 /// The same text with Unix line endings, when every line of it ends the way
-/// Windows ends one. Git writes a file out like that for `eol=crlf`, so
-/// deleting it loses nothing.
+/// Windows ends one.
 fn unix_lines(content: &[u8]) -> Option<Vec<u8>> {
     let mut text = Vec::with_capacity(content.len());
     let mut bytes = content.iter().copied();
@@ -556,6 +555,18 @@ impl Tree {
         let names = list.split_terminator('\0');
         Ok(names.map(|s| s.trim_end_matches('/').into()).collect())
     }
+    /// Files that Git keeps with Unix line endings and writes here with Windows
+    /// ones, because the project's attributes ask for that. A new checkout has
+    /// the same bytes again.
+    fn windows_files(&self) -> Result<BTreeSet<PathBuf>> {
+        let list = run(&self.path, &["ls-files", "--eol", "-z"])?;
+        let windows = |line: &str| {
+            let (about, name) = line.split_once('\t')?;
+            let has = |part: &str| about.split_whitespace().any(|p| p == part);
+            (has("i/lf") && has("w/crlf") && has("eol=crlf")).then(|| name.into())
+        };
+        Ok(list.split_terminator('\0').filter_map(windows).collect())
+    }
     /// The same base for the list, confirmation and final check. A local
     /// branch can include work that hasn't reached the remote yet.
     pub(crate) fn base(&self, listed: &str) -> Option<(String, String)> {
@@ -610,6 +621,7 @@ impl Tree {
         let expected = run(&self.path, &["ls-tree", "-r", "-z", "HEAD"])?;
         let mut files = BTreeSet::new();
         let mut links = BTreeSet::new();
+        let mut windows = None;
         for line in expected.split_terminator('\0') {
             let (meta, name) = line.split_once('\t').context("invalid Git tree")?;
             let rel = Path::new(name);
@@ -633,11 +645,15 @@ impl Tree {
                 h.update(content);
                 meta.ends_with(&format!("{:x}", h.finalize()))
             };
-            ensure!(
-                recorded(&content)
-                    || !link && unix_lines(&content).is_some_and(|text| recorded(&text)),
-                "tracked_content_changed"
-            );
+            if !recorded(&content) {
+                let same = !link && unix_lines(&content).is_some_and(|text| recorded(&text));
+                ensure!(same, "tracked_content_changed");
+                if windows.is_none() {
+                    windows = Some(self.windows_files()?);
+                }
+                let written = windows.as_ref().is_some_and(|files| files.contains(rel));
+                ensure!(written, "tracked_content_changed");
+            }
             files.insert(rel);
         }
         for (rel, digest) in generated {

@@ -16,7 +16,7 @@
 //! pnpm can also keep every package in one store that several checkouts
 //! share, such as one in the main checkout. Then the install holds only
 //! links into that store, and only the links go when it is cleaned.
-use super::{caches, hex, json, leftover, typescript};
+use super::{caches, hex, json, leftover, sample, typescript};
 use crate::{
     disk::{self, Entry, Manifest},
     git::Tree,
@@ -147,10 +147,15 @@ impl Install {
         let end = end.max(written(&modules.join(".pnpm/lock.yaml"))?);
         let caches = caches(t, pkg, root, meta, m)?;
         for e in m.entries.iter().skip(1) {
-            if e.directory || caches.iter().any(|dir| e.relative.starts_with(dir)) {
+            let cached = || caches.iter().any(|dir| e.relative.starts_with(dir));
+            if e.directory || !sample(e) && cached() {
                 continue;
             }
             let place = root.join(&e.relative);
+            ensure!(
+                !sample(e) || own && packages.holds(&modules, &place),
+                "sensitive_file"
+            );
             if let Some(to) = &e.link {
                 let to = land(place.parent().context("unsafe_entry")?, to);
                 let to = to.context("unsafe_entry")?;
@@ -223,7 +228,7 @@ impl Install {
 }
 
 /// When a file was last written, to the nanosecond.
-fn written(path: &Path) -> Result<(i64, i64)> {
+pub(super) fn written(path: &Path) -> Result<(i64, i64)> {
     let m = path.symlink_metadata()?;
     Ok((m.mtime(), m.mtime_nsec()))
 }
@@ -400,6 +405,22 @@ impl Packages<'_> {
             .map_err(crate::policy::code);
         self.folders.insert(folder.into(), kept);
         found
+    }
+    /// Whether a file is right in the folder of a package, not deeper in it.
+    fn holds(&mut self, modules: &Path, place: &Path) -> bool {
+        let below = place.strip_prefix(modules).unwrap_or(place);
+        let package = match parts(below)[..] {
+            [".pnpm", dir, "node_modules", ..] if dir != "node_modules" => {
+                let package = self.package(&modules.join(".pnpm").join(dir));
+                package.ok().map(|p| p.at)
+            }
+            [".pnpm-store", version, "links", ref rest @ ..] if numbered(version) => {
+                let links = modules.join(".pnpm-store").join(version).join("links");
+                linked(&links, rest).map(|(package, ..)| package)
+            }
+            _ => None,
+        };
+        package.as_deref() == place.parent()
     }
     fn read(&self, folder: &Path) -> Result<Package> {
         let dir = folder.file_name().and_then(|s| s.to_str());
@@ -608,32 +629,44 @@ impl Lockfile {
         let mut version = false;
         let mut part = "";
         let mut package: Option<String> = None;
+        let mut entries = false;
         let mut twice = BTreeSet::new();
         for line in text.lines() {
             if line.trim().is_empty() {
                 continue;
             }
             if !line.starts_with(' ') {
-                // A part of a document, or the line that starts one. Every
-                // document has to be of the version this reads.
-                if line.starts_with("lockfileVersion:") {
-                    if line != "lockfileVersion: '9.0'" {
-                        return None;
-                    }
-                    version = true;
+                (part, package, entries) = ("", None, false);
+                if line == "---" {
+                    continue;
                 }
-                let known = |part: &str| {
-                    let rest = line.strip_prefix(part);
-                    !line.contains(part) || matches!(rest, Some(":" | ": {}"))
+                // A part of a document. Its name is a plain word, which YAML
+                // reads as it stands. Every document has to be of the version
+                // this reads.
+                let (name, rest) = line.split_once(':')?;
+                let plain = !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric());
+                let known = match name {
+                    "lockfileVersion" => rest == " '9.0'",
+                    "importers" | "packages" => matches!(rest, "" | " {}"),
+                    _ => true,
                 };
-                if !known("importers") || !known("packages") {
+                if !plain || !known {
                     return None;
                 }
-                part = line.strip_suffix(':').unwrap_or("");
-                package = None;
+                version |= name == "lockfileVersion";
+                if rest.is_empty() {
+                    part = name;
+                }
                 continue;
             }
             let entry = line.strip_prefix("  ").filter(|s| !s.starts_with(' '));
+            if matches!(part, "importers" | "packages") {
+                // Entries set in by more or fewer spaces would be missed.
+                entries |= entry.is_some();
+                if !entries {
+                    return None;
+                }
+            }
             match (part, entry) {
                 ("importers", Some(entry)) => {
                     let name = entry.strip_suffix(':').or(entry.strip_suffix(": {}"))?;
@@ -749,6 +782,12 @@ snapshots:
             // A whole part in another style, or under a quoted name.
             "lockfileVersion: '9.0'\n\npackages: {a@1.0.0: {resolution: {integrity: sha512-A}}}\n",
             "lockfileVersion: '9.0'\n\n'packages':\n\n  a@1.0.0:\n    resolution: {integrity: sha512-A}\n",
+            "lockfileVersion: '9.0'\n\n\"pack\\u0061ges\":\n\n  a@1.0.0:\n    resolution: {integrity: sha512-A}\n",
+            "lockfileVersion: '9.0'\n\n? packages\n:\n  a@1.0.0:\n    resolution: {integrity: sha512-A}\n",
+            "{lockfileVersion: '9.0', packages: {a@1.0.0: {resolution: {integrity: sha512-A}}}}\n",
+            // Entries set in by another number of spaces.
+            "lockfileVersion: '9.0'\n\npackages:\n\n    a@1.0.0:\n        resolution: {integrity: sha512-A}\n",
+            "lockfileVersion: '9.0'\n\npackages:\n\n a@1.0.0:\n  resolution: {integrity: sha512-A}\n",
             "lockfileVersion: '9.0'\n\nimporters: {.: {}}\n",
             // A key in double quotes.
             "lockfileVersion: '9.0'\n\npackages:\n\n  \"a@1.0.0\":\n    resolution: {integrity: sha512-A}\n",

@@ -200,10 +200,10 @@ pub(crate) fn assess(t: &Tree, rel: &Path, kind: Kind) -> Result<(Manifest, Opti
     ensure!(m.entries.iter().any(|e| !e.directory), "empty");
     // SwiftPM gives some of its own files names that mean local data
     // elsewhere, so its check applies this rule itself. So does pnpm, for
-    // the index and folders of a store it keeps in the install. A package can
-    // ship a sample of its settings, which its place and time have to fit too.
+    // the index and folders of a store it keeps in the install. Both kinds of
+    // install check where a package's sample settings are.
     let own = |e: &Entry| {
-        pnpm.as_ref().is_some_and(|p| p.keeps(&root, e)) || kind == Kind::Npm && sample(&root, e)
+        pnpm.as_ref().is_some_and(|p| p.keeps(&root, e)) || kind == Kind::Npm && sample(e)
     };
     ensure!(
         kind == Kind::Swift || !m.entries.iter().any(|e| suspect(&e.relative) && !own(e)),
@@ -212,13 +212,12 @@ pub(crate) fn assess(t: &Tree, rel: &Path, kind: Kind) -> Result<(Manifest, Opti
     let review = contents(t, pkg, &root, kind, &meta, &m, pnpm.as_ref())?;
     Ok((m, review))
 }
-/// A sample of the settings a package reads, such as `.env.sample`, beside
-/// the package's own `package.json`.
-fn sample(root: &Path, e: &Entry) -> bool {
+/// A file named like a sample of the settings that a package reads. It can go
+/// with an install only when it is right in the folder of one of its packages.
+fn sample(e: &Entry) -> bool {
     let named = [".env.sample", ".env.example"];
     let name = e.relative.file_name().and_then(|s| s.to_str());
-    let package = root.join(&e.relative).with_file_name("package.json");
-    !e.directory && name.is_some_and(|n| named.contains(&n)) && package.is_file()
+    !e.directory && e.link.is_none() && name.is_some_and(|n| named.contains(&n))
 }
 fn contents(
     t: &Tree,
@@ -804,11 +803,11 @@ fn vitepress_site<'a>(
 /// Starts the file a tool leaves in a folder it can make again.
 const CACHE_TAG: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55";
 pub(crate) fn cache_tag(path: &Path) -> Result<()> {
-    ensure!(
-        disk::read(path, 8192)?.starts_with(CACHE_TAG),
-        "cache_signature"
-    );
+    ensure!(tags_cache(&disk::read(path, 8192)?), "cache_signature");
     Ok(())
+}
+pub(crate) fn tags_cache(text: &[u8]) -> bool {
+    text.starts_with(CACHE_TAG)
 }
 /// Vitest keeps the last run's timings inside Vite's cache, in one folder per
 /// project. Return whether this entry is a results file.
@@ -1075,6 +1074,15 @@ fn npm(t: &Tree, pkg: &Path, root: &Path, meta: &Value, m: &Manifest) -> Result<
         .mtime;
     let caches = caches(t, pkg, root, meta, m)?;
     for e in m.entries.iter().skip(1) {
+        if sample(e) {
+            let package = Path::new("node_modules").join(e.relative.parent().unwrap());
+            let listed = package.to_str().is_some_and(|p| pkgs.contains_key(p));
+            ensure!(listed, "sensitive_file");
+            // Several files share the install's last second.
+            let record = pnpm::written(&root.join(".package-lock.json"))?;
+            let written = pnpm::written(&root.join(&e.relative))?;
+            ensure!(written <= record, "later_writes");
+        }
         if e.directory || caches.iter().any(|dir| e.relative.starts_with(dir)) {
             continue;
         }
