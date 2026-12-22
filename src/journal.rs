@@ -16,7 +16,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, DirBuilder, File, Metadata},
     io::{Read, Write},
-    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
 };
 
@@ -206,8 +206,8 @@ impl Auto {
     }
 }
 impl Auto {
-    /// Whether this setting does all that an older rule does, for every
-    /// branch in the same project. A rule for some branches, another main
+    /// Whether this setting also takes every worktree that an older rule
+    /// would, whatever its branch. A rule for some branches, another main
     /// branch, build folders or a person's own worktrees stays.
     pub fn replaces(&self, rule: &Rule) -> bool {
         let Action::Merged {
@@ -274,8 +274,16 @@ impl Rule {
             }
         );
         let made = |t: Result<Tree>| t.is_ok_and(|t| self.covers(&t) && t.owner != Owner::Git);
+        // An agent can make its first one there later.
+        let codex = || Some(std::env::home_dir()?.join(".codex/worktrees"));
+        let places = [
+            Some(self.repo.join(".claude/worktrees")),
+            git::codex_worktrees().or_else(codex),
+        ];
+        let mut places = places.into_iter().flatten();
         agents
             || git::agent_folder(&self.root) != (false, false)
+            || places.any(|place| place.starts_with(&self.root))
             || git::list(&self.repo).map_or(true, |mut trees| trees.any(made))
     }
     /// Whether an earlier Botmop dropped a part of this rule that it doesn't
@@ -784,6 +792,14 @@ impl Journal {
         file.as_file().sync_all()?;
         file.persist(self.dir.join(name))?;
         Ok(())
+    }
+    /// Let the file that is there now take the place of that copy. On another
+    /// disk it can't, and the copy stays.
+    pub fn keep_file(&self, name: &str, file: tempfile::NamedTempFile) {
+        let private = fs::Permissions::from_mode(0o600);
+        if fs::set_permissions(file.path(), private).is_ok() {
+            file.persist(self.dir.join(name)).ok();
+        }
     }
     /// Delete everything Botmop keeps, and return what it didn't put there.
     /// The journal goes last, so a failure on the way loses no history.

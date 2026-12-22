@@ -5,7 +5,7 @@ use crate::console::{bytes, days, human_path, project};
 use anyhow::{Context, Result, ensure};
 use botmop::{
     caller, clock, copies,
-    hooks::{Hooks, Settings},
+    hooks::{self, Hooks, Settings},
     job::{self, Job, Kind, Scheduler},
     journal::{self, Auto, Check, Journal, Phase, Receipt, Rule, State, Waiting},
     maintenance::{self, Host, Looked, Step, System},
@@ -354,38 +354,45 @@ impl Older {
         names.dedup();
         (!names.is_empty()).then(|| list(&names))
     }
-    /// Do what `texts` said. Returns what is left for the person to do.
-    fn take_over(&self, j: &mut Journal, now: u64) -> Result<Vec<String>> {
-        let ids = self.rules.iter().map(|r| r.id.clone()).collect();
-        let mut notes = maintenance::replace(j, &ids, now)?;
-        notes.extend(self.remove_hooks(j)?);
-        Ok(notes)
-    }
-    fn remove_hooks(&self, j: &mut Journal) -> Result<Vec<String>> {
+    /// Remove the hooks. Returns what is left for the person to do.
+    fn remove_hooks(&self, j: &mut Journal) -> Vec<String> {
         // Someone may have approved another rule since.
         if j.data.rules.iter().any(Rule::needs_hooks) {
-            return Ok(vec![]);
+            let stay = "Botmop's old hooks stay, because a rule needs them.";
+            return match self.hooks.is_empty() {
+                true => vec![],
+                false => vec![stay.into()],
+            };
         }
         let mut notes = vec![];
         let mut gone = true;
-        for hooks in &self.hooks {
-            match hooks.remove(j) {
-                Ok(None) => {}
-                Ok(Some(repo)) => notes.push(format!(
-                    "{} has a change to commit, without Botmop's old hooks.",
-                    human_path(&repo)
-                )),
-                Err(e) => {
-                    gone = false;
-                    notes.push(by_hand(hooks, &format!("{e:#}")));
+        for found in &self.hooks {
+            let why = match found.remove(j) {
+                Ok(None) => continue,
+                Ok(Some(repo)) => {
+                    notes.push(format!(
+                        "{} has a change to commit, without Botmop's old hooks.",
+                        human_path(&repo)
+                    ));
+                    continue;
                 }
+                Err(e) => format!("{e:#}"),
+            };
+            // The lines may have moved, or the agent took them out itself.
+            if let Some(now) = found.again() {
+                gone = false;
+                notes.push(by_hand(&now, &why));
+            } else if why != hooks::CHANGED {
+                notes.push(format!("Look at {}: {why}", human_path(&found.path)));
             }
         }
         if gone && !j.data.sessions.is_empty() {
             j.data.sessions.clear();
-            j.save()?;
+            if let Err(e) = j.save() {
+                notes.push(format!("{e:#}"));
+            }
         }
-        Ok(notes)
+        notes
     }
 }
 /// How someone removes hooks that Botmop leaves alone.
@@ -447,13 +454,12 @@ pub fn turn_on(
     );
     ensure!(choice(&j.data.auto) == choice(before), CHANGED);
     j.data.pins.extend(kept);
-    job::turn_on(&mut j, auto, program, &w.system)?;
     let now = (w.now)();
-    let mut notes = vec![];
-    let result = older.take_over(&mut j, now).and_then(|left| {
-        notes = left;
-        maintenance::first(&mut j, &*w.host, &*w.provider, now, looked)
-    });
+    let rules = older.rules.iter().map(|r| r.id.clone()).collect();
+    let mut notes = maintenance::hand_over(&mut j, &rules, now);
+    job::turn_on(&mut j, auto, &rules, program, &w.system)?;
+    notes.extend(older.remove_hooks(&mut j));
+    let result = maintenance::first(&mut j, &*w.host, &*w.provider, now, looked);
     record(w, now, &result)?;
     let failed = |e| format!("Automatic cleanup is on, but its first check failed. {e:#}");
     Ok(Done {
@@ -481,7 +487,7 @@ pub fn repair(w: &World) -> Result<&'static str> {
         !j.data.paused,
         "Cleanup is paused. Run botmop resume, then repair this."
     );
-    job::turn_on(&mut j, auto, program, &w.system)?;
+    job::turn_on(&mut j, auto, &BTreeSet::new(), program, &w.system)?;
     let now = (w.now)();
     let result = maintenance::check(&mut j, &*w.host, &*w.provider, now);
     record(w, now, &result)?;
@@ -563,11 +569,15 @@ pub fn turn_off(w: &World) -> Result<Off> {
         left,
         held: log,
         cron: cron.filter(|_| job::idle(&j.data)).map(|job| job.cron()),
-        notes: drop_hooks(w, &mut j)?,
+        notes: drop_hooks(w, &mut j),
     })
 }
+/// Whether an earlier setup left hooks that no rule needs.
+pub fn idle_hooks(w: &World, state: &State) -> bool {
+    !state.rules.iter().any(Rule::needs_hooks) && !w.agents.find().is_empty()
+}
 /// Remove Botmop's hooks, unless a rule needs them.
-pub fn drop_hooks(w: &World, j: &mut Journal) -> Result<Vec<String>> {
+pub fn drop_hooks(w: &World, j: &mut Journal) -> Vec<String> {
     let needed = j.data.rules.iter().any(Rule::needs_hooks);
     let older = Older {
         hooks: if needed { vec![] } else { w.agents.find() },
@@ -575,11 +585,11 @@ pub fn drop_hooks(w: &World, j: &mut Journal) -> Result<Vec<String>> {
         ..Older::default()
     };
     let removes = older.agents(|h| h.edit.is_ok());
-    let mut notes = older.remove_hooks(j)?;
+    let mut notes = older.remove_hooks(j);
     if let Some(agents) = removes.filter(|_| !notes.iter().any(|n| n.contains("stay in"))) {
         notes.insert(0, format!("Removed Botmop's old hooks from {agents}."));
     }
-    Ok(notes)
+    notes
 }
 
 /// What the last check did, in a few words.

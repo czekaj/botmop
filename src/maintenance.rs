@@ -19,7 +19,7 @@ use crate::{
     provider::Provider,
 };
 use anyhow::{Context, Result, bail, ensure};
-pub use auto::{Goes, Looked, Step, first, preview, put_back, replace, turn_off};
+pub use auto::{Goes, Looked, Step, first, hand_over, preview, put_back, turn_off};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},

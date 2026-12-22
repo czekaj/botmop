@@ -345,7 +345,7 @@ pub fn off(w: &World, shell: &mut Shell, everything: bool) -> Result<()> {
     let (mut left, mut whole) = (0, true);
     // An earlier `off` may have left something to finish.
     let open = |r: &Receipt| r.auto() && (r.pending() || copies::unfinished(&w.dir, r));
-    let open = facts.state.receipts.iter().any(open);
+    let open = facts.state.receipts.iter().any(open) || automatic::idle_hooks(w, &facts.state);
     if facts.auto().is_some() || facts.job.is_some() || open {
         let off = automatic::turn_off(w)?;
         if shell.json {
@@ -425,7 +425,7 @@ fn erase(w: &World, shell: &mut Shell) -> Result<()> {
     }
     // Without rules, nothing needs the hooks.
     j.data.rules.clear();
-    for note in automatic::drop_hooks(w, &mut j)? {
+    for note in automatic::drop_hooks(w, &mut j) {
         shell.say(&note)?;
     }
     let left = j.erase()?;

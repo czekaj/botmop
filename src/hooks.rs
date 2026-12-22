@@ -73,6 +73,7 @@ pub struct Edit {
 }
 /// Settings are a few kilobytes.
 const LIMIT: u64 = 4 * 1024 * 1024;
+pub const CHANGED: &str = "it changed meanwhile";
 
 fn look(agent: &'static str, path: PathBuf) -> Option<Hooks> {
     // Without a file, or behind a link to nothing, there are no hooks.
@@ -356,17 +357,21 @@ impl Hooks {
             _ => journal::CLAUDE_COPY,
         }
     }
+    /// The same file as it is now, unless its hooks are gone.
+    pub fn again(&self) -> Option<Self> {
+        look(self.agent, self.path.clone())
+    }
     /// Remove them, unless the file changed since. Returns the repository that
     /// has the file, because someone has a change to commit there now.
     pub fn remove(&self, j: &Journal) -> Result<Option<PathBuf>> {
-        self.remove_after(j, || ())
+        self.remove_with(j, |_| ())
     }
-    fn remove_after(&self, j: &Journal, meanwhile: impl Fn()) -> Result<Option<PathBuf>> {
+    /// `before` hears of each time that two files are about to trade places.
+    fn remove_with(&self, j: &Journal, before: impl Fn(usize)) -> Result<Option<PathBuf>> {
         let Edit { file, old, new } = match &self.edit {
             Ok(edit) => edit,
             Err(why) => bail!("{why}"),
         };
-        const CHANGED: &str = "it changed meanwhile";
         let now = |path: &Path| disk::read(path, LIMIT).is_ok_and(|text| text == old.as_bytes());
         ensure!(self.path.canonicalize()? == *file && now(file), CHANGED);
         writable(file).map_err(anyhow::Error::msg)?;
@@ -377,24 +382,42 @@ impl Hooks {
         next.as_file()
             .set_permissions(file.metadata()?.permissions())?;
         next.as_file().sync_all()?;
-        meanwhile();
+        before(0);
         // Trading places shows what was there at that moment, so a change by
         // the agent can't get lost.
         disk::swap(next.path(), file)?;
         if !now(next.path()) {
-            if let Err(e) = disk::swap(next.path(), file) {
-                // The agent's own version is only there now.
+            if let Err(e) = give_back(next.path(), file, new, before) {
+                // A version of the agent's is only there now.
                 let (_, path) = next.keep()?;
                 bail!(
-                    "{CHANGED}. The agent's version is in {}, because it couldn't go back: {e:#}",
+                    "{CHANGED}. One version is in {}, because it couldn't go back: {e:#}",
                     path.display()
                 );
             }
             bail!(CHANGED);
         }
+        // An agent that had the file open can still write to it. So this file
+        // becomes the copy, and nothing is deleted.
+        j.keep_file(self.copy(), next);
         fs::File::open(folder)?.sync_all()?;
         Ok(tracked(file))
     }
+}
+/// Put the agent's version back in its place. This brings out what Botmop put
+/// there. Anything else is a newer version of the agent's, which goes back.
+fn give_back(next: &Path, file: &Path, ours: &str, before: impl Fn(usize)) -> Result<()> {
+    let mut last = ours.as_bytes().to_vec();
+    for n in 1..=5 {
+        let theirs = disk::read(next, LIMIT)?;
+        before(n);
+        disk::swap(next, file)?;
+        if disk::read(next, LIMIT)? == last {
+            return Ok(());
+        }
+        last = theirs;
+    }
+    bail!("it keeps changing")
 }
 /// The repository that has this file.
 fn tracked(file: &Path) -> Option<PathBuf> {
@@ -625,20 +648,59 @@ mod tests {
         for replace in [false, true] {
             fs::write(&path, MIXED).unwrap();
             let found = h.find();
-            let save = || {
+            let save = |n| {
+                if n > 0 {
+                    return;
+                }
                 if replace {
                     fs::remove_file(&path).unwrap();
                 }
                 fs::write(&path, &other).unwrap();
             };
-            let error = found[0].remove_after(&h.j, save).unwrap_err();
+            let error = found[0].remove_with(&h.j, save).unwrap_err();
             assert_eq!(error.to_string(), "it changed meanwhile");
             assert_eq!(h.read("claude/settings.json"), other);
             assert_eq!(fs::read_dir(h.root.join("claude")).unwrap().count(), 1);
         }
 
-        // The link leads somewhere else now.
+        // It has the file open, and writes once Botmop is done.
         fs::write(&path, MIXED).unwrap();
+        let mut open = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        h.find()[0].remove(&h.j).unwrap();
+        open.write_all(b"late").unwrap();
+        assert_eq!(h.read("claude/settings.json"), LEFT);
+        let copy = fs::read_to_string(h.j.dir.join(journal::CLAUDE_COPY)).unwrap();
+        assert_eq!(copy, format!("{MIXED}late"));
+
+        // It saves them once more, while its first change goes back.
+        fs::write(&path, MIXED).unwrap();
+        let found = h.find();
+        let newest = MIXED.replace("opus", "sonnet");
+        let save = |n| match n {
+            0 => fs::write(&path, &other).unwrap(),
+            1 => fs::write(&path, &newest).unwrap(),
+            _ => {}
+        };
+        assert!(found[0].remove_with(&h.j, save).is_err());
+        assert_eq!(h.read("claude/settings.json"), newest);
+        assert_eq!(fs::read_dir(h.root.join("claude")).unwrap().count(), 1);
+        // When it never stops, every version is still there.
+        fs::write(&path, MIXED).unwrap();
+        let found = h.find();
+        let save = |n: usize| fs::write(&path, format!("{n}")).unwrap();
+        let error = found[0].remove_with(&h.j, save).unwrap_err().to_string();
+        assert!(error.contains("One version is in "), "{error}");
+        let left = fs::read_dir(h.root.join("claude")).unwrap();
+        let mut left: Vec<_> = left
+            .map(|e| fs::read_to_string(e.unwrap().path()).unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["4", "5"]);
+        fs::remove_dir_all(h.root.join("claude")).unwrap();
+        fs::create_dir(h.root.join("claude")).unwrap();
+        h.write("claude/settings.json", MIXED);
+
+        // The link leads somewhere else now.
         let found = h.find();
         let moved = h.root.join("elsewhere.json");
         fs::rename(&path, &moved).unwrap();

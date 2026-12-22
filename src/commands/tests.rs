@@ -875,6 +875,13 @@ fn rules_that_do_something_else_stay_with_their_hooks() {
             .unwrap()
             .contains("botmop hook")
     );
+    // A rule for build folders in the whole project covers a worktree that an
+    // agent makes there later.
+    let state = c.state();
+    let mut wide = state.rules.iter().find(|r| r.id == builds).unwrap().clone();
+    assert!(!wide.needs_hooks());
+    wide.root.clone_from(&wide.repo);
+    assert!(wide.needs_hooks());
     // Without the rule that needs them, the hooks go too.
     let mut j = open(&c.world()).unwrap();
     j.data.rules.retain(|r| r.id == builds);
@@ -886,29 +893,61 @@ fn rules_that_do_something_else_stay_with_their_hooks() {
 }
 
 #[test]
-fn what_an_older_rule_set_aside_goes_back_first() {
+fn what_an_older_rule_took_goes_back_first() {
+    // It waits for its hour, or a check held it and only a person could get
+    // it back.
+    for phase in [Phase::Staged, Phase::Held] {
+        let c = Computer::new(Kind::Systemd);
+        let checkout = c.path("atlas", "checkout");
+        let id = c.rule("atlas", "", 3);
+        turn_on(&c);
+        assert!(!checkout.exists());
+        // As if the older rule had taken it.
+        let mut j = open(&c.world()).unwrap();
+        j.set_auto(None).unwrap();
+        let r = &mut j.data.receipts[0];
+        r.retirement.as_mut().unwrap().grant = Some(id.clone());
+        r.phase = phase;
+        j.save().unwrap();
+        drop(j);
+        assert_eq!(c.rule("atlas", "", 3), id);
+        let said = turn_on(&c);
+        said.has(&["Replaces your rule for atlas.", "Goes now: nothing"]);
+        let state = c.state();
+        assert!(checkout.join("page.txt").is_file() && state.rules.is_empty());
+        assert!(state.receipts[0].phase == Phase::Restored && state.pins.is_empty());
+        // The setting takes it in its own time.
+        c.hourly();
+        c.hourly();
+        assert!(!checkout.exists());
+    }
+}
+
+#[test]
+fn a_worktree_that_cannot_go_back_is_named_and_never_deleted() {
     let c = Computer::new(Kind::Systemd);
     let checkout = c.path("atlas", "checkout");
     let id = c.rule("atlas", "", 3);
     turn_on(&c);
-    assert!(!checkout.exists());
-    // As if the older rule had taken it.
     let mut j = open(&c.world()).unwrap();
     j.set_auto(None).unwrap();
     let retirement = j.data.receipts[0].retirement.as_mut().unwrap();
-    retirement.grant = Some(id.clone());
+    retirement.grant = Some(id);
     j.save().unwrap();
     drop(j);
-    assert_eq!(c.rule("atlas", "", 3), id);
-    let said = turn_on(&c);
-    said.has(&["Replaces your rule for atlas.", "Goes now: nothing"]);
-    let state = c.state();
-    assert!(checkout.join("page.txt").is_file() && state.rules.is_empty());
-    assert!(state.receipts[0].phase == Phase::Restored && state.pins.is_empty());
-    // The setting takes it in its own time.
+    c.rule("atlas", "", 3);
+    // Something else has its place now.
+    fs::create_dir(&checkout).unwrap();
+    fs::write(checkout.join("mine"), "").unwrap();
+    turn_on(&c).has(&["Automatic cleanup is on.", "R000001  Held"]);
+    assert!(c.state().rules.is_empty());
+    c.at(9 * DAY);
     c.hourly();
     c.hourly();
-    assert!(!checkout.exists());
+    let j = open(&c.world()).unwrap();
+    let r = &j.data.receipts[0];
+    assert!(r.pending() && j.stage(&r.id).join("page.txt").is_file());
+    assert!(checkout.join("mine").is_file());
 }
 
 #[test]
@@ -955,6 +994,17 @@ fn hooks_it_cannot_remove_are_left_with_their_lines() {
     let notes = value["notes"].as_array().unwrap();
     let text = notes[0].as_str().unwrap();
     assert!(notes.len() == 1 && text.contains("isn't valid JSON"));
+    // Turning it off names them each time, until they're gone.
+    for _ in 0..2 {
+        let said = give(&c, PERSON, |w, s| off(w, s, false));
+        said.has(&["Automatic cleanup is off.", "lines 4 and 5 yourself."]);
+    }
+    let text = fs::read_to_string(&claude).unwrap();
+    fs::write(&claude, text.replace("// mine\n", "")).unwrap();
+    let said = give(&c, PERSON, |w, s| off(w, s, false));
+    said.has(&["Removed Botmop's old hooks from Claude Code."]);
+    let said = give(&c, PERSON, |w, s| off(w, s, false));
+    assert_eq!(said.out, "Automatic cleanup is off.\n");
 }
 
 #[test]

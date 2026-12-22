@@ -9036,7 +9036,7 @@ fn the_job_keeps_a_log_and_goes_once_nothing_needs_it() {
         left_out: vec![],
         by: None,
     };
-    job::turn_on(&mut j, auto, program, &system).unwrap();
+    job::turn_on(&mut j, auto, &Default::default(), program, &system).unwrap();
     drop(j);
     let run = |started: bool| {
         let mut run = botmop(&f, &["run"]);
