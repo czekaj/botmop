@@ -1822,6 +1822,11 @@ fn a_browser_folder_copied_from_another_checkout_can_go() {
     let core_aside = f.tree.repo.join("core-aside");
     fs::rename(&core, &core_aside).unwrap();
     assert_eq!(check(&f).reason, "ready");
+    // A list of its own that Botmop can't read still keeps the folder.
+    let unnamed = r#"{"browsers":[{"revision":"123"}]}"#;
+    f.put(index, unnamed);
+    assert_eq!(check(&f).reason, "missing_browser_index");
+    fs::remove_dir_all(&core).unwrap();
     fs::rename(main.join(&done), &aside).unwrap();
     assert_eq!(check(&f).reason, "browser_consumers");
     fs::rename(&aside, main.join(&done)).unwrap();
@@ -1876,6 +1881,24 @@ fn a_browser_folder_copied_from_another_checkout_can_go() {
         {"name":"webkit","revision":"7","revisionOverrides":{"mac13-arm64":"8"}}]}"#;
     f.put(&format!("{pnpm_core}/browsers.json"), special);
     assert_eq!(check(&f).reason, "ready");
+    // The main checkout's Playwright is back. It may use a browser that its
+    // own folder has, but not one built for one kind of computer that only
+    // this folder has. A list there that Botmop can't read keeps the folder
+    // too, with its own reason.
+    let theirs = main.join(pnpm_core).join("browsers.json");
+    fs::create_dir_all(theirs.parent().unwrap()).unwrap();
+    let plain = r#"{"browsers":[{"name":"chromium","revision":"123"}]}"#;
+    let needs = r#"{"browsers":[{"name":"chromium","revision":"123"},
+        {"name":"webkit","revision":"7","revisionOverrides":{"mac13-arm64":"8"}}]}"#;
+    for (list, reason) in [
+        (plain, "ready"),
+        (needs, "browser_consumers"),
+        (unnamed, "missing_browser_index"),
+    ] {
+        fs::write(&theirs, list).unwrap();
+        assert_eq!(check(&f).reason, reason);
+    }
+    fs::remove_dir_all(main.join("node_modules/.pnpm")).unwrap();
 
     let target = check(&f).target.unwrap();
     maintenance::clean(&mut f.j, &[target], Method::Permanent, 3, &Idle, f.now).unwrap();

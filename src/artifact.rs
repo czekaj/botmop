@@ -1130,7 +1130,7 @@ fn browsers(root: &Path, pkg: &Path, m: &Manifest) -> Result<()> {
         let theirs = copied(root, pkg, owner, e, named).context("browser_consumers")?;
         // That checkout's Playwright has to find each browser it uses that
         // this folder holds in its own folder. One that is gone uses none.
-        let uses = used(named).ok().context("browser_consumers")?;
+        let uses = used(named)?;
         let missing = uses
             .unwrap_or_default()
             .iter()
@@ -1139,14 +1139,17 @@ fn browsers(root: &Path, pkg: &Path, m: &Manifest) -> Result<()> {
         others.push(theirs);
     }
     // The browsers this checkout's Playwright uses. A copied folder may hold
-    // only the other checkout's.
+    // only the other checkout's, in a worktree that has no Playwright.
     let revisions = match revisions {
         Some(revisions) => revisions,
-        None => match index(&pkg.join("node_modules/playwright-core")) {
-            Ok(revisions) => revisions,
-            Err(e) if others.is_empty() => return Err(e),
-            Err(_) => vec![],
-        },
+        None => {
+            let ours = pkg.join("node_modules/playwright-core");
+            match index(&ours) {
+                Ok(revisions) => revisions,
+                Err(_) if !others.is_empty() && disk::vacant(&ours) => vec![],
+                Err(e) => return Err(e),
+            }
+        }
     };
     let known: Vec<_> = held
         .iter()
