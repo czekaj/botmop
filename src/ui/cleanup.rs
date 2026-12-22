@@ -30,6 +30,8 @@ pub(super) struct Batch<'a> {
     /// The worktrees whose commits the main branch lacks, by ID, each with
     /// the line that says so.
     pub unmerged: &'a BTreeMap<String, String>,
+    /// What the list doesn't know, such as chats Botmop can't read.
+    pub notes: &'a [String],
 }
 pub(super) struct Item {
     pub(super) target: Target,
@@ -559,6 +561,7 @@ pub(super) fn pick(ui: &mut Ui, batch: Batch, motion: bool) -> Result<form::Deci
         explicit,
         saved,
         unmerged,
+        notes,
     } = batch;
     let locked = explicit.is_some() || !cfg!(target_os = "macos");
     let mut folders = Folders::new(ready, waiting, installs, locked);
@@ -644,7 +647,10 @@ pub(super) fn pick(ui: &mut Ui, batch: Batch, motion: bool) -> Result<form::Deci
                     chosen.map(|item| item.target.clone()).collect()
                 };
                 let (ready, waiting) = (group(false), group(true));
-                let (phrase, lines) = outline(&ready, &waiting, unmerged, method, remember);
+                let (phrase, mut lines) = outline(&ready, &waiting, unmerged, method, remember);
+                if !notes.is_empty() {
+                    lines.splice(0..0, notes.iter().cloned().chain([String::new()]));
+                }
                 let summary = format!(
                     "{}  ·  {}  ·  {count} {}",
                     method.label(),

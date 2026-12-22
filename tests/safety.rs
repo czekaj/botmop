@@ -6,6 +6,7 @@ use anyhow::{Result, bail};
 use botmop::{
     activity::Activity,
     artifact::{self, Kind},
+    chats::Chats,
     copies, disk, disposable,
     git::{self, Tree},
     inventory::{self, Options},
@@ -4931,7 +4932,12 @@ impl Home {
     fn run(&self, args: &[&str]) -> (bool, String) {
         let mut c = botmop(&self.0, args);
         c.current_dir(&self.1).env("HOME", &self.1);
-        for name in ["CODEX_HOME", "XDG_CONFIG_HOME", "GIT_CONFIG_GLOBAL"] {
+        for name in [
+            "CLAUDE_CONFIG_DIR",
+            "CODEX_HOME",
+            "XDG_CONFIG_HOME",
+            "GIT_CONFIG_GLOBAL",
+        ] {
             c.env_remove(name);
         }
         let out = c.output().unwrap();
@@ -5630,6 +5636,7 @@ fn worktrees_are_checked_together_and_a_stop_ends_the_scan() {
     };
     let warnings = inventory::stream(find, &options, &f.j.data, &stop, &mut |event| {
         steps.push(match &event {
+            inventory::Event::Note(_) => "note",
             inventory::Event::Repos(_) => "repos",
             inventory::Event::Listed(_) => "listed",
             inventory::Event::Trees(_) => "trees",
@@ -7968,4 +7975,303 @@ fn scripted_clean_requires_scope_method_and_explicit_consent() {
     let result: serde_json::Value = serde_json::from_slice(&partial.stdout).unwrap();
     assert!(!result["warnings"].as_array().unwrap().is_empty());
     assert!(!state.exists());
+}
+/// The records that Claude Code and Codex keep about their chats, and what the
+/// system would say about them. Something can happen at one of its looks.
+struct AgentRecords<'a> {
+    dir: PathBuf,
+    looks: Cell<u32>,
+    at: u32,
+    act: &'a dyn Fn(&Self),
+}
+impl AgentRecords<'_> {
+    fn new(f: &Fixture) -> Self {
+        let dir = f.tree.repo.parent().unwrap().join("agents");
+        for name in ["claude/sessions", "claude/projects", "codex"] {
+            fs::create_dir_all(dir.join(name)).unwrap();
+        }
+        Self {
+            dir,
+            looks: Cell::new(0),
+            at: 0,
+            act: &|_| {},
+        }
+    }
+    /// Claude Code wrote to a chat about this folder.
+    fn wrote(&self, cwd: &Path, id: &str, at: u64) {
+        let name = cwd.to_str().unwrap();
+        let name = name.replace(|c: char| !c.is_ascii_alphanumeric(), "-");
+        let dir = self.dir.join("claude/projects").join(name);
+        fs::create_dir_all(&dir).unwrap();
+        let file = fs::File::create(dir.join(format!("{id}.jsonl"))).unwrap();
+        let time = SystemTime::UNIX_EPOCH + Duration::from_secs(at);
+        file.set_modified(time).unwrap();
+    }
+    /// Claude Code runs in this folder and last did something then.
+    fn runs(&self, cwd: &Path, id: &str, at: u64) {
+        let pid = std::process::id();
+        let record = serde_json::json!({
+            "pid": pid, "sessionId": id, "cwd": cwd, "updatedAt": at * 1000,
+        });
+        let path = self.dir.join(format!("claude/sessions/{pid}.json"));
+        fs::write(path, record.to_string()).unwrap();
+    }
+    fn stops(&self) {
+        let path = format!("claude/sessions/{}.json", std::process::id());
+        fs::remove_file(self.dir.join(path)).unwrap();
+    }
+    fn activity(&self) -> Activity {
+        let mut a = Activity::default();
+        let homes = ["claude", "codex"].map(|name| self.dir.join(name));
+        a.chats = Chats::from(Some(&homes[0]), Some(&homes[1]), &Default::default());
+        a
+    }
+}
+impl Host for AgentRecords<'_> {
+    fn snapshot(&self) -> Activity {
+        self.looks.set(self.looks.get() + 1);
+        if self.at == self.looks.get() {
+            (self.act)(self)
+        }
+        self.activity()
+    }
+    fn chats(&self) -> Chats {
+        self.snapshot().chats
+    }
+}
+#[test]
+fn a_recent_or_open_chat_holds_a_worktree_whose_files_are_old() {
+    let f = Fixture::new();
+    f.site();
+    let agents = AgentRecords::new(&f);
+    let reason = || {
+        let options = Options {
+            at: f.now,
+            ..Default::default()
+        };
+        let row = inventory::inspect(&f.tree, &options, &f.j.data, &agents.activity()).unwrap();
+        assert_eq!(row.outputs[0].target.is_some(), row.reasons.is_empty());
+        row.reasons.join(" ")
+    };
+    assert_eq!(reason(), "");
+    agents.wrote(&f.tree.path, "one", f.now - 3 * DAY);
+    assert_eq!(reason(), "");
+    agents.wrote(&f.tree.path, "one", f.now - 3 * DAY + 1);
+    assert_eq!(reason(), "recent");
+    // An open one holds it however long ago it last did something.
+    agents.wrote(&f.tree.path, "one", f.now - 9 * DAY);
+    agents.runs(&f.tree.path.join("dist"), "two", f.now - 9 * DAY);
+    assert_eq!(reason(), "chat_open");
+    agents.stops();
+    assert_eq!(reason(), "");
+    // A chat in the main checkout or another worktree says nothing here.
+    agents.runs(&f.tree.repo, "two", f.now);
+    agents.wrote(&f.tree.path.with_file_name("fix-2"), "three", f.now);
+    assert_eq!(reason(), "");
+}
+#[test]
+fn a_chat_that_starts_during_a_cleanup_keeps_the_folder() {
+    // At the last look before the folder moves, and at the one after it.
+    for (at, brief) in [(2, false), (3, false), (2, true), (3, true)] {
+        let mut f = Fixture::new();
+        f.site();
+        let target = f.target();
+        let tree = f.tree.path.clone();
+        let mut agents = AgentRecords::new(&f);
+        let starts = |agents: &AgentRecords| {
+            if brief {
+                agents.wrote(&tree, "one", f.now)
+            } else {
+                agents.runs(&tree, "one", f.now)
+            }
+        };
+        (agents.at, agents.act) = (at, &starts);
+        let method = Method::Permanent;
+        let log = maintenance::clean(&mut f.j, &[target], method, 3, &agents, f.now).unwrap();
+        let log = log.join("\n");
+        let why = ["chat is open here", "A session just ran"][usize::from(brief)];
+        assert!(log.contains(why), "{at}: {log}");
+        if at == 3 {
+            assert_eq!(f.j.data.receipts[0].phase, Phase::Held);
+            maintenance::restore(&mut f.j, "R000001", f.now).unwrap();
+        }
+        assert!(tree.join("dist/index.html").is_file());
+    }
+}
+#[test]
+fn a_chat_that_starts_during_a_removal_by_hand_keeps_the_worktree() {
+    // The last look comes after every file was compared once more.
+    let looks = [(1, false), (2, false), (2, true)];
+    let aside = [(3, false), (3, true), (4, false), (4, true)];
+    for (at, brief) in looks.into_iter().chain(aside) {
+        let mut f = with_local_files();
+        let plan = f.review().unwrap();
+        let tree = f.tree.path.clone();
+        let mut agents = AgentRecords::new(&f);
+        let starts = |agents: &AgentRecords| {
+            if brief {
+                agents.wrote(&tree, "one", f.now)
+            } else {
+                agents.runs(&tree, "one", f.now)
+            }
+        };
+        (agents.at, agents.act) = (at, &starts);
+        let e = maintenance::remove_checkout(&mut f.j, plan, &agents, f.now).unwrap_err();
+        let expected = match (at, brief) {
+            (1, _) => "Recent changes",
+            (_, true) => "A session just ran",
+            _ => "chat is open here",
+        };
+        let e = botmop::policy::reason(&e);
+        assert!(e.contains(expected), "{at}: {e}");
+        if at >= 3 {
+            maintenance::restore(&mut f.j, "R000001", f.now).unwrap();
+        }
+        assert!(tree.join(".env").is_file(), "{at}");
+    }
+}
+#[test]
+fn a_chat_during_the_undo_hour_keeps_a_worktree() {
+    for path in [CLAUDE, CODEX] {
+        for chat in ["none", "open", "ended", "aside", "codex"] {
+            let mut f = finished(path);
+            let agents = AgentRecords::new(&f);
+            let (tree, at) = (f.tree.path.clone(), f.now + 101 * HOUR);
+            // What it had before counts toward its quiet days only.
+            agents.wrote(&tree, "before", f.now - HOUR);
+            for hour in &CHECKS[..3] {
+                check_at(&mut f, &agents, *hour);
+            }
+            assert_eq!(f.j.data.receipts[0].phase, Phase::Staged);
+            assert!(!tree.exists());
+            match chat {
+                "open" => agents.runs(&tree, "one", at + 60),
+                "ended" => agents.wrote(&tree.join("dist"), "one", at + 60),
+                // Someone opened it where Botmop keeps it for the hour.
+                "aside" => agents.wrote(&f.j.stage("R000001"), "one", at + 60),
+                "codex" => codex_chat(&agents.dir.join("codex"), &tree, at + 60),
+                _ => {}
+            }
+            let log = check_at(&mut f, &agents, 102);
+            if chat == "none" {
+                assert!(log.contains("Removed checkout"), "{log}");
+                continue;
+            }
+            assert!(log.contains("Held"), "{path} {chat}: {log}");
+            assert_eq!(f.j.data.receipts[0].phase, Phase::Held);
+            maintenance::restore(&mut f.j, "R000001", at + HOUR).unwrap();
+            assert!(tree.join("dist/index.html").is_file());
+        }
+    }
+}
+#[test]
+fn a_chat_that_starts_right_before_a_scheduled_removal_stops_it() {
+    let mut last = 0;
+    for chat in [false, true] {
+        let mut f = finished(CLAUDE);
+        let mut agents = AgentRecords::new(&f);
+        for hour in &CHECKS[..3] {
+            check_at(&mut f, &agents, *hour);
+        }
+        let (tree, at) = (f.tree.path.clone(), f.now + 102 * HOUR);
+        let starts = |agents: &AgentRecords| agents.wrote(&tree, "one", at);
+        let before = agents.looks.get();
+        if chat {
+            (agents.at, agents.act) = (before + last, &starts);
+        }
+        let log = check_at(&mut f, &agents, 102);
+        last = agents.looks.get() - before;
+        assert_eq!(log.contains("Held"), chat, "{log}");
+        assert_eq!(log.contains("Removed checkout"), !chat, "{log}");
+        assert_eq!(f.j.stage("R000001").exists(), chat);
+    }
+}
+#[test]
+fn a_scheduled_run_says_whose_chats_it_cannot_read() {
+    let mut f = finished(CLAUDE);
+    let agents = AgentRecords::new(&f);
+    assert!(!check_at(&mut f, &agents, 0).contains("chats"));
+    // Chats without the database that says where they work.
+    fs::create_dir(agents.dir.join("codex/sessions")).unwrap();
+    let log = check_at(&mut f, &agents, 1);
+    let note = "Botmop can't read Codex chats. Check for open ones yourself.";
+    assert_eq!(log.matches(note).count(), 1, "{log}");
+    assert!(log.contains("Waiting · Quiet for 0 of 3 days"), "{log}");
+}
+#[test]
+fn a_short_chat_while_a_rule_sets_a_worktree_aside_stops_it() {
+    // The check at hour 101 looks once at its start, before the move and after
+    // it.
+    for look in 1..=3 {
+        let mut f = finished(CLAUDE);
+        let mut agents = AgentRecords::new(&f);
+        check_at(&mut f, &agents, 0);
+        check_at(&mut f, &agents, 100);
+        let tree = f.tree.path.clone();
+        let at = f.now + 101 * HOUR + 1;
+        let chat = |agents: &AgentRecords| agents.wrote(&tree, "one", at);
+        (agents.at, agents.act) = (agents.looks.get() + look, &chat);
+        let log = check_at(&mut f, &agents, 101);
+        assert!(!log.contains("Staged"), "{look}: {log}");
+        assert!(agents.looks.get() >= agents.at, "{look}");
+        assert_eq!(tree.exists(), look < 3, "{look}: {log}");
+        let log = check_at(&mut f, &agents, 103);
+        assert!(!log.contains("Removed"), "{look}: {log}");
+        if look == 3 {
+            maintenance::restore(&mut f.j, "R000001", at + DAY).unwrap();
+        }
+        assert!(tree.join("dist/index.html").is_file());
+    }
+}
+/// Codex's database with one chat that works in this folder.
+fn codex_chat(home: &Path, cwd: &Path, at: u64) {
+    fs::create_dir_all(home.join("thread-writer-locks")).unwrap();
+    let db = rusqlite::Connection::open(home.join("state_5.sqlite")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE threads (id TEXT, cwd TEXT, updated_at INTEGER);
+         CREATE TABLE thread_attachments (thread_id TEXT, attachment_type TEXT,
+           identity_key TEXT);",
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO threads VALUES ('one', ?1, ?2)",
+        (cwd.to_str().unwrap(), at as i64),
+    )
+    .unwrap();
+}
+#[test]
+fn a_scan_says_whose_chats_it_cannot_read() {
+    let home = Home::new();
+    let tree = home.project("dev/app");
+    let repo = home.1.join("dev/app");
+    let scan = |json: bool| {
+        let args = ["scan", "--repo", repo.to_str().unwrap(), "--json"];
+        home.run(&args[..if json { 4 } else { 3 }])
+    };
+    assert!(!scan(false).1.contains("chats"));
+    // A version of Codex that Botmop doesn't know.
+    codex_chat(&home.1.join(".codex"), &tree, 1);
+    let known = home.1.join(".codex/state_5.sqlite");
+    fs::rename(&known, known.with_file_name("state_6.sqlite")).unwrap();
+    let note = "Botmop can't read Codex chats. Check for open ones yourself.";
+    let (ok, text) = scan(false);
+    assert!(ok && text.contains(note), "{text}");
+    let (ok, text) = scan(true);
+    let report: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert!(ok && report["notes"][0] == note, "{text}");
+    assert_eq!(report["warnings"], serde_json::json!([]));
+    // A chat there holds the worktree once Botmop can read it.
+    let reason = || {
+        let report: serde_json::Value = serde_json::from_str(&scan(true).1).unwrap();
+        report["rows"][0]["reasons"].to_string()
+    };
+    fs::rename(known.with_file_name("state_6.sqlite"), &known).unwrap();
+    fs::create_dir_all(home.1.join(".claude/projects")).unwrap();
+    fs::create_dir_all(home.1.join(".claude/sessions")).unwrap();
+    let record = serde_json::json!({
+        "pid": std::process::id(), "sessionId": "one", "cwd": tree, "updatedAt": 0,
+    });
+    let record = record.to_string();
+    fs::write(home.1.join(".claude/sessions/1.json"), record).unwrap();
+    assert!(reason().contains("chat_open"), "{}", reason());
 }

@@ -4,7 +4,9 @@ use crate::{
     activity::Activity,
     arrival::Arrival,
     artifact::Kind,
-    carried, copies,
+    carried,
+    chats::Chats,
+    copies,
     disk::{self, Manifest},
     git::{self, Owner, Tree},
     inventory::{self, Options},
@@ -32,6 +34,10 @@ pub struct Control<'a> {
 
 pub trait Host {
     fn snapshot(&self) -> Activity;
+    /// The agents' records alone, without a look at what runs.
+    fn chats(&self) -> Chats {
+        self.snapshot().chats
+    }
     fn trash(&self, _: &Path) -> Result<std::path::PathBuf> {
         bail!("Trash unavailable")
     }
@@ -47,6 +53,9 @@ impl Host for System {
     }
     fn snapshot(&self) -> Activity {
         Activity::observe()
+    }
+    fn chats(&self) -> Chats {
+        Chats::read(&BTreeSet::new())
     }
     fn now(&self, began: u64) -> u64 {
         crate::now().max(began)
@@ -65,13 +74,16 @@ impl Host for WithoutApps<'_> {
     fn snapshot(&self) -> Activity {
         self.0.snapshot().without_apps()
     }
+    fn chats(&self) -> Chats {
+        self.0.chats()
+    }
     fn now(&self, began: u64) -> u64 {
         self.0.now(began)
     }
 }
 
 /// Sessions can start while Botmop works, so look for new ones each time.
-fn check_idle(j: &mut Journal, p: &dyn Host, t: &Tree, additional: &Path) -> Result<()> {
+fn check_idle(j: &mut Journal, p: &dyn Host, t: &Tree, additional: &Path) -> Result<Activity> {
     j.receive()?;
     let a = p.snapshot();
     // Also catch sessions that ran during the process snapshot.
@@ -84,6 +96,14 @@ fn check_idle(j: &mut Journal, p: &dyn Host, t: &Tree, additional: &Path) -> Res
         bail!("{code}")
     }
     ensure!(!a.using(additional) && !a.using(&t.admin), "in_use");
+    ensure!(!a.chats.open_moved(additional, &t.path), "chat_open");
+    Ok(a)
+}
+/// A chat that was used since the work began counts even if it has ended. The
+/// folder's files are at `at` now.
+fn no_chat_since(chats: &Chats, path: &Path, at: &Path, began: u64) -> Result<()> {
+    let used = chats.used_moved(path, at);
+    ensure!(used.is_none_or(|used| used < began), "session_ran");
     Ok(())
 }
 fn commit_delta(j: &mut Journal, i: usize, before: u64, now: u64) -> Result<()> {
@@ -92,7 +112,7 @@ fn commit_delta(j: &mut Journal, i: usize, before: u64, now: u64) -> Result<()> 
         .map(|after| after as i64 - before as i64);
     j.mark(i, Phase::Removed, now)
 }
-fn check_target(j: &mut Journal, target: &Target, p: &dyn Host) -> Result<()> {
+fn check_target(j: &mut Journal, target: &Target, p: &dyn Host, now: u64) -> Result<()> {
     let t = &target.tree;
     ensure!(j.data.held(t).is_none(), "paused or protected");
     ensure!(t.refresh()? == *t, "worktree changed");
@@ -105,7 +125,8 @@ fn check_target(j: &mut Journal, target: &Target, p: &dyn Host) -> Result<()> {
         inventory::assess(t, &target.rel, target.kind, target.bytes)?.0 == *target,
         "target changed"
     );
-    check_idle(j, p, t, &target.path())
+    let a = check_idle(j, p, t, &target.path())?;
+    no_chat_since(&a.chats, &t.path, &t.path, now)
 }
 fn clean_one(
     j: &mut Journal,
@@ -115,7 +136,7 @@ fn clean_one(
     now: u64,
     stop: &AtomicBool,
 ) -> Result<Option<String>> {
-    check_target(j, target, p)?;
+    check_target(j, target, p, now)?;
     let t = &target.tree;
     let original = target.path();
     // Read every file while the folder is still in place. One that can't be
@@ -166,7 +187,14 @@ fn clean_one(
         "contents or Git registration changed"
     );
     t.check()?;
-    check_idle(j, p, t, &staged)?;
+    // This can take a while, so it comes before the last look.
+    let before = match method {
+        Method::Trash => 0,
+        Method::Permanent => disk::settled(&j.dir)?,
+    };
+    let a = check_idle(j, p, t, &staged)?;
+    no_chat_since(&a.chats, &t.path, &t.path, now)?;
+    no_chat_since(&a.chats, &original, &staged, now)?;
     ensure!(
         disk::identity(parent)? == target.parent_id && disk::vacant(&original),
         "output recreated"
@@ -181,7 +209,6 @@ fn clean_one(
         j.mark(i, Phase::Trashed, now)?;
         return Ok(Some(id));
     }
-    let before = disk::settled(&j.dir)?;
     j.mark(i, Phase::Removing, now)?;
     disk::discard(&staged, &frozen)?;
     commit_delta(j, i, before, now)?;
@@ -536,13 +563,15 @@ struct Contexts<'a> {
 }
 
 /// Whether this worktree is still in the quiet period that just passed. Any
-/// session since then drops the record of it, even one that has ended.
-fn still_quiet(j: &Journal, rule: &Rule, t: &Tree) -> Result<()> {
+/// session since then drops the record of it, even one that has ended. A chat
+/// leaves a later date in the agent's own records. The files are at `at` now.
+fn still_quiet(j: &mut Journal, rule: &Rule, t: &Tree, at: &Tree, ctx: &Contexts) -> Result<()> {
+    let a = check_idle(j, ctx.processes, at, &t.path)?;
     ensure!(
         j.data.watches.contains_key(&watch_key(rule, t)),
         "session_ran"
     );
-    Ok(())
+    no_chat_since(&a.chats, &t.path, &at.path, ctx.now)
 }
 fn stage_checkout(
     j: &mut Journal,
@@ -567,8 +596,7 @@ fn stage_checkout(
             && read_files(t, t.owner, &generated, rule)?.0 == digest,
         "merge or files changed"
     );
-    check_idle(j, ctx.processes, t, &t.path)?;
-    still_quiet(j, rule, t)?;
+    still_quiet(j, rule, t, t, ctx)?;
     // A merge on this computer can be undone while that looks.
     if proof.tip.is_some() {
         ensure!(
@@ -596,8 +624,7 @@ fn stage_checkout(
             && disk::vacant(&t.path),
         "staged checkout changed"
     );
-    check_idle(j, ctx.processes, &current, &t.path)?;
-    still_quiet(j, rule, t)?;
+    still_quiet(j, rule, t, &current, ctx)?;
     // And after this look too. If it changed, the worktree waits aside for
     // botmop restore, as after any check here.
     if proof.tip.is_some() {
@@ -699,7 +726,8 @@ pub fn remove_checkout(
         history.integrated() && history.base == plan.base && history.tip == plan.tip,
         "Worktree or base changed since review"
     );
-    check_idle(j, host, t, &t.path)?;
+    let a = check_idle(j, host, t, &t.path)?;
+    no_chat_since(&a.chats, &t.path, &t.path, now)?;
     check_quiet(j, t, plan.days, now)?;
     // A change after this still stops the removal, because every file has to
     // match the review once more at the end.
@@ -744,11 +772,22 @@ pub fn remove_checkout(
     finish_checkout(j, i, &current, &checks, (before, ended), now)?;
     Ok(id)
 }
+/// Whether a worktree that was moved aside is as unused as it was then.
+///
 /// A session that starts once the files have begun to go can't hold the
-/// receipt any more. When it ends, the time its last session ended moves.
-fn no_session_since(j: &Journal, t: &Tree, ended: Option<u64>) -> Result<()> {
-    ensure!(j.data.release_time(t) == ended, "session_ran");
-    Ok(())
+/// receipt any more. When it ends, the time its last session ended moves. A
+/// chat leaves a later date in the agent's own records.
+fn check_unused(
+    j: &mut Journal,
+    p: &dyn Host,
+    r: &Receipt,
+    current: &Tree,
+    ended: Option<u64>,
+) -> Result<()> {
+    let path = &r.tree.path;
+    let a = check_idle(j, p, current, path)?;
+    ensure!(j.data.release_time(&r.tree) == ended, "session_ran");
+    no_chat_since(&a.chats, path, &current.path, r.created)
 }
 
 fn move_checkout(j: &mut Journal, t: &Tree, mut retirement: Retirement, now: u64) -> Result<usize> {
@@ -786,7 +825,7 @@ fn move_checkout(j: &mut Journal, t: &Tree, mut retirement: Retirement, now: u64
 fn purge(j: &mut Journal, i: usize, ctx: &Contexts<'_>) -> Result<()> {
     let r = j.data.receipts[i].clone();
     let t = &r.tree;
-    let retire = r.retirement.context("missing evidence")?;
+    let retire = r.retirement.clone().context("missing evidence")?;
     let rule = j
         .data
         .rules
@@ -820,7 +859,8 @@ fn purge(j: &mut Journal, i: usize, ctx: &Contexts<'_>) -> Result<()> {
         current.refresh()? == current && digest == retire.digest,
         "checkout changed"
     );
-    check_idle(j, ctx.processes, &current, &t.path)?;
+    let ended = j.data.release_time(t);
+    check_unused(j, ctx.processes, &r, &current, ended)?;
     // Anyone can move a branch on this computer at any moment, up to the last
     // look before Git removes the worktree. Work that left the branch and came
     // back waits again. A merged PR stays merged.
@@ -847,21 +887,18 @@ fn purge(j: &mut Journal, i: usize, ctx: &Contexts<'_>) -> Result<()> {
     copies::complete(saved.as_ref(), &extras.ignored, &caches)?;
     // Scheduled removal covers only the generated folders in the rule.
     let before = disk::settled(&j.dir)?;
-    let ended = j.data.release_time(t);
     j.mark(i, Phase::Removing, ctx.now)?;
     for (rel, digest) in &retire.generated {
         let folder = staged.join(rel);
         let frozen = disk::manifest(&folder)?;
         ensure!(frozen.matches(digest), "generated_files_changed");
-        check_idle(j, ctx.processes, &current, &t.path)?;
-        no_session_since(j, t, ended)?;
+        check_unused(j, ctx.processes, &r, &current, ended)?;
         merged()?;
         disk::discard(&folder, &frozen)?;
     }
     let Extras { carried, ignored } = extras;
     if !carried.entries.is_empty() || !ignored.entries.is_empty() {
-        check_idle(j, ctx.processes, &current, &t.path)?;
-        no_session_since(j, t, ended)?;
+        check_unused(j, ctx.processes, &r, &current, ended)?;
         merged()?;
         // Deleting the folders above took a while. The main checkout must
         // still have each of the carried ones, because it keeps the only
@@ -906,13 +943,12 @@ fn finish_checkout(
     let r = j.data.receipts[i].clone();
     let t = &r.tree;
     let staged = j.stage(&r.id);
-    let retire = r.retirement.context("missing evidence")?;
+    let retire = r.retirement.clone().context("missing evidence")?;
     ensure!(
         current.refresh()? == *current && disk::vacant(&t.path),
         "checkout changed"
     );
-    check_idle(j, checks.host, current, &t.path)?;
-    no_session_since(j, t, ended)?;
+    check_unused(j, checks.host, &r, current, ended)?;
     let remove = [
         "worktree",
         "remove",
@@ -921,6 +957,14 @@ fn finish_checkout(
     ];
     copies::unchanged(&j.dir, &r.id, &staged)
         .with_context(|| format!("Recover with botmop restore {}", r.id))?;
+    // Comparing the files takes a while, and a chat can start meanwhile.
+    // Another full look would take long enough for a file to change unseen, so
+    // this reads only the agents' records.
+    let no_chat_now = || -> Result<()> {
+        let chats = checks.host.chats();
+        ensure!(!chats.open_moved(&t.path, &current.path), "chat_open");
+        no_chat_since(&chats, &t.path, &current.path, r.created)
+    };
     match retire.evidence {
         // A person chose this one. A rule has shown the merge again already.
         Evidence::Integrated { base, tip, days } if retire.grant.is_none() => {
@@ -931,11 +975,13 @@ fn finish_checkout(
                 "Staged worktree or base changed. Recover with botmop restore {}",
                 r.id
             );
+            no_chat_now()?;
             (checks.merged)()?;
             git::with_ignores(&t.repo, &staged, &remove)?;
         }
         _ => {
             current.pristine(&BTreeMap::new())?;
+            no_chat_now()?;
             // A branch can move at any moment, so this is the last look.
             (checks.merged)()?;
             git::run(&t.repo, &remove)?;
@@ -1099,6 +1145,9 @@ fn run_rule(
             let (digest, _) = read_files(t, t.owner, &generated, rule)?;
             let proof = merge_proof(t, rule, ctx.provider, now)?;
             let mut seen = serde_json::to_vec(&(t, &proof.evidence, &digest, &generated))?;
+            if let Some(at) = activity.chats.used(&t.path) {
+                seen.extend(at.to_le_bytes());
+            }
             if agents.is_some() {
                 // Also notice a change that leaves every file as it was.
                 seen.extend(latest.to_le_bytes());
@@ -1188,9 +1237,10 @@ pub fn run(
     if j.data.paused {
         return Ok(vec!["Cleanup is paused.".into()]);
     }
-    let mut log = vec![];
+    let initial = p.snapshot();
+    let mut log = Vec::from_iter(initial.chats.note());
     let ctx = Contexts {
-        initial: p.snapshot(),
+        initial,
         processes: p,
         provider,
         now,

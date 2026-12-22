@@ -22,6 +22,7 @@ GitHub PR or local merge ─── merged rule only ─────────�
 | [carried](../src/carried.rs) | Recognize what an agent tool copied from the main checkout, and list the other ignored files |
 | [disk](../src/disk.rs) | Account for private storage, record outlines and manifests, anchor filesystem operations to directory handles and rename without overwriting |
 | [artifact](../src/artifact.rs) | Check supported output formats and identify entries that require individual review |
+| [chats](../src/chats.rs) | Read which folders Claude Code and Codex chats use, and when, from the records both agents keep |
 | [activity](../src/activity.rs) | Capture local process and open-path evidence from `ps` and `lsof` on macOS or `/proc` on Linux |
 | [inventory](../src/inventory.rs) | Combine checks into a report and prevent overlapping output estimates |
 | [policy](../src/policy.rs) | Apply observation windows and explain reason codes |

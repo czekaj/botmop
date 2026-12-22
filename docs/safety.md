@@ -45,13 +45,13 @@ A [merged PR rule](automation.md#merged-pull-requests) removes finished worktree
 | --- | --- |
 | Its work is merged: one merged PR matches its branch and last commit, or that commit has been in the target branch on this computer for three days, [whichever the rule asks for](automation.md#choose-how-you-merge) | It has another commit, no matching PR or local merge, a merge that was undone, or no branch |
 | Every recorded session in it ended, at least one of them since you approved the rule | A session is open, or none was recorded |
-| Nothing changed for the idle period you approved, and no program is using it | Something changed, or a program runs in it or has a file open there |
+| Nothing changed for the idle period you approved, no chat used it, and no program is using it | Something changed, a [chat](#chats) used it or is open there, or a program runs in it or has a file open there |
 | Everything in it is in Git, can be rebuilt, or exactly matches the main checkout | It has a local change, an untracked file, an ignored file that Botmop doesn’t recognize and the rule doesn’t [copy first](automation.md#copy-other-ignored-files), or a Swift `.build` folder with a dependency’s repository |
 | It isn’t locked in Git or pinned in Botmop | It is locked or pinned |
 
 Ordinary worktrees need 24 quiet hours instead of a chosen number of days. They don’t need a recorded session, and a copy from the main checkout counts as an extra file there.
 
-**Codex and Claude Code can stay open, so the session record matters.** [Set up the session hooks](automation.md#finished-codex-and-claude-code-worktrees) before you approve the rule, then end the sessions that started earlier. Botmop can miss a session that nobody recorded and that sits idle without a program or an open file in its worktree. Removal then takes the folder away from that session. Its commits stay on the branch, and any uncommitted change would have kept the worktree.
+**Codex and Claude Code can stay open, so the session record matters.** [Set up the session hooks](automation.md#finished-codex-and-claude-code-worktrees) before you approve the rule, then end the sessions that started earlier. Botmop also reads [the agents’ own records of their chats](#chats). It can still miss a chat that neither names the worktree nor has a program or an open file there. Removal then takes the folder away from that chat. Its commits stay on the branch, and any uncommitted change would have kept the worktree.
 
 Botmop first moves the worktree to private storage, where you can [undo the move](#recovery) for at least an hour. Then it repeats every check and lets Git remove the worktree. The branch stays.
 
@@ -102,13 +102,28 @@ Botmop checks ignored, untracked directories in registered Git worktrees. Each p
 
 - **Git** reports local changes, untracked work, a lock, an operation in progress, notes from a merge or rebase that may not be finished, hidden index flags, submodules or unsupported settings.
 - **The Codex app** still manages the worktree. It keeps a record of the thread in the worktree’s folder inside `.git`, and while that record is there Botmop leaves the worktree to the app. Files covered by [Git’s ignore rules](https://git-scm.com/docs/gitignore), such as `.DS_Store`, don’t count as untracked work. A repository can override your personal excludes file. They still keep the [merged PR rule](automation.md#merged-pull-requests) from removing the worktree, and only the project’s own rules can mark a folder as generated.
-- **Activity** includes a recorded open session and a program using the worktree, such as a running agent. Botmop also skips pinned worktrees and those it can’t inspect.
+- **Activity** includes a recorded open session, a [chat](#chats) that is open in the worktree and a program using it, such as a running agent. Botmop also skips pinned worktrees and those it can’t inspect.
+- **A recent chat** counts like a recent change, even when no file changed.
 - **Files** include unexpected symlinks and hard links, special files, another owner or a different volume.
 - <a id="local-data-names"></a>**Names that mean local data or credentials** include `.env` files, databases such as `notes.db`, keys and certificates, `.npmrc`, logs, backups, test results and folders called `secrets`, `coverage` or `.wrangler`. A sample of its settings that an npm or pnpm package ships, `.env.sample` or `.env.example` beside its `package.json`, can go with the install. So can a package’s own folders with such names, such as `Log`, when each file in them passes.
 - **Something changed** after review, such as the checkout, folder, parent directory, permissions, contents or PR.
 - **Staging failed.** Botmop needs private storage on the same volume. It won’t copy files across devices and delete the originals.
 
-**Codex and Claude Code can stay open during interactive cleanup.** Scripted `botmop clean` runs skip worktrees held by an open agent app or queue eligible folders with `--when-quiet`. A worktree that has been idle long enough is eligible unless a program is using it or a session recorded there is still open. [Scheduled cleanup](automation.md#agent-sessions) of an agent’s worktree also needs a record that every session there ended. Botmop checks local processes, open files, working directories and recorded session events. It can’t see an agent that waits in a worktree without an open file there, so read the list before you confirm. It can also miss custom app locations, other users and remote jobs. On Linux, it also finds your own programs in a container that shares the worktree. If Codex or Claude Code hides its open files on Linux, Botmop holds every worktree until it quits. Other programs that hide their files can go unnoticed. Avoid automation on shared machines, network mounts and untrusted repositories.
+**Codex and Claude Code can stay open during interactive cleanup.** Scripted `botmop clean` runs skip worktrees held by an open agent app or queue eligible folders with `--when-quiet`. A worktree that has been idle long enough is eligible unless a program is using it, or a chat or recorded session there is still open. [Scheduled cleanup](automation.md#agent-sessions) of an agent’s worktree also needs a record that every session there ended. Botmop checks local processes, open files, working directories, recorded session events and the agents’ own records of their chats. Read the list before you confirm, because it can miss an agent that waits without any of these in the worktree. It can also miss custom app locations, other users and remote jobs. On Linux, it also finds your own programs in a container that shares the worktree. If Codex or Claude Code hides its open files on Linux, Botmop holds every worktree until it quits. Other programs that hide their files can go unnoticed. Avoid automation on shared machines, network mounts and untrusted repositories.
+
+### Chats
+
+**Botmop reads which folders your Claude Code and Codex chats use, when each was last used and which chats are open.** It needs no setup, and older chats count too. It never reads what was said and never writes to an agent’s folder.
+
+| Agent | What Botmop reads |
+| --- | --- |
+| Claude Code, in `~/.claude` or `CLAUDE_CONFIG_DIR` | The list of running sessions, and the names and dates of the chat files for each folder |
+| Codex, in `~/.codex` or `CODEX_HOME` | The folder, worktree and date of each chat in its database, and which chats an app has open |
+
+- An open chat holds the worktree it works in. After it closes, the idle period counts from its last use.
+- A chat that starts while Botmop works stops the cleanup, up to the moment the deletion begins.
+- A Codex chat that started in the main checkout counts for the worktree Codex linked it to. A Claude Code chat counts for the folder it started in, and for a worktree its session moved to.
+- Neither agent promises to keep these records as they are. When Botmop finds something it doesn’t know, it says “Botmop can't read Codex chats” or the same for Claude Code. Look for open chats yourself before you clean, because the list doesn’t show them.
 
 ## Estimates
 
@@ -175,6 +190,6 @@ Both interactive removal and the [merged PR rule](automation.md#merged-pull-requ
 
 **Keep the state directory while receipts are pending.** It can contain staged files and [copies of local files](#local-files), which may include secrets. The default is `~/.local/state/botmop`, or `$XDG_STATE_HOME/botmop` when set. The journal stores paths, file identities, commit IDs, content hashes, rules, hashed session IDs and decisions.
 
-The scanner runs locally without telemetry, agent transcripts or builds. Only a rule for merged PRs contacts GitHub. It uses `gh` to read repository and PR metadata, including source branch names.
+The scanner runs locally, without telemetry or builds. It reads the folders and dates of your [Claude Code and Codex chats](#chats), and never what was said. Only a rule for merged PRs contacts GitHub. It uses `gh` to read repository and PR metadata, including source branch names.
 
 Before uninstalling, [stop the hourly job](automation.md#change-or-stop-automation), remove hooks you configured and resolve pending receipts. Restore any worktree whose local files you still need first. Deleting the state directory deletes their copies.

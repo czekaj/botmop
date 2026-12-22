@@ -254,6 +254,7 @@ pub(super) fn brief(code: &str, row: &Row, report: &Report) -> String {
         "activity_unavailable" => "Activity unknown",
         "in_use" => "In use",
         "session_open" => "Open session",
+        "chat_open" => "Open chat",
         OFFERED => "Install, unselected",
         "empty" => "Nothing to clean",
         "no_outputs" => "Nothing to clean",
@@ -462,6 +463,9 @@ pub fn report(r: &Report, plan: bool, width: usize, color: bool) {
     }
     for warning in &r.warnings {
         eprintln!("Skipped check · {}", safe(warning));
+    }
+    for note in &r.notes {
+        eprintln!("{note}");
     }
 }
 /// What a cleanup leaves alone, said where unmerged work is named.

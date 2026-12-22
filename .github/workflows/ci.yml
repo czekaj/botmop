@@ -23,7 +23,8 @@ jobs:
         # cancelled before they start. Return to it once they start promptly.
         os: [macos-15-intel, ubuntu-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    # The tests alone take 5 to 15 minutes on these Macs.
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
