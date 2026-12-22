@@ -964,6 +964,7 @@ fn auto(cli: &Cli, auto: &Auto, mut form: Option<ui::Wizard>) -> Result<()> {
         botmop::id(&serde_json::to_vec(&(&repo, &root, &action, created))?)
     );
     let rule = Rule {
+        auto: false,
         id: id.clone(),
         created,
         repo,
@@ -1150,16 +1151,18 @@ fn run(structured: bool) -> Result<()> {
     // another Botmop command.
     let result = Journal::open(dir.clone()).and_then(|mut j| {
         let before = report::before(&j.data);
-        let log = maintenance::run(&mut j, &System, &Github, now);
+        let run = maintenance::check(&mut j, &System, &Github, now);
         changes = report::changes(&before, &j.data);
-        log
+        run
     });
     let error = result.as_ref().err().filter(|e| !report::busy(e));
     if result.is_ok() || error.is_some() {
         let check = Check {
             at: now,
             failure: error.map(|e| format!("{e:#}")),
-            events: result.as_ref().cloned().unwrap_or_default(),
+            events: result.as_ref().map_or(vec![], |r| r.log.clone()),
+            waiting: result.as_ref().map_or(vec![], |r| r.waiting.clone()),
+            problems: result.as_ref().map_or(vec![], |r| r.problems.clone()),
         };
         if let Err(e) = check.save(&dir) {
             eprintln!("botmop · result not saved: {}", safe(&format!("{e:#}")));
@@ -1171,7 +1174,7 @@ fn run(structured: bool) -> Result<()> {
     if let Err(e) = sent {
         eprintln!("botmop · report not sent: {}", safe(&format!("{e:#}")));
     }
-    write_log(&result?, structured)
+    write_log(&result?.log, structured)
 }
 #[derive(Clone, Copy, Debug, clap::ValueEnum)]
 enum Unit {

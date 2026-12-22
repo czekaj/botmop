@@ -68,6 +68,18 @@ fn explain(code: &str) -> Option<&'static str> {
         "app_open" => "Agent app or helper still running. Quit it and check again",
         "session_open" => "A recorded session is still open",
         "chat_open" => "A Claude Code or Codex chat is open here",
+        "main_chat" => {
+            "A chat is open in the project's main folder, and nothing shows whether it uses this worktree"
+        }
+        "claude_chats" => "Botmop can't read Claude Code's chats",
+        "codex_chats" => "Botmop can't read Codex's chats",
+        "next_check" => "Botmop didn't run for a while. The next check decides",
+        "put_back" => "It was just put back. The next check decides",
+        "github_failed" => "GitHub didn't say whether its pull request was merged",
+        "not_merged" => "Its commits aren't merged",
+        "just_merged" => "Merged less than three days ago",
+        "pull_request_open" => "Its pull request is still open",
+        "no_main_branch" => "No main branch found",
         "owner_unknown" => "Conflicting owner evidence",
         "downloads_off" => "An install. Choose it on the cleanup screen or add --downloads",
         "shared_space" => "Shares its disk space with copies in other folders",

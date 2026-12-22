@@ -30,6 +30,7 @@ GitHub PR or local merge ─── merged rule only ─────────�
 | [arrival](../src/arrival.rs) | Read when a worktree’s work reached a branch on this computer, and whether it is still there |
 | [journal](../src/journal.rs) | Persist grants, session observations, pins and receipts |
 | [maintenance](../src/maintenance.rs) | Revalidate, stage, restore and remove approved items |
+| [auto](../src/maintenance/auto.rs) | Check the worktrees that the automatic setting covers, and put back what fails its last check |
 | [removal](../src/removal.rs) | Model the chosen method and ask macOS to move a staged folder to Trash |
 | [report](../src/report.rs) | Describe what a scheduled check changed and post it to a chat webhook |
 | [setup](../src/setup.rs) | Collect and confirm cleanup preferences and repository rules |
@@ -54,6 +55,19 @@ Queued jobs and rules keep the method approved at setup.
 - **Permanent deletion** reads every file in the staged folder into a fresh manifest, then walks it in reverse. Botmop compares each file’s contents with the manifest before unlinking it. New entries prevent removal of their parent directory.
 - **Interactive worktree removal** rechecks inactivity, local changes, the checkout stamp and the current base. Botmop copies the files that Git doesn’t have and nothing can rebuild, reads each copy back, and only then moves the worktree. Git removes the checkout. The branch and recovery reference remain. Each copy has its own folder and record under `copies`, named after the receipt. The journal doesn’t mention it, because an earlier version would drop that and never delete the copy.
 - **Scheduled worktree removal** uses a verified merge and an undo window. GitHub shows the merge, or for a `local` rule Git’s log of the target branch does. Such a rule names no repository in `remote`, so an earlier version skips it. It rejects extra ignored files, unless the rule’s `ignored` field says to copy them first. Botmop records each such file before the move, copies them once the undo window ends, and compares each with its record as it deletes it. An earlier version drops that field and rejects the files. A rule covers either ordinary or agent worktrees. The journal keeps an agent rule’s branch prefix and quiet days in `agents` and leaves the ordinary `prefix` empty, which matches nothing in an earlier version. A session that starts during the final checks restarts the quiet period, even if it has already ended. Botmop records an agent worktree’s owner before the move, because the path in private storage no longer shows it. Both paths use Git’s worktree commands.
+
+## The automatic setting
+
+**No command or screen turns this on yet.** The hourly check already knows how to follow it. The journal can hold one `auto` setting with the quiet days and the projects it covers, and it stands in for a rule for each project. It differs from a rule in these ways.
+
+- **What it covers.** It takes the worktrees that Codex and Claude Code made in those projects, wherever they are. It leaves a person’s own worktrees alone.
+- **Who uses a worktree.** It goes by the records both agents keep, not by session hooks. Without records it can read, that agent’s worktrees wait. So does a worktree without a record of any chat while a chat is open in the main checkout.
+- **What counts as merged.** A pull request that GitHub shows as merged counts at once. Work that reached the main branch another way counts after three days there.
+- **Ignored files.** Test reports, coverage and logs go like other ignored files, after a copy. A name that means local data or credentials keeps the worktree.
+- **A failed check in the undo hour.** The worktree goes back to its place, and the next check may take it again. When only GitHub’s answer or an agent’s records are missing, it stays aside for up to a day first.
+- **A gap.** After more than two hours without a check, the next one neither takes nor deletes a worktree. The check after that decides.
+
+The check saves why each worktree waits in `last-check.json`. A file named `off` in the state directory asks a running check to stop, put everything back and turn the setting off. An earlier version refuses a journal with the setting, so it can’t drop a part of it.
 
 ## Trust boundary
 

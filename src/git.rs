@@ -121,6 +121,33 @@ fn branches(listed: &str) -> BTreeMap<&str, &str> {
         })
         .collect()
 }
+/// The branch that work is merged into, whether that is the one on origin, and
+/// where it is.
+fn target(listed: &str) -> Option<(&str, bool, &str)> {
+    let tips = branches(listed);
+    let remote = origin_head(listed);
+    if tips.contains_key("origin")
+        || (remote.is_none() && tips.contains_key("refs/remotes/origin/HEAD"))
+    {
+        return None;
+    }
+    let has_origin = tips.keys().any(|r| r.starts_with("refs/remotes/origin/"));
+    let prefix = if has_origin {
+        "refs/remotes/origin/"
+    } else {
+        "refs/heads/"
+    };
+    let choices = remote.map_or(&["main", "master"][..], |_| remote.as_slice());
+    choices.iter().find_map(|&name| {
+        let tip = tips.get(format!("{prefix}{name}").as_str())?;
+        Some((name, has_origin, *tip))
+    })
+}
+/// The name of that branch in a project.
+pub fn main_branch(repo: &Path) -> Result<String> {
+    let listed = tips(repo)?;
+    Ok(target(&listed).context("no_main_branch")?.0.into())
+}
 fn origin_head(listed: &str) -> Option<&str> {
     listed.lines().find_map(|line| {
         line.strip_prefix("refs/remotes/origin/HEAD ")?
@@ -570,24 +597,7 @@ impl Tree {
     /// The same base for the list, confirmation and final check. A local
     /// branch can include work that hasn't reached the remote yet.
     pub(crate) fn base(&self, listed: &str) -> Option<(String, String)> {
-        let tips = branches(listed);
-        let remote = origin_head(listed);
-        if tips.contains_key("origin")
-            || (remote.is_none() && tips.contains_key("refs/remotes/origin/HEAD"))
-        {
-            return None;
-        }
-        let has_origin = tips.keys().any(|r| r.starts_with("refs/remotes/origin/"));
-        let prefix = if has_origin {
-            "refs/remotes/origin/"
-        } else {
-            "refs/heads/"
-        };
-        let choices = remote.map_or(&["main", "master"][..], |_| remote.as_slice());
-        let (name, tip) = choices.iter().find_map(|&name| {
-            tips.get(format!("{prefix}{name}").as_str())
-                .map(|&tip| (name, tip))
-        })?;
+        let (name, has_origin, tip) = target(listed)?;
         if self.branch.as_deref() == Some(name) {
             return None;
         }

@@ -37,6 +37,9 @@ pub struct Chats {
     /// The same for Claude Code, which names a folder in its own way, and
     /// whether one of the chats there is open.
     named: BTreeMap<String, (u64, bool)>,
+    /// Where chats started that may have gone on to a worktree without a record
+    /// of that. It has when one was last used and whether one is open.
+    loose: BTreeMap<PathBuf, (u64, bool)>,
     pub claude: Records,
     pub codex: Records,
 }
@@ -76,6 +79,15 @@ impl Chats {
             next.is_some_and(|p| p.starts_with(place))
                 || self.names(place, now).any(|(_, open)| open)
         })
+    }
+    /// Whether a chat that started in the main checkout is open or was used
+    /// since then, and could work in any of its worktrees. Only a look at what
+    /// runs shows an open Codex chat, but each use has its time.
+    pub fn active_in_main(&self, repo: &Path, worktrees: &[PathBuf], since: u64) -> bool {
+        let below = self.loose.range(repo.to_owned()..);
+        let below = below.take_while(|(p, _)| p.starts_with(repo));
+        let mut main = below.filter(|(p, _)| !worktrees.iter().any(|w| p.starts_with(w)));
+        main.any(|(_, (at, open))| *open || *at >= since)
     }
     /// When a chat last used this folder, or nothing without a record of one.
     pub fn used(&self, path: &Path) -> Option<u64> {
@@ -138,6 +150,11 @@ impl Chats {
             .map(|(_, seen)| *seen)
     }
 
+    fn start(&mut self, path: &Path, at: u64, open: bool) {
+        let (last, any) = self.loose.entry(real(path)).or_default();
+        *last = at.max(*last);
+        *any |= open;
+    }
     /// A chat used this folder. The path in a record can lead through a link.
     fn add(&mut self, path: &Path, at: u64, open: bool) {
         for path in BTreeSet::from([path.to_owned(), real(path)]) {
@@ -177,6 +194,7 @@ impl Chats {
             };
             self.add(&session.cwd, session.at, session.running);
             if session.running {
+                self.start(&session.cwd, session.at, true);
                 live.insert(session.id);
             }
         }
@@ -235,6 +253,7 @@ impl Chats {
     fn threads(&mut self, dir: &Path, locks: &Path, files: &BTreeSet<PathBuf>) -> Result<()> {
         // Many chats share a few folders.
         let mut places: BTreeMap<String, (u64, bool)> = BTreeMap::new();
+        let mut starts = places.clone();
         read(&dir.join("state_5.sqlite"), |db| {
             let mut rows = db.prepare(
                 "SELECT t.id, t.cwd, t.updated_at, a.identity_key
@@ -249,6 +268,11 @@ impl Chats {
                 let attached: Option<String> = row.get(3)?;
                 // The app has this file open while a chat is loaded.
                 let open = files.contains(&locks.join(format!("{id}.lock")));
+                if attached.is_none() {
+                    let (last, any) = starts.entry(started.clone()).or_default();
+                    *last = at.max(*last);
+                    *any |= open;
+                }
                 for place in [Some(started), attached].into_iter().flatten() {
                     let (last, any) = places.entry(place).or_default();
                     *last = at.max(*last);
@@ -261,6 +285,11 @@ impl Chats {
             // A chat on another computer has a path from there.
             if Path::new(&place).is_absolute() {
                 self.add(Path::new(&place), at, open);
+            }
+        }
+        for (place, (at, open)) in starts {
+            if Path::new(&place).is_absolute() {
+                self.start(Path::new(&place), at, open);
             }
         }
         Ok(())

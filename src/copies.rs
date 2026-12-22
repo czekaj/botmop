@@ -185,13 +185,16 @@ pub fn set_limit(dir: &Path, days: u64) -> Result<()> {
 /// have to pass their own check, so one with someone's file in it doesn't.
 /// Any other cache says so with the tag that build tools share.
 pub fn rebuilt(t: &Tree, rel: &Path) -> bool {
-    artifact::cache_tag(&t.path.join(rel).join("CACHEDIR.TAG")).is_ok()
-        || Kind::at(rel).is_some_and(|kind| artifact::verify(t, rel, kind).is_ok())
+    let path = t.path.join(rel);
+    path.symlink_metadata().is_ok_and(|m| m.is_dir())
+        && (artifact::cache_tag(&path.join("CACHEDIR.TAG")).is_ok()
+            || Kind::at(rel).is_some_and(|kind| artifact::verify(t, rel, kind).is_ok()))
 }
 
 /// The folders that say they are a cache, among files that a rule takes along.
 /// A copy leaves these out, so the tag has to be the recorded one, not one
-/// that a program just wrote.
+/// that a program just wrote. Nothing makes a log or a test report in one
+/// again, so everything around those is listed instead of the folder.
 pub fn caches(t: &Tree, found: &Manifest) -> BTreeSet<PathBuf> {
     let recorded = |e: &disk::Entry, text: &[u8]| {
         artifact::tags_cache(text) && blake3::hash(text).to_hex().as_str() == e.digest
@@ -201,8 +204,31 @@ pub fn caches(t: &Tree, found: &Manifest) -> BTreeSet<PathBuf> {
             && disk::read(&t.path.join(&e.relative), 8192).is_ok_and(|text| recorded(e, &text))
     });
     let folders = tagged.filter_map(|e| e.relative.parent());
-    let inside = folders.filter(|p| !p.as_os_str().is_empty());
-    inside.map(Path::to_path_buf).collect()
+    let mut out = BTreeSet::new();
+    for folder in folders.filter(|p| !p.as_os_str().is_empty()) {
+        let inside = || {
+            found
+                .entries
+                .iter()
+                .filter(|e| e.relative.starts_with(folder))
+        };
+        let kept: BTreeSet<&Path> = inside()
+            .filter(|e| !e.directory && reported(folder, &e.relative))
+            .flat_map(|e| e.relative.ancestors())
+            .collect();
+        if kept.is_empty() {
+            out.insert(folder.to_path_buf());
+            continue;
+        }
+        let others = inside().filter(|e| !kept.contains(e.relative.as_path()));
+        out.extend(others.map(|e| e.relative.clone()));
+    }
+    out
+}
+/// Whether something in this folder has the name of a log or a test report.
+fn reported(folder: &Path, rel: &Path) -> bool {
+    let below = rel.strip_prefix(folder).unwrap_or(rel);
+    below.iter().any(|part| artifact::report(Path::new(part)))
 }
 /// Nothing else has these files, so the copy has to hold the very version that
 /// goes. A program can write to one while Botmop copies it, and then put the
@@ -215,7 +241,7 @@ pub fn complete(saved: Option<&Saved>, found: &Manifest, caches: &BTreeSet<PathB
             Some(Content::File { digest, .. }) => e.link.is_none() && *digest == e.digest,
             Some(Content::Link(to)) => e.link.as_ref() == Some(to),
             Some(Content::Folder) => false,
-            None => e.relative.ancestors().skip(1).any(|p| caches.contains(p)),
+            None => e.relative.ancestors().any(|p| caches.contains(p)),
         };
         ensure!(same, "copy_incomplete");
     }
@@ -262,7 +288,7 @@ pub fn save(
             // Every package manager fills this folder again. A socket or a pipe
             // that a stopped server left behind holds nothing.
             let holds = m.is_dir() || m.is_file() || m.is_symlink();
-            if !holds || rel.ends_with("node_modules") || (m.is_dir() && rebuilt(rel)) {
+            if !holds || rel.ends_with("node_modules") || rebuilt(rel) {
                 if m.is_dir() {
                     walk.skip_current_dir();
                 }
