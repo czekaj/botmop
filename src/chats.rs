@@ -338,10 +338,11 @@ fn session(path: &Path) -> Result<Option<Session>> {
         let pid = pid.and_then(rustix::process::Pid::from_raw);
         let cwd = PathBuf::from(record["cwd"].as_str().context("no folder")?);
         ensure!(cwd.is_absolute(), "no folder");
-        // It writes milliseconds.
-        let time = |key: &str| match &record[key] {
-            serde_json::Value::Null => Ok(None),
-            at => at.as_u64().map(|ms| Some(ms / 1000)).context("no date"),
+        // It writes milliseconds. A date may be left out, but not be empty.
+        let time = |key: &str| {
+            let at = record.get(key);
+            at.map(|at| at.as_u64().map(|ms| ms / 1000).context("no date"))
+                .transpose()
         };
         let at = time("updatedAt")?.max(time("startedAt")?);
         Ok(Some(Session {
@@ -621,7 +622,7 @@ mod tests {
     }
     #[test]
     fn claude_records_in_another_form_are_unreadable() {
-        let changes: [&dyn Fn(&Home); 9] = [
+        let changes: [&dyn Fn(&Home); 10] = [
             &|h| fs::remove_dir(h.at("claude/sessions")).unwrap(),
             &|h| fs::remove_dir_all(h.at("claude/projects")).unwrap(),
             &|h| h.write("claude/sessions/12.json", "{\"pid\":", NOW),
@@ -642,6 +643,11 @@ mod tests {
             &|h| {
                 let record =
                     r#"{"pid":12,"sessionId":"a","cwd":"/a","startedAt":1,"updatedAt":-1}"#;
+                h.write("claude/sessions/12.json", record, NOW)
+            },
+            &|h| {
+                let record =
+                    r#"{"pid":12,"sessionId":"a","cwd":"/a","startedAt":1,"updatedAt":null}"#;
                 h.write("claude/sessions/12.json", record, NOW)
             },
             &|h| {

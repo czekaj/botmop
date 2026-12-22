@@ -6,7 +6,7 @@
 - Stop a cleanup or a scheduled removal when a chat starts in the worktree meanwhile, including during the undo hour.
 - Say so when Botmop can’t read an agent’s chats, such as after an update changed how the agent keeps them. Cleanup works as before then, so look for open chats yourself.
 - Rules you approved for agent worktrees still need the session hooks. A chat now restarts their quiet period too.
-- If you schedule Botmop, check that the job runs this version. If you set `CLAUDE_CONFIG_DIR` or `CODEX_HOME`, add it to the job too, or the job looks for chats in the usual folder.
+- If you schedule Botmop, check that the job runs this version. If you set `CLAUDE_CONFIG_DIR` or `CODEX_HOME`, add it to the job too, or the job looks for chats in the usual folder. Then load the job again: on a Mac with `launchctl bootout gui/$(id -u)/dev.botmop.hourly` followed by the `launchctl bootstrap` command from the guide, and on Linux with `systemctl --user daemon-reload`.
 
 ## 0.3.7
 
