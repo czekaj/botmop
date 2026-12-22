@@ -8035,6 +8035,9 @@ impl Host for AgentRecords<'_> {
         }
         self.activity()
     }
+    fn chats(&self) -> Chats {
+        self.snapshot().chats
+    }
 }
 #[test]
 fn a_recent_or_open_chat_holds_a_worktree_whose_files_are_old() {
@@ -8097,7 +8100,10 @@ fn a_chat_that_starts_during_a_cleanup_keeps_the_folder() {
 }
 #[test]
 fn a_chat_that_starts_during_a_removal_by_hand_keeps_the_worktree() {
-    for (at, brief) in [(1, false), (2, false), (2, true), (3, false), (3, true)] {
+    // The last look comes after every file was compared once more.
+    let looks = [(1, false), (2, false), (2, true)];
+    let aside = [(3, false), (3, true), (4, false), (4, true)];
+    for (at, brief) in looks.into_iter().chain(aside) {
         let mut f = with_local_files();
         let plan = f.review().unwrap();
         let tree = f.tree.path.clone();
@@ -8118,7 +8124,7 @@ fn a_chat_that_starts_during_a_removal_by_hand_keeps_the_worktree() {
         };
         let e = botmop::policy::reason(&e);
         assert!(e.contains(expected), "{at}: {e}");
-        if at == 3 {
+        if at >= 3 {
             maintenance::restore(&mut f.j, "R000001", f.now).unwrap();
         }
         assert!(tree.join(".env").is_file(), "{at}");
@@ -8157,6 +8163,40 @@ fn a_chat_during_the_undo_hour_keeps_a_worktree() {
             assert!(tree.join("dist/index.html").is_file());
         }
     }
+}
+#[test]
+fn a_chat_that_starts_right_before_a_scheduled_removal_stops_it() {
+    let mut last = 0;
+    for chat in [false, true] {
+        let mut f = finished(CLAUDE);
+        let mut agents = AgentRecords::new(&f);
+        for hour in &CHECKS[..3] {
+            check_at(&mut f, &agents, *hour);
+        }
+        let (tree, at) = (f.tree.path.clone(), f.now + 102 * HOUR);
+        let starts = |agents: &AgentRecords| agents.wrote(&tree, "one", at);
+        let before = agents.looks.get();
+        if chat {
+            (agents.at, agents.act) = (before + last, &starts);
+        }
+        let log = check_at(&mut f, &agents, 102);
+        last = agents.looks.get() - before;
+        assert_eq!(log.contains("Held"), chat, "{log}");
+        assert_eq!(log.contains("Removed checkout"), !chat, "{log}");
+        assert_eq!(f.j.stage("R000001").exists(), chat);
+    }
+}
+#[test]
+fn a_scheduled_run_says_whose_chats_it_cannot_read() {
+    let mut f = finished(CLAUDE);
+    let agents = AgentRecords::new(&f);
+    assert!(!check_at(&mut f, &agents, 0).contains("chats"));
+    // Chats without the database that says where they work.
+    fs::create_dir(agents.dir.join("codex/sessions")).unwrap();
+    let log = check_at(&mut f, &agents, 1);
+    let note = "Botmop can't read Codex chats. Check for open ones yourself.";
+    assert_eq!(log.matches(note).count(), 1, "{log}");
+    assert!(log.contains("Waiting · Quiet for 0 of 3 days"), "{log}");
 }
 #[test]
 fn a_short_chat_while_a_rule_sets_a_worktree_aside_stops_it() {

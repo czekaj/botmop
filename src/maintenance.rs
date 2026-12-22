@@ -4,7 +4,9 @@ use crate::{
     activity::Activity,
     arrival::Arrival,
     artifact::Kind,
-    carried, copies,
+    carried,
+    chats::Chats,
+    copies,
     disk::{self, Manifest},
     git::{self, Owner, Tree},
     inventory::{self, Options},
@@ -32,6 +34,10 @@ pub struct Control<'a> {
 
 pub trait Host {
     fn snapshot(&self) -> Activity;
+    /// The agents' records alone, without a look at what runs.
+    fn chats(&self) -> Chats {
+        self.snapshot().chats
+    }
     fn trash(&self, _: &Path) -> Result<std::path::PathBuf> {
         bail!("Trash unavailable")
     }
@@ -47,6 +53,9 @@ impl Host for System {
     }
     fn snapshot(&self) -> Activity {
         Activity::observe()
+    }
+    fn chats(&self) -> Chats {
+        Chats::read(&BTreeSet::new())
     }
     fn now(&self, began: u64) -> u64 {
         crate::now().max(began)
@@ -64,6 +73,9 @@ impl Host for WithoutApps<'_> {
     }
     fn snapshot(&self) -> Activity {
         self.0.snapshot().without_apps()
+    }
+    fn chats(&self) -> Chats {
+        self.0.chats()
     }
     fn now(&self, began: u64) -> u64 {
         self.0.now(began)
@@ -89,8 +101,8 @@ fn check_idle(j: &mut Journal, p: &dyn Host, t: &Tree, additional: &Path) -> Res
 }
 /// A chat that was used since the work began counts even if it has ended. The
 /// folder's files are at `at` now.
-fn no_chat_since(a: &Activity, path: &Path, at: &Path, began: u64) -> Result<()> {
-    let used = a.chats.used_moved(path, at);
+fn no_chat_since(chats: &Chats, path: &Path, at: &Path, began: u64) -> Result<()> {
+    let used = chats.used_moved(path, at);
     ensure!(used.is_none_or(|used| used < began), "session_ran");
     Ok(())
 }
@@ -114,7 +126,7 @@ fn check_target(j: &mut Journal, target: &Target, p: &dyn Host, now: u64) -> Res
         "target changed"
     );
     let a = check_idle(j, p, t, &target.path())?;
-    no_chat_since(&a, &t.path, &t.path, now)
+    no_chat_since(&a.chats, &t.path, &t.path, now)
 }
 fn clean_one(
     j: &mut Journal,
@@ -175,9 +187,14 @@ fn clean_one(
         "contents or Git registration changed"
     );
     t.check()?;
+    // This can take a while, so it comes before the last look.
+    let before = match method {
+        Method::Trash => 0,
+        Method::Permanent => disk::settled(&j.dir)?,
+    };
     let a = check_idle(j, p, t, &staged)?;
-    no_chat_since(&a, &t.path, &t.path, now)?;
-    no_chat_since(&a, &original, &staged, now)?;
+    no_chat_since(&a.chats, &t.path, &t.path, now)?;
+    no_chat_since(&a.chats, &original, &staged, now)?;
     ensure!(
         disk::identity(parent)? == target.parent_id && disk::vacant(&original),
         "output recreated"
@@ -192,7 +209,6 @@ fn clean_one(
         j.mark(i, Phase::Trashed, now)?;
         return Ok(Some(id));
     }
-    let before = disk::settled(&j.dir)?;
     j.mark(i, Phase::Removing, now)?;
     disk::discard(&staged, &frozen)?;
     commit_delta(j, i, before, now)?;
@@ -555,7 +571,7 @@ fn still_quiet(j: &mut Journal, rule: &Rule, t: &Tree, at: &Tree, ctx: &Contexts
         j.data.watches.contains_key(&watch_key(rule, t)),
         "session_ran"
     );
-    no_chat_since(&a, &t.path, &at.path, ctx.now)
+    no_chat_since(&a.chats, &t.path, &at.path, ctx.now)
 }
 fn stage_checkout(
     j: &mut Journal,
@@ -711,7 +727,7 @@ pub fn remove_checkout(
         "Worktree or base changed since review"
     );
     let a = check_idle(j, host, t, &t.path)?;
-    no_chat_since(&a, &t.path, &t.path, now)?;
+    no_chat_since(&a.chats, &t.path, &t.path, now)?;
     check_quiet(j, t, plan.days, now)?;
     // A change after this still stops the removal, because every file has to
     // match the review once more at the end.
@@ -771,7 +787,7 @@ fn check_unused(
     let path = &r.tree.path;
     let a = check_idle(j, p, current, path)?;
     ensure!(j.data.release_time(&r.tree) == ended, "session_ran");
-    no_chat_since(&a, path, &current.path, r.created)
+    no_chat_since(&a.chats, path, &current.path, r.created)
 }
 
 fn move_checkout(j: &mut Journal, t: &Tree, mut retirement: Retirement, now: u64) -> Result<usize> {
@@ -941,6 +957,14 @@ fn finish_checkout(
     ];
     copies::unchanged(&j.dir, &r.id, &staged)
         .with_context(|| format!("Recover with botmop restore {}", r.id))?;
+    // Comparing the files takes a while, and a chat can start meanwhile.
+    // Another full look would take long enough for a file to change unseen, so
+    // this reads only the agents' records.
+    let no_chat_now = || -> Result<()> {
+        let chats = checks.host.chats();
+        ensure!(!chats.open_moved(&t.path, &current.path), "chat_open");
+        no_chat_since(&chats, &t.path, &current.path, r.created)
+    };
     match retire.evidence {
         // A person chose this one. A rule has shown the merge again already.
         Evidence::Integrated { base, tip, days } if retire.grant.is_none() => {
@@ -951,11 +975,13 @@ fn finish_checkout(
                 "Staged worktree or base changed. Recover with botmop restore {}",
                 r.id
             );
+            no_chat_now()?;
             (checks.merged)()?;
             git::with_ignores(&t.repo, &staged, &remove)?;
         }
         _ => {
             current.pristine(&BTreeMap::new())?;
+            no_chat_now()?;
             // A branch can move at any moment, so this is the last look.
             (checks.merged)()?;
             git::run(&t.repo, &remove)?;
@@ -1211,9 +1237,10 @@ pub fn run(
     if j.data.paused {
         return Ok(vec!["Cleanup is paused.".into()]);
     }
-    let mut log = vec![];
+    let initial = p.snapshot();
+    let mut log = Vec::from_iter(initial.chats.note());
     let ctx = Contexts {
-        initial: p.snapshot(),
+        initial,
         processes: p,
         provider,
         now,

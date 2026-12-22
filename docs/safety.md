@@ -121,6 +121,7 @@ Botmop checks ignored, untracked directories in registered Git worktrees. Each p
 | Codex, in `~/.codex` or `CODEX_HOME` | The folder, worktree and date of each chat in its database, and which chats an app has open |
 
 - An open chat holds the worktree it works in. After it closes, the idle period counts from its last use.
+- A chat that starts while Botmop works stops the cleanup, up to the moment the deletion begins.
 - A Codex chat that started in the main checkout counts for the worktree Codex linked it to. A Claude Code chat counts for the folder it started in, and for a worktree its session moved to.
 - Neither agent promises to keep these records as they are. When Botmop finds something it doesn’t know, it says “Botmop can't read Codex chats” or the same for Claude Code. Look for open chats yourself before you clean, because the list doesn’t show them.
 
