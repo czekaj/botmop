@@ -53,11 +53,13 @@ fn recorded(mut found: Manifest) -> Result<Manifest> {
 /// folders and what matches the main checkout. A folder comes before what it
 /// holds. A name that means local data or credentials stops it, and so does an
 /// install that Botmop couldn't verify, because a copy leaves installs out. So
-/// does a repository, because the copy of its history wouldn't last.
+/// does a repository, because the copy of its history wouldn't last. What a
+/// test run writes can go when `reports` says so.
 pub fn ignored(
     t: &Tree,
     generated: &BTreeMap<PathBuf, String>,
     carried: &Manifest,
+    reports: bool,
 ) -> Result<Manifest> {
     let known = |rel: &Path| {
         generated.contains_key(rel) || carried.entries.iter().any(|e| e.relative == rel)
@@ -83,9 +85,7 @@ pub fn ignored(
             // An empty folder holds no data, whatever its name.
             let package = !m.is_dir() && rel.iter().any(|part| part == PACKAGES);
             ensure!(!package, "extra_files");
-            let data = |p: &Path| artifact::suspect(p) && !built(p, rel);
-            let named = !m.is_dir() && rel.ancestors().any(data);
-            ensure!(!named, "sensitive_file");
+            ensure!(m.is_dir() || !personal(rel, reports), "sensitive_file");
             let single = (m.is_file() || m.is_symlink()) && m.nlink() == 1;
             ensure!(
                 disk::valid_path(rel)
@@ -111,6 +111,11 @@ pub fn ignored(
         }
     }
     recorded(found)
+}
+/// Whether a name on the way to this file means local data or credentials.
+pub fn personal(rel: &Path, reports: bool) -> bool {
+    rel.ancestors()
+        .any(|p| artifact::suspect(p) && !built(p, rel) && !(reports && artifact::report(p)))
 }
 /// What Git itself looks for in a repository, which needs no `.git` around it.
 fn repository(dir: &Path) -> bool {

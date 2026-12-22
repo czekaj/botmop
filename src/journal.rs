@@ -3,7 +3,7 @@
 use crate::{
     artifact::Kind,
     disk::{self, Copies, Identity, Stamp},
-    git::Tree,
+    git::{self, Owner, Tree},
     policy::Watch,
     provider::{Merge, Remote},
 };
@@ -131,6 +131,70 @@ pub struct Rule {
     pub root: PathBuf,
     pub root_id: Identity,
     pub action: Action,
+    /// Stands for the automatic setting during a run. It isn't saved.
+    #[serde(skip)]
+    pub auto: bool,
+}
+/// Automatic cleanup of the Codex and Claude Code worktrees in the projects a
+/// person chose. An earlier Botmop refuses a journal that has it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Auto {
+    pub since: u64,
+    /// Quiet days before a worktree goes.
+    pub days: u64,
+    pub projects: Vec<Project>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Project {
+    pub repo: PathBuf,
+    pub repo_id: Identity,
+    /// The branch that work is merged into, such as `main`.
+    pub base: String,
+    /// Where its pull requests are, from the first time GitHub could be read.
+    #[serde(default)]
+    pub remote: Option<Remote>,
+    /// Longer than the setting's, when a person had chosen so for this one.
+    #[serde(default)]
+    pub days: Option<u64>,
+}
+impl Project {
+    pub fn find(repo: &Path) -> Result<Self> {
+        Ok(Self {
+            repo_id: disk::identity(&repo.join(".git"))?,
+            base: git::main_branch(repo)?,
+            repo: repo.into(),
+            remote: None,
+            days: None,
+        })
+    }
+}
+const AUTO: &str = "auto-";
+impl Auto {
+    /// What the setting allows in one project, in the form of a rule.
+    pub fn rule(&self, p: &Project) -> Rule {
+        Rule {
+            id: format!("{AUTO}{}", crate::id(p.repo.as_os_str().as_encoded_bytes())),
+            created: self.since,
+            repo: p.repo.clone(),
+            repo_id: p.repo_id.clone(),
+            root: p.repo.clone(),
+            root_id: p.repo_id.clone(),
+            action: Action::Merged {
+                remote: p.remote.clone().unwrap_or_default(),
+                base: p.base.clone(),
+                prefix: String::new(),
+                existing: true,
+                generated: true,
+                agents: Some(Agents {
+                    prefix: String::new(),
+                    days: self.days.max(p.days.unwrap_or(0)),
+                }),
+                local: false,
+                ignored: true,
+            },
+            auto: true,
+        }
+    }
 }
 fn default_days() -> u64 {
     crate::policy::OUTPUT_WAIT / crate::policy::DAY
@@ -139,16 +203,19 @@ impl Rule {
     pub fn valid(&self) -> Result<()> {
         ensure!(
             disk::identity(&self.repo.join(".git"))? == self.repo_id
-                && disk::identity(&self.root)? == self.root_id,
+                && (self.auto || disk::identity(&self.root)? == self.root_id),
             "rule locations changed"
         );
         Ok(())
     }
     pub fn covers(&self, t: &Tree) -> bool {
-        self.repo == t.repo
-            && self.repo_id == t.repo_id
-            && t.path.starts_with(&self.root)
-            && t.path != self.root
+        let place = if self.auto {
+            // Wherever the agent put it. A person's own worktrees stay.
+            matches!(t.owner, Owner::Codex | Owner::Claude)
+        } else {
+            t.path.starts_with(&self.root) && t.path != self.root
+        };
+        self.repo == t.repo && self.repo_id == t.repo_id && place
     }
     /// Whether ignored files that Botmop can't verify go with a worktree once
     /// it has a copy of them.
@@ -225,8 +292,16 @@ pub struct Receipt {
     pub trash_path: Option<PathBuf>,
     #[serde(default)]
     pub left: Option<Left>,
+    /// The estimated space of a whole worktree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<u64>,
 }
 impl Receipt {
+    /// Whether the automatic setting took this, not a person or a rule.
+    pub fn auto(&self) -> bool {
+        let grant = self.retirement.as_ref().and_then(|r| r.grant.as_ref());
+        grant.is_some_and(|id| id.starts_with(AUTO))
+    }
     pub fn source(&self) -> PathBuf {
         self.output
             .as_ref()
@@ -254,8 +329,16 @@ pub struct State {
     pub sessions: BTreeMap<PathBuf, BTreeSet<String>>,
     pub released: BTreeMap<PathBuf, (Identity, u64)>,
     pub last_run: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto: Option<Auto>,
 }
 impl State {
+    /// The rule that allowed something, if it still stands.
+    pub fn rule(&self, id: &str) -> Option<Rule> {
+        let auto = self.auto.iter();
+        let auto = auto.flat_map(|a| a.projects.iter().map(|p| a.rule(p)));
+        self.rules.iter().cloned().chain(auto).find(|r| r.id == id)
+    }
     pub fn release_time(&self, t: &Tree) -> Option<u64> {
         self.released
             .get(&t.path)
@@ -403,6 +486,20 @@ pub struct Check {
     pub at: u64,
     pub failure: Option<String>,
     pub events: Vec<String>,
+    /// What automatic cleanup left for now, and why.
+    #[serde(default)]
+    pub waiting: Vec<Waiting>,
+    /// What keeps automatic cleanup from checking everything it covers.
+    #[serde(default)]
+    pub problems: Vec<String>,
+}
+/// A worktree that automatic cleanup covers and left for now.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Waiting {
+    pub tree: Tree,
+    pub code: String,
+    /// The same in words.
+    pub text: String,
 }
 impl Check {
     const FILE: &str = "last-check.json";
@@ -469,7 +566,7 @@ fn read(dir: &Path) -> Result<State> {
     let mut state: State = serde_json::from_slice(&disk::read(&path, 64 * 1024 * 1024)?)
         .context("unreadable journal, cleanup stopped")?;
     ensure!(
-        matches!(state.version, 1 | 2),
+        matches!(state.version, 1..=3),
         "unsupported journal version"
     );
     for r in &mut state.receipts {
@@ -482,7 +579,23 @@ fn read(dir: &Path) -> Result<State> {
     }
     Ok(state)
 }
+const OFF: &str = "off";
+/// Ask for automatic cleanup to be turned off. A run that has the journal
+/// open sees this before it takes the next worktree, and so does a later one.
+pub fn ask_off(dir: &Path) -> Result<()> {
+    store(dir, OFF, &true)
+}
 impl Journal {
+    pub fn off_asked(&self) -> bool {
+        let path = self.dir.join(OFF);
+        !disk::vacant(&path) && !disk::read(&path, 16).is_ok_and(|text| text == b"false")
+    }
+    pub(crate) fn off_done(&self) -> Result<()> {
+        if self.off_asked() {
+            store(&self.dir, OFF, &false)?;
+        }
+        Ok(())
+    }
     /// Every file change needs an open journal.
     pub fn open(dir: PathBuf) -> Result<Self> {
         prepare(&dir)?;
@@ -506,6 +619,17 @@ impl Journal {
             log.set_len(0)?;
         }
         Ok(())
+    }
+    /// Turn automatic cleanup on, change it or take it away. An earlier Botmop
+    /// can't open the journal while it's on, so it can't leave a part out.
+    pub fn set_auto(&mut self, auto: Option<Auto>) -> Result<()> {
+        if self.data.auto.is_none() && auto.is_some() {
+            // Nobody asked to turn off this one.
+            self.off_done()?;
+        }
+        self.data.version = if auto.is_some() { 3 } else { 2 };
+        self.data.auto = auto;
+        self.save()
     }
     pub fn save(&self) -> Result<()> {
         validate(&self.dir)?;
@@ -538,7 +662,7 @@ impl Journal {
             .as_ref()
             .is_some_and(|ret| matches!(ret.evidence, Evidence::Integrated { .. }))
         {
-            self.data.version = 2;
+            self.data.version = self.data.version.max(2);
         }
         self.data.receipts.push(r);
         self.save()?;

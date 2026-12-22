@@ -26,6 +26,9 @@ pub trait Provider {
     fn check(&self, tree: &Tree, remote: &Remote, base: &str) -> Result<Merge>;
 }
 
+/// GitHub gave no answer, which says nothing about a merge.
+pub const UNREAD: &str = "GitHub read failed. Check gh auth status and rate limits";
+
 pub struct Github;
 fn api(path: &str) -> Result<Value> {
     let out = Command::new("gh")
@@ -33,12 +36,10 @@ fn api(path: &str) -> Result<Value> {
         .env("GH_PROMPT_DISABLED", "1")
         .stdin(Stdio::null())
         .args(["api", "--hostname", "github.com", "--method", "GET", path])
-        .output()?;
-    ensure!(
-        out.status.success(),
-        "GitHub read failed. Check gh auth status and rate limits"
-    );
-    Ok(serde_json::from_slice(&out.stdout)?)
+        .output()
+        .context(UNREAD)?;
+    ensure!(out.status.success(), UNREAD);
+    serde_json::from_slice(&out.stdout).context(UNREAD)
 }
 pub fn origin(repo: &Path) -> Result<String> {
     let raw = git::run(repo, &["config", "--get-all", "remote.origin.url"])?;
@@ -101,12 +102,12 @@ fn select(list: &Value, repo: u64, branch: &str, head: &str, base: &str) -> Resu
     let mut found = None;
     for p in rows {
         ensure!(
-            p["state"] == "closed"
-                && p["head"]["ref"] == branch
+            p["head"]["ref"] == branch
                 && p["head"]["repo"]["id"] == repo
                 && p["base"]["repo"]["id"] == repo,
-            "open PR or repository mismatch"
+            "repository mismatch"
         );
+        ensure!(p["state"] == "closed", "pull_request_open");
         if p["head"]["sha"] != head || p["base"]["ref"] != base || p["merged_at"].is_null() {
             continue;
         }
@@ -134,6 +135,10 @@ mod tests {
         assert!(select(&json!([row]), 8, "fix", "source", "main").is_err());
         assert!(select(&json!([row]), 7, "fix", "source", "other").is_err());
         assert!(check(&json!([row, row])).is_err());
+        let mut open = row.clone();
+        open["state"] = json!("open");
+        let e = check(&json!([row, open])).unwrap_err();
+        assert_eq!(e.to_string(), "pull_request_open");
         assert!(check(&json!([row,{"state":"open"}])).is_err());
     }
 }

@@ -37,6 +37,9 @@ pub struct Chats {
     /// The same for Claude Code, which names a folder in its own way, and
     /// whether one of the chats there is open.
     named: BTreeMap<String, (u64, bool)>,
+    /// Where an open chat started that may have gone on to a worktree without
+    /// a record of that.
+    loose: BTreeSet<PathBuf>,
     pub claude: Records,
     pub codex: Records,
 }
@@ -76,6 +79,13 @@ impl Chats {
             next.is_some_and(|p| p.starts_with(place))
                 || self.names(place, now).any(|(_, open)| open)
         })
+    }
+    /// Whether an open chat started in the main checkout, and could now work in
+    /// any of its worktrees.
+    pub fn open_in_main(&self, repo: &Path, worktrees: &[PathBuf]) -> bool {
+        let below = self.loose.range(repo.to_owned()..);
+        let mut below = below.take_while(|p| p.starts_with(repo));
+        below.any(|p| !worktrees.iter().any(|w| p.starts_with(w)))
     }
     /// When a chat last used this folder, or nothing without a record of one.
     pub fn used(&self, path: &Path) -> Option<u64> {
@@ -177,6 +187,7 @@ impl Chats {
             };
             self.add(&session.cwd, session.at, session.running);
             if session.running {
+                self.loose.insert(real(&session.cwd));
                 live.insert(session.id);
             }
         }
@@ -249,6 +260,9 @@ impl Chats {
                 let attached: Option<String> = row.get(3)?;
                 // The app has this file open while a chat is loaded.
                 let open = files.contains(&locks.join(format!("{id}.lock")));
+                if open && attached.is_none() {
+                    self.loose.insert(real(Path::new(&started)));
+                }
                 for place in [Some(started), attached].into_iter().flatten() {
                     let (last, any) = places.entry(place).or_default();
                     *last = at.max(*last);

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.9
+
+- Nothing changes for you in this version. It prepares automatic cleanup, one setting that will remove finished Codex and Claude Code worktrees without rules or session hooks. No command or screen turns it on yet, and rules you approved work as before.
+
 ## 0.3.8
 
 - Hold a worktree while a Claude Code or Codex chat is open in it, and count a recent chat like a recent change. Botmop reads this from the records both agents keep, so it needs no hooks and covers older chats. It reads folder names, dates and which chats are open, never what was said, and it never writes to an agent’s folder. The list shows “Open chat” for such a worktree.

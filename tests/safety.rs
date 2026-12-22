@@ -10,10 +10,10 @@ use botmop::{
     copies, disk, disposable,
     git::{self, Tree},
     inventory::{self, Options},
-    journal::{self, Action, Agents, Event, Journal, Phase, Rule, Target},
+    journal::{self, Action, Agents, Auto, Event, Journal, Phase, Project, Rule, Target},
     maintenance::{self, Host},
     policy::{DAY, HOUR},
-    provider::{Merge, Provider, Remote},
+    provider::{self, Merge, Provider, Remote},
     removal::Method,
     report,
 };
@@ -359,6 +359,7 @@ impl Fixture {
     }
     fn enroll_at(&mut self, root: PathBuf, action: Action) {
         self.j.data.rules.push(Rule {
+            auto: false,
             id: "A1".into(),
             repo: self.tree.repo.clone(),
             repo_id: self.tree.repo_id.clone(),
@@ -8274,4 +8275,500 @@ fn a_scan_says_whose_chats_it_cannot_read() {
     let record = record.to_string();
     fs::write(home.1.join(".claude/sessions/1.json"), record).unwrap();
     assert!(reason().contains("chat_open"), "{}", reason());
+}
+
+/// GitHub for one project with the automatic setting. It merged this commit.
+struct Hub {
+    merged: String,
+    at: u64,
+    /// What it says instead.
+    says: Cell<Option<&'static str>>,
+}
+impl Provider for Hub {
+    fn identify(&self, _: &Path) -> Result<Remote> {
+        if self.says.get() == Some(provider::UNREAD) {
+            bail!(provider::UNREAD)
+        }
+        Ok(Remote {
+            name: "test/app".into(),
+            id: 1,
+        })
+    }
+    fn check(&self, t: &Tree, _: &Remote, _: &str) -> Result<Merge> {
+        if let Some(says) = self.says.get() {
+            bail!(says)
+        }
+        if t.head != self.merged {
+            bail!("no exact merged PR")
+        }
+        Ok(Merge {
+            number: 42,
+            merged: self.at,
+        })
+    }
+}
+/// A worktree with a build and a commit that a pull request merged, four days
+/// ago, with the automatic setting on since now.
+fn automatic(path: &str) -> (Fixture, Hub) {
+    let mut f = unfinished(path, None);
+    let repo = f.tree.repo.clone();
+    f.put("feature.js", "work");
+    git(&f.tree.path, &["add", "."]);
+    git(&f.tree.path, &["commit", "-m", "Feature"]);
+    f.tree = f.tree.refresh().unwrap();
+    // The pull request was merged after every commit a test makes here.
+    f.now = botmop::now() + 4 * DAY + HOUR;
+    let origin = "https://github.com/test/app.git";
+    git(&repo, &["remote", "add", "origin", origin]);
+    git(&repo, &["update-ref", "refs/remotes/origin/main", "main"]);
+    f.j.data.rules.clear();
+    let auto = Auto {
+        since: f.now,
+        days: 3,
+        projects: vec![Project::find(&repo).unwrap()],
+    };
+    f.j.set_auto(Some(auto)).unwrap();
+    let hub = Hub {
+        merged: f.tree.head.clone(),
+        at: f.now - 4 * DAY,
+        says: Cell::new(None),
+    };
+    (f, hub)
+}
+/// Records of a chat with each agent that used the worktree four days ago.
+fn quiet_chats(f: &Fixture) -> AgentRecords<'static> {
+    let agents = AgentRecords::new(f);
+    agents.wrote(&f.tree.path, "before", f.now - 4 * DAY);
+    codex_chat(&agents.dir.join("codex"), &f.tree.path, f.now - 4 * DAY);
+    agents
+}
+/// The hourly check, some hours after the setting was turned on.
+fn hourly(f: &mut Fixture, host: &dyn Host, hub: &Hub, hour: u64) -> maintenance::Run {
+    maintenance::check(&mut f.j, host, hub, f.now + hour * HOUR).unwrap()
+}
+/// Why the only worktree that the setting covers waits.
+fn waits(run: &maintenance::Run) -> (&str, &str) {
+    match &run.waiting[..] {
+        [w] => (&w.code, &w.text),
+        _ => panic!("{run:?}"),
+    }
+}
+#[test]
+fn the_automatic_setting_removes_finished_agent_worktrees_without_hooks_or_rules() {
+    for path in [CLAUDE, CODEX] {
+        let (mut f, hub) = automatic(path);
+        let agents = quiet_chats(&f);
+        // Chats in the main checkout don't matter to one with a record.
+        agents.runs(&f.tree.repo, "main", f.now);
+        let run = hourly(&mut f, &agents, &hub, 0);
+        assert!(run.log[0].contains("Staged"), "{path}: {run:?}");
+        assert!(run.waiting.is_empty() && run.problems.is_empty(), "{run:?}");
+        assert!(!f.tree.path.exists() && f.j.stage("R000001").exists());
+        assert!(f.j.data.receipts[0].auto() && f.j.data.receipts[0].bytes > Some(0));
+
+        let run = hourly(&mut f, &agents, &hub, 1);
+        assert!(run.log[0].contains("Removed checkout"), "{path}: {run:?}");
+        assert!(!f.j.stage("R000001").exists());
+        let branch = git_output(&f.tree.repo, &["rev-parse", "refs/heads/agent/done"]);
+        assert_eq!(branch.trim(), f.tree.head);
+        // A person's own worktree is none of its business, merged or not.
+        let mine = f.tree.repo.parent().unwrap().join("workers/fix");
+        assert!(mine.join("package.json").is_file());
+
+        // Someone who brings it back also keeps it.
+        let hour = 2 * DAY / HOUR;
+        maintenance::restore(&mut f.j, "R000001", f.now + 2 * DAY).unwrap();
+        assert!(f.tree.path.join("feature.js").is_file());
+        hourly(&mut f, &agents, &hub, hour);
+        let run = hourly(&mut f, &agents, &hub, hour + 1);
+        assert_eq!(waits(&run).0, "kept");
+    }
+}
+type Setup = fn(&mut Fixture, &mut Hub, &AgentRecords);
+#[test]
+fn the_automatic_setting_leaves_other_worktrees_and_says_why() {
+    let cases: [(&str, &str, Setup); 14] = [
+        (
+            "chat_open",
+            "A Claude Code or Codex chat is open here",
+            |f, _, a| a.runs(&f.tree.path, "one", f.now),
+        ),
+        ("recent", "1 of 3 days quiet", |f, _, a| {
+            a.wrote(&f.tree.path, "one", f.now - 2 * DAY + 2 * HOUR)
+        }),
+        ("recent", "0 of 3 days quiet", |f, _, _| {
+            let file = fs::File::open(f.tree.path.join("feature.js")).unwrap();
+            let time = SystemTime::UNIX_EPOCH + Duration::from_secs(f.now);
+            file.set_modified(time).unwrap()
+        }),
+        (
+            "local_changes",
+            "Local changes or untracked files",
+            |f, _, _| {
+                age(&f.put("feature.js", "more"));
+            },
+        ),
+        (
+            "local_changes",
+            "Local changes or untracked files",
+            |f, _, _| {
+                age(&f.put("idea.md", "new"));
+            },
+        ),
+        ("sensitive_file", "", |f, _, _| {
+            age(&f.put(".env", "KEY=1"));
+        }),
+        ("not_merged", "1 commit isn't merged", |_, hub, _| {
+            hub.merged.clear()
+        }),
+        ("not_merged", "2 commits aren't merged", |f, _, _| {
+            let more = ["commit", "--allow-empty", "-m", "After the merge"];
+            git_at(&f.tree.path, f.now - 4 * DAY, &more)
+        }),
+        (
+            "pull_request_open",
+            "Its pull request is still open",
+            |_, hub, _| hub.says.set(Some("pull_request_open")),
+        ),
+        ("kept", "Pinned in Botmop", |f, _, _| {
+            f.j.data.pins.insert(f.tree.id());
+        }),
+        ("paused", "", |f, _, _| f.j.data.paused = true),
+        ("locked", "Locked in Git", |f, _, _| {
+            git(
+                &f.tree.repo,
+                &["worktree", "lock", f.tree.path.to_str().unwrap()],
+            );
+            f.tree = f.tree.refresh().unwrap();
+        }),
+        ("main_chat", "", |f, _, a| {
+            // Nothing shows who made this one or works in it.
+            fs::remove_dir_all(a.dir.join("claude/projects")).unwrap();
+            fs::create_dir(a.dir.join("claude/projects")).unwrap();
+            fs::remove_file(a.dir.join("codex/state_5.sqlite")).unwrap();
+            codex_chat(&a.dir.join("codex"), &f.tree.repo, f.now - 9 * DAY);
+            a.runs(&f.tree.repo.join("src"), "main", f.now - 9 * DAY)
+        }),
+        ("next_check", "", |f, _, _| {
+            f.j.data.last_run = Some(f.now - 3 * HOUR);
+            f.j.data.auto.as_mut().unwrap().since = f.now - 9 * DAY
+        }),
+    ];
+    for path in [CLAUDE, CODEX] {
+        for (code, text, change) in &cases {
+            let (mut f, mut hub) = automatic(path);
+            let agents = quiet_chats(&f);
+            change(&mut f, &mut hub, &agents);
+            for hour in 0..2 {
+                let run = hourly(&mut f, &agents, &hub, hour);
+                if *code == "paused" {
+                    assert_eq!(run.log, ["Cleanup is paused."]);
+                    continue;
+                }
+                if *code == "next_check" && hour == 1 {
+                    assert!(run.log[0].contains("Staged"), "{run:?}");
+                    continue;
+                }
+                let (found, words) = waits(&run);
+                assert_eq!(found, *code, "{path} {hour}: {run:?}");
+                assert!(text.is_empty() || words == *text, "{path}: {words}");
+                assert!(f.tree.path.join("dist/index.html").is_file());
+            }
+        }
+    }
+}
+type Break = fn(&Path);
+/// Ways in which an agent's records can fail to show who uses a worktree.
+fn unknown_records() -> [(&'static str, Break); 3] {
+    [
+        ("missing", |dir| {
+            fs::remove_dir_all(dir.join("claude")).unwrap();
+            fs::remove_dir_all(dir.join("codex")).unwrap();
+        }),
+        ("damaged", |dir| {
+            fs::write(dir.join("claude/sessions/1.json"), "{").unwrap();
+            fs::write(dir.join("codex/state_5.sqlite"), "no database").unwrap();
+        }),
+        ("new", |dir| {
+            let record = r#"{"process": 1, "folder": "/"}"#;
+            fs::write(dir.join("claude/sessions/1.json"), record).unwrap();
+            let db = dir.join("codex/state_5.sqlite");
+            fs::rename(&db, db.with_file_name("state_6.sqlite")).unwrap();
+        }),
+    ]
+}
+#[test]
+fn worktrees_wait_when_nothing_shows_who_uses_them() {
+    for (path, code) in [(CLAUDE, "claude_chats"), (CODEX, "codex_chats")] {
+        for (name, change) in unknown_records() {
+            let (mut f, hub) = automatic(path);
+            let agents = quiet_chats(&f);
+            change(&agents.dir);
+            for hour in 0..2 {
+                let run = hourly(&mut f, &agents, &hub, hour);
+                assert_eq!(waits(&run).0, code, "{path} {name}");
+                assert!(run.problems[0].contains("can't read"), "{run:?}");
+                assert!(f.tree.path.exists());
+            }
+        }
+        // One agent's records say nothing about the other's worktrees.
+        let (mut f, hub) = automatic(path);
+        let agents = quiet_chats(&f);
+        let other = if path == CLAUDE { "codex" } else { "claude" };
+        fs::remove_dir_all(agents.dir.join(other)).unwrap();
+        let run = hourly(&mut f, &agents, &hub, 0);
+        assert!(run.log[0].contains("Staged"), "{path}: {run:?}");
+    }
+}
+#[test]
+fn a_worktree_goes_back_when_something_uses_it_in_the_undo_hour() {
+    let cases: [(&str, &str, Setup); 6] = [
+        ("open", "chat is open here", |f, _, a| {
+            a.runs(&f.tree.path, "one", f.now + 60)
+        }),
+        ("ended", "A session just ran", |f, _, a| {
+            a.wrote(&f.tree.path.join("dist"), "one", f.now + 60)
+        }),
+        ("codex", "A session just ran", |f, _, a| {
+            fs::remove_file(a.dir.join("codex/state_5.sqlite")).unwrap();
+            codex_chat(&a.dir.join("codex"), &f.tree.path, f.now + 60)
+        }),
+        ("hook", "", |f, _, _| {
+            f.j.data.session(&f.tree, "one".into(), true, f.now + 60);
+            f.j.data.session(&f.tree, "one".into(), false, f.now + 90)
+        }),
+        ("file", "Local changes", |f, _, _| {
+            fs::write(f.j.stage("R000001").join("idea.md"), "new").unwrap()
+        }),
+        ("reopened", "still open", |_, hub, _| {
+            hub.says.set(Some("pull_request_open"))
+        }),
+    ];
+    for path in [CLAUDE, CODEX] {
+        for (name, why, change) in &cases {
+            let (mut f, mut hub) = automatic(path);
+            let agents = quiet_chats(&f);
+            hourly(&mut f, &agents, &hub, 0);
+            assert!(!f.tree.path.exists());
+            change(&mut f, &mut hub, &agents);
+            let run = hourly(&mut f, &agents, &hub, 1);
+            let back = run.log[0].contains("Put back") && run.log[0].contains(why);
+            assert!(back, "{path} {name}: {run:?}");
+            assert!(f.tree.path.join("dist/index.html").is_file());
+            assert_eq!(f.j.data.receipts[0].phase, Phase::Restored);
+            // Nobody asked to keep it for good.
+            assert!(f.j.data.pins.is_empty());
+        }
+    }
+}
+#[test]
+fn a_worktree_stays_aside_for_a_day_when_its_last_check_cannot_be_made() {
+    for case in ["github", "damaged", "missing", "new"] {
+        let (mut f, hub) = automatic(CODEX);
+        let agents = quiet_chats(&f);
+        hourly(&mut f, &agents, &hub, 0);
+        let records = unknown_records();
+        match records.iter().find(|(name, _)| *name == case) {
+            Some((_, change)) => change(&agents.dir),
+            None => hub.says.set(Some(provider::UNREAD)),
+        }
+        for hour in 1..24 {
+            let run = hourly(&mut f, &agents, &hub, hour);
+            assert!(run.log[0].contains("Waiting"), "{case} {hour}: {run:?}");
+            assert!(f.j.stage("R000001").exists());
+        }
+        let run = hourly(&mut f, &agents, &hub, 24);
+        assert!(run.log[0].contains("Put back"), "{case}: {run:?}");
+        assert!(f.tree.path.join("dist/index.html").is_file());
+
+        // It goes on when the answer comes in time.
+        let (mut f, hub) = automatic(CODEX);
+        let agents = quiet_chats(&f);
+        let first = hourly(&mut f, &agents, &hub, 0);
+        hub.says.set(Some(provider::UNREAD));
+        let second = hourly(&mut f, &agents, &hub, 1);
+        hub.says.set(None);
+        let run = hourly(&mut f, &agents, &hub, 2);
+        let gone = run.log.iter().any(|l| l.contains("Removed checkout"));
+        assert!(gone, "{case}: {first:?}\n{second:?}\n{run:?}");
+    }
+}
+#[test]
+fn a_worktree_stays_aside_for_one_more_check_after_the_computer_slept() {
+    let (mut f, hub) = automatic(CLAUDE);
+    let agents = quiet_chats(&f);
+    hourly(&mut f, &agents, &hub, 0);
+    let run = hourly(&mut f, &agents, &hub, 9);
+    assert!(run.log[0].contains("Waiting"), "{run:?}");
+    assert!(f.j.stage("R000001").exists());
+    let run = hourly(&mut f, &agents, &hub, 10);
+    assert!(run.log[0].contains("Removed checkout"), "{run:?}");
+}
+#[test]
+fn a_held_worktree_from_the_setting_goes_back_and_a_pin_stays() {
+    // Someone pins it, everything is paused for a while, or the clock is wrong.
+    for case in ["pin", "pause", "clock"] {
+        let (mut f, hub) = automatic(CLAUDE);
+        let agents = quiet_chats(&f);
+        hourly(&mut f, &agents, &hub, 0);
+        let id = f.tree.id();
+        match case {
+            "pin" => {
+                f.j.data.pins.insert(id.clone());
+                f.j.data.freeze(Some(&id));
+            }
+            "pause" => f.j.data.freeze(None),
+            _ => {
+                f.j.data.last_run = Some(f.now + 900 * DAY);
+                let now = f.now + HOUR;
+                let e = maintenance::check(&mut f.j, &agents, &hub, now).unwrap_err();
+                assert!(e.to_string().contains("clock moved"), "{e}");
+            }
+        }
+        let run = hourly(&mut f, &agents, &hub, 1);
+        assert!(run.log[0].contains("Put back"), "{case}: {run:?}");
+        assert!(f.tree.path.join("dist/index.html").is_file());
+        assert_eq!(f.j.data.pins.contains(&id), case == "pin");
+        assert_eq!(
+            waits(&run).0,
+            if case == "pin" { "kept" } else { "put_back" }
+        );
+        // Without a pin, a later check takes it again.
+        let run = hourly(&mut f, &agents, &hub, 2);
+        assert_eq!(f.tree.path.exists(), case == "pin", "{case}: {run:?}");
+    }
+}
+#[test]
+fn test_reports_go_with_a_copy_and_local_data_never_goes() {
+    let ignore = |f: &mut Fixture, hub: &mut Hub| {
+        f.put(".gitignore", "*\n!*.js\n!*.html\n!*.json\n!.gitignore\n");
+        git(&f.tree.path, &["add", ".gitignore"]);
+        git(&f.tree.path, &["commit", "-m", "Ignore more"]);
+        f.tree = f.tree.refresh().unwrap();
+        hub.merged.clone_from(&f.tree.head);
+    };
+    let reports = ["test-results/one.txt", "coverage/lcov.info", "logs/app.log"];
+    let (mut f, mut hub) = automatic(CLAUDE);
+    ignore(&mut f, &mut hub);
+    let agents = quiet_chats(&f);
+    for name in reports {
+        age(&f.put(name, name));
+    }
+    hourly(&mut f, &agents, &hub, 0);
+    let run = hourly(&mut f, &agents, &hub, 1);
+    assert!(run.log[0].contains("Removed checkout"), "{run:?}");
+    let later = f.now + 20 * DAY;
+    maintenance::restore(&mut f.j, "R000001", later).unwrap();
+    for name in reports {
+        let text = fs::read_to_string(f.tree.path.join(name)).unwrap();
+        assert_eq!(text, name);
+    }
+    for name in [
+        ".env",
+        ".env.local",
+        ".env.log",
+        "server.pem",
+        "data/app.sqlite",
+        "app.db",
+        "coverage/app.sqlite",
+    ] {
+        let (mut f, mut hub) = automatic(CLAUDE);
+        ignore(&mut f, &mut hub);
+        let agents = quiet_chats(&f);
+        age(&f.put(name, "secret"));
+        let run = hourly(&mut f, &agents, &hub, 0);
+        assert_eq!(waits(&run).0, "sensitive_file", "{name}");
+        assert!(f.tree.path.join(name).is_file());
+    }
+}
+#[test]
+fn turning_the_setting_off_during_a_check_puts_everything_back() {
+    // One worktree is past its undo hour and another one is ready.
+    for at in 1..12 {
+        let (mut f, hub) = automatic(CLAUDE);
+        let agents = quiet_chats(&f);
+        hourly(&mut f, &agents, &hub, 0);
+        let next = f.tree.path.with_file_name("next");
+        let add = [
+            "worktree",
+            "add",
+            "-b",
+            "next",
+            next.to_str().unwrap(),
+            "agent/done",
+        ];
+        git(&f.tree.repo, &add);
+        agents.wrote(&next, "next", f.now - 4 * DAY);
+        let dir = f.j.dir.clone();
+        let asks = |_: &AgentRecords| journal::ask_off(&dir).unwrap();
+        let mut agents = AgentRecords {
+            act: &asks,
+            ..agents
+        };
+        (agents.looks, agents.at) = (Cell::new(0), at);
+        let run = hourly(&mut f, &agents, &hub, 1);
+        if agents.looks.get() < at {
+            assert!(at > 4, "{at}: {run:?}");
+            continue;
+        }
+        assert!(f.j.data.auto.is_none() && !f.j.off_asked(), "{at}");
+        assert!(next.join("feature.js").is_file(), "{at}: {run:?}");
+        // The first one is back, or its removal had begun and finished.
+        let removed = f.j.data.receipts[0].phase == Phase::Removed;
+        assert_eq!(f.tree.path.exists(), !removed, "{at}: {run:?}");
+        assert!(at > 1 || !removed);
+        assert!(!f.j.data.receipts.iter().any(|r| r.pending()));
+        assert!(f.j.data.pins.is_empty());
+        // Later checks take nothing.
+        let run = hourly(&mut f, &agents, &hub, 2);
+        assert!(run.log.is_empty() && run.waiting.is_empty(), "{run:?}");
+    }
+}
+#[test]
+fn an_earlier_botmop_cannot_use_a_journal_with_the_setting() {
+    let (mut f, _) = automatic(CLAUDE);
+    let version = |f: &Fixture| {
+        let text = fs::read_to_string(f.j.dir.join("journal.json")).unwrap();
+        let saved: serde_json::Value = serde_json::from_str(&text).unwrap();
+        (saved["version"].clone(), saved.get("auto").is_some())
+    };
+    assert_eq!(version(&f), (3.into(), true));
+    let now = f.now;
+    let log = maintenance::turn_off(&mut f.j, now).unwrap();
+    assert_eq!(log, ["Automatic cleanup is off."]);
+    assert_eq!(version(&f), (2.into(), false));
+}
+#[test]
+fn the_setting_counts_local_merges_after_three_days_without_github() {
+    let (mut f, hub) = automatic(CODEX);
+    hub.says.set(Some(provider::UNREAD));
+    let agents = quiet_chats(&f);
+    let run = hourly(&mut f, &agents, &hub, 0);
+    assert_eq!(waits(&run).0, "github_failed");
+    assert!(run.problems[0].contains("GitHub"), "{run:?}");
+    on_main(&f, 0, &MERGE);
+    for hour in 1..72 {
+        let run = hourly(&mut f, &agents, &hub, hour);
+        let text = format!("In main for {} of 3 days", hour / 24);
+        assert_eq!(waits(&run), ("just_merged", &*text));
+    }
+    let run = hourly(&mut f, &agents, &hub, 72);
+    assert!(run.log[0].contains("Staged"), "{run:?}");
+    assert_eq!(f.j.data.version, 3);
+    // Someone undoes the merge in the undo hour.
+    on_main(&f, 72, &["reset", "--hard", "HEAD~1"]);
+    let run = hourly(&mut f, &agents, &hub, 73);
+    assert!(run.log[0].contains("Put back"), "{run:?}");
+    assert!(f.tree.path.join("feature.js").is_file());
+}
+#[test]
+fn a_project_that_moved_does_not_stop_the_others() {
+    let (mut f, hub) = automatic(CLAUDE);
+    let agents = quiet_chats(&f);
+    let mut gone = Project::find(&f.tree.repo).unwrap();
+    gone.repo = f.tree.repo.with_file_name("gone");
+    f.j.data.auto.as_mut().unwrap().projects.insert(0, gone);
+    let run = hourly(&mut f, &agents, &hub, 0);
+    assert!(run.log[0].contains("Staged"), "{run:?}");
+    assert!(run.problems[0].contains("gone"), "{run:?}");
 }

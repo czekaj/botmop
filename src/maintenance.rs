@@ -1,4 +1,5 @@
 //! Journal-backed execution. A preview is never accepted as CLI input.
+mod auto;
 use crate::removal::Method;
 use crate::{
     activity::Activity,
@@ -11,12 +12,14 @@ use crate::{
     git::{self, Owner, Tree},
     inventory::{self, Options},
     journal::{
-        Action, Agents, Evidence, Journal, Left, Pending, Phase, Receipt, Retirement, Rule, Target,
+        Action, Agents, Evidence, Journal, Left, Pending, Phase, Receipt, Retirement, Rule, State,
+        Target, Waiting,
     },
     policy::{self, DAY, LOCAL_WAIT, MERGE_WAIT, OUTPUT_WAIT, UNDO, Watch},
     provider::Provider,
 };
 use anyhow::{Context, Result, bail, ensure};
+pub use auto::{put_back, turn_off};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
@@ -166,6 +169,7 @@ fn clean_one(
         observed_delta: None,
         trash_path: None,
         left: None,
+        bytes: None,
     })?;
     let [before, after] = disk::move_unique(
         &original,
@@ -433,9 +437,16 @@ impl Proof {
         (self.tip.is_some() && held < LOCAL_WAIT).then_some(held / DAY)
     }
 }
-fn merge_proof(t: &Tree, rule: &Rule, provider: &dyn Provider, now: u64) -> Result<Proof> {
+/// `known` is what a check found before, so that a later one looks for the same.
+fn merge_proof(
+    t: &Tree,
+    rule: &Rule,
+    provider: &dyn Provider,
+    now: u64,
+    known: Option<&Evidence>,
+) -> Result<Proof> {
     rule.valid()?;
-    ensure!(!rule.incomplete(), "incomplete_rule");
+    ensure!(rule.auto || !rule.incomplete(), "incomplete_rule");
     let Action::Merged {
         remote,
         base,
@@ -453,9 +464,9 @@ fn merge_proof(t: &Tree, rule: &Rule, provider: &dyn Provider, now: u64) -> Resu
         takes(agents.as_ref(), prefix, branch) && branch != base,
         "outside rule"
     );
-    let proof = if *local {
+    let here = || -> Result<Proof> {
         let arrival = Arrival::find(t, base)?;
-        Proof {
+        Ok(Proof {
             merged: arrival.at,
             tip: Some(arrival.tip),
             evidence: Evidence::Integrated {
@@ -463,14 +474,22 @@ fn merge_proof(t: &Tree, rule: &Rule, provider: &dyn Provider, now: u64) -> Resu
                 tip: arrival.commit,
                 days: agents.as_ref().map_or(MERGE_WAIT / DAY, |a| a.days),
             },
-        }
-    } else {
+        })
+    };
+    let pulled = || -> Result<Proof> {
         let merge = provider.check(t, remote, base)?;
-        Proof {
+        Ok(Proof {
             merged: merge.merged,
             tip: None,
             evidence: Evidence::PullRequest(merge),
-        }
+        })
+    };
+    let proof = match known {
+        _ if !rule.auto && *local => here()?,
+        _ if !rule.auto => pulled()?,
+        Some(Evidence::Integrated { .. }) => here()?,
+        Some(Evidence::PullRequest(_)) => pulled()?,
+        None => auto::either(here(), pulled, t, remote, now)?,
     };
     ensure!(
         now >= proof.merged && (*existing || proof.merged > rule.created),
@@ -544,7 +563,7 @@ fn read_files(
         extras.carried = carried::find(t)?;
     }
     if rule.copies_ignored() {
-        extras.ignored = carried::ignored(t, generated, &extras.carried)?;
+        extras.ignored = carried::ignored(t, generated, &extras.carried, rule.auto)?;
     }
     let mut digest = t.pristine_beside(generated, &extras.carried, &extras.ignored)?;
     for part in [&extras.carried.digest, &extras.ignored.digest] {
@@ -565,24 +584,44 @@ struct Contexts<'a> {
 /// Whether this worktree is still in the quiet period that just passed. Any
 /// session since then drops the record of it, even one that has ended. A chat
 /// leaves a later date in the agent's own records. The files are at `at` now.
+/// The automatic setting has no such record, so it goes by the dates.
 fn still_quiet(j: &mut Journal, rule: &Rule, t: &Tree, at: &Tree, ctx: &Contexts) -> Result<()> {
     let a = check_idle(j, ctx.processes, at, &t.path)?;
     ensure!(
-        j.data.watches.contains_key(&watch_key(rule, t)),
+        if rule.auto {
+            j.data.release_time(t).is_none_or(|end| end < ctx.now)
+        } else {
+            j.data.watches.contains_key(&watch_key(rule, t))
+        },
         "session_ran"
     );
+    if rule.auto {
+        auto::known(&a.chats, t, &at.path)?;
+    }
     no_chat_since(&a.chats, &t.path, &at.path, ctx.now)
+}
+/// A worktree that passed every check and can be set aside.
+struct Ready {
+    proof: Proof,
+    digest: String,
+    generated: BTreeMap<PathBuf, String>,
+    bytes: Option<u64>,
 }
 fn stage_checkout(
     j: &mut Journal,
     t: &Tree,
     rule: &Rule,
-    proof: Proof,
-    digest: String,
-    generated: BTreeMap<PathBuf, String>,
+    ready: Ready,
     ctx: &Contexts<'_>,
 ) -> Result<String> {
     let now = ctx.now;
+    let Ready {
+        proof,
+        digest,
+        generated,
+        bytes,
+    } = ready;
+    let known = Some(&proof.evidence);
     ensure!(
         j.data.held(t).is_none() && rule.covers(t) && t.refresh()? == *t,
         "worktree changed"
@@ -592,7 +631,7 @@ fn stage_checkout(
         "cannot stage on this volume"
     );
     ensure!(
-        merge_proof(t, rule, ctx.provider, now)? == proof
+        merge_proof(t, rule, ctx.provider, now, known)? == proof
             && read_files(t, t.owner, &generated, rule)?.0 == digest,
         "merge or files changed"
     );
@@ -600,7 +639,7 @@ fn stage_checkout(
     // A merge on this computer can be undone while that looks.
     if proof.tip.is_some() {
         ensure!(
-            merge_proof(t, rule, ctx.provider, now)? == proof,
+            merge_proof(t, rule, ctx.provider, now, known)? == proof,
             "merge changed"
         );
     }
@@ -616,6 +655,7 @@ fn stage_checkout(
         },
         now,
     )?;
+    j.data.receipts[i].bytes = bytes;
     let id = j.data.receipts[i].id.clone();
     let current = git::lookup(&t.repo, &j.stage(&id))?;
     ensure!(
@@ -628,7 +668,7 @@ fn stage_checkout(
     // And after this look too. If it changed, the worktree waits aside for
     // botmop restore, as after any check here.
     if proof.tip.is_some() {
-        let again = merge_proof(&current, rule, ctx.provider, now)?;
+        let again = merge_proof(&current, rule, ctx.provider, now, known)?;
         ensure!(
             again.evidence == proof.evidence && again.waiting(now).is_none(),
             "merge changed"
@@ -786,6 +826,9 @@ fn check_unused(
 ) -> Result<()> {
     let path = &r.tree.path;
     let a = check_idle(j, p, current, path)?;
+    if r.auto() {
+        auto::known(&a.chats, &r.tree, &current.path)?;
+    }
     ensure!(j.data.release_time(&r.tree) == ended, "session_ran");
     no_chat_since(&a.chats, path, &current.path, r.created)
 }
@@ -807,6 +850,7 @@ fn move_checkout(j: &mut Journal, t: &Tree, mut retirement: Retirement, now: u64
         observed_delta: None,
         trash_path: None,
         left: None,
+        bytes: None,
     })?;
     git::run(&t.repo, &["update-ref", &name, &t.head, ""])?;
     reference(t, &name)?;
@@ -826,13 +870,10 @@ fn purge(j: &mut Journal, i: usize, ctx: &Contexts<'_>) -> Result<()> {
     let r = j.data.receipts[i].clone();
     let t = &r.tree;
     let retire = r.retirement.clone().context("missing evidence")?;
-    let rule = j
-        .data
-        .rules
-        .iter()
-        .find(|x| Some(&x.id) == retire.grant.as_ref())
-        .cloned()
-        .context("rule revoked")?;
+    let grant = retire.grant.as_ref();
+    let rule = grant.and_then(|id| j.data.rule(id));
+    let rule = rule.context("rule revoked")?;
+    let known = Some(&retire.evidence);
     ensure!(
         !j.data.paused
             && !j.data.pins.contains(&t.id())
@@ -848,7 +889,7 @@ fn purge(j: &mut Journal, i: usize, ctx: &Contexts<'_>) -> Result<()> {
             && read_files(&current, t.owner, &retire.generated, &rule)?.0 == retire.digest,
         "staged checkout changed"
     );
-    let proof = merge_proof(&current, &rule, ctx.provider, ctx.now)?;
+    let proof = merge_proof(&current, &rule, ctx.provider, ctx.now, known)?;
     ensure!(
         proof.evidence == retire.evidence && proof.waiting(ctx.now).is_none(),
         "merge changed"
@@ -866,7 +907,7 @@ fn purge(j: &mut Journal, i: usize, ctx: &Contexts<'_>) -> Result<()> {
     // back waits again. A merged PR stays merged.
     let merged = || -> Result<()> {
         if proof.tip.is_some() {
-            let again = merge_proof(&current, &rule, ctx.provider, ctx.now)?;
+            let again = merge_proof(&current, &rule, ctx.provider, ctx.now, known)?;
             ensure!(
                 again.evidence == retire.evidence && again.waiting(ctx.now).is_none(),
                 "merge changed"
@@ -963,6 +1004,9 @@ fn finish_checkout(
     let no_chat_now = || -> Result<()> {
         let chats = checks.host.chats();
         ensure!(!chats.open_moved(&t.path, &current.path), "chat_open");
+        if r.auto() {
+            auto::known(&chats, t, &current.path)?;
+        }
         no_chat_since(&chats, &t.path, &current.path, r.created)
     };
     match retire.evidence {
@@ -1011,6 +1055,19 @@ fn observe(
 }
 fn watch_key(rule: &Rule, t: &Tree) -> String {
     format!("{}-{}", rule.id, t.id())
+}
+/// Interactive removal refuses a worktree with a repository in a build folder
+/// too. That folder has to be cleaned by itself first.
+fn removable(row: &inventory::Row) -> Result<()> {
+    let swift = row.outputs.iter().any(|o| o.kind == Kind::Swift);
+    ensure!(row.stamp.is_some() || !swift, "build_repository");
+    Ok(())
+}
+/// The build and package folders here that passed their check.
+fn verified(row: inventory::Row) -> BTreeMap<PathBuf, String> {
+    let ready = row.outputs.into_iter().filter(|o| o.reason == "ready");
+    let targets = ready.filter_map(|o| o.target);
+    targets.map(|t| (t.rel, t.digest)).collect()
 }
 fn run_rule(
     j: &mut Journal,
@@ -1121,6 +1178,7 @@ fn run_rule(
                 }
             };
             let mut generated = BTreeMap::new();
+            let mut bytes = None;
             let mut latest = 0;
             if *allowed {
                 let opts = Options {
@@ -1129,21 +1187,18 @@ fn run_rule(
                     ..opts
                 };
                 let row = inventory::inspect(t, &opts, &j.data, &activity)?;
-                // Interactive removal refuses such a worktree too. Its build
-                // folder has to be cleaned by itself first.
-                let swift = row.outputs.iter().any(|o| o.kind == Kind::Swift);
-                ensure!(row.stamp.is_some() || !swift, "build_repository");
+                removable(&row)?;
                 if agents.is_some() {
                     if let Some(code) = row.reasons.first() {
                         bail!("{code}")
                     }
                     latest = row.usage.latest;
                 }
-                let ready = row.outputs.into_iter().filter(|o| o.reason == "ready");
-                generated.extend(ready.filter_map(|o| o.target).map(|t| (t.rel, t.digest)));
+                bytes = Some(row.usage.estimate());
+                generated = verified(row);
             }
             let (digest, _) = read_files(t, t.owner, &generated, rule)?;
-            let proof = merge_proof(t, rule, ctx.provider, now)?;
+            let proof = merge_proof(t, rule, ctx.provider, now, None)?;
             let mut seen = serde_json::to_vec(&(t, &proof.evidence, &digest, &generated))?;
             if let Some(at) = activity.chats.used(&t.path) {
                 seen.extend(at.to_le_bytes());
@@ -1177,7 +1232,13 @@ fn run_rule(
                     "{id}  Waiting · In {base} for {days} of {all} days"
                 ));
             } else if due {
-                let id = stage_checkout(j, t, rule, proof, digest, generated, ctx)?;
+                let ready = Ready {
+                    proof,
+                    digest,
+                    generated,
+                    bytes,
+                };
+                let id = stage_checkout(j, t, rule, ready, ctx)?;
                 log.push(format!(
                     "{id}  Staged {} · undo with botmop restore {id}",
                     t.path.display()
@@ -1228,17 +1289,39 @@ fn expire_reference(r: &Receipt, now: u64) -> Result<()> {
     git::run(&t.repo, &["update-ref", "-d", name, &t.head])?;
     Ok(())
 }
+/// What a scheduled check did, and what automatic cleanup left for now.
+#[derive(Debug, Default)]
+pub struct Run {
+    pub log: Vec<String>,
+    pub waiting: Vec<Waiting>,
+    /// What keeps the setting from checking everything it covers.
+    pub problems: Vec<String>,
+}
 pub fn run(
     j: &mut Journal,
     p: &dyn Host,
     provider: &dyn Provider,
     now: u64,
 ) -> Result<Vec<String>> {
+    Ok(check(j, p, provider, now)?.log)
+}
+pub fn check(j: &mut Journal, p: &dyn Host, provider: &dyn Provider, now: u64) -> Result<Run> {
+    let mut log = vec![];
+    if j.off_asked() {
+        log.extend(turn_off(j, now)?);
+    }
     if j.data.paused {
-        return Ok(vec!["Cleanup is paused.".into()]);
+        log.push("Cleanup is paused.".into());
+        return Ok(Run {
+            log,
+            ..Run::default()
+        });
     }
     let initial = p.snapshot();
-    let mut log = Vec::from_iter(initial.chats.note());
+    if !j.data.rules.is_empty() || !j.data.queue.is_empty() {
+        // Automatic cleanup says so itself, because it waits then.
+        log.extend(initial.chats.note());
+    }
     let ctx = Contexts {
         initial,
         processes: p,
@@ -1255,6 +1338,10 @@ pub fn run(
     };
     if j.data.last_run.is_some_and(|last| now < last) {
         j.data.freeze(None);
+        if j.data.auto.is_some() {
+            // The next check puts back what this holds, and goes on from here.
+            j.data.last_run = Some(now);
+        }
         j.save()?;
         bail!("clock moved backwards, review held receipts")
     }
@@ -1262,6 +1349,7 @@ pub fn run(
         Ok(deleted) => log.extend(deleted),
         Err(e) => log.push(format!("Cannot check the copies of local files. {e}")),
     }
+    let steady = auto::steady(&j.data, now);
     for i in 0..j.data.receipts.len() {
         let r = &j.data.receipts[i];
         // Restoring a copy needs the commit too.
@@ -1270,18 +1358,37 @@ pub fn run(
         {
             log.push(format!("{}  {e}", r.id));
         }
+        if r.auto() && j.off_asked() {
+            continue;
+        }
+        if r.auto() && r.pending() && r.phase != Phase::Staged {
+            // Someone held it, or an earlier check stopped partway.
+            log.push(auto::undo(j, i, None, now));
+            continue;
+        }
         if r.phase == Phase::Staged && now.saturating_sub(r.changed) >= UNDO {
             let id = r.id.clone();
+            if r.auto() && !steady {
+                // Its undo hour may have passed while the computer slept.
+                let why = policy::describe("next_check");
+                log.push(format!("{id}  Waiting · {why}"));
+                continue;
+            }
             // As before staging, not seeing what runs makes an agent's
             // worktree wait. It stays restorable meanwhile.
             let waiting = past_apps.initial.reason(&j.stage(&id), r.tree.owner);
             if r.tree.owner != Owner::Git
+                && !r.auto()
                 && let Some(code @ ("app_open" | "activity_unavailable")) = waiting
             {
                 log.push(format!("{id}  Waiting · {}", policy::describe(code)));
                 continue;
             }
             if let Err(e) = purge(j, i, &past_apps) {
+                if j.data.receipts[i].auto() {
+                    log.push(auto::failed(j, i, &e, now)?);
+                    continue;
+                }
                 if j.data.receipts[i].phase == Phase::Staged {
                     j.mark(i, Phase::Held, now)?
                 }
@@ -1292,6 +1399,12 @@ pub fn run(
         }
     }
     queued(j, p, now, &mut log)?;
+    let mut run = Run {
+        log,
+        ..Run::default()
+    };
+    auto::run(j, &past_apps, &mut run)?;
+    let log = &mut run.log;
     for rule in j.data.rules.clone() {
         let ctx = match rule.action {
             Action::Merged { .. } => &past_apps,
@@ -1319,7 +1432,7 @@ pub fn run(
             }
             let key = watch_key(&rule, &t);
             live.push(key.clone());
-            if let Err(e) = run_rule(j, &rule, &t, ctx, &mut log) {
+            if let Err(e) = run_rule(j, &rule, &t, ctx, log) {
                 j.data.watches.retain(|k, _| !k.starts_with(&key));
                 log.push(format!("{}  Skipped · {}", t.id(), policy::reason(&e)));
             }
@@ -1330,7 +1443,12 @@ pub fn run(
     }
     j.data.last_run = Some(now);
     j.save()?;
-    Ok(log)
+    if j.off_asked() {
+        log.extend(turn_off(j, now)?);
+        run.waiting.clear();
+        run.problems.clear();
+    }
+    Ok(run)
 }
 
 /// Whether an unfinished cleanup left a folder that can be deleted. A whole
