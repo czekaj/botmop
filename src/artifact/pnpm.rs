@@ -3,11 +3,15 @@
 //! commands they bring. `.modules.yaml` records the install, and a copy of
 //! the lockfile it installed sits beside the packages.
 //!
-//! An install passes when every package in it is one that both lockfiles
-//! list with the same download, every link leads to such a package or to a
-//! project of the workspace, every command runs a file its package names,
-//! and nothing was written after the install ended. Botmop reads pnpm's
-//! files and never runs pnpm.
+//! An install passes when every package its projects use is one that both
+//! lockfiles list with the same download, every link leads to such a package
+//! or to a project of the workspace, every command runs a file its package
+//! names, and nothing was written after the install ended. Botmop reads
+//! pnpm's files and never runs pnpm.
+//!
+//! pnpm leaves the packages of earlier installs beside the ones it needs,
+//! and deletes them itself about a week later. Neither lockfile lists one,
+//! and only another package leads to it. Those go with the install.
 //!
 //! pnpm can also keep every package in one store that several checkouts
 //! share, such as one in the main checkout. Then the install holds only
@@ -141,7 +145,6 @@ impl Install {
         // ends. It writes nothing else after them.
         let end = written(&modules.join(".modules.yaml"))?;
         let end = end.max(written(&modules.join(".pnpm/lock.yaml"))?);
-        let kept = own.then(|| kept_store(&record, &modules)).flatten();
         let caches = caches(t, pkg, root, meta, m)?;
         for e in m.entries.iter().skip(1) {
             if e.directory || caches.iter().any(|dir| e.relative.starts_with(dir)) {
@@ -150,7 +153,23 @@ impl Install {
             let place = root.join(&e.relative);
             if let Some(to) = &e.link {
                 let to = land(place.parent().context("unsafe_entry")?, to);
-                packages.folder(&to.context("unsafe_entry")?, true)?;
+                let to = to.context("unsafe_entry")?;
+                // In a store kept inside the install, packages link to the
+                // ones they need there.
+                if let [".pnpm-store", v, "links", ..] = parts(&e.relative)[..]
+                    && own
+                    && numbered(v)
+                {
+                    let links = modules.join(".pnpm-store").join(v).join("links");
+                    packages.linked(&links, &to, true)?;
+                    continue;
+                }
+                let to = packages.folder(&to, true)?;
+                // A package from an earlier install still leads to the ones
+                // it used. A project never does once pnpm is done.
+                let package = matches!(parts(&e.relative)[..],
+                    [".pnpm", dir, "node_modules", ..] if own && dir != "node_modules");
+                ensure!(to.listed || package, "lock_mismatch");
                 continue;
             }
             if typescript(root, e) || leftover(t, pkg, root, meta, e)? {
@@ -181,9 +200,13 @@ impl Install {
                 [".pnpm", dir, "node_modules", ..] if *dir != "node_modules" => {
                     let folder = packages.store.join(dir);
                     let package = packages.package(&folder)?;
-                    Some(place.starts_with(&package)).filter(|inside| *inside)
+                    Some(place.starts_with(&package.at)).filter(|inside| *inside)
                 }
-                [".pnpm-store", version, inside @ ..] if kept == Some(*version) => {
+                // A store that pnpm keeps inside the install when it can't
+                // use the one in the home folder, as for an agent that can't
+                // write there. A later install can use another store and
+                // leave this one behind.
+                [".pnpm-store", version, inside @ ..] if numbered(version) => {
                     let store = modules.join(".pnpm-store").join(version);
                     Some(store_file(&mut packages, &store, inside)?)
                 }
@@ -203,14 +226,6 @@ impl Install {
 fn written(path: &Path) -> Result<(i64, i64)> {
     let m = path.symlink_metadata()?;
     Ok((m.mtime(), m.mtime_nsec()))
-}
-/// The store that pnpm keeps inside the install when it can't use the one in
-/// the home folder, as for an agent that can't write there. The record names
-/// it by its whole path, so a worktree that moved keeps it.
-fn kept_store<'a>(record: &'a Value, modules: &Path) -> Option<&'a str> {
-    let path = Path::new(record["storeDir"].as_str()?);
-    let version = path.file_name()?.to_str()?;
-    (numbered(version) && path == modules.join(".pnpm-store").join(version)).then_some(version)
 }
 /// A store's folder for one version of its layout, such as `v11`.
 fn numbered(name: &str) -> bool {
@@ -232,8 +247,10 @@ fn shared_store(record: &Value, modules: &Path, packages: &Path) -> Option<PathB
     (named && numbered(version) && !links.starts_with(modules)).then_some(links)
 }
 /// A file of the store: one named by the hash of its contents, a package
-/// that pnpm unpacked from them, or the index of both. Returns whether the
-/// install's time applies to it.
+/// that pnpm unpacked from them, or the index of both. A store keeps every
+/// package it ever got. One that other checkouts link into also notes where
+/// they are, and that note keeps it. Returns whether the install's time
+/// applies to the file.
 fn store_file(packages: &mut Packages, store: &Path, inside: &[&str]) -> Result<bool> {
     let content = |name: &str| hex(name.strip_suffix("-exec").unwrap_or(name), 126);
     match inside {
@@ -316,7 +333,7 @@ fn parts(rel: &Path) -> Vec<&str> {
 
 /// Where a relative link in `dir` points, worked out without following
 /// anything. A link that names a whole path has no answer.
-fn land(dir: &Path, to: &Path) -> Option<PathBuf> {
+pub(super) fn land(dir: &Path, to: &Path) -> Option<PathBuf> {
     let mut path = dir.to_owned();
     for part in to.components() {
         match part {
@@ -342,6 +359,15 @@ fn named(dir: &str) -> Option<(String, &str)> {
     }
 }
 
+/// A package folder, and whether the install uses it.
+#[derive(Clone)]
+struct Package {
+    at: PathBuf,
+    /// Both lockfiles list it with the same download. Neither lists one that
+    /// an earlier install left.
+    listed: bool,
+}
+
 /// What both lockfiles say, and what has been found to match them.
 struct Packages<'a> {
     t: &'a Tree,
@@ -354,16 +380,16 @@ struct Packages<'a> {
     expected: Lockfile,
     /// The one pnpm installed from.
     installed: Lockfile,
-    /// Each folder of the store, with the package folder in it, or why not.
-    folders: BTreeMap<PathBuf, Result<PathBuf, String>>,
+    /// Each folder of the store, with the package in it, or why not.
+    folders: BTreeMap<PathBuf, Result<Package, String>>,
     /// Each folder a link leads to that may be a project of the workspace.
     projects: BTreeMap<PathBuf, bool>,
 }
 impl Packages<'_> {
-    /// The package folder in one folder of the store, such as
-    /// `.pnpm/vue@3.5.22/node_modules/vue`, once its package is one that
-    /// both lockfiles list.
-    fn package(&mut self, folder: &Path) -> Result<PathBuf> {
+    /// The package in one folder of the store, such as
+    /// `.pnpm/vue@3.5.22/node_modules/vue`, once it is the one that the
+    /// folder names.
+    fn package(&mut self, folder: &Path) -> Result<Package> {
         if let Some(found) = self.folders.get(folder) {
             return found.clone().map_err(|code| anyhow::anyhow!(code));
         }
@@ -375,7 +401,7 @@ impl Packages<'_> {
         self.folders.insert(folder.into(), kept);
         found
     }
-    fn read(&self, folder: &Path) -> Result<PathBuf> {
+    fn read(&self, folder: &Path) -> Result<Package> {
         let dir = folder.file_name().and_then(|s| s.to_str());
         let (name, rest) = dir.and_then(named).context("unknown_package")?;
         let package = folder.join("node_modules").join(&name);
@@ -390,43 +416,66 @@ impl Packages<'_> {
                 && after.is_some_and(|s| s.is_empty() || s.starts_with('_')),
             "installed_version"
         );
-        self.listed(&name, version)?;
-        Ok(package)
+        let listed = self.listed(&name, version)?;
+        Ok(Package {
+            at: package,
+            listed,
+        })
     }
     /// A package that pnpm unpacked in the store.
-    fn unpacked(&mut self, package: &Path, name: &str, version: &str) -> Result<()> {
+    fn unpacked(&mut self, package: &Path, name: &str, version: &str) -> Result<Package> {
         if let Some(found) = self.folders.get(package) {
-            return found
-                .clone()
-                .map(drop)
-                .map_err(|code| anyhow::anyhow!(code));
+            return found.clone().map_err(|code| anyhow::anyhow!(code));
         }
         let found = json(&package.join("package.json"))
             .ok()
             .filter(|meta| meta["name"] == name && meta["version"] == version)
             .context("installed_version")
-            .and_then(|_| self.listed(name, version));
+            .and_then(|_| self.listed(name, version))
+            .map(|listed| Package {
+                at: package.to_owned(),
+                listed,
+            });
         let kept = found
             .as_ref()
-            .map(|_| package.to_owned())
+            .map(Clone::clone)
             .map_err(crate::policy::code);
         self.folders.insert(package.into(), kept);
         found
     }
-    /// Both lockfiles list this package with the same download, and it comes
-    /// from a registry with a hash of its contents.
-    fn listed(&self, name: &str, version: &str) -> Result<()> {
+    /// The package in a store's `links` that a link leads to, `exact`ly, or
+    /// that a file is in.
+    fn linked(&mut self, links: &Path, place: &Path, exact: bool) -> Result<Package> {
+        let below = place.strip_prefix(links).ok().context("unsafe_entry")?;
+        let (package, full, version) = linked(links, &parts(below)).context("unsafe_entry")?;
+        let inside = if exact {
+            place == package
+        } else {
+            place.starts_with(&package)
+        };
+        ensure!(inside, "unsafe_entry");
+        self.unpacked(&package, &full, version)
+    }
+    /// Whether both lockfiles list this package with the same download, from
+    /// a registry with a hash of its contents. One that neither lists is
+    /// from an earlier install. In between, the install isn't the one that
+    /// the project asks for.
+    fn listed(&self, name: &str, version: &str) -> Result<bool> {
         let key = format!("{name}@{version}");
         let ours = self.installed.packages.get(&key);
+        let theirs = self.expected.packages.get(&key);
+        if ours.is_none() && theirs.is_none() {
+            return Ok(false);
+        }
         ensure!(
-            ours.is_some_and(|r| registry(r)) && self.expected.packages.get(&key) == ours,
+            ours.is_some_and(|r| registry(r)) && theirs == ours,
             "lock_mismatch"
         );
-        Ok(())
+        Ok(true)
     }
-    /// The package folder or project that a link leads to, `exact`ly, or
-    /// that a file is in.
-    fn folder(&mut self, place: &Path, exact: bool) -> Result<PathBuf> {
+    /// The package or project that a link leads to, `exact`ly, or that a
+    /// file is in.
+    fn folder(&mut self, place: &Path, exact: bool) -> Result<Package> {
         if let Ok(below) = place.strip_prefix(&self.store) {
             let parts = parts(below);
             let [dir, "node_modules", ..] = parts[..] else {
@@ -435,9 +484,9 @@ impl Packages<'_> {
             let folder = self.store.join(dir);
             let package = self.package(&folder)?;
             let inside = if exact {
-                place == package
+                place == package.at
             } else {
-                place.starts_with(&package)
+                place.starts_with(&package.at)
             };
             ensure!(inside, "unsafe_entry");
             return Ok(package);
@@ -445,22 +494,14 @@ impl Packages<'_> {
         // A package in the shared store. Its own files are read to check
         // it, and nothing there is ever removed.
         if let Some(links) = self.links.clone()
-            && let Ok(below) = place.strip_prefix(&links)
+            && place.starts_with(&links)
         {
-            let (package, full, version) = linked(&links, &parts(below)).context("unsafe_entry")?;
-            let inside = if exact {
-                place == package
-            } else {
-                place.starts_with(&package)
-            };
-            ensure!(inside, "unsafe_entry");
-            if let Err(e) = self.unpacked(&package, &full, version) {
-                // The lockfiles don't list it, or the store has no such package.
-                let code = crate::policy::code(&e);
-                ensure!(code != "installed_version", SHARED);
-                return Err(e);
+            let found = self.linked(&links, place, exact);
+            if let Err(e) = &found {
+                // The lockfiles disagree on it, or the store has no such package.
+                ensure!(crate::policy::code(e) != "installed_version", SHARED);
             }
-            return Ok(package);
+            return found;
         }
         let t = self.t;
         let mut above = place.ancestors().take_while(|p| p.starts_with(&t.path));
@@ -469,7 +510,10 @@ impl Packages<'_> {
         } else {
             above.find(|p| self.project(p))
         };
-        Ok(project.context("unsafe_entry")?.into())
+        Ok(Package {
+            at: project.context("unsafe_entry")?.into(),
+            listed: true,
+        })
     }
     /// A project of the workspace: a folder outside every `node_modules`
     /// with a package file that Git tracks.
@@ -507,7 +551,9 @@ impl Packages<'_> {
             land(shim.parent().context(UNSAFE)?, to)
         };
         let file = file.context(UNSAFE)?;
-        let folder = self.folder(&file, false)?;
+        let package = self.folder(&file, false)?;
+        ensure!(package.listed, "lock_mismatch");
+        let folder = package.at;
         let meta = json(&folder.join("package.json")).ok().context(UNSAFE)?;
         let name = meta["name"].as_str().unwrap_or_default();
         // A package with one command names it after itself.
@@ -539,7 +585,8 @@ fn registry(resolution: &str) -> bool {
 #[derive(Debug, Default)]
 struct Lockfile {
     importers: BTreeSet<String>,
-    /// Each package as `name@version`, with its `resolution` as pnpm wrote it.
+    /// Each package as `name@version`, with its `resolution` as pnpm wrote
+    /// it. That is empty for one without any, or with two that differ.
     packages: BTreeMap<String, String>,
 }
 impl Lockfile {
@@ -584,7 +631,9 @@ impl Lockfile {
                     found.importers.insert(unquote(name)?);
                 }
                 ("packages", Some(entry)) => {
-                    package = Some(unquote(entry.strip_suffix(':')?)?);
+                    let key = unquote(entry.strip_suffix(':')?)?;
+                    found.packages.entry(key.clone()).or_default();
+                    package = Some(key);
                 }
                 ("packages", None) => {
                     let Some(resolution) = line.strip_prefix("    resolution: ") else {
@@ -592,16 +641,16 @@ impl Lockfile {
                     };
                     let key = package.take()?;
                     let earlier = found.packages.insert(key.clone(), resolution.into());
-                    if earlier.is_some_and(|r| r != resolution) {
+                    if earlier.is_some_and(|r| !r.is_empty() && r != resolution) {
                         twice.insert(key);
                     }
                 }
                 _ => {}
             }
         }
-        // A package listed twice in different ways is in neither.
+        // Nothing says which of two different downloads was installed.
         for key in twice {
-            found.packages.remove(&key);
+            found.packages.insert(key, String::new());
         }
         version.then_some(found)
     }
@@ -696,12 +745,13 @@ snapshots:
         let twice = format!(
             "{LOCK}---\nlockfileVersion: '9.0'\n\npackages:\n\n  vite@8.4.4:\n    resolution: {{integrity: sha512-DDDD}}\n"
         );
-        assert!(
-            !Lockfile::parse(&twice)
-                .unwrap()
-                .packages
-                .contains_key("vite@8.4.4")
-        );
+        // It still counts as listed, so it can't pass for one that an
+        // earlier install left. Neither can one without a resolution.
+        assert_eq!(Lockfile::parse(&twice).unwrap().packages["vite@8.4.4"], "");
+        let bare =
+            "lockfileVersion: '9.0'\n\npackages:\n\n  a@1.0.0:\n    engines: {node: '>=18'}\n";
+        assert_eq!(Lockfile::parse(bare).unwrap().packages["a@1.0.0"], "");
+        assert!(!registry(""));
     }
 
     #[test]

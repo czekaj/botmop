@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.7
+
+- Clean a pnpm install that still holds packages from an earlier one. pnpm leaves them for about a week after an update, and neither lockfile lists them. They go with the install when only other packages link to them. A project that still links to one, a package that only one lockfile lists, and a write after the install keep the folder. So does a store in the install that notes other checkouts using it. Such an install read “Installed packages differ from the lockfile” before.
+- Remove a finished worktree that holds other ignored files, once Botmop has copied them. Your own scripts can leave some that Botmop can’t verify, such as a bundle in `dist`. Add `--copy-ignored` to `botmop auto merged`. `botmop restore` brings the files back with the commit while Botmop keeps the copy, which is 30 days unless you change it. A file named like local data or credentials, such as `.env`, still keeps the worktree. So do an untracked file, an install that Botmop can’t verify and a Git repository inside. Rules you approved earlier keep refusing every such file. Update the Botmop that your schedule and session hooks run before you approve such a rule.
+- Let empty folders go with a finished worktree. A rule used to keep a worktree for an empty folder that an agent or a tool left behind.
+- Read the browser list of a Playwright that pnpm installed when its `node_modules/playwright-core` link leads into `.pnpm`. A list that is there but can’t be read now keeps the browser folder with “No Playwright browser list”.
+
 ## 0.3.6
 
 - Clean a pnpm install whose packages are in a store that several checkouts share, as pnpm keeps them with `virtualStoreType: global`, such as in the main checkout. The worktree’s install then holds only links into that store, commands and pnpm’s records. The store has to be the one pnpm’s record names, and each link and command has to lead to a package in it that both lockfiles list. Cleaning removes the links and leaves the store. Such an install read “The install record is empty or from a version Botmop can’t read” before. A store Botmop can’t place, or a package missing from it, now has a reason of its own.

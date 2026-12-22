@@ -491,6 +491,7 @@ fn interactive_rule(
             prefix,
             base,
             include_existing: past[0] == 1,
+            copy_ignored: false,
             agents: managed,
             days,
         }));
@@ -652,6 +653,7 @@ pub fn init(cli: &Cli, preview: bool) -> Result<()> {
             prefix,
             base: if base.is_empty() { "main".into() } else { base },
             include_existing: past.eq_ignore_ascii_case("y"),
+            copy_ignored: false,
             agents: managed,
             days,
         }

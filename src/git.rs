@@ -523,6 +523,24 @@ impl Tree {
         let names = list.split_terminator('\0');
         Ok(names.map(|s| s.trim_end_matches('/').into()).collect())
     }
+    /// What the project's own rules ignore here. A folder with nothing else
+    /// in it is one entry. Personal rules don't count.
+    pub fn ignored_files(&self) -> Result<Vec<PathBuf>> {
+        let list = run(
+            &self.path,
+            &[
+                "ls-files",
+                "--others",
+                "--ignored",
+                "--exclude-standard",
+                "--directory",
+                "--no-empty-directory",
+                "-z",
+            ],
+        )?;
+        let names = list.split_terminator('\0');
+        Ok(names.map(|s| s.trim_end_matches('/').into()).collect())
+    }
     /// The same base for the list, confirmation and final check. A local
     /// branch can include work that hasn't reached the remote yet.
     pub(crate) fn base(&self, listed: &str) -> Option<(String, String)> {
@@ -555,17 +573,21 @@ impl Tree {
         Some((base, tip.to_owned()))
     }
 
-    /// A clean status alone can hide ignored data, empty directories, or
-    /// files whose bytes differ from the index after Git normalization.
-    /// `generated` lists the only extra folders allowed, with their digests.
+    /// A clean status alone can hide ignored data, or files whose bytes
+    /// differ from the index after Git normalization. `generated` lists the
+    /// only extra folders allowed, with their digests. A folder that holds no
+    /// file loses nothing, so it can go along.
     pub fn pristine(&self, generated: &BTreeMap<PathBuf, String>) -> Result<String> {
-        self.pristine_beside(generated, &Manifest::default())
+        let none = Manifest::default();
+        self.pristine_beside(generated, &none, &none)
     }
-    /// As `pristine`, for a checkout that may also hold what `carried` lists.
+    /// As `pristine`, for a checkout that may also hold what `carried` and
+    /// `ignored` list.
     pub fn pristine_beside(
         &self,
         generated: &BTreeMap<PathBuf, String>,
         carried: &Manifest,
+        ignored: &Manifest,
     ) -> Result<String> {
         ensure!(self.branch.is_some(), "no_branch");
         use sha1::{Digest, Sha1};
@@ -573,7 +595,6 @@ impl Tree {
         let expected = run(&self.path, &["ls-tree", "-r", "-z", "HEAD"])?;
         let mut files = BTreeSet::new();
         let mut links = BTreeSet::new();
-        let mut dirs = BTreeSet::new();
         for line in expected.split_terminator('\0') {
             let (meta, name) = line.split_once('\t').context("invalid Git tree")?;
             let rel = Path::new(name);
@@ -599,7 +620,6 @@ impl Tree {
                 "tracked_content_changed"
             );
             files.insert(rel);
-            dirs.extend(rel.ancestors().skip(1));
         }
         for (rel, digest) in generated {
             ensure!(
@@ -607,27 +627,21 @@ impl Tree {
                 "generated_files_changed"
             );
         }
-        // A carried folder may hold something else, so look inside it.
-        let spare = |rel: &Path, directory| {
-            let mut all = carried.entries.iter();
-            all.any(|e| e.relative == rel && e.directory == directory)
-        };
+        // Only files and links are left out. A folder in either list may hold
+        // something else, so the walk looks inside it.
+        let spare: BTreeSet<&Path> = [carried, ignored]
+            .iter()
+            .flat_map(|m| &m.entries)
+            .filter(|e| !e.directory)
+            .map(|e| e.relative.as_path())
+            .collect();
         let manifest = disk::checkout(
             &self.path,
-            &|rel| generated.contains_key(rel) || spare(rel, false),
+            &|rel| generated.contains_key(rel) || spare.contains(rel),
             &|rel| links.contains(rel),
         )?;
-        for e in &manifest.entries {
-            if !e.relative.as_os_str().is_empty() {
-                ensure!(
-                    if e.directory {
-                        dirs.contains(e.relative.as_path()) || spare(&e.relative, true)
-                    } else {
-                        files.remove(e.relative.as_path())
-                    },
-                    "extra_files"
-                );
-            }
+        for e in manifest.entries.iter().filter(|e| !e.directory) {
+            ensure!(files.remove(e.relative.as_path()), "extra_files");
         }
         ensure!(files.is_empty(), "missing_files");
         Ok(manifest.digest)

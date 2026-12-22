@@ -83,7 +83,7 @@ fn json(path: &Path) -> Result<Value> {
     )?)?)
 }
 
-fn suspect(rel: &Path) -> bool {
+pub(crate) fn suspect(rel: &Path) -> bool {
     let name = rel
         .file_name()
         .unwrap_or_default()
@@ -1143,7 +1143,7 @@ fn browsers(root: &Path, pkg: &Path, m: &Manifest) -> Result<()> {
     let revisions = match revisions {
         Some(revisions) => revisions,
         None => {
-            let ours = pkg.join("node_modules/playwright-core");
+            let ours = own_playwright(pkg).context("missing_browser_index")?;
             match index(&ours) {
                 Ok(revisions) => revisions,
                 Err(_) if !others.is_empty() && disk::vacant(&ours) => vec![],
@@ -1188,7 +1188,9 @@ fn browsers(root: &Path, pkg: &Path, m: &Manifest) -> Result<()> {
 /// kind's name counts, whichever computer this is.
 fn index(playwright: &Path) -> Result<Vec<String>> {
     const MISSING: &str = "missing_browser_index";
-    let meta = json(&playwright.join("browsers.json"))?;
+    let meta = json(&playwright.join("browsers.json"))
+        .ok()
+        .context(MISSING)?;
     let listed = meta["browsers"].as_array().context(MISSING)?;
     fn text(v: &Value) -> Result<&str> {
         v.as_str().filter(|s| !s.is_empty()).context(MISSING)
@@ -1216,6 +1218,19 @@ fn used(playwright: &Path) -> Result<Option<Vec<String>>> {
         Err(_) if disk::vacant(playwright) => Ok(None),
         Err(e) => Err(e),
     }
+}
+/// Where this package's Playwright is. pnpm makes a link to it, which only
+/// counts when it leads to pnpm's own folder of packages, here or in the
+/// workspace around it. Nothing is followed.
+fn own_playwright(pkg: &Path) -> Option<PathBuf> {
+    let at = pkg.join("node_modules/playwright-core");
+    if !at.is_symlink() {
+        return Some(at);
+    }
+    let to = pnpm::land(at.parent()?, &disk::read_link(&at).ok()?)?;
+    let owner = playwright(&to)?;
+    let pnpm = to.starts_with(owner.join("node_modules/.pnpm"));
+    (pnpm && pkg.starts_with(owner)).then_some(to)
 }
 /// The package whose Playwright a `.links` entry names: the part of its
 /// whole path before `node_modules/playwright-core`, or before

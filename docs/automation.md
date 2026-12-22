@@ -88,7 +88,7 @@ botmop auto merged --root ~/worktrees/beacon \
 The preview reads local Git settings. To enable the rule, you need a `github.com` origin and a signed-in GitHub CLI (`gh`) with read access. By default, only future merges count. Add `--include-existing` to consider older merges. Both start a new observation period.
 
 1. Botmop checks the origin and GitHub repository ID. Exactly one merged PR into `main` must match the local `agent/` branch and its final source commit. Squash merges can qualify.
-2. Botmop skips forks, open PRs on the same branch, reused branches, checkouts created after the merge, incomplete history and failed or ambiguous lookups. [Build and package folders](safety.md#supported-outputs) that pass Botmop’s checks go with the worktree. So do symbolic links that Git tracks. A file outside the worktree that one points to stays. Any other ignored file, such as `.env`, or an extra empty directory blocks removal.
+2. Botmop skips forks, open PRs on the same branch, reused branches, checkouts created after the merge, incomplete history and failed or ambiguous lookups. [Build and package folders](safety.md#supported-outputs) that pass Botmop’s checks go with the worktree. So do symbolic links that Git tracks. A file outside the worktree that one points to stays. Empty folders go too. Any other ignored file blocks removal, such as `.env` or your own build output. A rule can [copy build output first](#copy-other-ignored-files) and then remove it.
 3. After 24 quiet hours, Botmop checks again, saves a recovery reference and moves the checkout into private storage. **The original path is now vacant.** You have at least an hour to [restore the checkout](safety.md#recovery).
 4. On the next check after that hour, Botmop verifies the PR, branch, paths and files again. If they match, Botmop removes the build and package folders and Git removes the rest. Otherwise Botmop holds the checkout for review.
 
@@ -145,15 +145,34 @@ A new session during the undo hour stops the removal. [Restore the worktree](saf
 
 **An idle session that nobody recorded doesn’t protect its worktree.** Botmop notices it only while its program runs in the worktree or has a file open there. A desktop app can keep a chat without either. If that worktree meets every other requirement, Botmop removes it and the chat loses its folder. The commits stay on the branch, and an uncommitted change keeps the worktree. Pin a worktree you want to come back to with `botmop keep <WORKTREE_ID>`.
 
-Three things that agent tools copy from the main checkout can go along. Each has to match it exactly.
+Two things that agent tools copy from the main checkout can go along. Each has to match it exactly.
 
 - `.claude/settings.local.json` with the same contents as the main checkout’s file
 - A `node_modules` link to the main checkout’s own folder, which stays in place
-- The `.claude` folder and an empty `.claude/.cc-writes` folder
 
-Build and package folders that pass Botmop’s checks go too, as with other worktrees. Any other extra file keeps the worktree, such as `.env`, your own notes or edited settings. So does a Swift `.build` folder that holds a dependency’s repository, until you [clean that folder](#generated-files). `botmop status` gives the reason for each worktree it kept.
+Build and package folders that pass Botmop’s checks go too, as with other worktrees, and so do empty folders. Any other extra file keeps the worktree, such as `.env`, your own notes or edited settings. So does a Swift `.build` folder that holds a dependency’s repository, until you [clean that folder](#generated-files). `botmop status` gives the reason for each worktree it kept. A rule can also [copy other ignored files first](#copy-other-ignored-files) and then remove them.
 
 **A rule keeps the scope you approved.** One without `--agents` never removes a Codex or Claude Code worktree, and one with it never removes any other.
+
+### Copy other ignored files
+
+Your own scripts can leave ignored files that Botmop can’t verify, such as a bundle in `dist` or a generated list of versions. They keep a merged worktree in place. Add `--copy-ignored` to either kind of rule to remove them with it.
+
+```sh
+botmop auto merged --agents --any-branch --days 3 --copy-ignored \
+  --root .claude/worktrees --base main --preview
+```
+
+Botmop copies the files and reads the copy back before it deletes anything. [`botmop restore`](safety.md#local-files) brings them back with the commit. The copy stays for 30 days, unless you choose another time with `botmop config copies`. A folder that its tool marks as a cache with `CACHEDIR.TAG` goes without a copy.
+
+These still keep the worktree.
+
+- **A file that Git neither has nor ignores,** such as new code or notes.
+- **A file named like local data or credentials,** such as `.env`, `notes.db` or anything in a `secrets` folder. The [list of names](safety.md#local-data-names) also covers logs, test results and `.wrangler`.
+- **A `node_modules` folder that doesn’t pass Botmop’s checks.** Botmop makes no copy of those.
+- **A Git repository** inside the worktree.
+
+Update the Botmop that your schedule and session hooks run to 0.3.7 or later before you approve such a rule. An earlier version keeps these worktrees and can drop the option from the rule.
 
 ## Schedule on macOS
 

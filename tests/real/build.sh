@@ -23,6 +23,21 @@ npm run build
 npm run build:own
 # The tests only need the builds.
 rm -rf node_modules
+# The same workspace as the next one, installed twice before. The first
+# install kept the packages in the store and linked to them there. The next
+# ones keep them beside the links, and the last one updates vue. pnpm leaves
+# the packages of the earlier installs in place and deletes them about a week
+# later.
+cp -a /real/pnpm /real/pnpm-earlier
+cd /real/pnpm-earlier
+cp pnpm-workspace.yaml /tmp/settings
+echo 'virtualStoreType: global' >> pnpm-workspace.yaml
+sed -i 's/"vue": "3.5.22"/"vue": "3.5.21"/' packages/web/package.json
+pnpm install --ignore-scripts --no-frozen-lockfile
+mv /tmp/settings pnpm-workspace.yaml
+CI=true pnpm install --ignore-scripts --no-frozen-lockfile
+sed -i 's/"vue": "3.5.21"/"vue": "3.5.22"/' packages/web/package.json
+pnpm install --ignore-scripts --no-frozen-lockfile
 # A workspace whose project uses another one, installed with its store kept
 # in the install.
 cd /real/pnpm
