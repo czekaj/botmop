@@ -2,6 +2,36 @@
 
 A rule covers one repository and one directory of worktrees, including future checkouts. Choose a directory you control. To clear existing files today, use [one-time cleanup](first-run.md) instead.
 
+## Turn on automatic cleanup
+
+This removes finished Codex and Claude Code worktrees by itself. Your branches stay.
+
+1. Run `botmop` and press `a`.
+2. Leave out projects with Space, or add a folder with `f`. Press Enter.
+3. Look over the list of worktrees that go now. Space keeps one. Press `y`.
+
+Botmop moves those worktrees aside and deletes them an hour or two later. Press `u` until then to bring them all back.
+
+**After that, it checks every hour.** A worktree goes when its work is merged, no chat or program uses it and it was quiet for three days. Press `+` in step 3 for more days. A merged pull request counts at once, and any other merge after three days in the main branch.
+
+**What waits for you.** A worktree with local changes, a `.env` file, a key or a database stays. So does one while Botmop can’t read the agent’s chats. Other ignored files, such as test reports, are copied for [30 days or the time you choose](safety.md#local-files). Worktrees you made yourself and new projects aren’t covered. The screen tells you about a new project.
+
+**Only you can turn it on.** When a coding agent opens Botmop, it sees the same list but can’t say yes. This stops an accident or an agent’s own initiative. It can’t stop a program that sets out to pass for you.
+
+Press `a` again to see when it last ran, what it removed and what waits.
+
+| Key | What it does |
+| --- | --- |
+| `u` | Bring back the selected worktree, or all that were just moved aside |
+| Tab | Switch between what was removed and what waits |
+| Space | Keep a worktree that waits, or let it go after all |
+| `p` | Change the projects |
+| `x`, then `y` | Turn it off, put back what is aside and remove the background job. A line for cron is yours to delete |
+
+**The background job.** Botmop installs it for launchd on macOS or systemd on Linux. On a Linux system without systemd, the screen shows one line to add with `crontab -e`. If the job stops, such as after you moved Botmop, the first screen says so and `r` repairs it. Turn automatic cleanup off before you uninstall Botmop. If you added the line for cron, delete it with `crontab -e` as well, because Botmop can’t.
+
+Rules you approved before stay as they are, and the background job runs them too. The rest of this page is about such rules.
+
 ## Set up a repository
 
 Run `botmop init` in your main checkout.

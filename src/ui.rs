@@ -1,4 +1,5 @@
 //! Full-screen UI. Only confirmed choices cross the boundary into the CLI.
+mod automatic;
 mod browser;
 mod card;
 mod receipts;
@@ -12,6 +13,7 @@ mod projects;
 
 use super::console::{SHARED, bytes, fit, fit_path, human_path};
 use anyhow::Result;
+pub use automatic::World;
 use botmop::{removal::Method, safe};
 pub use browser::{Outcome, Start, browse};
 pub use cleanup::Approved;
@@ -227,7 +229,7 @@ fn header(f: &mut Frame, area: Rect, t: Theme, title: &str, right: Line) {
     pair(f, row(area, 0), left, right);
 }
 
-/// Room for a gap between choices on tall screens. The cursor highlights
+/// A gap between choices when all of them fit with one. The cursor highlights
 /// only the text row, leaving the gap clear.
 fn choices(
     f: &mut Frame,
@@ -236,7 +238,8 @@ fn choices(
     index: usize,
     items: impl ExactSizeIterator<Item = Line<'static>>,
 ) {
-    let stride = if area.height >= 10 { 2 } else { 1 };
+    let roomy = area.height >= 10 && items.len() * 2 <= usize::from(area.height) + 1;
+    let stride = if roomy { 2 } else { 1 };
     let count = usize::from(area.height.div_ceil(stride));
     let start = index
         .saturating_sub(count / 2)

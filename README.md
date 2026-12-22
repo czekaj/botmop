@@ -28,6 +28,7 @@ Run `botmop` to start. The list updates as each worktree is checked.
 | Filter, omit a worktree or inspect just one | `/`, Space or Enter |
 | [Review finished worktrees](docs/first-run.md#remove-a-finished-worktree) | `w`, then `y` to remove the listed checkouts |
 | [Clean folders](docs/first-run.md#choose-folders) and keep the checkout | `c` |
+| [Clean up automatically](docs/automation.md#turn-on-automatic-cleanup) from now on | `a`, Enter, then `y` |
 
 **Removing a whole worktree deletes builds, packages and caches marked with `CACHEDIR.TAG` for good.** Botmop [keeps a copy of other local files](docs/safety.md#local-files), such as `.env`, for 30 days or the time you choose. Before your first removal, [update any scheduled jobs and agent hooks](docs/safety.md#remove-a-worktree) to 0.3.4 or later.
 
@@ -55,6 +56,8 @@ You can clean existing worktrees on the first run, with Codex or Claude Code sti
 For folders, choose [macOS Trash or permanent deletion](docs/first-run.md#choose-how-to-clean) when you confirm. Files in Trash still use space until you empty it. On Linux, cleaning generated files is always permanent.
 
 ## Can I automate it?
+
+**Press `a`, choose your projects and say yes to one list.** From then on, Botmop checks every hour and removes Codex and Claude Code worktrees that are merged, unused and quiet for three days. It sets up its own background job and reads which chats are open from the records both agents keep. [See how it works](docs/automation.md#turn-on-automatic-cleanup).
 
 `botmop clean --repo .` previews a scripted folder cleanup. Add `--yes` and an explicit method (`--delete` or macOS `--trash`) to apply it. This command never removes whole worktrees.
 

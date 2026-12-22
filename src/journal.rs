@@ -5,7 +5,7 @@ use crate::{
     clock::Awake,
     disk::{self, Copies, Identity, Stamp},
     git::{self, Owner, Tree},
-    policy::Watch,
+    policy::{UNDO, Watch},
     provider::{Merge, Remote},
 };
 use anyhow::{Context, Result, ensure};
@@ -144,6 +144,9 @@ pub struct Auto {
     /// Quiet days before a worktree goes.
     pub days: u64,
     pub projects: Vec<Project>,
+    /// Projects a person saw and left out, so nobody mentions them again.
+    #[serde(default)]
+    pub left_out: Vec<PathBuf>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Project {
@@ -304,6 +307,10 @@ impl Receipt {
     pub fn auto(&self) -> bool {
         let grant = self.retirement.as_ref().and_then(|r| r.grant.as_ref());
         grant.is_some_and(|id| id.starts_with(AUTO))
+    }
+    /// From when a check may delete what is set aside.
+    pub fn due(&self) -> u64 {
+        self.changed + UNDO
     }
     pub fn source(&self) -> PathBuf {
         self.output
@@ -514,6 +521,9 @@ pub struct Check {
     /// How long the computer had been awake.
     #[serde(default)]
     pub awake: Awake,
+    /// Whether the background job started it.
+    #[serde(default)]
+    pub job: bool,
 }
 /// A worktree that automatic cleanup covers and left for now.
 #[derive(Debug, Clone, Serialize, Deserialize)]

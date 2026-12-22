@@ -1,5 +1,5 @@
 //! Only operate on worktrees Git registers in both directions.
-use crate::disk::{self, Identity, Manifest};
+use crate::disk::{self, Identity, Manifest, Reading, Walk};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -615,7 +615,7 @@ impl Tree {
     /// file loses nothing, so it can go along.
     pub fn pristine(&self, generated: &BTreeMap<PathBuf, String>) -> Result<String> {
         let none = Manifest::default();
-        self.pristine_beside(generated, &none, &none)
+        self.pristine_beside(generated, &none, &none, Reading::Full)
     }
     /// As `pristine`, for a checkout that may also hold what `carried` and
     /// `ignored` list.
@@ -624,6 +624,7 @@ impl Tree {
         generated: &BTreeMap<PathBuf, String>,
         carried: &Manifest,
         ignored: &Manifest,
+        reading: Reading,
     ) -> Result<String> {
         ensure!(self.branch.is_some(), "no_branch");
         use sha1::{Digest, Sha1};
@@ -639,6 +640,7 @@ impl Tree {
             around.any(|e| e.relative.parent().is_some_and(|dir| rel.starts_with(dir)))
         };
         let mut windows = None;
+        let mut walk = Walk::new(&self.path)?;
         for line in expected.split_terminator('\0') {
             let (meta, name) = line.split_once('\t').context("invalid Git tree")?;
             let rel = Path::new(name);
@@ -651,10 +653,12 @@ impl Tree {
             let content = if link {
                 links.insert(rel);
                 // Git records the path that a link says it points to.
-                let target = disk::read_link(&path).context("tracked_content_changed")?;
+                let target = walk.read_link(rel).context("tracked_content_changed")?;
                 target.into_os_string().into_encoded_bytes()
             } else {
-                disk::read(&path, 128 * 1024 * 1024)?
+                let size = path.symlink_metadata().map_or(0, |m| m.len());
+                ensure!(size <= LARGE, "large_file");
+                walk.read(rel, LARGE)?
             };
             let recorded = |content: &[u8]| {
                 let mut h = Sha1::new();
@@ -673,7 +677,8 @@ impl Tree {
             }
             files.insert(rel);
         }
-        for (rel, digest) in generated {
+        let read = generated.iter().filter(|_| reading == Reading::Full);
+        for (rel, digest) in read {
             ensure!(
                 disk::manifest(&self.path.join(rel))?.matches(digest),
                 "generated_files_changed"
@@ -689,6 +694,7 @@ impl Tree {
             &self.path,
             &|rel| generated.contains_key(rel) || spare.contains(rel),
             &|rel| links.contains(rel),
+            reading,
         )?;
         for e in manifest.entries.iter().filter(|e| !e.directory) {
             ensure!(files.remove(e.relative.as_path()), "extra_files");
@@ -697,6 +703,8 @@ impl Tree {
         Ok(manifest.digest)
     }
 }
+/// Botmop reads a whole tracked file to compare it, up to this size.
+const LARGE: u64 = 128 * 1024 * 1024;
 /// A commit a worktree has that its base branch doesn't.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Commit {

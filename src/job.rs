@@ -5,7 +5,7 @@ use crate::{
     clock::{self, Awake},
     disk::{self, valid_path},
     disposable,
-    journal::{self, Auto, Check, Journal, State},
+    journal::{self, Auto, Check, Journal, Phase, State},
     maintenance,
     policy::{DAY, HOUR},
 };
@@ -15,7 +15,7 @@ use std::{
     collections::BTreeMap,
     env,
     ffi::OsStr,
-    fs::{self, DirBuilder, Permissions},
+    fs::{self, DirBuilder, File, Permissions},
     hash::{BuildHasher, Hasher},
     io::Write,
     os::unix::fs::{DirBuilderExt, PermissionsExt},
@@ -363,6 +363,11 @@ impl Scheduler {
         let folder = self.folder.canonicalize();
         folder.unwrap_or_else(|_| self.folder.clone())
     }
+    /// Wait for a Botmop with another state folder that is setting up or
+    /// removing the system's one job. Some disks can't do this.
+    fn turn(&self) -> Option<File> {
+        Check::turn(&self.folder()).ok()
+    }
     /// Start this job in place of an earlier one. When the system refuses it,
     /// the earlier one comes back.
     pub fn start(&self, dir: &Path, job: Job) -> Result<Job> {
@@ -372,6 +377,7 @@ impl Scheduler {
         let mut maker = DirBuilder::new();
         maker.recursive(true).mode(0o755).create(&self.folder)?;
         let folder = self.folder();
+        let _turn = self.turn();
         let was_on = self.on();
         let mut before = vec![];
         for (name, _) in &files {
@@ -435,7 +441,17 @@ impl Scheduler {
                 let service = format!("gui/{}/{LABEL}", disk::uid());
                 (self.call)("launchctl", &["bootout", &service]).ok();
             }
-            Kind::Systemd => drop(self.user(&["disable", "--now", TIMER])),
+            Kind::Systemd => {
+                self.user(&["disable", "--now", TIMER]).ok();
+                // That does nothing when someone deleted the timer's file.
+                if self.on() {
+                    self.user(&["stop", TIMER]).ok();
+                }
+                let link = self.folder().join("timers.target.wants").join(TIMER);
+                if link.is_symlink() {
+                    disk::unlink(&link).ok();
+                }
+            }
             Kind::Cron => {}
         }
     }
@@ -545,6 +561,7 @@ impl Scheduler {
             true => Ok(()),
             false => disk::unlink(&dir.join(FILE)),
         };
+        let _turn = self.turn();
         if self.taken(dir) {
             return forget();
         }
@@ -668,7 +685,8 @@ pub fn turn_on(j: &mut Journal, auto: Auto, program: PathBuf, system: &Scheduler
 pub fn turn_off(j: &mut Journal, now: u64, system: &Scheduler) -> Result<Vec<String>> {
     let log = maintenance::turn_off(j, now)?;
     if idle(&j.data) {
-        system.remove(&j.dir)?;
+        let gone = system.remove(&j.dir);
+        gone.map_err(|e| anyhow!("Automatic cleanup is off, but not its background job. {e:#}"))?;
     }
     Ok(log)
 }
@@ -680,6 +698,35 @@ pub fn idle(state: &State) -> bool {
 /// Whether the job started this run.
 pub fn started() -> bool {
     env::var_os(STARTED).is_some()
+}
+/// The job starts a few seconds earlier or later each time. Without this spare
+/// minute, those seconds would choose between one hour to undo and two.
+pub const SPARE: u64 = 60;
+/// How many seconds a run of the job waits before it opens the journal, so
+/// that an undo hour that is almost over can end.
+pub fn wait(state: &State, now: u64) -> u64 {
+    let aside = state
+        .receipts
+        .iter()
+        .filter(|r| r.auto() && r.phase == Phase::Staged);
+    let left = aside.map(|r| r.due().saturating_sub(now));
+    left.filter(|left| *left <= SPARE).max().unwrap_or(0)
+}
+/// What a check did, going on from the one before it.
+pub fn check(dir: &Path, now: u64, result: &Result<maintenance::Run>) -> Check {
+    let mut check = Check {
+        at: now,
+        failure: result.as_ref().err().map(|e| format!("{e:#}")),
+        job: started(),
+        ..Check::default()
+    };
+    if let Ok(run) = result {
+        check.events.clone_from(&run.log);
+        check.waiting.clone_from(&run.waiting);
+        check.problems.clone_from(&run.problems);
+    }
+    check.follow(Check::load(dir).as_ref());
+    check
 }
 /// Write down what a run did. After a day of failures, `tell` gets one notice,
 /// again in the next run if it says that nobody could see it.
@@ -971,6 +1018,7 @@ mod tests {
             since,
             days: 3,
             projects: vec![],
+            left_out: vec![],
         }
     }
     const NOW: u64 = 1_766_400_000;
@@ -1135,6 +1183,29 @@ mod tests {
         }
         system.remove(&state).unwrap();
         assert!(!system.on());
+        if system.kind == Kind::Systemd {
+            // An install that fails halfway leaves nothing behind, not even
+            // the link that starts the timer after the next login.
+            let refuse = |program: &str, args: &[&str]| {
+                ensure!(!args.contains(&"restart"), "not allowed");
+                call(program, args)
+            };
+            let folder = system.folder();
+            let link = folder.join("timers.target.wants").join(TIMER);
+            let refusing = Scheduler::new(system.kind, folder.clone(), Box::new(refuse));
+            refusing.install(&state, c.program(), None).unwrap_err();
+            assert!(disk::vacant(&link) && disk::vacant(&folder.join(TIMER)));
+            assert!(!system.on() && !system.stays());
+            // One whose files someone deleted still stops.
+            system.install(&state, c.program(), None).unwrap();
+            assert!(!disk::vacant(&link));
+            for name in ["botmop.service", TIMER] {
+                fs::remove_file(folder.join(name)).unwrap();
+            }
+            assert!(system.on());
+            system.remove(&state).unwrap();
+            assert!(!system.on() && disk::vacant(&link));
+        }
         let missing = "The background job is missing.";
         assert_eq!(system.trouble(&state).as_deref(), Some(missing));
         system.remove(&state).unwrap();
@@ -1172,8 +1243,15 @@ mod tests {
         }
         assert_eq!(Job::load(&state).as_ref(), Some(&job));
         assert_eq!(c.files().len(), 2);
-        system.remove(&state).unwrap();
+        // The setting goes off all the same, and says what is left.
+        let mut j = Journal::open(state.clone()).unwrap();
+        turn_on(&mut j, setting(NOW), c.program(), &system).unwrap();
+        let e = turn_off(&mut j, NOW, &silent).unwrap_err().to_string();
+        assert!(e.starts_with("Automatic cleanup is off, but"), "{e}");
+        assert!(j.data.auto.is_none() && c.files().len() == 2);
+        turn_off(&mut j, NOW, &system).unwrap();
         assert!(c.files().is_empty() && Job::load(&state).is_none());
+        drop(j);
 
         // A system that stays without it, once someone deleted the files.
         system.install(&state, c.program(), None).unwrap();
@@ -1207,6 +1285,21 @@ mod tests {
                 assert!(c.files().is_empty() && !c.on.lock().unwrap().0);
             }
         }
+    }
+    #[test]
+    fn two_state_folders_change_the_job_one_after_the_other() {
+        let c = Computer::new();
+        let system = c.system(Kind::Systemd);
+        system.install(&c.state(), c.program(), None).unwrap();
+        let turn = Check::turn(&c.jobs()).unwrap();
+        std::thread::scope(|scope| {
+            let removal = scope.spawn(|| system.remove(&c.state()));
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(!removal.is_finished() && !c.files().is_empty());
+            drop(turn);
+            removal.join().unwrap().unwrap();
+        });
+        assert!(c.files().is_empty());
     }
     #[test]
     fn a_folder_for_jobs_can_be_a_link() {

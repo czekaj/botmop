@@ -32,6 +32,7 @@ GitHub PR or local merge ─── merged rule only ─────────�
 | [maintenance](../src/maintenance.rs) | Revalidate, stage, restore and remove approved items |
 | [auto](../src/maintenance/auto.rs) | Check the worktrees that the automatic setting covers, and put back what fails its last check |
 | [job](../src/job.rs) | Install, repair and remove the background job, keep its log and notice when it stops |
+| [caller](../src/caller.rs) | Tell whether a coding agent started this command |
 | [clock](../src/clock.rs) | Show local dates and count the time the computer was awake |
 | [removal](../src/removal.rs) | Model the chosen method and ask macOS to move a staged folder to Trash |
 | [report](../src/report.rs) | Describe what a scheduled check changed and post it to a chat webhook |
@@ -60,7 +61,7 @@ Queued jobs and rules keep the method approved at setup.
 
 ## The automatic setting
 
-**No command or screen turns this on yet.** The hourly check already knows how to follow it. The journal can hold one `auto` setting with the quiet days and the projects it covers, and it stands in for a rule for each project. It differs from a rule in these ways.
+A person turns this on in [three screens](../src/ui/automatic.rs). The journal can hold one `auto` setting with the quiet days and the projects it covers, and it stands in for a rule for each project. It differs from a rule in these ways.
 
 - **What it covers.** It takes the worktrees that Codex and Claude Code made in those projects, wherever they are. It leaves a person’s own worktrees alone.
 - **Who uses a worktree.** It goes by the records both agents keep, not by session hooks. Without records it can read, that agent’s worktrees wait. So does a worktree without a record of any chat while a chat is open in the main checkout.
@@ -68,6 +69,8 @@ Queued jobs and rules keep the method approved at setup.
 - **Ignored files.** Test reports, coverage and logs go like other ignored files, after a copy. A name that means local data or credentials keeps the worktree.
 - **A failed check in the undo hour.** The worktree goes back to its place, and the next check may take it again. When only GitHub’s answer or an agent’s records are missing, it stays aside for up to a day first.
 - **A gap.** After more than two hours without a check, the next one neither takes nor deletes a worktree. The check after that decides.
+
+**The first check.** The list before the `y` comes from the same checks as the hourly one and changes nothing. The `y` saves the setting, installs the job and sets aside the listed worktrees, each checked again in full. A worktree that became ready meanwhile waits for the next check, because nobody has seen it in the list. The work runs on another thread, and `q` stops it after the worktree being moved.
 
 **The background job.** Turning the setting on installs a job for launchd on macOS or for systemd on Linux, and turning it off removes the job unless a rule still needs it. Botmop saves what it installed in `job.json` and compares the system’s job with that. The job starts at the same random minute of each hour, and on macOS also at login. It uses a path that stays the same after an upgrade. Botmop won’t point it at a download, a temporary folder, a build or one version’s Homebrew folder, or at a link to one of the first three. If the system refuses the job, the job and the setting from before come back. Turning it off leaves a job that a Botmop with another state folder set up since, and stops with an error while systemd doesn’t answer. On Linux without systemd, a person adds one line to cron.
 

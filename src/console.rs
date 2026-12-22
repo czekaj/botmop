@@ -1,6 +1,6 @@
 pub use botmop::bytes;
 use botmop::{
-    git::{Held, History},
+    git::{Held, History, Tree},
     inventory::{OFFERED, Output, Report, Row},
     journal::Target,
     policy::{self, DAY},
@@ -130,14 +130,15 @@ pub(super) fn fit_path(s: &str, width: usize) -> String {
     fit(s, width)
 }
 pub(super) fn label(r: &Row) -> String {
-    let name = r
-        .tree
-        .repo
-        .file_name()
-        .unwrap_or_default()
-        .to_string_lossy();
-    let branch = r.tree.branch.as_deref().unwrap_or(&r.tree.head[..8]);
-    safe(&format!("{name} / {branch}"))
+    name(&r.tree)
+}
+/// The project and the branch.
+pub(super) fn name(t: &Tree) -> String {
+    let branch = t.branch.as_deref().unwrap_or(&t.head[..8]);
+    safe(&format!("{} / {branch}", project(&t.repo)))
+}
+pub(super) fn project(repo: &Path) -> String {
+    safe(&repo.file_name().unwrap_or_default().to_string_lossy())
 }
 pub(super) fn app_name(owner: botmop::git::Owner) -> &'static str {
     use botmop::git::Owner;
@@ -183,11 +184,15 @@ pub(super) fn held(row: &Row) -> Option<&Output> {
     let kept = row.outputs.iter().filter(|o| o.reason != "ready");
     kept.max_by_key(|o| o.usage.estimate())
 }
-/// The first thing that holds a worktree back, as a reason code.
+/// What holds a worktree back, as a reason code. An open chat or program says
+/// more than the recent changes that come with it.
 pub(super) fn blocker(row: &Row) -> &str {
     let folder = held(row).map(|o| o.reason.as_str());
-    row.reasons
-        .first()
+    let used = |code: &&String| ["in_use", "chat_open", "session_open"].contains(&code.as_str());
+    let first = row.reasons.first().filter(|code| *code == "recent");
+    first
+        .and_then(|_| row.reasons.iter().find(used))
+        .or(row.reasons.first())
         .map(String::as_str)
         .or(folder)
         .unwrap_or(match (row.outputs.is_empty(), row.filtered) {

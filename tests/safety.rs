@@ -3969,7 +3969,7 @@ fn a_rule_can_copy_ignored_files_and_then_remove_the_worktree() {
 #[test]
 fn a_rule_that_copies_ignored_files_still_keeps_what_it_must_not_take() {
     let data = "Local data or credentials inside";
-    let extra = "Extra files or directories";
+    let packages = "Has packages that Botmop can't verify";
     for (file, reason) in [
         (".env", data),
         ("tools/dist/notes.db", data),
@@ -3981,8 +3981,8 @@ fn a_rule_that_copies_ignored_files_still_keeps_what_it_must_not_take() {
         ("app/.wrangler/notes.txt", data),
         ("tools/dist/clone/.git/HEAD", "Incomplete inventory"),
         ("notes.txt", "Local changes or untracked files"),
-        ("node_modules/left-behind.js", extra),
-        ("tools/dist/node_modules/left/index.js", extra),
+        ("node_modules/left-behind.js", packages),
+        ("tools/dist/node_modules/left/index.js", packages),
     ] {
         let mut f = with_unverified(CLAUDE, true);
         f.put(file, "mine");
@@ -8330,6 +8330,7 @@ fn automatic(path: &str) -> (Fixture, Hub) {
         since: f.now,
         days: 3,
         projects: vec![Project::find(&repo).unwrap()],
+        left_out: vec![],
     };
     f.j.set_auto(Some(auto)).unwrap();
     let hub = Hub {
@@ -9031,6 +9032,7 @@ fn the_job_keeps_a_log_and_goes_once_nothing_needs_it() {
         since: botmop::now(),
         days: 3,
         projects: vec![],
+        left_out: vec![],
     };
     job::turn_on(&mut j, auto, program, &system).unwrap();
     drop(j);
