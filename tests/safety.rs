@@ -161,6 +161,65 @@ impl Fixture {
         f.store_moved(&built, &f.tree.path);
         Some(f)
     }
+    /// The sample pnpm workspace as an agent's worktree whose packages are in
+    /// a store that the main checkout keeps for every checkout. The record
+    /// and the commands name the store by its whole path, the one in the
+    /// image, so they are pointed at the copy here, as an install in this
+    /// place leaves them. The links into the store need nothing, because the
+    /// image places the worktree and the main checkout as these tests do.
+    fn shared() -> Option<Self> {
+        let f = Self::real("shared/workers/fix", &["node_modules"])?;
+        let built = PathBuf::from(std::env::var_os("BOTMOP_REAL_OUTPUT")?).join("shared/app");
+        let store = built.join(".pnpm-store");
+        shell("cp", &[Path::new("-a"), &store, &f.tree.repo]);
+        let (from, to) = (built.to_str()?, f.tree.repo.to_str()?);
+        let record = f.tree.path.join("node_modules/.modules.yaml");
+        let text = fs::read_to_string(&record).unwrap();
+        assert!(
+            text.contains(from),
+            "the install keeps its store somewhere else"
+        );
+        rewrite(&record, &text.replace(from, to));
+        for dir in [
+            "node_modules/.bin",
+            "node_modules/.pnpm/node_modules/.bin",
+            "packages/web/node_modules/.bin",
+        ] {
+            for shim in fs::read_dir(f.tree.path.join(dir)).unwrap() {
+                let shim = shim.unwrap().path();
+                let text = fs::read_to_string(&shim).unwrap();
+                assert!(text.contains(from), "{}", shim.display());
+                kept_time(&shim, &text.replace(from, to));
+            }
+        }
+        Some(f)
+    }
+    /// As `reason_with`, for an install, which only a scan for downloads
+    /// checks.
+    fn install_reason_with(&self, path: &str, file: &str, content: &str) -> String {
+        let full = self.tree.path.join(file);
+        let aside = self.tree.repo.join("aside");
+        let existed = full.exists();
+        if existed {
+            fs::rename(&full, &aside).unwrap();
+        }
+        age(&self.put(file, content));
+        let reason = self.install_reason(path);
+        fs::remove_file(&full).unwrap();
+        if existed {
+            fs::rename(&aside, &full).unwrap();
+        }
+        reason
+    }
+    /// What the check says about one install.
+    fn install_reason(&self, path: &str) -> String {
+        let row = self.downloads();
+        let output = row.outputs.iter().find(|o| o.path == Path::new(path));
+        output
+            .unwrap_or_else(|| panic!("{path}: {row:?}"))
+            .reason
+            .clone()
+    }
     /// Point the pnpm install's record at its store in the worktree's new place.
     fn store_moved(&self, from: &Path, to: &Path) {
         let record = self.tree.path.join("node_modules/.modules.yaml");
@@ -347,6 +406,14 @@ fn rewrite(path: &Path, content: &str) {
     fs::set_permissions(path, fs::Permissions::from_mode(0o644)).unwrap();
     fs::write(path, content).unwrap();
     age(path);
+}
+/// Replace a file's contents and keep its time, as if its tool had written
+/// them.
+fn kept_time(path: &Path, content: &str) {
+    let time = path.metadata().unwrap().modified().unwrap();
+    fs::write(path, content).unwrap();
+    let file = fs::File::options().write(true).open(path).unwrap();
+    file.set_modified(time).unwrap();
 }
 /// Make every file in a folder look old.
 fn age_all(dir: &Path) {
@@ -1468,6 +1535,302 @@ fn cleaning_a_pnpm_install_leaves_what_its_links_lead_to() {
     assert!(!f.tree.path.join("node_modules").exists());
     assert!(!f.tree.path.join("packages/web/node_modules").exists());
     f.tree.check().unwrap();
+}
+/// pnpm's record of the scripts it ran across the workspace goes with the
+/// install. Anything else in its folder keeps the install.
+#[test]
+fn pnpm_records_of_script_runs_go_with_the_install() {
+    let Some(f) = Fixture::pnpm() else {
+        return;
+    };
+    let runs = "node_modules/.pnpm-task-run-state-v1";
+    let names: Vec<String> = fs::read_dir(f.tree.path.join(runs))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    // A run that finished, one that stopped, and the last of them.
+    for ending in ["latest.json", ".finished", ".jsonl", ".published"] {
+        assert!(names.iter().any(|n| n.ends_with(ending)), "{names:?}");
+    }
+    assert_eq!(pnpm_installs(&f), both("ready"));
+    let stopped = names.iter().find(|n| n.ends_with(".jsonl")).unwrap();
+    let record = fs::read_to_string(f.tree.path.join(runs).join(stopped)).unwrap();
+    assert_eq!(record.lines().count(), 2, "{record}");
+    let finished = names.iter().find(|n| n.ends_with(".finished")).unwrap();
+    let other = stopped.replace(".jsonl", ".lock");
+    for (name, content) in [
+        ("notes.txt", "mine"),
+        ("latest.json", r#"{"version":2}"#),
+        (finished.as_str(), "mine"),
+        (stopped.as_str(), &format!("{record}mine\n")),
+        (
+            stopped.as_str(),
+            &record.replace(r#""version":1"#, r#""version":2"#),
+        ),
+        (other.as_str(), ""),
+    ] {
+        let file = format!("{runs}/{name}");
+        let reason = f.install_reason_with("node_modules", &file, content);
+        assert_eq!(reason, "unknown_package", "{name}");
+    }
+    assert_eq!(pnpm_installs(&f), both("ready"));
+}
+/// What Miniflare saves from Cloudflare about where a request comes from,
+/// shaped as it writes it.
+const CF: &str = r#"{"httpProtocol":"HTTP/1.1","colo":"DFW","asn":395747,"country":"US","city":"Austin","timezone":"America/Chicago","tlsVersion":"TLSv1.3","clientTcpRtt":0}"#;
+/// The copy of a config file that Vite bundles and then deletes.
+const VITE_CONFIG: &str = "vite.config.ts.timestamp-1794327793457-fe66f43231c428.mjs";
+/// Files that Vite and Miniflare leave in an install after it go with it,
+/// in a project that lists the tool. Anything else there keeps it.
+#[test]
+fn files_vite_and_miniflare_leave_in_an_install_go_with_it() {
+    let Some(mut f) = Fixture::pnpm() else {
+        return;
+    };
+    for path in ["node_modules", "packages/web/node_modules"] {
+        // Written after the install, and empty, as when Vite stopped while
+        // writing it.
+        let left = f.put(&format!("{path}/.vite-temp/{VITE_CONFIG}"), "");
+        assert_eq!(f.install_reason(path), "ready", "{path}");
+        for other in [
+            "notes.mjs",
+            "vite.config.ts.mjs",
+            "app.ts.timestamp-1-a.mjs",
+        ] {
+            let file = format!("{path}/.vite-temp/{other}");
+            let reason = f.install_reason_with(path, &file, "");
+            assert_eq!(reason, "unknown_package", "{other}");
+        }
+        fs::remove_file(left).unwrap();
+    }
+    // Miniflare's file needs a project that lists it or Wrangler.
+    let cf = "node_modules/.mf/cf.json";
+    assert_eq!(
+        f.install_reason_with("node_modules", cf, CF),
+        "unknown_producer"
+    );
+    f.put(
+        "packages/worker/package.json",
+        r#"{"name":"@sample/worker","private":true,"devDependencies":{"wrangler":"4.0.0"}}"#,
+    );
+    git(&f.tree.path, &["add", "packages/worker"]);
+    git(&f.tree.path, &["commit", "-m", "A worker"]);
+    f.tree = f.tree.refresh().unwrap();
+    f.put(cf, CF);
+    assert_eq!(f.install_reason("node_modules"), "ready");
+    for (file, content) in [
+        (cf, r#"{"colo":"DFW"}"#),
+        (cf, "mine"),
+        ("node_modules/.mf/notes.json", "{}"),
+    ] {
+        let reason = f.install_reason_with("node_modules", file, content);
+        assert!(
+            ["unknown_cache_file", "unknown_package"].contains(&reason.as_str()),
+            "{file}: {reason}"
+        );
+    }
+    // Cleaning the install takes them with it.
+    f.put(&format!("node_modules/.vite-temp/{VITE_CONFIG}"), "");
+    let row = f.downloads();
+    let top = row.outputs.into_iter().filter_map(|o| o.target);
+    let top: Vec<_> = top.filter(|t| t.rel == Path::new("node_modules")).collect();
+    let log = maintenance::clean(&mut f.j, &top, Method::Permanent, 3, &Idle, f.now).unwrap();
+    assert!(log[0].contains("Removed"), "{log:?}");
+    assert!(!f.tree.path.join("node_modules").exists());
+
+    // npm installs, the same way.
+    let Some(f) = Fixture::real("app", &["node_modules"]) else {
+        return;
+    };
+    let config = format!(
+        "node_modules/.vite-temp/{}",
+        VITE_CONFIG.replace(".ts.", ".js.")
+    );
+    f.put(&config, "export default {}");
+    assert_eq!(f.install_reason("node_modules"), "ready");
+    let other = "node_modules/.vite-temp/notes.mjs";
+    assert_eq!(
+        f.install_reason_with("node_modules", other, ""),
+        "unknown_package"
+    );
+    assert_eq!(
+        f.install_reason_with("node_modules", cf, CF),
+        "unknown_producer"
+    );
+    // The docs sample lists only VitePress, which brings its own Vite.
+    let Some(f) = Fixture::real("docs", &["node_modules"]) else {
+        return;
+    };
+    assert_eq!(
+        f.install_reason_with("node_modules", &config, ""),
+        "unknown_producer"
+    );
+}
+/// An install whose packages are in a store that checkouts share holds only
+/// links into it. It goes when they lead to packages that both lockfiles
+/// list, and the store stays as it was.
+#[test]
+fn a_pnpm_install_with_a_shared_store_goes_and_the_store_stays() {
+    let Some(mut f) = Fixture::shared() else {
+        return;
+    };
+    let (top, web) = ("node_modules", "packages/web/node_modules");
+    assert_eq!(pnpm_installs(&f), both("ready"));
+    let store = f.tree.repo.join(".pnpm-store/v11/links");
+    let vue = fs::read_link(f.tree.path.join(web).join("vue")).unwrap();
+    let vue = vue.to_str().unwrap().to_string();
+    assert!(
+        vue.contains("/.pnpm-store/v11/links/@/vue/3.5.22/"),
+        "{vue}"
+    );
+
+    // A package in the store that the lockfiles don't list.
+    let hash = "0".repeat(64);
+    let unlisted = store.join(format!("@/left-pad/1.3.0/{hash}/node_modules/left-pad"));
+    fs::create_dir_all(&unlisted).unwrap();
+    fs::write(
+        unlisted.join("package.json"),
+        r#"{"name":"left-pad","version":"1.3.0"}"#,
+    )
+    .unwrap();
+    let up = "../../../../../app/.pnpm-store/v11/links";
+    for (target, reason) in [
+        (
+            format!("{up}/@/left-pad/1.3.0/{hash}/node_modules/left-pad"),
+            "lock_mismatch",
+        ),
+        // A place in the store where it has no package.
+        (
+            format!("{up}/@/vue/3.5.22/{hash}/node_modules/vue"),
+            "shared_store",
+        ),
+        (format!("{up}/@/left-pad/1.3.0/{hash}"), "unsafe_entry"),
+        (format!("{up}/../files"), "unsafe_entry"),
+    ] {
+        let link = f.tree.path.join(web).join("extra");
+        symlink(&target, &link).unwrap();
+        assert_eq!(f.install_reason(web), reason, "{target}");
+        fs::remove_file(&link).unwrap();
+    }
+    fs::remove_dir_all(store.join("@/left-pad")).unwrap();
+    // A command that runs a file elsewhere.
+    let shim = f.tree.path.join(web).join(".bin/vite");
+    let text = fs::read_to_string(&shim).unwrap();
+    let line = text.lines().last().unwrap();
+    let other = text.replace(line, "# cmd-shim-target=/usr/bin/env");
+    edited(&shim, &other, || {
+        assert_eq!(f.install_reason(web), "unsafe_entry")
+    });
+    // A record that names the store's packages somewhere else.
+    let record = f.tree.path.join("node_modules/.modules.yaml");
+    let text = fs::read_to_string(&record).unwrap();
+    let moved = text.replace("v11/links", "v11/elsewhere");
+    assert_ne!(text, moved);
+    edited(&record, &moved, || {
+        assert_eq!(pnpm_installs(&f), both("shared_store"))
+    });
+
+    // Cleaning both removes only the links, commands and records.
+    let listing = |dir: &Path| -> Vec<(PathBuf, i64)> {
+        let mut found = vec![];
+        for e in walkdir::WalkDir::new(dir).sort_by_file_name() {
+            let e = e.unwrap();
+            let m = e.path().symlink_metadata().unwrap();
+            found.push((e.path().to_owned(), m.mtime()));
+        }
+        found
+    };
+    let before = listing(&store);
+    assert!(before.len() > 100, "{}", before.len());
+    let row = f.downloads();
+    let targets: Vec<_> = row.outputs.into_iter().filter_map(|o| o.target).collect();
+    let targets: Vec<_> = targets
+        .into_iter()
+        .filter(|t| t.kind == Kind::Npm)
+        .collect();
+    assert_eq!(targets.len(), 2, "{targets:?}");
+    let log = maintenance::clean(&mut f.j, &targets, Method::Permanent, 3, &Idle, f.now).unwrap();
+    assert!(log.iter().all(|l| l.contains("Removed")), "{log:?}");
+    assert!(!f.tree.path.join(top).exists());
+    assert!(!f.tree.path.join(web).exists());
+    assert_eq!(listing(&store), before);
+    f.tree.check().unwrap();
+}
+/// A browser folder copied from the main checkout names that checkout's
+/// Playwright. It goes when the main checkout has its own folder in the same
+/// place that names it too, and stays while that checkout may use the copy.
+#[test]
+fn a_browser_folder_copied_from_another_checkout_can_go() {
+    let mut f = Fixture::new();
+    let main = f.tree.repo.clone();
+    let cache = "node_modules/.cache/playwright";
+    let entry = format!("{cache}/.links/7c2e");
+    let done = format!("{cache}/chromium-123/INSTALLATION_COMPLETE");
+    let index = "node_modules/playwright-core/browsers.json";
+    let named = |core: &str| main.join(core).to_str().unwrap().to_string();
+    let copy = |core: &str| {
+        for root in [&f.tree.path, &main] {
+            fs::create_dir_all(root.join(&entry).parent().unwrap()).unwrap();
+            fs::write(root.join(&entry), named(core)).unwrap();
+        }
+    };
+    for root in [&f.tree.path, &main] {
+        let browser = r#"{"browsers":[{"name":"chromium","revision":"123"}]}"#;
+        for (file, content) in [(index, browser), (done.as_str(), "")] {
+            fs::create_dir_all(root.join(file).parent().unwrap()).unwrap();
+            fs::write(root.join(file), content).unwrap();
+        }
+    }
+    copy("node_modules/playwright-core");
+    let opts = Options {
+        at: f.now,
+        downloads: true,
+        kinds: vec![Kind::Browsers],
+        ..Default::default()
+    };
+    let check = |f: &Fixture| {
+        let row = inventory::inspect(&f.tree, &opts, &f.j.data, &Activity::default()).unwrap();
+        row.outputs[0].clone()
+    };
+    assert_eq!(check(&f).reason, "ready");
+    // Without its own entry there, the main checkout may use the copy.
+    let aside = main.join("aside");
+    fs::rename(main.join(&entry), &aside).unwrap();
+    assert_eq!(check(&f).reason, "browser_consumers");
+    fs::rename(&aside, main.join(&entry)).unwrap();
+    // An entry for a checkout that has no folder in that place.
+    let elsewhere = "/elsewhere/node_modules/playwright-core";
+    let stray = f.put(&format!("{cache}/.links/9d1b"), elsewhere);
+    assert_eq!(check(&f).reason, "browser_consumers");
+    fs::remove_file(stray).unwrap();
+    // The main checkout's folder is this one under another name.
+    let folder = main.join(cache);
+    fs::rename(&folder, &aside).unwrap();
+    symlink(f.tree.path.join(cache), &folder).unwrap();
+    assert_eq!(check(&f).reason, "browser_consumers");
+    fs::remove_file(&folder).unwrap();
+    fs::rename(&aside, &folder).unwrap();
+
+    // A worktree that never ran Playwright has none of its own. Then each
+    // browser has to be complete in the other folder.
+    let core = f.tree.path.join("node_modules/playwright-core");
+    let core_aside = f.tree.repo.join("core-aside");
+    fs::rename(&core, &core_aside).unwrap();
+    assert_eq!(check(&f).reason, "ready");
+    fs::rename(main.join(&done), &aside).unwrap();
+    assert_eq!(check(&f).reason, "unknown_browser");
+    fs::rename(&aside, main.join(&done)).unwrap();
+    // pnpm keeps Playwright in its own folder of packages.
+    copy("node_modules/.pnpm/playwright-core@1.0.0/node_modules/playwright-core");
+    assert_eq!(check(&f).reason, "ready");
+    copy("node_modules/.pnpm/playwright-core@1.0.0/node_modules/other");
+    assert_eq!(check(&f).reason, "browser_consumers");
+    copy("node_modules/.pnpm/playwright-core@1.0.0/node_modules/playwright-core");
+
+    let target = check(&f).target.unwrap();
+    maintenance::clean(&mut f.j, &[target], Method::Permanent, 3, &Idle, f.now).unwrap();
+    assert!(!f.tree.path.join(cache).exists());
+    assert!(main.join(&done).is_file() && main.join(&entry).is_file());
 }
 /// The Codex app's own files, and the notes Git leaves when a merge or
 /// rebase stops for help, keep a finished worktree, by a rule and by hand,

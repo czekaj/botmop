@@ -8,7 +8,11 @@
 //! project of the workspace, every command runs a file its package names,
 //! and nothing was written after the install ended. Botmop reads pnpm's
 //! files and never runs pnpm.
-use super::{caches, hex, json, typescript};
+//!
+//! pnpm can also keep every package in one store that several checkouts
+//! share, such as one in the main checkout. Then the install holds only
+//! links into that store, and only the links go when it is cleaned.
+use super::{caches, hex, json, leftover, typescript};
 use crate::{
     disk::{self, Entry, Manifest},
     git::Tree,
@@ -23,8 +27,15 @@ use std::{
 
 /// A record that is missing parts, or that a pnpm Botmop doesn't know wrote.
 const UNREADABLE: &str = "old_install_record";
+/// A store outside the install that the record doesn't name plainly, or a
+/// package in it that can't be read.
+const SHARED: &str = "shared_store";
 /// The most a lockfile may hold. A large workspace's is a few megabytes.
 const LOCKFILE: u64 = 64 * 1024 * 1024;
+/// The folder where pnpm records the scripts it ran across the workspace.
+const TASK_RUNS: &str = ".pnpm-task-run-state-v1";
+/// The most a record of one run may hold. Each script it ran takes a line.
+const TASK_RUN: u64 = 1024 * 1024;
 
 /// The pnpm install that a `node_modules` folder belongs to.
 pub(super) struct Install {
@@ -94,15 +105,21 @@ impl Install {
             .ok()
             .context(UNREADABLE)?;
         let store = record["virtualStoreDir"].as_str().map(Path::new);
+        let store = store.context(UNREADABLE)?;
         ensure!(
-            record["layoutVersion"] == 5
-                && record["nodeLinker"] == "isolated"
-                && store.is_some_and(|s| s == Path::new(".pnpm") || s == modules.join(".pnpm")),
+            record["layoutVersion"] == 5 && record["nodeLinker"] == "isolated",
             UNREADABLE
         );
+        let local = store == Path::new(".pnpm") || store == modules.join(".pnpm");
+        let links = if local {
+            None
+        } else {
+            Some(shared_store(&record, &modules, store).context(SHARED)?)
+        };
         let mut packages = Packages {
             t,
             store: modules.join(".pnpm"),
+            links,
             expected: Lockfile::read(&lockfile)?,
             installed: Lockfile::read(&modules.join(".pnpm/lock.yaml"))?,
             folders: BTreeMap::new(),
@@ -136,7 +153,7 @@ impl Install {
                 packages.folder(&to.context("unsafe_entry")?, true)?;
                 continue;
             }
-            if typescript(root, e) {
+            if typescript(root, e) || leftover(t, pkg, root, meta, e)? {
                 continue;
             }
             // Whether the file belongs here, and if so whether pnpm wrote it
@@ -150,6 +167,12 @@ impl Install {
                 [".pnpm-workspace-state-v1.json"] => {
                     let state = json(&place).ok().context(UNREADABLE)?;
                     ensure!(state["lastValidatedTimestamp"].is_number(), UNREADABLE);
+                    Some(false)
+                }
+                // pnpm records here the scripts it runs across the workspace,
+                // so that a run that stopped can carry on.
+                [TASK_RUNS, name] => {
+                    task_run(&place, name).context("unknown_package")?;
                     Some(false)
                 }
                 [".pnpm", "node_modules", ".bin", command] => {
@@ -194,6 +217,20 @@ fn numbered(name: &str) -> bool {
     name.strip_prefix('v')
         .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
+/// The folder of a store outside the install that holds the packages pnpm
+/// links to, when they share one store. The record names it twice: as the
+/// store, and as the folder of packages in it, from where the install is.
+fn shared_store(record: &Value, modules: &Path, packages: &Path) -> Option<PathBuf> {
+    let store = Path::new(record["storeDir"].as_str()?);
+    let version = store.file_name()?.to_str()?;
+    let links = if packages.is_absolute() {
+        Some(packages.to_owned()).filter(|p| disk::valid_path(p))
+    } else {
+        land(modules, packages)
+    }?;
+    let named = store.is_absolute() && links == store.join("links");
+    (named && numbered(version) && !links.starts_with(modules)).then_some(links)
+}
 /// A file of the store: one named by the hash of its contents, a package
 /// that pnpm unpacked from them, or the index of both. Returns whether the
 /// install's time applies to it.
@@ -203,26 +240,74 @@ fn store_file(packages: &mut Packages, store: &Path, inside: &[&str]) -> Result<
         // The index is a database that pnpm updates as it closes.
         ["index.db" | "index.db-wal" | "index.db-shm"] => Ok(false),
         ["files", dir, name] if hex(dir, 2) && content(name) => Ok(true),
-        ["links", scope, name, version, hash, "node_modules", ..] if hex(hash, 64) => {
-            let full = match *scope {
-                "@" => name.to_string(),
-                _ if scope.starts_with('@') && scope.len() > 1 => format!("{scope}/{name}"),
-                _ => anyhow::bail!("unknown_package"),
-            };
-            let folder = [*scope, *name, *version, *hash, "node_modules"];
-            let folder = folder
-                .iter()
-                .fold(store.join("links"), |p, part| p.join(part));
-            let package = folder.join(&full);
-            ensure!(
-                inside[6..].iter().collect::<PathBuf>().starts_with(&full),
-                "unknown_package"
-            );
+        ["links", rest @ ..] => {
+            let (package, full, version) =
+                linked(&store.join("links"), rest).context("unknown_package")?;
             packages.unpacked(&package, &full, version)?;
             Ok(true)
         }
         _ => anyhow::bail!("unknown_package"),
     }
+}
+/// The package that a path in a store's `links` is in, as in
+/// `@/vue/3.5.22/<hash>/node_modules/vue` or `@vue/shared/...` for a scoped
+/// one, with its name and version.
+fn linked<'a>(links: &Path, parts: &[&'a str]) -> Option<(PathBuf, String, &'a str)> {
+    let [scope, name, version, hash, "node_modules", rest @ ..] = parts else {
+        return None;
+    };
+    let full = match *scope {
+        "@" => name.to_string(),
+        _ if scope.starts_with('@') && scope.len() > 1 => format!("{scope}/{name}"),
+        _ => return None,
+    };
+    let inside = rest.iter().collect::<PathBuf>().starts_with(&full);
+    let folder = [*scope, *name, *version, *hash, "node_modules"];
+    let folder = folder.iter().fold(links.to_owned(), |p, part| p.join(part));
+    (hex(hash, 64) && inside).then(|| (folder.join(&full), full, *version))
+}
+/// A file in pnpm's record of the scripts it ran across the workspace. It
+/// notes the last run, and for each run, its scripts that finished, or
+/// that it finished or stopped, in empty files beside them.
+fn task_run(place: &Path, name: &str) -> Option<()> {
+    let invocation = |v: &Value| v["invocation"].as_str().is_some_and(|s| hex(s, 64));
+    let run = |v: &Value| v["run"].as_str().is_some_and(run_id);
+    if name == "latest.json" {
+        let latest = json(place).ok()?;
+        return (latest["version"] == 1 && invocation(&latest) && run(&latest)).then_some(());
+    }
+    let (stem, ending) = name.rsplit_once('.')?;
+    let (id, number) = stem.split_once('.')?;
+    if !hex(id, 64) || !run_id(number) {
+        return None;
+    }
+    match ending {
+        "finished" | "published" => (place.symlink_metadata().ok()?.len() == 0).then_some(()),
+        "jsonl" => {
+            let text = String::from_utf8(disk::read(place, TASK_RUN).ok()?).ok()?;
+            let mut lines = text.lines().map(serde_json::from_str::<Value>);
+            let head = lines.next()?.ok()?;
+            let ours = |v: &Value| v["run"] == number;
+            let header = head["version"] == 1 && head["invocation"] == id && ours(&head);
+            let tasks = lines.all(|line| {
+                line.is_ok_and(|v| ours(&v) && v["project"].is_string() && v["task"].is_string())
+            });
+            (header && tasks).then_some(())
+        }
+        _ => None,
+    }
+}
+/// A run as pnpm numbers it: when it started, in hexadecimal milliseconds,
+/// the process, and a count, as in `01a29b0d9480-16-1`.
+fn run_id(s: &str) -> bool {
+    let mut parts = s.split('-');
+    let digits = |p: Option<&str>| {
+        p.is_some_and(|p| !p.is_empty() && p.len() <= 20 && p.bytes().all(|b| b.is_ascii_digit()))
+    };
+    let time = parts
+        .next()
+        .is_some_and(|p| (1..=16).contains(&p.len()) && hex(p, p.len()));
+    time && digits(parts.next()) && digits(parts.next()) && parts.next().is_none()
 }
 
 fn parts(rel: &Path) -> Vec<&str> {
@@ -262,6 +347,9 @@ struct Packages<'a> {
     t: &'a Tree,
     /// The workspace's `node_modules/.pnpm`.
     store: PathBuf,
+    /// The packages of a store that checkouts share, when the install's are
+    /// there.
+    links: Option<PathBuf>,
     /// The lockfile Git tracks.
     expected: Lockfile,
     /// The one pnpm installed from.
@@ -354,6 +442,26 @@ impl Packages<'_> {
             ensure!(inside, "unsafe_entry");
             return Ok(package);
         }
+        // A package in the shared store. Its own files are read to check
+        // it, and nothing there is ever removed.
+        if let Some(links) = self.links.clone()
+            && let Ok(below) = place.strip_prefix(&links)
+        {
+            let (package, full, version) = linked(&links, &parts(below)).context("unsafe_entry")?;
+            let inside = if exact {
+                place == package
+            } else {
+                place.starts_with(&package)
+            };
+            ensure!(inside, "unsafe_entry");
+            if let Err(e) = self.unpacked(&package, &full, version) {
+                // The lockfiles don't list it, or the store has no such package.
+                let code = crate::policy::code(&e);
+                ensure!(code != "installed_version", SHARED);
+                return Err(e);
+            }
+            return Ok(package);
+        }
         let t = self.t;
         let mut above = place.ancestors().take_while(|p| p.starts_with(&t.path));
         let project = if exact {
@@ -390,7 +498,15 @@ impl Packages<'_> {
         let to = to
             .filter(|_| text.starts_with("#!/bin/sh\n"))
             .context(UNSAFE)?;
-        let file = land(shim.parent().context(UNSAFE)?, Path::new(to)).context(UNSAFE)?;
+        // A command for a package of a shared store names its file by its
+        // whole path.
+        let to = Path::new(to);
+        let file = if to.is_absolute() {
+            Some(to.to_owned()).filter(|p| disk::valid_path(p))
+        } else {
+            land(shim.parent().context(UNSAFE)?, to)
+        };
+        let file = file.context(UNSAFE)?;
         let folder = self.folder(&file, false)?;
         let meta = json(&folder.join("package.json")).ok().context(UNSAFE)?;
         let name = meta["name"].as_str().unwrap_or_default();
