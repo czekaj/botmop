@@ -218,6 +218,14 @@ fn an_agent_sees_the_list_but_cannot_say_yes() {
     s.press("y");
     s.shows(&["2 of 2"]);
     assert!(!s.ui.on() && s.path("atlas", "checkout").exists());
+    // The person allows it and takes that back while the list is open.
+    let mark = s.root.join("state/scripts.json");
+    fs::write(&mark, "1766400000").unwrap();
+    s.shows(&["y turn on"]);
+    fs::write(&mark, "null").unwrap();
+    s.press("y");
+    s.shows(&["only you can say yes."]);
+    assert!(!s.ui.on() && s.path("atlas", "checkout").exists());
 }
 
 #[test]

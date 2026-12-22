@@ -1538,19 +1538,27 @@ fn execute(cli: Cli) -> Result<()> {
         }
         Some(Cmd::History | Cmd::Status) => {
             let dir = journal::location()?;
-            let state = journal::load(&dir)?;
             let status = matches!(cli.cmd, Some(Cmd::Status));
-            let check = Check::load(&dir).filter(|_| status);
             let facts = match status {
                 true => Some(automatic::World::here(dir.clone()).and_then(|w| Facts::read(&w))?),
                 false => None,
             };
+            // Read once, so that every part of the answer is from one moment.
+            let history;
+            let state = match &facts {
+                Some(facts) => &facts.state,
+                None => {
+                    history = journal::load(&dir)?;
+                    &history
+                }
+            };
+            let check = facts.as_ref().and_then(|f| f.last.as_ref());
             let on = facts.as_ref().is_some_and(|f| f.auto().is_some());
             let trouble = facts.as_ref().and_then(|f| f.trouble.as_ref());
             if cli.json {
-                let mut value = serde_json::to_value(&state)?;
+                let mut value = serde_json::to_value(state)?;
                 if status {
-                    value["last_check"] = serde_json::to_value(&check)?;
+                    value["last_check"] = serde_json::to_value(check)?;
                     value["copies"] = copies_json(&dir)?;
                 }
                 if let Some(facts) = &facts {
@@ -1582,7 +1590,7 @@ fn execute(cli: Cli) -> Result<()> {
                     );
                 }
                 if !on {
-                    last_run(&state, check.as_ref());
+                    last_run(state, check);
                 }
                 if !on || state.default_method.is_some() {
                     println!(
@@ -1661,7 +1669,7 @@ fn execute(cli: Cli) -> Result<()> {
             for r in state.receipts.iter().rev() {
                 let read = copies::of(&dir, r);
                 // A restore that hasn't put back every local file isn't done.
-                let unfinished = r.phase == journal::Phase::Restored && !matches!(read, Ok(None));
+                let unfinished = copies::unfinished(&dir, r);
                 // The lines about automatic cleanup already name this one.
                 if on && r.auto() && r.phase == journal::Phase::Staged {
                     continue;

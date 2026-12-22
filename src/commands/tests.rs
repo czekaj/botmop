@@ -4,7 +4,7 @@ use super::*;
 use crate::sample::{Computer, HOUR};
 use botmop::{
     job::{Job, Kind},
-    journal::Phase,
+    journal::{Phase, Rule},
 };
 use std::{cell::RefCell, fs, sync::atomic::Ordering::Relaxed};
 
@@ -196,6 +196,17 @@ fn with_permission_a_script_turns_it_on_and_status_names_it() {
         assert!(text.contains(&format!("by {by}")), "{text}");
         assert_eq!(status_json(&facts(&c))["by"], by);
 
+        // Whoever changes it later, that stays.
+        c.tree("studio", "brand-colors", true);
+        let more = [c.root.join("dev/studio")];
+        let ask = On {
+            projects: &more,
+            ..ALL
+        };
+        assert!(give(&c, PERSON, |w, s| on(w, s, &ask)).error.is_none());
+        let auto = c.state().auto.unwrap();
+        assert!(auto.projects.len() == 2 && auto.by.as_deref() == Some(by));
+
         // An agent can take the permission back, but not give it again.
         let said = give(&c, who, |w, s| scripts(w, s, Some(false)));
         said.has(&["Only you can turn on automatic cleanup."]);
@@ -209,6 +220,31 @@ fn with_permission_a_script_turns_it_on_and_status_names_it() {
         );
         assert!(c.state().auto.is_none() && c.path("atlas", "checkout").exists());
     }
+}
+
+#[test]
+fn a_permission_taken_back_meanwhile_does_not_count() {
+    let c = Computer::new(Kind::Systemd);
+    give(&c, PERSON, |w, s| scripts(w, s, Some(true)));
+    let said = give(&c, AGENT, |w, s| {
+        let looked = Facts::read(w)?;
+        assert!(w.allowed());
+        let projects = vec![Project::find(&c.root.join("dev/atlas"))?];
+        let auto = Auto {
+            since: (w.now)(),
+            days: 3,
+            projects,
+            left_out: vec![],
+            by: Some("Codex".into()),
+        };
+        give(&c, PERSON, |w, s| scripts(w, s, Some(false)));
+        let list = Looked::default();
+        let before = &looked.state.auto;
+        automatic::turn_on(w, auto, before, BTreeSet::new(), &list, s.person(w)).map(drop)
+    });
+    assert!(said.error.unwrap().starts_with("Only you can turn this on"));
+    assert!(c.state().auto.is_none() && !c.root.join("timer-on").exists());
+    assert!(c.path("atlas", "checkout").exists());
 }
 
 #[test]
@@ -327,6 +363,11 @@ fn off_everything_deletes_only_what_is_botmops() {
     assert_eq!(c.state().receipts[0].phase, Phase::Removed);
     let mine = c.dir().join("my-notes.txt");
     fs::write(&mine, "keep this").unwrap();
+    // One looks like a job file that Botmop keeps, and one is.
+    let like = c.dir().join("replaced-notes.json");
+    let job = c.dir().join("replaced-botmop.timer.json");
+    fs::write(&like, "{}").unwrap();
+    fs::write(&job, "\"[Timer]\"").unwrap();
 
     for who in [
         SCRIPT,
@@ -368,7 +409,9 @@ fn off_everything_deletes_only_what_is_botmops() {
         .map(|e| e.unwrap().file_name())
         .collect();
     left.retain(|name| name != "lock");
-    assert_eq!(left, ["my-notes.txt"]);
+    left.sort();
+    assert_eq!(left, ["my-notes.txt", "replaced-notes.json"]);
+    fs::remove_file(&like).unwrap();
     assert!(c.path("atlas", "coupons").exists());
     // Without other files, the folder goes too, and a new start works.
     fs::remove_file(&mine).unwrap();
@@ -395,12 +438,17 @@ fn off_everything_waits_for_folders_that_did_not_go_back() {
     );
     assert!(said.asked.is_empty());
     said.has(&["not everything went back", "botmop history"]);
-    let said = give(&c, PERSON, |w, s| off(w, s, true));
-    let error = said.error.clone().unwrap();
-    assert!(error.contains("still holds 1 folder"), "{error}");
-    assert!(said.asked.is_empty() && c.state().receipts.len() == 1);
     let held = c.dir().join(&c.state().receipts[0].id);
-    assert!(held.join("page.txt").is_file());
+    for everything in [true, false] {
+        let said = give(&c, PERSON, |w, s| off(w, s, everything));
+        assert!(said.error.unwrap().contains("still set aside"));
+        assert!(said.asked.is_empty() && held.join("page.txt").is_file());
+    }
+    // Once its place is free, the same command finishes.
+    fs::rename(&checkout, c.root.join("other")).unwrap();
+    let said = give(&c, SCRIPT, |w, s| off(w, s, false));
+    said.has(&["Automatic cleanup is off. 1 worktree went back."]);
+    assert!(said.error.is_none() && checkout.join("page.txt").is_file());
 }
 
 #[test]
@@ -428,6 +476,21 @@ fn off_everything_waits_for_missing_local_files() {
     let error = said.error.clone().unwrap();
     assert!(error.contains("without all of their files"), "{error}");
     assert!(said.asked.is_empty() && c.state().auto.is_none());
+    // That holds later too: the copy is all there is of those files.
+    let said = give(&c, PERSON, |w, s| off(w, s, true));
+    assert!(said.asked.is_empty() && said.error.unwrap().contains("without all of"));
+    let j = open(&c.world()).unwrap();
+    assert!(copies::unfinished(&c.dir(), &j.data.receipts[0]));
+    assert!(j.erase().is_err());
+    // So it does for a worktree that a person removed and restored.
+    let mut j = open(&c.world()).unwrap();
+    j.data.receipts[0].retirement.as_mut().unwrap().grant = None;
+    j.save().unwrap();
+    drop(j);
+    let said = give(&c, PERSON, |w, s| off(w, s, true));
+    let error = said.error.unwrap();
+    assert!(error.contains("or give them up with botmop discard R000001"));
+    assert!(said.asked.is_empty() && c.state().receipts.len() == 1);
     assert!(checkout.join("page.txt").is_file() && c.state().receipts.len() == 1);
 }
 
@@ -452,6 +515,61 @@ fn on_and_off_name_the_line_for_cron() {
     assert!(value["on"] == false && value["cron"].is_string());
     let value = give(&c, json, |w, s| off(w, s, false)).json();
     assert!(value["cron"].is_null());
+}
+
+#[test]
+fn off_everything_names_the_line_for_cron_that_a_rule_needed() {
+    let c = Computer::new(Kind::Cron);
+    turn_on(&c);
+    let mut j = open(&c.world()).unwrap();
+    let auto = j.data.auto.clone().unwrap();
+    j.data.rules.push(Rule {
+        id: "A000001".into(),
+        auto: false,
+        ..auto.rule(&auto.projects[0])
+    });
+    j.save().unwrap();
+    drop(j);
+    let line = Job::load(&c.dir()).unwrap().cron();
+    let said = give(&c, PERSON, |w, s| off(w, s, false));
+    assert!(said.error.is_none() && !said.out.contains(&line));
+    let said = give(&c, PERSON, |w, s| off(w, s, true));
+    assert!(said.error.is_none(), "{:?}", said.error);
+    said.has(&["Delete this line with crontab -e:", &line, "Deleted."]);
+}
+
+#[test]
+fn off_everything_keeps_the_history_until_git_is_done() {
+    let c = Computer::new(Kind::Systemd);
+    turn_on(&c);
+    c.hourly();
+    c.hourly();
+    let repo = c.root.join("dev/atlas");
+    let head = c.state().receipts[0].tree.head.clone();
+    let refs = || c.git(&repo, &["for-each-ref", "--format=%(refname)"]);
+    let saved = "refs/botmop/recovery/R000001";
+    assert!(refs().contains(saved));
+    // Another Git command is at work on that reference.
+    let lock = repo.join(".git").join(format!("{saved}.lock"));
+    fs::create_dir_all(lock.parent().unwrap()).unwrap();
+    fs::write(&lock, "").unwrap();
+    let said = give(&c, PERSON, |w, s| off(w, s, true));
+    let error = said.error.unwrap();
+    assert!(error.contains("Nothing was deleted"), "{error}");
+    assert!(c.state().receipts.len() == 1 && refs().contains(saved));
+    fs::remove_file(&lock).unwrap();
+    // Nobody else has this commit, so it stays, under a name of its own.
+    c.git(&repo, &["checkout", "-q", "--orphan", "fresh"]);
+    c.git(&repo, &["commit", "-qm", "Start over"]);
+    let coupons = c.path("atlas", "coupons");
+    c.git(&repo, &["worktree", "remove", coupons.to_str().unwrap()]);
+    let all = ["branch", "-qD", "main", "claude/checkout", "claude/coupons"];
+    c.git(&repo, &all);
+    let said = give(&c, PERSON, |w, s| off(w, s, true));
+    let kept = format!("refs/botmop/kept/{head}");
+    said.has(&[&kept, "Deleted."]);
+    assert!(refs().contains(&kept) && !refs().contains(saved));
+    assert!(!c.dir().exists());
 }
 
 #[test]

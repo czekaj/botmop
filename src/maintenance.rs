@@ -1263,15 +1263,49 @@ fn run_rule(
     Ok(())
 }
 /// Delete the references that Botmop keeps in each project to bring removed
-/// worktrees back. One that alone holds a commit stays.
-pub fn forget(state: &State) -> Vec<String> {
+/// worktrees back, and return what stays. One that alone holds a commit gets a
+/// name that a new history can't use again. Fails when Git refuses, so that
+/// the history stays for another try.
+pub fn forget(state: &State) -> Result<Vec<String>> {
     let mut log = vec![];
-    for r in &state.receipts {
-        if let Err(e) = drop_reference(r) {
-            log.push(format!("{}  {e:#}", r.id));
+    for r in state.receipts.iter().filter(|r| r.phase == Phase::Removed) {
+        let (t, Some(retire)) = (&r.tree, &r.retirement) else {
+            continue;
+        };
+        let (repo, name) = (t.repo.display(), &retire.recovery_ref);
+        match disk::identity(&t.repo.join(".git")) {
+            Ok(id) if id == t.repo_id => {}
+            // It was deleted, replaced or is on a disk that isn't there.
+            _ => {
+                log.push(format!("{repo} isn't there now, so {name} may stay in it"));
+                continue;
+            }
+        }
+        let format = "--format=%(objectname)";
+        let at = git::run(&t.repo, &["for-each-ref", format, name])?;
+        if at.is_empty() {
+            continue;
+        }
+        if at.trim() != t.head {
+            log.push(format!("Left {name} in {repo}, because it changed"));
+        } else if held(t)? {
+            git::run(&t.repo, &["update-ref", "-d", name, &t.head])?;
+        } else {
+            let kept = format!("refs/botmop/kept/{}", t.head);
+            git::run(&t.repo, &["update-ref", &kept, &t.head])?;
+            git::run(&t.repo, &["update-ref", "-d", name, &t.head])?;
+            log.push(format!(
+                "Kept a commit in {repo} that no branch has, as {kept}"
+            ));
         }
     }
-    log
+    Ok(log)
+}
+/// Whether a local branch has the commit of a removed worktree.
+fn held(t: &Tree) -> Result<bool> {
+    let ask = ["for-each-ref", "--contains", &t.head, "--format=%(refname)"];
+    let heads = git::run(&t.repo, &[&ask[..], &["refs/heads/"]].concat())?;
+    Ok(!heads.is_empty())
 }
 fn expire_reference(r: &Receipt, now: u64) -> Result<()> {
     if now.saturating_sub(r.changed) < 30 * DAY {
@@ -1300,18 +1334,8 @@ fn drop_reference(r: &Receipt) -> Result<()> {
         return Ok(());
     }
     reference(t, name)?;
-    let heads = git::run(
-        &t.repo,
-        &[
-            "for-each-ref",
-            "--contains",
-            &t.head,
-            "--format=%(refname)",
-            "refs/heads/",
-        ],
-    )?;
     ensure!(
-        !heads.is_empty(),
+        held(t)?,
         "recovery reference kept, no local branch contains the commit"
     );
     git::run(&t.repo, &["update-ref", "-d", name, &t.head])?;

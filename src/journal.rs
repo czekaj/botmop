@@ -6,6 +6,7 @@ use crate::{
     copies,
     disk::{self, Copies, Identity, Stamp},
     git::{self, Owner, Tree},
+    job,
     policy::{UNDO, Watch},
     provider::{Merge, Remote},
 };
@@ -731,6 +732,14 @@ impl Journal {
             !self.data.receipts.iter().any(Receipt::pending),
             "folders are still set aside"
         );
+        ensure!(
+            !self
+                .data
+                .receipts
+                .iter()
+                .any(|r| copies::unfinished(&self.dir, r)),
+            "local files aren't back yet"
+        );
         validate(&self.dir)?;
         for id in copies::ids(&self.dir)? {
             copies::remove(&self.dir, &id)?;
@@ -740,8 +749,7 @@ impl Journal {
             let entry = entry?;
             let name = entry.file_name();
             let name = name.to_string_lossy();
-            let old_job = name.starts_with("replaced-") && name.ends_with(".json");
-            if FILES.contains(&&*name) || old_job {
+            if FILES.contains(&&*name) || job::keeps(&name) {
                 disk::unlink(&entry.path())?;
             } else if name == "copies" {
                 // Fails when something else is in it.

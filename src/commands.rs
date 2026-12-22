@@ -8,7 +8,8 @@ use anyhow::{Context, Result, bail, ensure};
 use botmop::{
     clock, copies, git,
     git::Owner,
-    journal::{self, Auto, Project, Waiting},
+    job::{Job, Kind},
+    journal::{self, Auto, Project, Receipt, Waiting},
     maintenance::{self, Goes, Looked, Step},
     policy::{self, DAY},
     safe,
@@ -62,13 +63,13 @@ struct Plan {
     waits: BTreeMap<String, Waiting>,
     problems: Vec<String>,
 }
-const ALLOW: &str = "Only you can turn this on. Run botmop on in your own terminal, or let agents and scripts do it with botmop config scripts allow";
+pub const ALLOW: &str = "Only you can turn this on. Run botmop on in your own terminal, or let agents and scripts do it with botmop config scripts allow";
 
 pub fn on(w: &World, shell: &mut Shell, ask: &On) -> Result<()> {
     let facts = Facts::read(w)?;
     let old = facts.auto();
     let person = shell.person(w);
-    ensure!(!ask.yes || person || w.allowed || old.is_some(), ALLOW);
+    ensure!(!ask.yes || person || w.allowed() || old.is_some(), ALLOW);
     if ask.yes || person && !shell.json {
         // Say so before the list. Looking works from anywhere.
         (w.program)()?;
@@ -114,10 +115,10 @@ pub fn on(w: &World, shell: &mut Shell, ask: &On) -> Result<()> {
         days,
         projects,
         left_out: left_out.into_iter().collect(),
-        by: match (w.agent, shell.terminal) {
-            (Some(agent), _) => Some(agent.into()),
-            (None, false) => Some("A script".into()),
-            _ => None,
+        by: match (old, w.agent) {
+            (Some(old), _) => old.by.clone(),
+            (None, Some(agent)) => Some(agent.into()),
+            (None, None) => (!shell.terminal).then(|| "A script".into()),
         },
     };
     if let Some(old) = old
@@ -129,10 +130,7 @@ pub fn on(w: &World, shell: &mut Shell, ask: &On) -> Result<()> {
             let mut j = open(w)?;
             let same = automatic::choice(&j.data.auto) == automatic::choice(&facts.state.auto);
             ensure!(same, automatic::CHANGED);
-            j.set_auto(Some(Auto {
-                by: old.by.clone(),
-                ..auto
-            }))?;
+            j.set_auto(Some(auto))?;
             format!(
                 "Automatic cleanup waits for {} now.",
                 crate::console::days(days)
@@ -164,7 +162,7 @@ pub fn on(w: &World, shell: &mut Shell, ask: &On) -> Result<()> {
         return Ok(());
     }
 
-    ensure!(!ask.yes || person || w.allowed, ALLOW);
+    ensure!(!ask.yes || person || w.allowed(), ALLOW);
     let only_new = if old.is_some() && days >= old.map_or(0, |a| a.days) {
         adds.clone()
     } else {
@@ -196,7 +194,7 @@ pub fn on(w: &World, shell: &mut Shell, ask: &On) -> Result<()> {
             return shell.json(&plan.json(w, old.is_some(), false));
         }
         if !person {
-            shell.say(match w.allowed {
+            shell.say(match w.allowed() {
                 true => "\nNothing changed. Add --yes to turn it on.",
                 false => "\nNothing changed. Run botmop on in your own terminal to turn it on.",
             })?;
@@ -214,6 +212,7 @@ pub fn on(w: &World, shell: &mut Shell, ask: &On) -> Result<()> {
         &facts.state.auto,
         BTreeSet::new(),
         &looked,
+        person,
     )?;
     let facts = Facts::read(w)?;
     if shell.json {
@@ -324,7 +323,10 @@ pub fn off(w: &World, shell: &mut Shell, everything: bool) -> Result<()> {
     );
     let facts = Facts::read(w)?;
     let (mut left, mut whole) = (0, true);
-    if facts.auto().is_some() || facts.job.is_some() {
+    // An earlier `off` may have left something to finish.
+    let open = |r: &Receipt| r.auto() && (r.pending() || copies::unfinished(&w.dir, r));
+    let open = facts.state.receipts.iter().any(open);
+    if facts.auto().is_some() || facts.job.is_some() || open {
         let off = automatic::turn_off(w)?;
         if shell.json {
             shell.json(&serde_json::json!({
@@ -359,6 +361,14 @@ fn erase(w: &World, shell: &mut Shell) -> Result<()> {
         "Botmop still holds {} that it moved aside. Restore or discard them first. See botmop history",
         count(pending, "folder", "folders")
     );
+    let mut all = j.data.receipts.iter();
+    if let Some(r) = all.find(|r| copies::unfinished(&j.dir, r)) {
+        bail!(
+            "{} came back without all of its local files. Botmop still has a copy. Get them with botmop restore {}, or give them up with botmop discard {1}",
+            name(&r.tree),
+            r.id,
+        );
+    }
     let kept = copies::list(&j.dir)?.kept;
     let size = kept.iter().map(|(_, c)| c.bytes()).sum();
     let rules = match j.data.rules.len() {
@@ -380,9 +390,17 @@ fn erase(w: &World, shell: &mut Shell) -> Result<()> {
     if !(shell.ask)("DELETE")? {
         return Ok(());
     }
-    w.system.remove(&j.dir)?;
-    for line in maintenance::forget(&j.data) {
+    // What Git refuses now can go later, while the history still names it.
+    for line in maintenance::forget(&j.data)
+        .context("Nothing was deleted, because Git refused a step. Try again")?
+    {
         shell.say(&line)?;
+    }
+    let cron = Job::load(&j.dir).filter(|job| job.kind == Kind::Cron);
+    w.system.remove(&j.dir)?;
+    if let Some(job) = cron {
+        shell.say("Delete this line with crontab -e:")?;
+        shell.say(&job.cron())?;
     }
     let left = j.erase()?;
     for path in &left {

@@ -6,7 +6,7 @@ use crate::{
     artifact::{self, Kind},
     disk::{self, Manifest},
     git::Tree,
-    journal::{self, Receipt},
+    journal::{self, Phase, Receipt},
     policy::DAY,
 };
 use anyhow::{Context, Result, ensure};
@@ -125,6 +125,11 @@ pub fn of(dir: &Path, r: &Receipt) -> Result<Option<Saved>> {
         return Ok(None);
     };
     Ok((saved.worktree == owner(&r.tree)?).then_some(saved))
+}
+/// Whether a worktree came back without all of its local files. Their copy goes
+/// once they're all back, so one that is there or can't be read says so.
+pub fn unfinished(dir: &Path, r: &Receipt) -> bool {
+    r.phase == Phase::Restored && !matches!(of(dir, r), Ok(None))
 }
 /// Tells the worktree apart from any other, also after it moved.
 fn owner(t: &Tree) -> Result<String> {

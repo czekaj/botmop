@@ -1,6 +1,6 @@
 //! Automatic cleanup, as the screens and the commands both use it: what is
 //! written down about it, the list before a yes, and turning it on and off.
-use crate::commands::scripts_allowed;
+use crate::commands::{ALLOW, scripts_allowed};
 use crate::console::bytes;
 use anyhow::{Context, Result, ensure};
 use botmop::{
@@ -31,8 +31,6 @@ pub struct World {
     pub now: Box<dyn Fn() -> u64 + Send + Sync>,
     /// The coding agent that started Botmop.
     pub agent: Option<&'static str>,
-    /// Whether a person let agents and scripts turn this on.
-    pub allowed: bool,
 }
 impl World {
     /// This computer.
@@ -44,13 +42,17 @@ impl World {
             program: Box::new(job::program),
             now: Box::new(botmop::now),
             agent: caller::agent(),
-            allowed: scripts_allowed(&dir).is_some(),
             dir,
         })
     }
+    /// Whether a person lets agents and scripts turn this on. They can take
+    /// that back at any time, so this always reads it again.
+    pub fn allowed(&self) -> bool {
+        scripts_allowed(&self.dir).is_some()
+    }
     /// The agent that has to leave a yes to the person.
     pub fn barred(&self) -> Option<&'static str> {
-        self.agent.filter(|_| !self.allowed)
+        self.agent.filter(|_| !self.allowed())
     }
 }
 
@@ -272,16 +274,20 @@ pub const CHANGED: &str =
     "Automatic cleanup changed in another window meanwhile. Look at your projects again.";
 
 /// Turn it on and set aside what was listed. `before` is the setting that the
-/// list went on from. When only the first check failed, it's on and this says why.
+/// list went on from, and `person` says whether a person gave the yes. When only
+/// the first check failed, it's on and this says why.
 pub fn turn_on(
     w: &World,
     auto: Auto,
     before: &Option<Auto>,
     kept: BTreeSet<String>,
     looked: &Looked,
+    person: bool,
 ) -> Result<Option<String>> {
     let program = (w.program)()?;
     let mut j = open(w)?;
+    // Taking the permission back needs the journal too, so it can't change now.
+    ensure!(person || w.allowed(), ALLOW);
     ensure!(
         !j.data.paused,
         "Cleanup is paused. Run botmop resume, then turn this on."

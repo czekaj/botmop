@@ -122,7 +122,6 @@ impl Computer {
             }),
             now: Box::new(move || now.load(Relaxed)),
             agent: None,
-            allowed: crate::commands::scripts_allowed(&self.dir()).is_some(),
         }
     }
     /// Set the clock to this long after the real time.
@@ -132,7 +131,7 @@ impl Computer {
     pub fn later(&self, more: u64) {
         self.now.fetch_add(more, Relaxed);
     }
-    fn git(&self, dir: &Path, args: &[&str]) {
+    pub fn git(&self, dir: &Path, args: &[&str]) -> String {
         let out = Command::new("git")
             .args([
                 "-c",
@@ -147,6 +146,7 @@ impl Computer {
             .unwrap();
         let text = String::from_utf8_lossy(&out.stderr);
         assert!(out.status.success(), "{args:?}: {text}");
+        String::from_utf8(out.stdout).unwrap()
     }
     pub fn path(&self, project: &str, name: &str) -> PathBuf {
         let repo = self.root.join("dev").join(project);

@@ -516,7 +516,10 @@ impl Automatic {
             days: auto.as_ref().map_or(3, |a| a.days),
             projects: chosen,
             left_out: p.left_out.iter().cloned().collect(),
-            by: self.world.agent.map(String::from),
+            by: match &auto {
+                Some(old) => old.by.clone(),
+                None => self.world.agent.map(String::from),
+            },
         };
         if auto.is_some() && adds.is_empty() {
             self.work("Saving your projects", None, move |w| {
@@ -584,7 +587,7 @@ impl Automatic {
         let (auto, before) = (review.auto.clone(), review.before.take());
         let list = looked.clone();
         self.work(text, Some(looked), move |w| {
-            let failed = automatic::turn_on(w, auto, &before, kept, &list)?;
+            let failed = automatic::turn_on(w, auto, &before, kept, &list, w.agent.is_none())?;
             Ok(After::Show(failed))
         });
     }

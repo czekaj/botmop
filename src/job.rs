@@ -481,7 +481,7 @@ impl Scheduler {
             return Ok(());
         }
         let name = path.file_name().unwrap_or_default().to_string_lossy();
-        let name = format!("replaced-{name}.json");
+        let name = kept_as(&name);
         // A job for launchd can also be in a form that isn't text.
         match String::from_utf8(old) {
             Ok(text) => journal::store(dir, &name, &text),
@@ -689,6 +689,16 @@ pub fn turn_off(j: &mut Journal, now: u64, system: &Scheduler) -> Result<Vec<Str
         gone.map_err(|e| anyhow!("Automatic cleanup is off, but not its background job. {e:#}"))?;
     }
     Ok(log)
+}
+/// Where Botmop keeps a job file that wasn't its own.
+fn kept_as(name: &str) -> String {
+    format!("replaced-{name}.json")
+}
+/// Whether this file in the state folder is one of those.
+pub(crate) fn keeps(name: &str) -> bool {
+    ["dev.botmop.hourly.plist", "botmop.service", TIMER]
+        .iter()
+        .any(|file| kept_as(file) == name)
 }
 /// Whether nothing is left for the hourly check to do.
 pub fn idle(state: &State) -> bool {

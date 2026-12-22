@@ -34,7 +34,7 @@ Rules you approved before stay as they are, and the background job runs them too
 
 ### Let agents and scripts turn it on
 
-`botmop on` only shows the list in a script or a coding agent. To let `botmop on --yes` work there, such as in the script that sets up your computers, run this in your own terminal and type `ALLOW`:
+In a script or a coding agent, `botmop on` only shows the list. For cleanup that is already on, it can also wait longer with `--days` and repair what stopped. To let `botmop on --yes` work there, such as in the script that sets up your computers, run this in your own terminal and type `ALLOW`:
 
 ```sh
 botmop config scripts allow
