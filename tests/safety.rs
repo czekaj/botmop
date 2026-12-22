@@ -8647,7 +8647,14 @@ fn test_reports_go_with_a_copy_and_local_data_never_goes() {
         f.tree = f.tree.refresh().unwrap();
         hub.merged.clone_from(&f.tree.head);
     };
-    let reports = ["test-results/one.txt", "coverage/lcov.info", "logs/app.log"];
+    let reports = [
+        "test-results/one.txt",
+        "coverage/lcov.info",
+        "logs/app.log",
+        // The folder's name means data. What a build leaves there isn't.
+        ".wrangler/deploy/config.json",
+        ".local/preview/run.txt",
+    ];
     let (mut f, mut hub) = automatic(CLAUDE);
     ignore(&mut f, &mut hub);
     let agents = quiet_chats(&f);
@@ -8671,6 +8678,10 @@ fn test_reports_go_with_a_copy_and_local_data_never_goes() {
         "data/app.sqlite",
         "app.db",
         "coverage/app.sqlite",
+        ".local/app.sqlite",
+        ".local/.env",
+        ".wrangler/state/v3/kv/blob",
+        "secrets/notes.txt",
     ] {
         let (mut f, mut hub) = automatic(CLAUDE);
         ignore(&mut f, &mut hub);

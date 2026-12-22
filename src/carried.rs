@@ -54,7 +54,8 @@ fn recorded(mut found: Manifest) -> Result<Manifest> {
 /// holds. A name that means local data or credentials stops it, and so does an
 /// install that Botmop couldn't verify, because a copy leaves installs out. So
 /// does a repository, because the copy of its history wouldn't last. What a
-/// test run writes can go when `reports` says so.
+/// test run writes, and scratch files in `.local`, can go when `reports` says
+/// so.
 pub fn ignored(
     t: &Tree,
     generated: &BTreeMap<PathBuf, String>,
@@ -112,8 +113,23 @@ pub fn ignored(
     }
     recorded(found)
 }
+/// Whether an ignored file or folder holds local data or credentials, going
+/// by names alone. Only a folder whose own name says so is looked through, so
+/// this is quick. `ignored` goes through every other one.
+pub fn holds(t: &Tree, top: &Path, reports: bool) -> Result<bool> {
+    if !personal(top, reports) {
+        return Ok(false);
+    }
+    for e in walkdir::WalkDir::new(t.path.join(top)).follow_root_links(false) {
+        let e = e?;
+        if !e.file_type().is_dir() && personal(e.path().strip_prefix(&t.path)?, reports) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
 /// Whether a name on the way to this file means local data or credentials.
-pub fn personal(rel: &Path, reports: bool) -> bool {
+fn personal(rel: &Path, reports: bool) -> bool {
     rel.ancestors()
         .any(|p| artifact::suspect(p) && !built(p, rel) && !(reports && artifact::report(p)))
 }

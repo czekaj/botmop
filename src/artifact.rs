@@ -129,12 +129,12 @@ pub(crate) fn suspect(rel: &Path) -> bool {
 }
 
 /// Whether the name is one that `suspect` lists for what a test run or a
-/// program reports, not for data or credentials.
+/// program reports or for a scratch folder, not for data or credentials.
 pub(crate) fn report(rel: &Path) -> bool {
     let name = rel.file_name().unwrap_or_default().to_string_lossy();
     let name = name.to_ascii_lowercase();
-    let named = ["test-results", "coverage", "playwright-report"].contains(&name.as_str());
-    named || (name.ends_with(".log") && !name.starts_with(".env"))
+    let folders = ["test-results", "coverage", "playwright-report", ".local"];
+    folders.contains(&name.as_str()) || (name.ends_with(".log") && !name.starts_with(".env"))
 }
 
 /// The package folder that an output belongs to.

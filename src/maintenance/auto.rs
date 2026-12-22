@@ -166,10 +166,10 @@ fn look(j: &State, rule: &Rule, t: &Tree, main_chat: bool, ctx: &Contexts<'_>) -
         let text = format!("In {base} for {days} of {all} days");
         return Err(hold("just_merged", text));
     }
-    let kept = |rel: &PathBuf| {
-        carried::personal(rel, true) && !carried.entries.iter().any(|e| e.relative == *rel)
-    };
-    ensure!(!t.ignored_files()?.iter().any(kept), "sensitive_file");
+    for rel in t.ignored_files()? {
+        let known = carried.entries.iter().any(|e| e.relative == rel);
+        ensure!(known || !carried::holds(t, &rel, true)?, "sensitive_file");
+    }
     let options = Options {
         at: now,
         days: *days,
