@@ -8961,6 +8961,50 @@ fn the_setting_counts_local_merges_after_three_days_without_github() {
     assert!(f.tree.path.join("feature.js").is_file());
 }
 #[test]
+fn the_automatic_setting_covers_the_chosen_projects_and_no_other() {
+    let (mut f, hub) = automatic(CLAUDE);
+    let repo = f.tree.repo.clone();
+    let dir = repo.parent().unwrap().to_owned();
+    // Two more projects with the same merged commit in an agent's worktree.
+    let project = |name: &str, tree: &str| {
+        let (repo, tree) = (dir.join(name), dir.join(tree));
+        git(&dir, &["clone", "-q", "app", name]);
+        let url = "https://github.com/test/app.git";
+        git(&repo, &["remote", "set-url", "origin", url]);
+        let add = ["worktree", "add", "-q", "-b"];
+        let at = [tree.to_str().unwrap(), &f.tree.head];
+        git(&repo, &[&add[..], &["agent/done"], &at[..]].concat());
+        (repo, tree)
+    };
+    let (notes, chosen) = project("notes", ".codex/worktrees/3c4d/notes");
+    let (_, other) = project("studio", "studio/.claude/worktrees/done");
+    let own = dir.join("workers/notes");
+    let add = ["worktree", "add", "-q", "--detach"];
+    git(&notes, &[&add[..], &[own.to_str().unwrap()]].concat());
+
+    let agents = AgentRecords::new(&f);
+    agents.wrote(&f.tree.path, "before", f.now - 4 * DAY);
+    codex_chat(&agents.dir.join("codex"), &chosen, f.now - 4 * DAY);
+    let setting = f.j.data.auto.as_mut().unwrap();
+    setting.projects.push(Project::find(&notes).unwrap());
+
+    let run = hourly(&mut f, &agents, &hub, 0);
+    assert!(run.waiting.is_empty() && run.problems.is_empty(), "{run:?}");
+    assert!(!f.tree.path.exists() && !chosen.exists(), "{run:?}");
+    let run = hourly(&mut f, &agents, &hub, 1);
+    let removed = run.log.iter().filter(|l| l.contains("Removed checkout"));
+    assert_eq!(removed.count(), 2, "{run:?}");
+    assert_eq!(f.j.data.receipts.len(), 2);
+    for repo in [&repo, &notes] {
+        let branch = git_output(repo, &["rev-parse", "refs/heads/agent/done"]);
+        assert_eq!(branch.trim(), f.tree.head);
+    }
+    // The project nobody chose, and the worktrees people made themselves.
+    assert!(other.join("feature.js").is_file());
+    assert!(own.join("package.json").is_file());
+    assert!(dir.join("workers/fix/package.json").is_file());
+}
+#[test]
 fn a_project_that_moved_does_not_stop_the_others() {
     let (mut f, hub) = automatic(CLAUDE);
     let agents = quiet_chats(&f);
