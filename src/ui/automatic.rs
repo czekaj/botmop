@@ -53,6 +53,7 @@ struct Facts {
     until: BTreeMap<String, u64>,
     now: u64,
     stamp: Stamp,
+    read: Instant,
 }
 type Stamp = [Option<SystemTime>; 2];
 fn stamp(dir: &Path) -> Stamp {
@@ -84,6 +85,7 @@ impl Facts {
             until: kept.map(|(id, c)| (id, c.at + days * DAY)).collect(),
             now,
             stamp,
+            read: Instant::now(),
         })
     }
     fn auto(&self) -> Option<&Auto> {
@@ -108,7 +110,7 @@ impl Facts {
     }
     /// When a worktree that was set aside is deleted.
     fn deletion(&self, r: &Receipt) -> Option<u64> {
-        let at = clock::next(self.job.as_ref()?.minute, r.due() - 1);
+        let at = clock::next(self.job.as_ref()?.minute, r.due() - job::SPARE - 1);
         (r.phase == Phase::Staged && at > self.now && !self.stopped()).then_some(at)
     }
 }
@@ -175,6 +177,11 @@ struct Item {
 }
 struct Review {
     auto: Auto,
+    /// The setting that this list goes on from.
+    before: Box<Option<Auto>>,
+    /// When the look began. The list stays as it was then, so that time alone
+    /// can't add a worktree that nobody saw.
+    at: u64,
     /// The names of the projects that this adds to a setting that is on.
     adds: Vec<String>,
     steps: mpsc::Receiver<Found>,
@@ -187,7 +194,8 @@ struct Review {
     kept: BTreeSet<String>,
     done: bool,
     index: usize,
-    /// Whether the window shows all of what a person says yes to.
+    /// Whether the window shows all of what a person says yes to. It has to
+    /// show the list again after each change.
     fits: bool,
 }
 enum Found {
@@ -460,10 +468,11 @@ impl Automatic {
                     _ => Flow::Stay,
                 });
             }
-            // The background job may have run meanwhile.
+            // The background job may have run meanwhile, or stopped working.
             View::On(_) | View::List if self.looked.elapsed() > Duration::from_secs(3) => {
                 self.looked = Instant::now();
-                if stamp(&self.world.dir) != self.facts.stamp {
+                let old = self.facts.read.elapsed() > Duration::from_secs(30);
+                if old || stamp(&self.world.dir) != self.facts.stamp {
                     self.facts = Facts::read(&self.world)?;
                 }
             }
@@ -536,7 +545,7 @@ impl Automatic {
                         self.say_yes()
                     }
                 }
-                _ => review.key(key, (self.world.now)()),
+                _ => review.key(key),
             },
             View::On(on) => match key {
                 Key::Esc => return Ok(self.leave()),
@@ -626,7 +635,7 @@ impl Automatic {
         if auto.is_some() && adds.is_empty() {
             self.work("Saving your projects", None, move |w| {
                 let mut j = open(w)?;
-                ensure!(j.data.auto.is_some(), "Automatic cleanup was turned off");
+                ensure!(choice(&j.data.auto) == choice(&auto), CHANGED);
                 j.set_auto(Some(new))?;
                 Ok(After::Show(Some("Saved your projects.".into())))
             });
@@ -637,6 +646,7 @@ impl Automatic {
     }
     fn review(&self, auto: Auto, adds: &[PathBuf]) -> Review {
         let stop = Arc::new(AtomicBool::new(false));
+        let at = (self.world.now)();
         let (tx, steps) = mpsc::channel();
         let (world, flag, state) = (self.world.clone(), stop.clone(), self.facts.state.clone());
         let mut look = auto.clone();
@@ -654,8 +664,8 @@ impl Automatic {
         };
         std::thread::spawn(move || {
             let each = |step| drop(tx.send(Found::Step(step)));
-            let (host, provider, now) = (&*world.host, &*world.provider, (world.now)());
-            maintenance::preview(&state, &mut look, host, provider, now, &flag, &each);
+            let (host, provider) = (&*world.host, &*world.provider);
+            maintenance::preview(&state, &mut look, host, provider, at, &flag, &each);
             look.projects.extend(old);
             tx.send(Found::End(look)).ok();
         });
@@ -664,6 +674,8 @@ impl Automatic {
         let waits = last.filter(|w| !adds.is_empty() && !adds.contains(&w.tree.repo));
         Review {
             auto,
+            before: Box::new(self.facts.state.auto.clone()),
+            at,
             adds: adds.iter().map(|p| project(p)).collect(),
             steps,
             stop,
@@ -679,11 +691,10 @@ impl Automatic {
         }
     }
     fn say_yes(&mut self) {
-        let now = (self.world.now)();
         let View::Review(review) = &mut self.view else {
             return;
         };
-        let shown = review.shown(now).into_iter().map(|g| g.tree.id());
+        let shown = review.shown().into_iter().map(|g| g.tree.id());
         let goes: BTreeSet<_> = shown.filter(|id| !review.kept.contains(id)).collect();
         // One that got hidden by more days stays kept as well.
         let kept = std::mem::take(&mut review.kept);
@@ -696,9 +707,11 @@ impl Automatic {
             waits: std::mem::take(&mut review.waits),
             ..Looked::default()
         });
-        let auto = review.auto.clone();
+        let (auto, before) = (review.auto.clone(), review.before.take());
         let list = looked.clone();
-        self.work(text, Some(looked), move |w| turn_on(w, auto, kept, &list));
+        self.work(text, Some(looked), move |w| {
+            turn_on(w, auto, &before, kept, &list)
+        });
     }
     /// Bring back the selected worktree, or all that were just set aside.
     fn undo(&mut self) {
@@ -769,13 +782,30 @@ fn open(w: &World) -> Result<Journal> {
         }
     }
 }
-fn turn_on(w: &World, auto: Auto, kept: BTreeSet<String>, looked: &Looked) -> Result<After> {
+/// What a person chose, without what Botmop finds out about each project.
+fn choice(auto: &Option<Auto>) -> impl PartialEq {
+    auto.as_ref().map(|a| {
+        let projects = a.projects.iter().map(|p| (p.repo.clone(), p.days));
+        let left_out = a.left_out.clone();
+        (a.since, a.days, projects.collect::<Vec<_>>(), left_out)
+    })
+}
+const CHANGED: &str =
+    "Automatic cleanup changed in another window meanwhile. Look at your projects again.";
+fn turn_on(
+    w: &World,
+    auto: Auto,
+    before: &Option<Auto>,
+    kept: BTreeSet<String>,
+    looked: &Looked,
+) -> Result<After> {
     let program = (w.program)()?;
     let mut j = open(w)?;
     ensure!(
         !j.data.paused,
         "Cleanup is paused. Run botmop resume, then turn this on."
     );
+    ensure!(choice(&j.data.auto) == choice(before), CHANGED);
     j.data.pins.extend(kept);
     job::turn_on(&mut j, auto, program, &w.system)?;
     let now = (w.now)();
@@ -797,12 +827,21 @@ fn repair(w: &World) -> Result<After> {
     let mut j = open(w)?;
     let auto = j.data.auto.clone();
     let auto = auto.context("Automatic cleanup was turned off")?;
+    ensure!(
+        !j.data.paused,
+        "Cleanup is paused. Run botmop resume, then repair this."
+    );
     job::turn_on(&mut j, auto, program, &w.system)?;
     let now = (w.now)();
     let result = maintenance::check(&mut j, &*w.host, &*w.provider, now);
     record(w, now, &result)?;
     result?;
-    Ok(After::Show(Some("Automatic cleanup runs again.".into())))
+    let text = match w.system.kind {
+        // Nobody but the person can repair that line.
+        Kind::Cron => "Checked just now. Cron goes on if your crontab has its line.",
+        _ => "Automatic cleanup runs again.",
+    };
+    Ok(After::Show(Some(text.into())))
 }
 fn turn_off(w: &World) -> Result<After> {
     let mut asked = false;
@@ -824,19 +863,31 @@ fn turn_off(w: &World) -> Result<After> {
         all.filter(|r| r.auto() && r.pending()).count()
     };
     let before = aside(&j);
+    let cron = Job::load(&w.dir).filter(|job| job.kind == Kind::Cron);
     let log = job::turn_off(&mut j, (w.now)(), &w.system)?;
-    let left = aside(&j);
-    if left > 0 {
+    // A worktree can also be back without all of its local files.
+    let held = log.into_iter().filter(|line| line.contains("  Held"));
+    let held = held.collect::<Vec<_>>();
+    let cron = cron.filter(|_| job::idle(&j.data)).map(|job| {
+        let text = "Delete this line with crontab -e:";
+        [text.to_string(), job.cron()]
+    });
+    if aside(&j) > 0 || !held.is_empty() {
         let mut lines = vec!["Automatic cleanup is off, but not everything went back.".into()];
-        lines.extend(log.into_iter().filter(|line| line.contains("  Held")));
+        lines.extend(held);
         lines.push("See botmop history.".into());
+        lines.extend(cron.into_iter().flatten());
         return Ok(After::Tell(lines));
     }
     let back = match before {
         0 => String::new(),
         n => format!(" {} went back.", worktrees(n)),
     };
-    Ok(After::Leave(format!("Automatic cleanup is off.{back}")))
+    let text = format!("Automatic cleanup is off.{back}");
+    Ok(match cron {
+        Some([first, line]) => After::Tell(vec![text, first, line]),
+        None => After::Leave(text),
+    })
 }
 fn bring_back(w: &World, chosen: &[(String, String)]) -> Result<After> {
     let mut j = open(w)?;
@@ -921,22 +972,25 @@ impl Review {
                 Found::End(auto) => {
                     let days = self.auto.days;
                     self.auto = Auto { days, ..auto };
-                    self.done = true;
+                    (self.done, self.fits) = (true, false);
                 }
             }
         }
     }
     /// The worktrees that are quiet for as long as the person asks.
-    fn shown(&self, now: u64) -> Vec<&Goes> {
-        let quiet = |g: &&Goes| now.saturating_sub(g.latest) >= self.auto.days * DAY;
+    fn shown(&self) -> Vec<&Goes> {
+        let quiet = |g: &&Goes| self.at.saturating_sub(g.latest) >= self.auto.days * DAY;
         self.goes.iter().filter(quiet).collect()
     }
-    fn key(&mut self, key: Key, now: u64) {
+    fn key(&mut self, key: Key) {
         match key {
-            Key::Char('+' | '=') => self.auto.days = (self.auto.days + 1).min(90),
-            Key::Char('-') => self.auto.days = (self.auto.days - 1).max(3),
+            Key::Char(c @ ('+' | '=' | '-')) => {
+                let days = self.auto.days;
+                self.auto.days = if c == '-' { days - 1 } else { days + 1 }.clamp(3, 90);
+                self.fits = false;
+            }
             Key::Char(' ') => {
-                let id = self.shown(now).get(self.index).map(|g| g.tree.id());
+                let id = self.shown().get(self.index).map(|g| g.tree.id());
                 if let Some(id) = id
                     && !self.kept.remove(&id)
                 {
@@ -944,7 +998,7 @@ impl Review {
                 }
             }
             _ => {
-                let len = self.shown(now).len();
+                let len = self.shown().len();
                 move_by(key, &mut self.index, len, 8);
             }
         }
@@ -967,7 +1021,7 @@ impl Automatic {
         match &mut self.view {
             View::List => {}
             View::Projects(p) => p.draw(f, area, t, facts, &items, scanning),
-            View::Review(r) => r.draw(f, area, t, (world.now)(), world),
+            View::Review(r) => r.draw(f, area, t, world),
             View::Busy(busy) => busy.draw(f, area, t, spin),
             View::On(on) => on.draw(f, area, t, facts),
             View::Off => off(f, area, t, facts),
@@ -1030,7 +1084,7 @@ impl Projects {
                 let path = width.saturating_sub(4 + names + 2 + 23 + 9);
                 let new = if p.new { "new  " } else { "" };
                 line.push(span(new, t.wait));
-                let path = path - new.len();
+                let path = path.saturating_sub(new.len());
                 line.push(span(fit_path(&human_path(&p.repo), path), t.muted));
                 line.push(span(format!("  {trees:<19}"), style));
                 line.push(span(format!("{size:>11}"), style));
@@ -1103,7 +1157,7 @@ impl Projects {
     }
 }
 impl Review {
-    fn draw(&mut self, f: &mut Frame, area: Rect, t: Theme, now: u64, world: &World) {
+    fn draw(&mut self, f: &mut Frame, area: Rect, t: Theme, world: &World) {
         header(f, area, t, TITLE, Line::from(span("2 of 2", t.muted)));
         let width = area.width as usize;
         let (gap, wide) = (u16::from(area.height >= 19), area.width >= 62);
@@ -1167,9 +1221,8 @@ impl Review {
             return;
         }
         f.render_widget(span(title, t.title), row(area, 1 + gap));
-        let shown = self.shown(now);
-        self.index = self.index.min(shown.len().saturating_sub(1));
-        let shown = self.shown(now);
+        self.index = self.index.min(self.shown().len().saturating_sub(1));
+        let shown = self.shown();
         let kept = |g: &Goes| self.kept.contains(&g.tree.id());
         let goes: Vec<_> = shown.iter().filter(|g| !kept(g)).collect();
         let size: u64 = goes.iter().map(|g| g.bytes).sum();
@@ -1187,7 +1240,7 @@ impl Review {
         let lines = shown.iter().enumerate().map(|(i, g)| {
             let out = kept(g);
             let style = if out { t.muted } else { Style::default() };
-            let quiet = now.saturating_sub(g.latest) / DAY;
+            let quiet = self.at.saturating_sub(g.latest) / DAY;
             let more = match (out, wide) {
                 (true, true) => "   kept".into(),
                 (false, true) => format!("   merged   quiet {}", days_label(quiet)),
@@ -1573,10 +1626,11 @@ fn off(f: &mut Frame, area: Rect, t: Theme, facts: &Facts) {
     header(f, area, t, TITLE, Line::from(span("● On", t.accent)));
     f.render_widget(span("Turn off automatic cleanup?", t.title), row(area, 2));
     let rest = facts.state.rules.is_empty() && facts.state.queue.is_empty();
-    let mut text = if rest {
-        "Removes the background job.".to_string()
-    } else {
-        "The background job stays for the rules you approved before.".into()
+    let cron = facts.job.as_ref().is_some_and(|j| j.kind == Kind::Cron);
+    let mut text = match (rest, cron) {
+        (true, false) => "Removes the background job.".to_string(),
+        (true, true) => "The next screen has one line for you to delete.".into(),
+        _ => "The background job stays for the rules you approved before.".into(),
     };
     match facts.aside().len() {
         0 => {}

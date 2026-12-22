@@ -197,9 +197,10 @@ impl Sample {
         file.set_modified(SystemTime::UNIX_EPOCH + at).unwrap();
     }
     fn rows(&self) -> Vec<Row> {
+        const LONG: &str = "a-project-with-quite-a-long-name";
         let mut rows = vec![];
         let state = State::default();
-        for repo in ["atlas", "studio", "notes"] {
+        for repo in ["atlas", "studio", "notes", LONG] {
             let repo = self.root.join("dev").join(repo);
             if !repo.exists() {
                 continue;
@@ -286,8 +287,9 @@ impl Sample {
     fn hourly(&mut self) {
         self.later(HOUR);
         let world = self.ui.world.clone();
-        let now = (world.now)();
         let mut j = open(&world).unwrap();
+        self.later(job::wait(&j.data, (world.now)()));
+        let now = (world.now)();
         let result = maintenance::check(&mut j, &*world.host, &*world.provider, now);
         let mut check = job::check(&world.dir, now, &result);
         check.job = true;
@@ -523,11 +525,90 @@ fn a_worktree_goes_when_the_screen_said() {
         s.hourly();
         let said = s.ui.facts.deletion(s.ui.facts.aside()[0]).unwrap();
         assert_eq!(said, start(&s));
-        // The next run may start a little earlier in its minute.
+        // The next run may start a little earlier in its minute. Then it
+        // waits until the hour is over.
         s.now.store(said + 40 - early - HOUR, Relaxed);
+        let mut j = open(&s.ui.world).unwrap();
+        let due = j.data.receipts[0].due();
+        assert_eq!(due, said + 30);
+        let world = s.ui.world.clone();
+        maintenance::check(&mut j, &*world.host, &*world.provider, due - 1).unwrap();
+        assert_eq!(j.data.receipts[0].phase, Phase::Staged);
+        drop(j);
         s.hourly();
         assert_eq!(s.ui.facts.removed().len(), 1, "{early}");
+        assert!(s.now.load(Relaxed) >= due);
     }
+}
+
+#[test]
+fn time_alone_adds_no_worktree_to_the_list() {
+    let mut s = Sample::new();
+    let checkout = s.path("atlas", "checkout");
+    s.at(5 * DAY - HOUR);
+    s.ui.open();
+    s.press("⏎");
+    s.shows(&["Goes now: 1 worktree "]);
+    s.press("++");
+    s.shows(&["Goes now: nothing"]);
+    // It gets its fifth quiet day while the person still reads.
+    s.later(2 * HOUR);
+    s.shows(&["Goes now: nothing"]);
+    s.press("y");
+    assert!(s.ui.on() && checkout.exists());
+    s.shows(&["The next check decides"]);
+    s.hourly();
+    assert!(!checkout.exists());
+}
+
+#[test]
+fn a_yes_needs_the_changed_list_on_the_screen() {
+    let mut s = Sample::new();
+    s.ui.open();
+    s.press("⏎+");
+    let rows = s.rows();
+    s.screen(80, 24);
+    for key in ['-', 'y'] {
+        s.ui.key(Key::Char(key), &rows, false).unwrap();
+    }
+    assert!(matches!(s.ui.view, View::Review(_)) && !s.ui.on());
+    s.press("y");
+    assert!(s.ui.on() && !s.path("atlas", "checkout").exists());
+}
+
+#[test]
+fn a_yes_to_an_old_list_changes_nothing() {
+    let mut s = Sample::new();
+    s.turn_on();
+    s.press("u");
+    let brand = s.tree("studio", "brand-colors", true);
+    s.at(8 * DAY);
+    s.reopen();
+    s.ui.open();
+    s.press("p⏎");
+    s.shows(&["Add studio to automatic cleanup?"]);
+    // Someone turns it off in another window.
+    let mut j = open(&s.ui.world).unwrap();
+    maintenance::turn_off(&mut j, s.now.load(Relaxed)).unwrap();
+    drop(j);
+    s.press("y");
+    s.shows(&["changed in another window"]);
+    assert!(s.state().auto.is_none() && brand.exists());
+}
+
+#[test]
+fn an_open_screen_notices_a_job_that_stopped() {
+    let mut s = Sample::new();
+    s.turn_on();
+    s.shows(&["● On"]);
+    fs::remove_file(s.root.join("timer-on")).unwrap();
+    let before = |seconds| Instant::now().checked_sub(Duration::from_secs(seconds));
+    s.ui.looked = before(4).unwrap();
+    s.ui.poll().unwrap();
+    s.shows(&["● On"]);
+    (s.ui.looked, s.ui.facts.read) = (before(4).unwrap(), before(31).unwrap());
+    s.ui.poll().unwrap();
+    s.shows(&["! Needs a look", "The background job is off.", "r repair"]);
 }
 
 #[test]
@@ -579,6 +660,31 @@ fn turning_off_during_a_check_stops_it_and_waits_for_it() {
     s.turn_on();
     s.hourly();
     assert!(s.ui.on());
+}
+
+#[test]
+fn turning_off_names_local_files_that_did_not_come_back() {
+    let mut s = Sample::new();
+    let checkout = s.path("atlas", "checkout");
+    fs::write(checkout.join("test.log"), "passed").unwrap();
+    s.at(4 * DAY + HOUR);
+    s.turn_on();
+    // A check stopped while it deleted the worktree, and the copy it had made
+    // of the local files isn't complete any more.
+    let mut j = open(&s.ui.world).unwrap();
+    let r = j.data.receipts[0].clone();
+    let staged = j.stage(&r.id);
+    let tree = git::lookup(&r.tree.repo, &staged).unwrap();
+    let saved = copies::save(&j.dir, &r.id, &tree, &|_| false, r.changed).unwrap();
+    assert!(saved.is_some());
+    j.data.receipts[0].phase = Phase::Removing;
+    j.save().unwrap();
+    fs::remove_file(staged.join("test.log")).unwrap();
+    fs::remove_dir_all(copies::folder(&j.dir, &r.id).join("files")).unwrap();
+    drop(j);
+    s.press("xy");
+    s.shows(&["is off, but not everything went back", "botmop restore"]);
+    assert!(!s.ui.on() && checkout.join("page.txt").is_file());
 }
 
 #[test]
@@ -641,6 +747,21 @@ fn another_command_or_a_pause_stops_the_yes_with_a_reason() {
     s.press("⏎y");
     s.shows(&["Cleanup is paused. Run botmop resume, then turn this on."]);
     assert!(s.state().auto.is_none() && s.path("atlas", "checkout").exists());
+    let pause = |s: &Sample, paused| {
+        let mut j = open(&s.ui.world).unwrap();
+        j.data.paused = paused;
+        j.save().unwrap();
+    };
+    // Repairing the job starts nothing while cleanup is paused.
+    pause(&s, false);
+    s.reopen();
+    s.turn_on();
+    pause(&s, true);
+    fs::remove_file(s.root.join("timer-on")).unwrap();
+    s.reopen();
+    s.ui.open();
+    s.press("r");
+    s.shows(&["Cleanup is paused. Run botmop resume, then repair this."]);
 }
 
 #[test]
@@ -761,6 +882,30 @@ fn without_a_job_system_it_shows_the_line_for_cron_until_it_runs() {
     s.shows(&["Add this line with crontab -e", "* * * *"]);
     s.hourly();
     s.hides(&["crontab"]);
+    // The line is the person's to delete.
+    s.press("x");
+    s.shows(&["The next screen has one line for you to delete."]);
+    s.press("y");
+    s.shows(&[
+        "Automatic cleanup is off.",
+        "Delete this line with crontab -e:",
+        "* * * *",
+    ]);
+}
+
+#[test]
+fn a_new_project_with_a_long_name_fits_every_width() {
+    let mut s = Sample::new();
+    s.turn_on();
+    s.tree("a-project-with-quite-a-long-name", "home", true);
+    s.at(8 * DAY);
+    s.reopen();
+    s.ui.open();
+    s.press("p");
+    for width in 36..=100 {
+        let view = s.screen(width, 24);
+        assert!(view.contains("a-project"), "{width}:\n{view}");
+    }
 }
 
 #[test]

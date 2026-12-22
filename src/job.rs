@@ -5,7 +5,7 @@ use crate::{
     clock::{self, Awake},
     disk::{self, valid_path},
     disposable,
-    journal::{self, Auto, Check, Journal, State},
+    journal::{self, Auto, Check, Journal, Phase, State},
     maintenance,
     policy::{DAY, HOUR},
 };
@@ -15,7 +15,7 @@ use std::{
     collections::BTreeMap,
     env,
     ffi::OsStr,
-    fs::{self, DirBuilder, Permissions},
+    fs::{self, DirBuilder, File, Permissions},
     hash::{BuildHasher, Hasher},
     io::Write,
     os::unix::fs::{DirBuilderExt, PermissionsExt},
@@ -363,6 +363,11 @@ impl Scheduler {
         let folder = self.folder.canonicalize();
         folder.unwrap_or_else(|_| self.folder.clone())
     }
+    /// Wait for a Botmop with another state folder that is setting up or
+    /// removing the system's one job. Some disks can't do this.
+    fn turn(&self) -> Option<File> {
+        Check::turn(&self.folder()).ok()
+    }
     /// Start this job in place of an earlier one. When the system refuses it,
     /// the earlier one comes back.
     pub fn start(&self, dir: &Path, job: Job) -> Result<Job> {
@@ -372,6 +377,7 @@ impl Scheduler {
         let mut maker = DirBuilder::new();
         maker.recursive(true).mode(0o755).create(&self.folder)?;
         let folder = self.folder();
+        let _turn = self.turn();
         let was_on = self.on();
         let mut before = vec![];
         for (name, _) in &files {
@@ -555,6 +561,7 @@ impl Scheduler {
             true => Ok(()),
             false => disk::unlink(&dir.join(FILE)),
         };
+        let _turn = self.turn();
         if self.taken(dir) {
             return forget();
         }
@@ -691,6 +698,19 @@ pub fn idle(state: &State) -> bool {
 /// Whether the job started this run.
 pub fn started() -> bool {
     env::var_os(STARTED).is_some()
+}
+/// The job starts a few seconds earlier or later each time. Without this spare
+/// minute, those seconds would choose between one hour to undo and two.
+pub const SPARE: u64 = 60;
+/// How many seconds a run of the job waits before it opens the journal, so
+/// that an undo hour that is almost over can end.
+pub fn wait(state: &State, now: u64) -> u64 {
+    let aside = state
+        .receipts
+        .iter()
+        .filter(|r| r.auto() && r.phase == Phase::Staged);
+    let left = aside.map(|r| r.due().saturating_sub(now));
+    left.filter(|left| *left <= SPARE).max().unwrap_or(0)
 }
 /// What a check did, going on from the one before it.
 pub fn check(dir: &Path, now: u64, result: &Result<maintenance::Run>) -> Check {
@@ -1265,6 +1285,21 @@ mod tests {
                 assert!(c.files().is_empty() && !c.on.lock().unwrap().0);
             }
         }
+    }
+    #[test]
+    fn two_state_folders_change_the_job_one_after_the_other() {
+        let c = Computer::new();
+        let system = c.system(Kind::Systemd);
+        system.install(&c.state(), c.program(), None).unwrap();
+        let turn = Check::turn(&c.jobs()).unwrap();
+        std::thread::scope(|scope| {
+            let removal = scope.spawn(|| system.remove(&c.state()));
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(!removal.is_finished() && !c.files().is_empty());
+            drop(turn);
+            removal.join().unwrap().unwrap();
+        });
+        assert!(c.files().is_empty());
     }
     #[test]
     fn a_folder_for_jobs_can_be_a_link() {

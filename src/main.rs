@@ -1160,6 +1160,13 @@ fn run(structured: bool) -> Result<()> {
         botmop::disposable::check()?;
     }
     let dir = journal::location()?;
+    if job::started()
+        && let Ok(state) = journal::load(&dir)
+    {
+        // The journal is free meanwhile, so someone can still undo.
+        let wait = job::wait(&state, botmop::now());
+        std::thread::sleep(std::time::Duration::from_secs(wait));
+    }
     let now = botmop::now();
     let mut changes = String::new();
     // Close the journal before sending, so a slow connection can't hold up

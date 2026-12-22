@@ -308,11 +308,9 @@ impl Receipt {
         let grant = self.retirement.as_ref().and_then(|r| r.grant.as_ref());
         grant.is_some_and(|id| id.starts_with(AUTO))
     }
-    /// From when a check may delete what is set aside. The hourly job starts
-    /// a few seconds earlier or later each time. Without the spare minute,
-    /// those seconds would choose between one hour and two.
+    /// From when a check may delete what is set aside.
     pub fn due(&self) -> u64 {
-        self.changed + UNDO - if self.auto() { 60 } else { 0 }
+        self.changed + UNDO
     }
     pub fn source(&self) -> PathBuf {
         self.output
