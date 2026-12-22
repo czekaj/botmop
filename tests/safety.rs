@@ -3107,6 +3107,9 @@ fn linux_schedule_runs_this_executable_every_hour() {
     let botmop = env!("CARGO_BIN_EXE_botmop");
     let print = |args: &[&str]| {
         let out = Command::new(botmop).args(args).output().unwrap();
+        // This one is in a build folder, which can go away.
+        let warned = String::from_utf8_lossy(&out.stderr).contains("a build folder");
+        assert_eq!(warned, out.status.success());
         (out.status.success(), String::from_utf8(out.stdout).unwrap())
     };
     let (ok, service) = print(&["systemd", "service"]);

@@ -2,6 +2,7 @@
 //! intent before touching a checkout. Read-only commands never create state.
 use crate::{
     artifact::Kind,
+    clock::Awake,
     disk::{self, Copies, Identity, Stamp},
     git::{self, Owner, Tree},
     policy::Watch,
@@ -510,9 +511,9 @@ pub struct Check {
     /// Whether the desktop showed a notice about that.
     #[serde(default)]
     pub told: bool,
-    /// How long the computer had been awake since it started.
+    /// How long the computer had been awake.
     #[serde(default)]
-    pub awake: u64,
+    pub awake: Awake,
 }
 /// A worktree that automatic cleanup covers and left for now.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -524,12 +525,19 @@ pub struct Waiting {
 }
 impl Check {
     const FILE: &str = "last-check.json";
+    /// Wait until no other run is between reading the last check and saving
+    /// its own. It's this one's turn until the file is dropped.
+    pub fn turn(dir: &Path) -> Result<File> {
+        let turn = File::open(dir)?;
+        turn.lock()?;
+        Ok(turn)
+    }
     pub fn save(&self, dir: &Path) -> Result<()> {
         store(dir, Self::FILE, self)
     }
     /// Go on from the check before this one.
     pub fn follow(&mut self, before: Option<&Self>) {
-        self.awake = crate::clock::awake();
+        self.awake = Awake::now();
         if self.failure.is_none() && self.problems.is_empty() {
             (self.failing, self.told) = (None, false);
             return;

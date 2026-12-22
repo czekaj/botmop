@@ -1,4 +1,5 @@
 //! What the clock on the wall says, and how long the computer was awake.
+use serde::{Deserialize, Serialize};
 use std::mem::MaybeUninit;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,15 +61,61 @@ pub fn since(at: u64, now: u64) -> String {
 }
 /// When a clock that shows this minute comes next, after `now`.
 pub fn next(minute: u8, now: u64) -> u64 {
-    let here = local(now);
-    let minutes = (60 + u64::from(minute) - u64::from(here.minute)) % 60;
-    let start = now - u64::from(here.second);
-    let next = start + minutes * 60;
-    if next > now { next } else { next + 3600 }
+    let start = now - u64::from(local(now).second);
+    // Some places move their clocks by half an hour, so look at each minute.
+    let mut minutes = (1..=120).map(|i| start + i * 60);
+    let shown = minutes.find(|at| local(*at).minute == minute);
+    shown.unwrap_or(start + 3600)
 }
 
-/// Seconds the computer was awake since it started. Sleep doesn't count.
-pub fn awake() -> u64 {
+/// How long the computer was awake since it started. Sleep doesn't count.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Awake {
+    /// Names this start of the computer, if the system does.
+    pub boot: String,
+    pub seconds: u64,
+}
+impl Awake {
+    pub fn now() -> Self {
+        let boot = boot().unwrap_or_default();
+        Self {
+            boot,
+            seconds: seconds(),
+        }
+    }
+    /// How long it was awake after an earlier reading. A restart begins at
+    /// zero again, so it's at least the time since then.
+    pub fn since(&self, then: &Self) -> u64 {
+        match self.seconds.checked_sub(then.seconds) {
+            Some(between) if self.boot == then.boot => between,
+            _ => self.seconds,
+        }
+    }
+}
+#[cfg(target_os = "macos")]
+fn boot() -> Option<String> {
+    let mut text = [0u8; 64];
+    let mut size = text.len();
+    // SAFETY: the name ends with a zero, and the system writes at most `size`
+    // bytes to `text`.
+    let failed = unsafe {
+        libc::sysctlbyname(
+            c"kern.bootsessionuuid".as_ptr(),
+            text.as_mut_ptr().cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    let text = std::ffi::CStr::from_bytes_until_nul(&text).ok()?;
+    (failed == 0).then(|| text.to_string_lossy().into())
+}
+#[cfg(not(target_os = "macos"))]
+fn boot() -> Option<String> {
+    let text = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+    Some(text.trim().into())
+}
+fn seconds() -> u64 {
     #[cfg(target_os = "macos")]
     const CLOCK: libc::clockid_t = libc::CLOCK_UPTIME_RAW;
     #[cfg(not(target_os = "macos"))]
@@ -80,11 +127,6 @@ pub fn awake() -> u64 {
     // SAFETY: the pointer is valid for the call.
     unsafe { libc::clock_gettime(CLOCK, &mut time) };
     time.tv_sec as u64
-}
-/// How long it was awake after an earlier reading. A restart begins at zero
-/// again, so it's at least the time since then.
-pub fn awake_since(then: u64, now: u64) -> u64 {
-    if now >= then { now - then } else { now }
 }
 
 #[cfg(test)]
@@ -116,8 +158,18 @@ mod tests {
     }
     #[test]
     fn sleep_and_restarts_do_not_add_awake_time() {
-        assert_eq!(awake_since(100, 400), 300);
-        assert_eq!(awake_since(9000, 400), 400);
-        assert!(awake() > 0);
+        let at = |boot: &str, seconds| Awake {
+            boot: boot.into(),
+            seconds,
+        };
+        assert_eq!(at("a", 400).since(&at("a", 100)), 300);
+        assert_eq!(at("b", 400).since(&at("a", 9000)), 400);
+        // The computer has been on for longer than it was before it restarted.
+        assert_eq!(at("b", 10_800).since(&at("a", 10_000)), 10_800);
+        // A system that doesn't name its starts.
+        assert_eq!(at("", 400).since(&at("", 9000)), 400);
+        let now = Awake::now();
+        assert!(now.seconds > 0 && !now.boot.is_empty(), "{now:?}");
+        assert_eq!(now.boot, Awake::now().boot);
     }
 }

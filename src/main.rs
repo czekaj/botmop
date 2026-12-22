@@ -1159,6 +1159,7 @@ fn run(structured: bool) -> Result<()> {
     let error = result.as_ref().err().filter(|e| !report::busy(e));
     let mut failure = error.map(report::failure);
     if result.is_ok() || error.is_some() {
+        let turn = Check::turn(&dir);
         let mut check = Check {
             at: now,
             failure: error.map(|e| format!("{e:#}")),
@@ -1181,6 +1182,7 @@ fn run(structured: bool) -> Result<()> {
         if let Err(e) = check.save(&dir) {
             eprintln!("botmop · result not saved: {}", safe(&format!("{e:#}")));
         }
+        drop(turn);
     }
     let sent = Channel::load(&dir)
         .and_then(|channel| channel.map_or(Ok(()), |mut c| c.deliver(&dir, &changes, failure)));
@@ -1198,10 +1200,19 @@ fn run(structured: bool) -> Result<()> {
     Ok(())
 }
 /// Where the job finds Botmop, also after an upgrade if there is such a path.
+/// A person sees what this prints and may know that the folder stays.
 fn program() -> Result<String> {
     let path = match job::program() {
         Ok(path) => path,
-        Err(_) => std::env::current_exe()?,
+        Err(e) => {
+            let path = std::env::current_exe()?;
+            if !path.is_file() {
+                return Err(e);
+            }
+            let e = safe(&format!("{e:#}"));
+            eprintln!("{e}. Without that, this job stops when the folder goes.");
+            path
+        }
     };
     let path = path.to_str().context("unsupported executable path")?;
     Ok(path.into())
