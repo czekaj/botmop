@@ -291,7 +291,12 @@ impl Card<'_> {
             Length(if roomy { 2 } else { 1 }),
         ])
         .areas(area);
-        let max = scroll(f, page, t, self.lines(t, expanded, roomy), offset);
+        let mut lines = self.lines(t, expanded, roomy);
+        for note in &self.report.notes {
+            lines.push(Line::default());
+            lines.push(Line::from(span(note, t.wait)));
+        }
+        let max = scroll(f, page, t, lines, offset);
         let mut actions = vec![
             ("esc", "back"),
             ("d", if expanded { "less" } else { "details" }),

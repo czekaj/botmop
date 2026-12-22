@@ -87,13 +87,20 @@ fn check_idle(j: &mut Journal, p: &dyn Host, t: &Tree, additional: &Path) -> Res
     ensure!(!a.chats.open_moved(additional, &t.path), "chat_open");
     Ok(a)
 }
+/// A chat that was used since the work began counts even if it has ended. The
+/// folder's files are at `at` now.
+fn no_chat_since(a: &Activity, path: &Path, at: &Path, began: u64) -> Result<()> {
+    let used = a.chats.used_moved(path, at);
+    ensure!(used.is_none_or(|used| used < began), "session_ran");
+    Ok(())
+}
 fn commit_delta(j: &mut Journal, i: usize, before: u64, now: u64) -> Result<()> {
     j.data.receipts[i].observed_delta = disk::settled(&j.dir)
         .ok()
         .map(|after| after as i64 - before as i64);
     j.mark(i, Phase::Removed, now)
 }
-fn check_target(j: &mut Journal, target: &Target, p: &dyn Host) -> Result<()> {
+fn check_target(j: &mut Journal, target: &Target, p: &dyn Host, now: u64) -> Result<()> {
     let t = &target.tree;
     ensure!(j.data.held(t).is_none(), "paused or protected");
     ensure!(t.refresh()? == *t, "worktree changed");
@@ -106,8 +113,8 @@ fn check_target(j: &mut Journal, target: &Target, p: &dyn Host) -> Result<()> {
         inventory::assess(t, &target.rel, target.kind, target.bytes)?.0 == *target,
         "target changed"
     );
-    check_idle(j, p, t, &target.path())?;
-    Ok(())
+    let a = check_idle(j, p, t, &target.path())?;
+    no_chat_since(&a, &t.path, &t.path, now)
 }
 fn clean_one(
     j: &mut Journal,
@@ -117,7 +124,7 @@ fn clean_one(
     now: u64,
     stop: &AtomicBool,
 ) -> Result<Option<String>> {
-    check_target(j, target, p)?;
+    check_target(j, target, p, now)?;
     let t = &target.tree;
     let original = target.path();
     // Read every file while the folder is still in place. One that can't be
@@ -168,7 +175,9 @@ fn clean_one(
         "contents or Git registration changed"
     );
     t.check()?;
-    check_idle(j, p, t, &staged)?;
+    let a = check_idle(j, p, t, &staged)?;
+    no_chat_since(&a, &t.path, &t.path, now)?;
+    no_chat_since(&a, &original, &staged, now)?;
     ensure!(
         disk::identity(parent)? == target.parent_id && disk::vacant(&original),
         "output recreated"
@@ -538,13 +547,15 @@ struct Contexts<'a> {
 }
 
 /// Whether this worktree is still in the quiet period that just passed. Any
-/// session since then drops the record of it, even one that has ended.
-fn still_quiet(j: &Journal, rule: &Rule, t: &Tree) -> Result<()> {
+/// session since then drops the record of it, even one that has ended. A chat
+/// leaves a later date in the agent's own records. The files are at `at` now.
+fn still_quiet(j: &mut Journal, rule: &Rule, t: &Tree, at: &Tree, ctx: &Contexts) -> Result<()> {
+    let a = check_idle(j, ctx.processes, at, &t.path)?;
     ensure!(
         j.data.watches.contains_key(&watch_key(rule, t)),
         "session_ran"
     );
-    Ok(())
+    no_chat_since(&a, &t.path, &at.path, ctx.now)
 }
 fn stage_checkout(
     j: &mut Journal,
@@ -569,8 +580,7 @@ fn stage_checkout(
             && read_files(t, t.owner, &generated, rule)?.0 == digest,
         "merge or files changed"
     );
-    check_idle(j, ctx.processes, t, &t.path)?;
-    still_quiet(j, rule, t)?;
+    still_quiet(j, rule, t, t, ctx)?;
     // A merge on this computer can be undone while that looks.
     if proof.tip.is_some() {
         ensure!(
@@ -598,8 +608,7 @@ fn stage_checkout(
             && disk::vacant(&t.path),
         "staged checkout changed"
     );
-    check_idle(j, ctx.processes, &current, &t.path)?;
-    still_quiet(j, rule, t)?;
+    still_quiet(j, rule, t, &current, ctx)?;
     // And after this look too. If it changed, the worktree waits aside for
     // botmop restore, as after any check here.
     if proof.tip.is_some() {
@@ -701,7 +710,8 @@ pub fn remove_checkout(
         history.integrated() && history.base == plan.base && history.tip == plan.tip,
         "Worktree or base changed since review"
     );
-    check_idle(j, host, t, &t.path)?;
+    let a = check_idle(j, host, t, &t.path)?;
+    no_chat_since(&a, &t.path, &t.path, now)?;
     check_quiet(j, t, plan.days, now)?;
     // A change after this still stops the removal, because every file has to
     // match the review once more at the end.
@@ -759,14 +769,9 @@ fn check_unused(
     ended: Option<u64>,
 ) -> Result<()> {
     let path = &r.tree.path;
-    let used = check_idle(j, p, current, path)?
-        .chats
-        .used_moved(path, &current.path);
-    ensure!(
-        j.data.release_time(&r.tree) == ended && used.is_none_or(|at| at < r.created),
-        "session_ran"
-    );
-    Ok(())
+    let a = check_idle(j, p, current, path)?;
+    ensure!(j.data.release_time(&r.tree) == ended, "session_ran");
+    no_chat_since(&a, path, &current.path, r.created)
 }
 
 fn move_checkout(j: &mut Journal, t: &Tree, mut retirement: Retirement, now: u64) -> Result<usize> {

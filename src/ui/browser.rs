@@ -210,12 +210,13 @@ impl Browser {
         };
         let tall = area.height >= 17;
         let top = if tall { 3 } else { 2 };
-        let [_, list, foot] =
-            Layout::vertical([Length(top + 2), Min(1), Length(if tall { 4 } else { 2 })])
-                .areas(area);
-        f.render_widget(prompt, row(area, top));
         let width = area.width as usize;
         let status_width = if width >= 62 { 22 } else { 0 };
+        // A narrow window needs its other line for the status.
+        let note = report.notes.first().filter(|_| status_width == 0);
+        let foot = if tall { 4 } else { 2 } + u16::from(note.is_some());
+        let [_, list, foot] = Layout::vertical([Length(top + 2), Min(1), Length(foot)]).areas(area);
+        f.render_widget(prompt, row(area, top));
         let items = rows.iter().enumerate().map(|(i, r)| {
             let focus = self.index == i;
             let skipped = self.excluded.contains(&r.id);
@@ -297,6 +298,12 @@ impl Browser {
             String::new()
         };
         f.render_widget(span(fit(&info, width), t.muted), row(foot, u16::from(tall)));
+        if let Some(note) = note {
+            f.render_widget(
+                span(fit(note, width), t.wait),
+                row(foot, 1 + u16::from(tall)),
+            );
+        }
         if self.editing {
             keys(f, area, t, &[("↵", "apply"), ("esc", "clear")])
         } else {
@@ -746,6 +753,7 @@ fn show(
                     explicit: start.explicit,
                     saved: start.saved,
                     unmerged: &unmerged,
+                    notes: &report.notes,
                 };
                 match cleanup::pick(&mut ui, batch, motion)? {
                     form::Decision::Next(batch) => return Ok(Outcome::Clean(batch)),

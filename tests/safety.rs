@@ -8069,18 +8069,25 @@ fn a_recent_or_open_chat_holds_a_worktree_whose_files_are_old() {
 #[test]
 fn a_chat_that_starts_during_a_cleanup_keeps_the_folder() {
     // At the last look before the folder moves, and at the one after it.
-    for at in [2, 3] {
+    for (at, brief) in [(2, false), (3, false), (2, true), (3, true)] {
         let mut f = Fixture::new();
         f.site();
         let target = f.target();
         let tree = f.tree.path.clone();
         let mut agents = AgentRecords::new(&f);
-        let starts = |agents: &AgentRecords| agents.runs(&tree, "one", f.now);
+        let starts = |agents: &AgentRecords| {
+            if brief {
+                agents.wrote(&tree, "one", f.now)
+            } else {
+                agents.runs(&tree, "one", f.now)
+            }
+        };
         (agents.at, agents.act) = (at, &starts);
         let method = Method::Permanent;
         let log = maintenance::clean(&mut f.j, &[target], method, 3, &agents, f.now).unwrap();
         let log = log.join("\n");
-        assert!(log.contains("chat is open here"), "{at}: {log}");
+        let why = ["chat is open here", "A session just ran"][usize::from(brief)];
+        assert!(log.contains(why), "{at}: {log}");
         if at == 3 {
             assert_eq!(f.j.data.receipts[0].phase, Phase::Held);
             maintenance::restore(&mut f.j, "R000001", f.now).unwrap();
@@ -8090,7 +8097,7 @@ fn a_chat_that_starts_during_a_cleanup_keeps_the_folder() {
 }
 #[test]
 fn a_chat_that_starts_during_a_removal_by_hand_keeps_the_worktree() {
-    for (at, brief) in [(1, false), (2, false), (3, false), (3, true)] {
+    for (at, brief) in [(1, false), (2, false), (2, true), (3, false), (3, true)] {
         let mut f = with_local_files();
         let plan = f.review().unwrap();
         let tree = f.tree.path.clone();
@@ -8120,7 +8127,7 @@ fn a_chat_that_starts_during_a_removal_by_hand_keeps_the_worktree() {
 #[test]
 fn a_chat_during_the_undo_hour_keeps_a_worktree() {
     for path in [CLAUDE, CODEX] {
-        for chat in ["none", "open", "ended", "codex"] {
+        for chat in ["none", "open", "ended", "aside", "codex"] {
             let mut f = finished(path);
             let agents = AgentRecords::new(&f);
             let (tree, at) = (f.tree.path.clone(), f.now + 101 * HOUR);
@@ -8134,6 +8141,8 @@ fn a_chat_during_the_undo_hour_keeps_a_worktree() {
             match chat {
                 "open" => agents.runs(&tree, "one", at + 60),
                 "ended" => agents.wrote(&tree.join("dist"), "one", at + 60),
+                // Someone opened it where Botmop keeps it for the hour.
+                "aside" => agents.wrote(&f.j.stage("R000001"), "one", at + 60),
                 "codex" => codex_chat(&agents.dir.join("codex"), &tree, at + 60),
                 _ => {}
             }
@@ -8147,6 +8156,31 @@ fn a_chat_during_the_undo_hour_keeps_a_worktree() {
             maintenance::restore(&mut f.j, "R000001", at + HOUR).unwrap();
             assert!(tree.join("dist/index.html").is_file());
         }
+    }
+}
+#[test]
+fn a_short_chat_while_a_rule_sets_a_worktree_aside_stops_it() {
+    // The check at hour 101 looks once at its start, before the move and after
+    // it.
+    for look in 1..=3 {
+        let mut f = finished(CLAUDE);
+        let mut agents = AgentRecords::new(&f);
+        check_at(&mut f, &agents, 0);
+        check_at(&mut f, &agents, 100);
+        let tree = f.tree.path.clone();
+        let at = f.now + 101 * HOUR + 1;
+        let chat = |agents: &AgentRecords| agents.wrote(&tree, "one", at);
+        (agents.at, agents.act) = (agents.looks.get() + look, &chat);
+        let log = check_at(&mut f, &agents, 101);
+        assert!(!log.contains("Staged"), "{look}: {log}");
+        assert!(agents.looks.get() >= agents.at, "{look}");
+        assert_eq!(tree.exists(), look < 3, "{look}: {log}");
+        let log = check_at(&mut f, &agents, 103);
+        assert!(!log.contains("Removed"), "{look}: {log}");
+        if look == 3 {
+            maintenance::restore(&mut f.j, "R000001", at + DAY).unwrap();
+        }
+        assert!(tree.join("dist/index.html").is_file());
     }
 }
 /// Codex's database with one chat that works in this folder.

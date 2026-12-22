@@ -183,7 +183,7 @@ mkdir -p ~/Library/LaunchAgents
 botmop launchd > ~/Library/LaunchAgents/dev.botmop.hourly.plist
 ```
 
-If you use `XDG_STATE_HOME`, `CODEX_HOME` or executables outside the standard macOS and Homebrew paths, set the matching environment variables in the plist before loading it.
+If you use `XDG_STATE_HOME`, `CLAUDE_CONFIG_DIR`, `CODEX_HOME` or executables outside the standard macOS and Homebrew paths, set the matching environment variables in the plist before loading it.
 
 ```sh
 plutil -lint ~/Library/LaunchAgents/dev.botmop.hourly.plist
@@ -202,7 +202,7 @@ botmop systemd service > ~/.config/systemd/user/botmop.service
 botmop systemd timer > ~/.config/systemd/user/botmop.timer
 ```
 
-If you use `XDG_STATE_HOME` or `CODEX_HOME`, or keep Git or `gh` outside the standard paths, add the matching `Environment=` lines to the service before starting the timer.
+If you use `XDG_STATE_HOME`, `CLAUDE_CONFIG_DIR` or `CODEX_HOME`, or keep Git or `gh` outside the standard paths, add the matching `Environment=` lines to the service before starting the timer.
 
 ```sh
 systemctl --user daemon-reload

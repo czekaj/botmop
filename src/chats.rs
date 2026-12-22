@@ -9,9 +9,11 @@ use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OpenFlags};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    env, fs,
+    env,
+    fs::{self, File},
     io::ErrorKind,
     path::{Path, PathBuf},
+    sync::{Mutex, PoisonError},
     time::Duration,
 };
 
@@ -66,21 +68,27 @@ impl Chats {
     pub fn open(&self, path: &Path) -> bool {
         self.open_moved(path, path)
     }
-    /// The same for a folder that Botmop moved aside. Chats know only where it
-    /// was, and what is in it shows which names mean a folder below it.
+    /// The same for a folder that Botmop moved aside. A chat can know it by
+    /// either place, and what is in it shows which names mean a folder below.
     pub fn open_moved(&self, path: &Path, now: &Path) -> bool {
-        let next = self.open.range(path.to_owned()..).next();
-        next.is_some_and(|p| p.starts_with(path)) || self.names(path, now).any(|(_, open)| open)
+        [path, now].iter().any(|place| {
+            let next = self.open.range(place.to_path_buf()..).next();
+            next.is_some_and(|p| p.starts_with(place))
+                || self.names(place, now).any(|(_, open)| open)
+        })
     }
     /// When a chat last used this folder, or nothing without a record of one.
     pub fn used(&self, path: &Path) -> Option<u64> {
         self.used_moved(path, path)
     }
     pub fn used_moved(&self, path: &Path, now: &Path) -> Option<u64> {
-        let below = self.used.range(path.to_owned()..);
-        let below = below.take_while(|(p, _)| p.starts_with(path));
-        let named = self.names(path, now).map(|(at, _)| at);
-        below.map(|(_, at)| *at).chain(named).max()
+        let last = |place: &Path| {
+            let below = self.used.range(place.to_owned()..);
+            let below = below.take_while(|(p, _)| p.starts_with(place));
+            let named = self.names(place, now).map(|(at, _)| at);
+            below.map(|(_, at)| *at).chain(named).max()
+        };
+        last(path).max(last(now))
     }
     /// How far the records of the agent that made a worktree could be read.
     pub fn of(&self, owner: Owner) -> Records {
@@ -225,28 +233,30 @@ impl Chats {
         Ok(Records::Read)
     }
     fn threads(&mut self, dir: &Path, locks: &Path, files: &BTreeSet<PathBuf>) -> Result<()> {
-        let db = open(&dir.join("state_5.sqlite"))?;
-        let mut rows = db.prepare(
-            "SELECT t.id, t.cwd, t.updated_at, a.identity_key
-             FROM threads t LEFT JOIN thread_attachments a
-             ON a.thread_id = t.id AND a.attachment_type LIKE '%worktree%'",
-        )?;
-        let mut rows = rows.query([])?;
         // Many chats share a few folders.
         let mut places: BTreeMap<String, (u64, bool)> = BTreeMap::new();
-        while let Some(row) = rows.next()? {
-            let id: String = row.get(0)?;
-            let started: String = row.get(1)?;
-            let at: u64 = row.get::<_, i64>(2)?.try_into()?;
-            let attached: Option<String> = row.get(3)?;
-            // The app has this file open while a chat is loaded.
-            let open = files.contains(&locks.join(format!("{id}.lock")));
-            for place in [Some(started), attached].into_iter().flatten() {
-                let (last, any) = places.entry(place).or_default();
-                *last = at.max(*last);
-                *any |= open;
+        read(&dir.join("state_5.sqlite"), |db| {
+            let mut rows = db.prepare(
+                "SELECT t.id, t.cwd, t.updated_at, a.identity_key
+                 FROM threads t LEFT JOIN thread_attachments a
+                 ON a.thread_id = t.id AND a.attachment_type LIKE '%worktree%'",
+            )?;
+            let mut rows = rows.query([])?;
+            while let Some(row) = rows.next()? {
+                let id: String = row.get(0)?;
+                let started: String = row.get(1)?;
+                let at: u64 = row.get::<_, i64>(2)?.try_into()?;
+                let attached: Option<String> = row.get(3)?;
+                // The app has this file open while a chat is loaded.
+                let open = files.contains(&locks.join(format!("{id}.lock")));
+                for place in [Some(started), attached].into_iter().flatten() {
+                    let (last, any) = places.entry(place).or_default();
+                    *last = at.max(*last);
+                    *any |= open;
+                }
             }
-        }
+            Ok(())
+        })?;
         for (place, (at, open)) in places {
             // A chat on another computer has a path from there.
             if Path::new(&place).is_absolute() {
@@ -329,11 +339,15 @@ fn session(path: &Path) -> Result<Option<Session>> {
         let cwd = PathBuf::from(record["cwd"].as_str().context("no folder")?);
         ensure!(cwd.is_absolute(), "no folder");
         // It writes milliseconds.
-        let time = |key: &str| record[key].as_u64().unwrap_or(0) / 1000;
+        let time = |key: &str| match &record[key] {
+            serde_json::Value::Null => Ok(None),
+            at => at.as_u64().map(|ms| Some(ms / 1000)).context("no date"),
+        };
+        let at = time("updatedAt")?.max(time("startedAt")?);
         Ok(Some(Session {
             id: record["sessionId"].as_str().context("no session")?.into(),
             cwd,
-            at: time("updatedAt").max(time("startedAt")),
+            at: at.context("no date")?,
             // Any answer other than "no such process" can be a live one.
             running: rustix::process::test_kill_process(pid.context("no process")?)
                 != Err(rustix::io::Errno::SRCH),
@@ -373,11 +387,36 @@ fn newest(dir: &Path) -> Result<Option<u64>> {
     Ok(latest)
 }
 
-/// Open a database that its own program may be using, without changing
+/// Read a database that its own program may be using, without changing
 /// anything in its folder. SQLite would otherwise create two files there.
-fn open(path: &Path) -> Result<Connection> {
+fn read<T>(path: &Path, query: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+    // Two of these at once in one process would drop each other's lock.
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
+    // Without the lock, the log could go away before SQLite opens it, and
+    // SQLite would make a new one.
+    let file = File::open(path)?;
+    disk::reading_database(&file)?;
     let mut log = path.as_os_str().to_owned();
     log.push("-wal");
+    let state = || -> Result<_> {
+        let written = match fs::metadata(&log) {
+            Ok(m) => m.len() > 0,
+            Err(e) if e.kind() == ErrorKind::NotFound => false,
+            Err(e) => return Err(e.into()),
+        };
+        Ok((written, disk::Stamp::from(&fs::metadata(path)?)))
+    };
+    let before = state()?;
+    let db = open(path, before.0)?;
+    let found = query(&db)?;
+    drop(db);
+    // Without a log, SQLite takes the file as it is and doesn't notice when
+    // the program goes on writing meanwhile.
+    ensure!(before.0 || state()? == before, "changed during the read");
+    Ok(found)
+}
+fn open(path: &Path, written: bool) -> Result<Connection> {
     let mut uri = String::from("file:");
     for byte in path.to_str().context("unsupported path")?.bytes() {
         if byte.is_ascii_alphanumeric() || b"/._-".contains(&byte) {
@@ -386,11 +425,6 @@ fn open(path: &Path) -> Result<Connection> {
             uri.push_str(&format!("%{byte:02X}"));
         }
     }
-    let written = match fs::metadata(&log) {
-        Ok(m) => m.len() > 0,
-        Err(e) if e.kind() == ErrorKind::NotFound => false,
-        Err(e) => return Err(e.into()),
-    };
     // With changes in the log, SQLite needs the index beside it to read them.
     // Without any, the file has everything and nothing else is needed.
     uri.push_str(if written {
@@ -410,7 +444,7 @@ fn open(path: &Path) -> Result<Connection> {
 #[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
-    use std::{fs::File, io::BufRead, time::SystemTime};
+    use std::{io::BufRead, time::SystemTime};
 
     const NOW: u64 = 1_800_000_000;
     struct Home {
@@ -544,6 +578,13 @@ mod tests {
         assert_eq!(c.used(&fix), None);
         assert_eq!(c.used_moved(&fix, &h.at("aside")), Some(NOW - 20));
         assert!(!c.open_moved(&fix, &h.at("aside")));
+        // A chat can also start in the place it has now.
+        h.chat(&h.at("aside/web"), "d", NOW - 10);
+        let c = h.read();
+        assert_eq!(c.used_moved(&fix, &h.at("aside")), Some(NOW - 10));
+        h.session(ended(), "e", &h.at("aside"));
+        let c = h.read();
+        assert_eq!(c.used_moved(&fix, &h.at("aside")), Some(NOW - 9));
         h.session(std::process::id(), "c", &h.at("link/fix/web"));
         assert!(h.read().open_moved(&fix, &h.at("aside")));
     }
@@ -580,13 +621,27 @@ mod tests {
     }
     #[test]
     fn claude_records_in_another_form_are_unreadable() {
-        let changes: [&dyn Fn(&Home); 6] = [
+        let changes: [&dyn Fn(&Home); 9] = [
             &|h| fs::remove_dir(h.at("claude/sessions")).unwrap(),
             &|h| fs::remove_dir_all(h.at("claude/projects")).unwrap(),
             &|h| h.write("claude/sessions/12.json", "{\"pid\":", NOW),
             &|h| h.write("claude/sessions/12.json", r#"{"pid":12}"#, NOW),
             &|h| {
                 let record = r#"{"pid":"12","sessionId":"a","cwd":"/a"}"#;
+                h.write("claude/sessions/12.json", record, NOW)
+            },
+            // Without a date, or with one in another form.
+            &|h| {
+                let record = r#"{"pid":12,"sessionId":"a","cwd":"/a"}"#;
+                h.write("claude/sessions/12.json", record, NOW)
+            },
+            &|h| {
+                let record = r#"{"pid":12,"sessionId":"a","cwd":"/a","updatedAt":"now"}"#;
+                h.write("claude/sessions/12.json", record, NOW)
+            },
+            &|h| {
+                let record =
+                    r#"{"pid":12,"sessionId":"a","cwd":"/a","startedAt":1,"updatedAt":-1}"#;
                 h.write("claude/sessions/12.json", record, NOW)
             },
             &|h| {
@@ -656,9 +711,67 @@ mod tests {
         let db = Connection::open(dir.join("state_5.sqlite")).unwrap();
         thread(&db, "two", &dir.join("later"), NOW, None);
         println!("ready");
-        std::io::stdin().read_line(&mut String::new()).unwrap();
+        let mut word = String::new();
+        std::io::stdin().read_line(&mut word).unwrap();
+        if word.trim() == "close" {
+            db.close().unwrap();
+        }
         // Quitting without a word leaves everything as it is.
         std::process::exit(0)
+    }
+    /// Start it and wait until its chat is in the log.
+    fn codex_starts(h: &Home) -> std::process::Child {
+        let mut codex = std::process::Command::new(env::current_exe().unwrap())
+            .args(["--exact", "chats::tests::codex_stand_in", "--nocapture"])
+            .env("BOTMOP_TEST_CODEX", h.at("codex"))
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut lines = std::io::BufReader::new(codex.stdout.take().unwrap()).lines();
+        assert!(lines.any(|line| line.unwrap().contains("ready")));
+        codex
+    }
+    #[test]
+    fn codex_can_quit_or_write_while_botmop_reads() {
+        let h = Home::new();
+        let db = h.codex(5);
+        thread(&db, "one", &h.folder("trees/fix"), NOW - 50, None);
+        drop(db);
+        let path = h.at("codex/state_5.sqlite");
+        let log = h.at("codex/state_5.sqlite-wal");
+        let count = |db: &Connection| -> Result<i64> {
+            Ok(db.query_row("SELECT count(*) FROM threads", (), |row| row.get(0))?)
+        };
+        // Its log stays when it quits, so SQLite makes no new one.
+        let mut codex = codex_starts(&h);
+        let found = read(&path, |db| {
+            let mut input = codex.stdin.take().unwrap();
+            std::io::Write::write_all(&mut input, b"close\n").unwrap();
+            assert!(codex.wait().unwrap().success());
+            assert!(fs::metadata(&log).unwrap().len() > 0);
+            count(db)
+        });
+        assert_eq!(found.unwrap(), 2);
+        // The next one to quit cleans up as always.
+        let next = Connection::open(&path).unwrap();
+        assert_eq!(count(&next).unwrap(), 2);
+        next.close().unwrap();
+        assert!(disk::vacant(&log));
+        assert_eq!(read(&path, count).unwrap(), 2);
+        assert!(disk::vacant(&log));
+        // A chat that starts while Botmop reads a database without a log.
+        let mut codex = None;
+        let late = read(&path, |db| {
+            let found = count(db);
+            Connection::open(&path)?.execute("DELETE FROM threads WHERE id = 'two'", ())?;
+            codex = Some(codex_starts(&h));
+            found
+        });
+        assert_eq!(late.unwrap_err().to_string(), "changed during the read");
+        assert_eq!(h.read().used(&h.at("codex/later")), Some(NOW));
+        drop(codex.as_mut().unwrap().stdin.take());
+        codex.unwrap().wait().unwrap();
     }
     #[test]
     fn reading_the_codex_database_leaves_its_folder_alone() {
@@ -680,15 +793,7 @@ mod tests {
         assert!(disk::vacant(&log));
         reads(None);
         // It runs, and its latest changes are only in the log.
-        let mut codex = std::process::Command::new(env::current_exe().unwrap())
-            .args(["--exact", "chats::tests::codex_stand_in", "--nocapture"])
-            .env("BOTMOP_TEST_CODEX", h.at("codex"))
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut lines = std::io::BufReader::new(codex.stdout.take().unwrap()).lines();
-        assert!(lines.any(|line| line.unwrap().contains("ready")));
+        let mut codex = codex_starts(&h);
         assert!(fs::metadata(&log).unwrap().len() > 0);
         reads(Some(NOW));
         // It ended without cleaning up.

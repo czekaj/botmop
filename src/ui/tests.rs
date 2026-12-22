@@ -466,10 +466,22 @@ fn the_list_names_an_open_chat_and_chats_it_cannot_read() {
     };
     let rows = report.rows.iter().collect::<Vec<_>>();
     let theme = Theme::palette(true, true, false);
-    let view = render(80, 21, |f| {
-        browser::Browser::default().draw(f, f.area(), theme, &report, &rows)
-    });
-    assert!(view.contains("Open chat") && view.contains(note), "{view}");
+    for (width, height) in [(80, 21), (80, 12), (60, 21), (60, 12)] {
+        for details in [false, true] {
+            let mut list = browser::Browser::default();
+            list.details = details;
+            let view = render(width, height, |f| {
+                list.draw(f, f.area(), theme, &report, &rows)
+            });
+            let status = ["Open chat", "chat is open"];
+            let named = status.iter().any(|text| view.contains(text));
+            // The card of a short window scrolls down to it.
+            assert!(
+                named && (details && height < 16 || view.contains(note)),
+                "{view}"
+            );
+        }
+    }
 }
 fn card(size: (u16, u16), row: Row, commits: card::Commits, color: bool) -> String {
     show_card(size, row, commits, color, true)

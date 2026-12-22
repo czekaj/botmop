@@ -751,6 +751,23 @@ pub(crate) fn sync_file(path: &Path) -> Result<bool> {
         Err(e) => Err(e),
     }
 }
+/// Hold the lock that reading an SQLite database takes. The last program that
+/// closes a database deletes the log beside it, unless another one has this.
+/// Closing any handle to the file in this process drops it.
+pub(crate) fn reading_database(file: &File) -> Result<()> {
+    // SAFETY: zeros are a valid value for this plain struct.
+    let mut range: libc::flock = unsafe { std::mem::zeroed() };
+    range.l_type = libc::F_RDLCK as _;
+    range.l_whence = libc::SEEK_SET as _;
+    // See https://sqlite.org/src/file/src/os.h
+    range.l_start = 0x4000_0002;
+    range.l_len = 510;
+    let fd = std::os::fd::AsRawFd::as_raw_fd(file);
+    // SAFETY: the descriptor stays open and the pointer valid for the call.
+    let rc = unsafe { libc::fcntl(fd, libc::F_SETLK, &range) };
+    ensure!(rc != -1, "a program is closing the database");
+    Ok(())
+}
 /// Make a folder that only this user can open. None when something else made
 /// it first.
 pub(crate) fn new_folder(path: &Path) -> Result<Option<Identity>> {
