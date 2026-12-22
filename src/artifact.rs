@@ -1179,17 +1179,31 @@ fn browsers(root: &Path, pkg: &Path, m: &Manifest) -> Result<()> {
     Ok(())
 }
 /// The browser folders that the Playwright in `playwright-core` uses, by the
-/// names it gives them.
+/// names it gives them: the browser's name with `_` for `-`, then its
+/// revision. A browser built for one kind of computer, which its
+/// `revisionOverrides` names, gets a folder named for that kind too. Every
+/// kind's name counts, whichever computer this is.
 fn index(playwright: &Path) -> Result<Vec<String>> {
+    const MISSING: &str = "missing_browser_index";
     let meta = json(&playwright.join("browsers.json"))?;
-    let listed = meta["browsers"]
-        .as_array()
-        .context("missing_browser_index")?;
-    let folder = |v: &Value| {
-        let name = v["name"].as_str().unwrap_or_default().replace('-', "_");
-        format!("{name}-{}", v["revision"].as_str().unwrap_or(""))
-    };
-    Ok(listed.iter().map(folder).collect())
+    let listed = meta["browsers"].as_array().context(MISSING)?;
+    fn text(v: &Value) -> Result<&str> {
+        v.as_str().filter(|s| !s.is_empty()).context(MISSING)
+    }
+    let folder = |prefix: &str, revision| format!("{}-{revision}", prefix.replace('-', "_"));
+    let mut folders = vec![];
+    for v in listed {
+        let (name, revision) = (text(&v["name"])?, text(&v["revision"])?);
+        folders.push(folder(name, revision));
+        let overrides = &v["revisionOverrides"];
+        if overrides.is_null() {
+            continue;
+        }
+        for (kind, revision) in overrides.as_object().context(MISSING)? {
+            folders.push(folder(&format!("{name}_{kind}_special"), text(revision)?));
+        }
+    }
+    Ok(folders)
 }
 /// What [`index`] says for a Playwright that a `.links` entry names, or
 /// nothing when that Playwright is gone.

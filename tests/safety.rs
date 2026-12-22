@@ -1860,6 +1860,22 @@ fn a_browser_folder_copied_from_another_checkout_can_go() {
     let ours = f.tree.path.join(pnpm_core);
     f.put(&format!("{cache}/.links/a1b2"), ours.to_str().unwrap());
     assert_eq!(check(&f).reason, "ready");
+    // A list with a browser that has no name.
+    let list = ours.join("browsers.json");
+    edited(&list, r#"{"browsers":[{"revision":"9"}]}"#, || {
+        assert_eq!(check(&f).reason, "missing_browser_index")
+    });
+    // Playwright names the folder of a browser built for one kind of
+    // computer after that kind.
+    f.put(
+        &format!("{cache}/webkit_mac13_arm64_special-8/INSTALLATION_COMPLETE"),
+        "",
+    );
+    assert_eq!(check(&f).reason, "unknown_browser");
+    let special = r#"{"browsers":[{"name":"chromium","revision":"123"},{"name":"firefox","revision":"9"},
+        {"name":"webkit","revision":"7","revisionOverrides":{"mac13-arm64":"8"}}]}"#;
+    f.put(&format!("{pnpm_core}/browsers.json"), special);
+    assert_eq!(check(&f).reason, "ready");
 
     let target = check(&f).target.unwrap();
     maintenance::clean(&mut f.j, &[target], Method::Permanent, 3, &Idle, f.now).unwrap();
