@@ -484,9 +484,11 @@ fn later_it_lists_what_went_and_brings_one_back() {
     s.hourly();
     s.hourly();
     assert_eq!(s.state().receipts[0].phase, Phase::Removed);
+    // It went an hour ago, which can be yesterday.
+    let now = s.now.load(Relaxed);
     s.shows(&[
         "Removed      1 worktree",
-        "› Today ",
+        &format!("› {} ", clock::when(now - HOUR, now)),
         "atlas / claude/checkout",
         "files until ",
         "Waiting 1   Not merged 1",
