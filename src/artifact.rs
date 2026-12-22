@@ -931,6 +931,53 @@ fn command(e: &Entry, target: &Path, pkgs: &Map<String, Value>) -> Option<()> {
     let recorded = disk::resolve(&Path::new(key).join("package.json"), file)?;
     (e.relative.parent()?.ends_with(".bin") && recorded == target).then_some(())
 }
+/// Files that tools write into an install after it, and write again when
+/// they need them. Vite bundles its config file into `.vite-temp` and
+/// deletes the copy once it has loaded it, so one is left only when Vite
+/// stopped first. Miniflare saves what Cloudflare tells a request about
+/// where it comes from in `.mf/cf.json`, and fetches it again when it's
+/// gone. Each needs a package that lists the tool.
+fn leftover(t: &Tree, pkg: &Path, root: &Path, meta: &Value, e: &Entry) -> Result<bool> {
+    if e.directory || e.link.is_some() {
+        return Ok(false);
+    }
+    let parts: Vec<_> = e.relative.iter().filter_map(|s| s.to_str()).collect();
+    match parts[..] {
+        [".vite-temp", name] if bundled_config(name) => {
+            declared(t, pkg, meta, &["vite", "vitest"])?;
+        }
+        [".mf", "cf.json"] => {
+            let cf = json(&root.join(&e.relative)).ok();
+            let known =
+                cf.is_some_and(|cf| cf["colo"].is_string() && cf["httpProtocol"].is_string());
+            ensure!(known, "unknown_cache_file");
+            let tools = ["wrangler", "miniflare", "@cloudflare/vite-plugin"];
+            declared(t, pkg, meta, &tools)?;
+        }
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+/// A copy that Vite bundled of a Vite or Vitest config file, named after
+/// it with when it started and a random number, as in
+/// `vite.config.ts.timestamp-1794327793457-fe66f43231c428.mjs`.
+fn bundled_config(name: &str) -> bool {
+    let Some((config, rest)) = name.split_once(".timestamp-") else {
+        return false;
+    };
+    let source = ["vite.config", "vitest.config"].iter().any(|stem| {
+        config
+            .strip_prefix(stem)
+            .and_then(|s| s.strip_prefix('.'))
+            .is_some_and(|ext| ["js", "mjs", "cjs", "ts", "mts", "cts"].contains(&ext))
+    });
+    let Some((time, random)) = rest.strip_suffix(".mjs").and_then(|s| s.split_once('-')) else {
+        return false;
+    };
+    let time = (1..=16).contains(&time.len()) && time.bytes().all(|b| b.is_ascii_digit());
+    let random = (1..=16).contains(&random.len()) && hex(random, random.len());
+    source && time && random
+}
 /// Vite's TypeScript templates keep the compiler's progress in `.tmp`.
 fn typescript(root: &Path, e: &Entry) -> bool {
     e.relative.parent() == Some(Path::new(".tmp"))
@@ -1024,7 +1071,7 @@ fn npm(t: &Tree, pkg: &Path, root: &Path, meta: &Value, m: &Manifest) -> Result<
             command(e, target, pkgs).context("unsafe_entry")?;
             continue;
         }
-        if typescript(root, e) {
+        if typescript(root, e) || leftover(t, pkg, root, meta, e)? {
             continue;
         }
         ensure!(e.mtime <= end, "later_writes");
@@ -1042,23 +1089,78 @@ fn npm(t: &Tree, pkg: &Path, root: &Path, meta: &Value, m: &Manifest) -> Result<
 }
 
 fn browsers(root: &Path, pkg: &Path, m: &Manifest) -> Result<()> {
-    let meta = json(&pkg.join("node_modules/playwright-core/browsers.json"))?;
-    let revisions = meta["browsers"]
-        .as_array()
-        .context("missing_browser_index")?;
+    let installed = |dir: &Path| {
+        let done = dir.join("INSTALLATION_COMPLETE").symlink_metadata();
+        done.is_ok_and(|m| m.is_file())
+    };
+    // A browser complete in another checkout's folder, in a folder of its
+    // own there rather than a link to this one's.
+    let complete = |theirs: &Path, folder: &str| {
+        let dir = theirs.join(folder);
+        let ours = disk::identity(&root.join(folder)).ok();
+        disk::identity(&dir).is_ok_and(|id| Some(id) != ours) && installed(&dir)
+    };
+    let held: Vec<_> = m
+        .entries
+        .iter()
+        .skip(1)
+        .filter(|e| e.relative.components().count() == 1 && e.relative != Path::new(".links"))
+        .filter_map(|e| e.relative.to_str())
+        .collect();
+    // Playwright lists in `.links` each copy of it that put browsers here. A
+    // folder copied from another checkout still lists that checkout's.
+    let mut revisions: Option<Vec<String>> = None;
+    let mut others = vec![];
+    for e in m.entries.iter().skip(1) {
+        if !e.relative.starts_with(".links") || e.relative == Path::new(".links") {
+            continue;
+        }
+        ensure!(!e.directory && e.link.is_none(), "browser_consumers");
+        let named = disk::read(&root.join(&e.relative), 8192)?;
+        let named = std::str::from_utf8(&named).map(Path::new);
+        let owner = named.ok().and_then(|n| playwright(n).map(|o| (n, o)));
+        let (named, owner) = owner.context("browser_consumers")?;
+        if owner == pkg {
+            // This checkout's Playwright, where npm or pnpm put it.
+            if let Some(uses) = used(named)? {
+                revisions.get_or_insert_default().extend(uses);
+            }
+            continue;
+        }
+        let theirs = copied(root, pkg, owner, e, named).context("browser_consumers")?;
+        // That checkout's Playwright has to find each browser it uses that
+        // this folder holds in its own folder. One that is gone uses none.
+        let uses = used(named)?;
+        let missing = uses
+            .unwrap_or_default()
+            .iter()
+            .any(|r| held.contains(&r.as_str()) && !complete(&theirs, r));
+        ensure!(!missing, "browser_consumers");
+        others.push(theirs);
+    }
+    // The browsers this checkout's Playwright uses. A copied folder may hold
+    // only the other checkout's, in a worktree that has no Playwright.
+    let revisions = match revisions {
+        Some(revisions) => revisions,
+        None => {
+            let ours = pkg.join("node_modules/playwright-core");
+            match index(&ours) {
+                Ok(revisions) => revisions,
+                Err(_) if !others.is_empty() && disk::vacant(&ours) => vec![],
+                Err(e) => return Err(e),
+            }
+        }
+    };
+    let known: Vec<_> = held
+        .iter()
+        .filter(|folder| {
+            revisions.iter().any(|r| r == *folder)
+                || others.iter().any(|theirs| complete(theirs, folder))
+        })
+        .collect();
     for e in m.entries.iter().skip(1) {
         let folder = e.relative.iter().next().unwrap().to_str().unwrap();
         if folder == ".links" {
-            // Playwright lists every checkout that uses these browsers.
-            let ours = pkg.join("node_modules/playwright-core");
-            ensure!(
-                e.relative == Path::new(".links")
-                    || (!e.directory
-                        && e.link.is_none()
-                        && disk::read(&root.join(&e.relative), 8192)?
-                            == ours.as_os_str().as_encoded_bytes()),
-                "browser_consumers"
-            );
             continue;
         }
         if e.link.is_some() {
@@ -1069,24 +1171,85 @@ fn browsers(root: &Path, pkg: &Path, m: &Manifest) -> Result<()> {
                 "unsafe_entry"
             );
         }
-        ensure!(
-            revisions
-                .iter()
-                .any(|v| v["name"].as_str().is_some_and(|n| format!(
-                    "{}-{}",
-                    n.replace('-', "_"),
-                    v["revision"].as_str().unwrap_or("")
-                ) == folder)),
-            "unknown_browser"
-        );
+        ensure!(known.contains(&&folder), "unknown_browser");
         if e.relative.components().count() == 1 {
             ensure!(
-                e.directory && root.join(folder).join("INSTALLATION_COMPLETE").is_file(),
+                e.directory && installed(&root.join(folder)),
                 "incomplete_browser"
             );
         }
     }
     Ok(())
+}
+/// The browser folders that the Playwright in `playwright-core` uses, by the
+/// names it gives them: the browser's name with `_` for `-`, then its
+/// revision. A browser built for one kind of computer, which its
+/// `revisionOverrides` names, gets a folder named for that kind too. Every
+/// kind's name counts, whichever computer this is.
+fn index(playwright: &Path) -> Result<Vec<String>> {
+    const MISSING: &str = "missing_browser_index";
+    let meta = json(&playwright.join("browsers.json"))?;
+    let listed = meta["browsers"].as_array().context(MISSING)?;
+    fn text(v: &Value) -> Result<&str> {
+        v.as_str().filter(|s| !s.is_empty()).context(MISSING)
+    }
+    let folder = |prefix: &str, revision| format!("{}-{revision}", prefix.replace('-', "_"));
+    let mut folders = vec![];
+    for v in listed {
+        let (name, revision) = (text(&v["name"])?, text(&v["revision"])?);
+        folders.push(folder(name, revision));
+        let overrides = &v["revisionOverrides"];
+        if overrides.is_null() {
+            continue;
+        }
+        for (kind, revision) in overrides.as_object().context(MISSING)? {
+            folders.push(folder(&format!("{name}_{kind}_special"), text(revision)?));
+        }
+    }
+    Ok(folders)
+}
+/// What [`index`] says for a Playwright that a `.links` entry names, or
+/// nothing when that Playwright is gone.
+fn used(playwright: &Path) -> Result<Option<Vec<String>>> {
+    match index(playwright) {
+        Ok(revisions) => Ok(Some(revisions)),
+        Err(_) if disk::vacant(playwright) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+/// The package whose Playwright a `.links` entry names: the part of its
+/// whole path before `node_modules/playwright-core`, or before
+/// `node_modules/.pnpm/<folder>/node_modules/playwright-core` in a pnpm
+/// install.
+fn playwright(named: &Path) -> Option<&Path> {
+    let plain = named.is_absolute() && disk::valid_path(named);
+    let parts: Vec<_> = named.iter().filter_map(|s| s.to_str()).collect();
+    let at = parts.iter().position(|p| *p == "node_modules")?;
+    let shaped = match parts[at..] {
+        ["node_modules", "playwright-core"] => 2,
+        [
+            "node_modules",
+            ".pnpm",
+            _,
+            "node_modules",
+            "playwright-core",
+        ] => 5,
+        _ => return None,
+    };
+    let owner = named.ancestors().nth(shaped)?;
+    plain.then_some(owner)
+}
+/// The other checkout's folder when this one is a copy of it. That folder
+/// is in the same place in the package that the entry names, and is not
+/// this one under another name. It lists the same copy of Playwright, so
+/// that copy finds its browsers there. Botmop only reads the other folder.
+fn copied(root: &Path, pkg: &Path, owner: &Path, e: &Entry, named: &Path) -> Option<PathBuf> {
+    let theirs = owner.join(root.strip_prefix(pkg).ok()?);
+    let ours = disk::identity(root).ok()?;
+    let own = disk::identity(&theirs).is_ok_and(|id| id != ours);
+    let listed = disk::read(&theirs.join(&e.relative), 8192)
+        .is_ok_and(|text| text == named.as_os_str().as_encoded_bytes());
+    (own && listed).then_some(theirs)
 }
 
 /// What SwiftPM's record of a build folder says it fetched into it.

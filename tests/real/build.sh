@@ -27,3 +27,22 @@ rm -rf node_modules
 # in the install.
 cd /real/pnpm
 pnpm install --ignore-scripts --no-frozen-lockfile
+# pnpm records the scripts it runs across the workspace: one run that
+# finished, and one that stopped after the first project's script. It keeps
+# only the last run of the same script in the same projects, so the first
+# run picks one project.
+pnpm --filter @sample/util run check
+STOP=1 pnpm --recursive run check || true
+# The same workspace in an agent's worktree, as a test places it beside the
+# main checkout. Its packages are in one store in the main checkout, which
+# every checkout shares.
+mkdir -p /real/shared/workers/fix /real/shared/app
+cp -a /real/pnpm/node_modules/.pnpm-store /real/shared/app/.pnpm-store
+for name in .gitignore package.json packages pnpm-lock.yaml; do
+  cp -a "/real/pnpm/$name" /real/shared/workers/fix/
+done
+cd /real/shared/workers/fix
+rm -rf packages/*/node_modules
+printf 'packages:\n  - "packages/*"\nvirtualStoreType: global\n' > pnpm-workspace.yaml
+pnpm install --ignore-scripts --offline --no-frozen-lockfile \
+  --store-dir /real/shared/app/.pnpm-store

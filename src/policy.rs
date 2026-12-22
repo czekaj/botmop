@@ -106,6 +106,7 @@ fn explain(code: &str) -> Option<&'static str> {
         "invalid_cache_index" => "Cannot read the Vite cache index",
         "missing_cache_index" => "No Vite cache index",
         "old_install_record" => "The install record is empty or from a version Botmop can't read",
+        "shared_store" => "Its packages are in a pnpm store elsewhere that Botmop can't check",
         "installed_version" => "An installed package differs from the install record",
         "no_swift_package" => "No Package.swift that Git tracks beside it",
         "no_swift_record" => "Cannot read SwiftPM's record of what it fetched",
