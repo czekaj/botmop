@@ -73,14 +73,49 @@ pub fn valid_path(path: &Path) -> bool {
 
 fn parent(path: &Path) -> Result<(File, &OsStr)> {
     ensure!(path.is_absolute() && valid_path(path), "unsafe path");
-    let mut dir = File::open("/")?;
+    let folder = path.parent().context("missing parent")?;
+    let dir = enter(File::open("/")?, folder)?;
+    Ok((dir, path.file_name().context("missing file name")?))
+}
+/// Open a folder below `dir` one step at a time, without following a link.
+fn enter(mut dir: File, way: &Path) -> Result<File> {
     let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::DIRECTORY;
-    for part in path.parent().context("missing parent")?.components() {
+    for part in way.components() {
         if let Component::Normal(name) = part {
             dir = File::from(at::openat(&dir, name, flags, Mode::empty())?);
         }
     }
-    Ok((dir, path.file_name().context("missing file name")?))
+    Ok(dir)
+}
+/// Opens the folders of a walk. Going down from the top for each file takes
+/// most of the time in a large install, so this stays in the last folder.
+struct Walk {
+    root: File,
+    /// That folder, as a path from the root.
+    last: (PathBuf, File),
+}
+impl Walk {
+    fn new(root: &Path) -> Result<Self> {
+        let (dir, name) = parent(root)?;
+        let root = enter(dir, Path::new(name))?;
+        let last = (PathBuf::new(), root.try_clone()?);
+        Ok(Self { root, last })
+    }
+    /// Like `parent`, for a path from the root of the walk.
+    fn parent<'a>(&mut self, rel: &'a Path) -> Result<(&File, &'a OsStr)> {
+        ensure!(!rel.is_absolute() && valid_path(rel), "unsafe path");
+        let folder = rel.parent().context("missing parent")?;
+        let (at, dir) = &self.last;
+        if at != folder {
+            let dir = match folder.strip_prefix(at) {
+                Ok(below) => enter(dir.try_clone()?, below)?,
+                Err(_) => enter(self.root.try_clone()?, folder)?,
+            };
+            self.last = (folder.into(), dir);
+        }
+        let name = rel.file_name().context("missing file name")?;
+        Ok((&self.last.1, name))
+    }
 }
 
 pub fn read(path: &Path, limit: u64) -> Result<Vec<u8>> {
@@ -514,6 +549,7 @@ fn record(
 ) -> Result<Manifest> {
     let checkout = known.is_some();
     let volume = identity(root)?.dev;
+    let mut walk = Walk::new(root)?;
     let mut hash = blake3::Hasher::new();
     let mut outline = blake3::Hasher::new();
     let mut entries = Vec::new();
@@ -556,16 +592,15 @@ fn record(
                 *shared.entry(m.ino()).or_insert(m.nlink()) -= 1;
             }
             if contents {
-                let (dir, name) = parent(e.path())?;
-                file_digest(regular(&dir, name)?, &m)?
+                let (dir, name) = walk.parent(rel)?;
+                file_digest(regular(dir, name)?, &m)?
             } else {
-                // Opening every folder on the way to each file would cost
-                // more than the rest of the scan.
+                // Opening each file would cost more than the rest of the scan.
                 String::new()
             }
         } else {
-            let (dir, name) = parent(e.path())?;
-            let to = link(&dir, name)?;
+            let (dir, name) = walk.parent(rel)?;
+            let to = link(dir, name)?;
             ensure!(checkout || relative(&to), "unsafe entry in manifest");
             let digest = format!("link to {}", to.display());
             target = Some(to);
@@ -945,6 +980,36 @@ mod tests {
         // It never gives more.
         narrow(&folder, 0o777, gid).unwrap();
         assert_eq!(access(), 0o700);
+    }
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn a_walk_reads_each_file_in_its_own_folder_and_follows_no_link() {
+        let tmp = crate::disposable::folder().unwrap();
+        let root = tmp.path().canonicalize().unwrap().join("root");
+        // The walk goes down, comes back up and goes down again.
+        let files = ["a/deep/er/x", "a/deep/x", "a/x", "b/deep/x", "x", "z/x"];
+        for rel in files {
+            fs::create_dir_all(root.join(rel).parent().unwrap()).unwrap();
+            fs::write(root.join(rel), rel).unwrap();
+        }
+        let found = manifest(&root).unwrap();
+        let found = found.entries.iter().filter(|e| !e.directory);
+        let found = found.map(|e| (e.relative.to_str().unwrap(), e.digest.clone()));
+        let each = files.map(|rel| (rel, digest(&root.join(rel)).unwrap()));
+        assert_eq!(found.collect::<Vec<_>>(), each);
+
+        let mut walk = Walk::new(&root).unwrap();
+        walk.parent(Path::new("a/x")).unwrap();
+        // Someone puts a link in place of a folder.
+        fs::rename(root.join("b"), root.join("c")).unwrap();
+        std::os::unix::fs::symlink(root.join("c"), root.join("b")).unwrap();
+        for rel in ["b/x", "b/deep/x", "a/../x", "/x"] {
+            assert!(walk.parent(Path::new(rel)).is_err(), "{rel}");
+        }
+        assert!(walk.parent(Path::new("c/deep/x")).is_ok());
+        let link = root.with_file_name("link");
+        std::os::unix::fs::symlink(&root, &link).unwrap();
+        assert!(Walk::new(&link).is_err());
     }
     #[test]
     fn a_restore_that_stops_partway_leaves_nothing_half_written() {
