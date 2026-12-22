@@ -10,7 +10,7 @@
 //! copy of each.
 use crate::{
     artifact,
-    disk::{self, Entry, Manifest},
+    disk::{self, Entry, Manifest, Reading},
     git::Tree,
 };
 use anyhow::{Result, ensure};
@@ -61,6 +61,7 @@ pub fn ignored(
     generated: &BTreeMap<PathBuf, String>,
     carried: &Manifest,
     reports: bool,
+    reading: Reading,
 ) -> Result<Manifest> {
     let known = |rel: &Path| {
         generated.contains_key(rel) || carried.entries.iter().any(|e| e.relative == rel)
@@ -85,7 +86,7 @@ pub fn ignored(
             ensure!(!inside, "incomplete");
             // An empty folder holds no data, whatever its name.
             let package = !m.is_dir() && rel.iter().any(|part| part == PACKAGES);
-            ensure!(!package, "extra_files");
+            ensure!(!package, "unverified_packages");
             ensure!(m.is_dir() || !personal(rel, reports), "sensitive_file");
             let single = (m.is_file() || m.is_symlink()) && m.nlink() == 1;
             ensure!(
@@ -102,7 +103,7 @@ pub fn ignored(
                 link: link.transpose()?,
                 shared: false,
                 mtime: m.mtime(),
-                digest: if m.is_file() {
+                digest: if m.is_file() && reading == Reading::Full {
                     disk::digest(e.path())?
                 } else {
                     String::new()

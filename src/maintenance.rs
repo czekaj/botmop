@@ -8,18 +8,18 @@ use crate::{
     carried,
     chats::Chats,
     copies,
-    disk::{self, Manifest},
+    disk::{self, Manifest, Reading},
     git::{self, Owner, Tree},
     inventory::{self, Options},
     journal::{
         Action, Agents, Evidence, Journal, Left, Pending, Phase, Receipt, Retirement, Rule, State,
         Target, Waiting,
     },
-    policy::{self, DAY, LOCAL_WAIT, MERGE_WAIT, OUTPUT_WAIT, UNDO, Watch},
+    policy::{self, DAY, LOCAL_WAIT, MERGE_WAIT, OUTPUT_WAIT, Watch},
     provider::Provider,
 };
 use anyhow::{Context, Result, bail, ensure};
-pub use auto::{put_back, turn_off};
+pub use auto::{Goes, Looked, Step, first, preview, put_back, turn_off};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
@@ -557,15 +557,19 @@ fn read_files(
     owner: Owner,
     generated: &BTreeMap<PathBuf, String>,
     rule: &Rule,
+    reading: Reading,
 ) -> Result<(String, Extras)> {
     let mut extras = Extras::default();
     if owner != Owner::Git {
         extras.carried = carried::find(t)?;
     }
     if rule.copies_ignored() {
-        extras.ignored = carried::ignored(t, generated, &extras.carried, rule.auto)?;
+        extras.ignored = carried::ignored(t, generated, &extras.carried, rule.auto, reading)?;
     }
-    let mut digest = t.pristine_beside(generated, &extras.carried, &extras.ignored)?;
+    let mut digest = t.pristine_beside(generated, &extras.carried, &extras.ignored, reading)?;
+    if reading == Reading::Quick {
+        return Ok((String::new(), extras));
+    }
     for part in [&extras.carried.digest, &extras.ignored.digest] {
         if !part.is_empty() {
             digest.push('-');
@@ -579,6 +583,7 @@ struct Contexts<'a> {
     processes: &'a dyn Host,
     provider: &'a dyn Provider,
     now: u64,
+    looked: Option<&'a Looked>,
 }
 
 /// Whether this worktree is still in the quiet period that just passed. Any
@@ -606,6 +611,8 @@ struct Ready {
     digest: String,
     generated: BTreeMap<PathBuf, String>,
     bytes: Option<u64>,
+    /// When something last used it.
+    latest: u64,
 }
 fn stage_checkout(
     j: &mut Journal,
@@ -620,6 +627,7 @@ fn stage_checkout(
         digest,
         generated,
         bytes,
+        ..
     } = ready;
     let known = Some(&proof.evidence);
     ensure!(
@@ -632,7 +640,7 @@ fn stage_checkout(
     );
     ensure!(
         merge_proof(t, rule, ctx.provider, now, known)? == proof
-            && read_files(t, t.owner, &generated, rule)?.0 == digest,
+            && read_files(t, t.owner, &generated, rule, Reading::Full)?.0 == digest,
         "merge or files changed"
     );
     still_quiet(j, rule, t, t, ctx)?;
@@ -660,7 +668,7 @@ fn stage_checkout(
     let current = git::lookup(&t.repo, &j.stage(&id))?;
     ensure!(
         moved_matches(t, &current)
-            && read_files(&current, t.owner, &generated, rule)?.0 == digest
+            && read_files(&current, t.owner, &generated, rule, Reading::Full)?.0 == digest
             && disk::vacant(&t.path),
         "staged checkout changed"
     );
@@ -879,7 +887,7 @@ fn purge(j: &mut Journal, i: usize, ctx: &Contexts<'_>) -> Result<()> {
         !j.data.paused
             && !j.data.pins.contains(&t.id())
             && rule.covers(t)
-            && ctx.now.saturating_sub(r.changed) >= UNDO
+            && ctx.now >= r.due()
             && r.phase == Phase::Staged,
         "paused, pinned or outside its rule"
     );
@@ -887,7 +895,8 @@ fn purge(j: &mut Journal, i: usize, ctx: &Contexts<'_>) -> Result<()> {
     let current = git::lookup(&t.repo, &staged)?;
     ensure!(
         moved_matches(t, &current)
-            && read_files(&current, t.owner, &retire.generated, &rule)?.0 == retire.digest,
+            && read_files(&current, t.owner, &retire.generated, &rule, Reading::Full)?.0
+                == retire.digest,
         "staged checkout changed"
     );
     let proof = merge_proof(&current, &rule, ctx.provider, ctx.now, known)?;
@@ -896,7 +905,7 @@ fn purge(j: &mut Journal, i: usize, ctx: &Contexts<'_>) -> Result<()> {
         "merge changed"
     );
     reference(&current, &retire.recovery_ref)?;
-    let (digest, extras) = read_files(&current, t.owner, &retire.generated, &rule)?;
+    let (digest, extras) = read_files(&current, t.owner, &retire.generated, &rule, Reading::Full)?;
     ensure!(
         current.refresh()? == current && digest == retire.digest,
         "checkout changed"
@@ -1198,7 +1207,7 @@ fn run_rule(
                 bytes = Some(row.usage.estimate());
                 generated = verified(row);
             }
-            let (digest, _) = read_files(t, t.owner, &generated, rule)?;
+            let (digest, _) = read_files(t, t.owner, &generated, rule, Reading::Full)?;
             let proof = merge_proof(t, rule, ctx.provider, now, None)?;
             let mut seen = serde_json::to_vec(&(t, &proof.evidence, &digest, &generated))?;
             if let Some(at) = activity.chats.used(&t.path) {
@@ -1238,6 +1247,7 @@ fn run_rule(
                     digest,
                     generated,
                     bytes,
+                    latest,
                 };
                 let id = stage_checkout(j, t, rule, ready, ctx)?;
                 log.push(format!(
@@ -1333,6 +1343,7 @@ pub fn check(j: &mut Journal, p: &dyn Host, provider: &dyn Provider, now: u64) -
         processes: p,
         provider,
         now,
+        looked: None,
     };
     // A merged rule takes an agent's worktree only after every session in it
     // has ended, so an app that is only open doesn't hold it.
@@ -1341,6 +1352,7 @@ pub fn check(j: &mut Journal, p: &dyn Host, provider: &dyn Provider, now: u64) -
         processes: &WithoutApps(p),
         provider,
         now,
+        looked: None,
     };
     if j.data.last_run.is_some_and(|last| now < last) {
         j.data.freeze(None);
@@ -1381,7 +1393,7 @@ pub fn check(j: &mut Journal, p: &dyn Host, provider: &dyn Provider, now: u64) -
             run.log.push(auto::undo(j, i, None, now));
             continue;
         }
-        if r.phase == Phase::Staged && now.saturating_sub(r.changed) >= UNDO {
+        if r.phase == Phase::Staged && now >= r.due() {
             let id = r.id.clone();
             if r.auto() && !steady {
                 // Its undo hour may have passed while the computer slept.
@@ -1454,13 +1466,7 @@ pub fn check(j: &mut Journal, p: &dyn Host, provider: &dyn Provider, now: u64) -
             .watches
             .retain(|k, _| !k.starts_with(&rule.id) || live.iter().any(|a| k.starts_with(a)));
     }
-    j.data.last_run = Some(now);
-    j.save()?;
-    if j.off_asked() {
-        log.extend(turn_off(j, now)?);
-        run.waiting.clear();
-        run.problems.clear();
-    }
+    auto::end(j, now, &mut run)?;
     Ok(run)
 }
 

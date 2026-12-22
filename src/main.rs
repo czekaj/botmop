@@ -7,7 +7,7 @@ use botmop::removal::Method;
 use botmop::{
     arrival,
     artifact::Kind,
-    copies, disk, git,
+    caller, copies, disk, git,
     inventory::{Options, Scan},
     job,
     journal::{self, Action, Agents, Check, Event, Journal, Rule, Target},
@@ -382,11 +382,16 @@ fn show(cli: &Cli) -> Result<()> {
     let width = crossterm::terminal::size().map_or(80, |s| s.0 as usize);
     // The scan runs on its own, so the screen keeps drawing and reading keys.
     let named = cli.repo.clone();
-    let scan = Scan::start(
-        move |progress| repos(&named, progress),
-        options.clone(),
-        state.clone(),
-    );
+    let scan = || {
+        let named = named.clone();
+        let options = Options {
+            at: botmop::now(),
+            ..options.clone()
+        };
+        let state = journal::load(&journal::location()?)?;
+        let find = move |progress: &mut dyn FnMut(usize)| repos(&named, progress);
+        Ok(Scan::start(find, options, state))
+    };
     let mut report = if interactive && cli.cmd.is_none() {
         if let Some(method) = cli.removal.explicit() {
             method.supported()?;
@@ -395,13 +400,22 @@ fn show(cli: &Cli) -> Result<()> {
             saved: state.default_method,
             explicit: cli.removal.explicit(),
             when_quiet: cli.when_quiet,
+            world: Some(ui::World {
+                dir: dir.clone(),
+                host: Box::new(System),
+                provider: Box::new(Github),
+                system: job::Scheduler::here()?,
+                program: Box::new(job::program),
+                now: Box::new(botmop::now),
+                agent: caller::agent(),
+            }),
         };
-        match ui::browse(scan, !cli.no_motion, start)? {
+        match ui::browse(&scan, !cli.no_motion, start)? {
             ui::Outcome::Quit => return Ok(()),
-            ui::Outcome::Clean(approved) => {
-                return execute_batch(approved, options.at, options.days, cli);
+            ui::Outcome::Clean(approved, at) => {
+                return execute_batch(approved, at, options.days, cli);
             }
-            ui::Outcome::Remove(plans) => {
+            ui::Outcome::Remove(plans, at) => {
                 let mut j = Journal::open(dir)?;
                 let host = maintenance::WithoutApps(&System);
                 let count = plans.len();
@@ -413,7 +427,7 @@ fn show(cli: &Cli) -> Result<()> {
                 for (i, plan) in plans.into_iter().enumerate() {
                     let now = botmop::now();
                     ensure!(
-                        (options.at..=options.at + 900).contains(&now),
+                        (at..=at + 900).contains(&now),
                         "Preview expired. Start a new scan for the remaining worktrees."
                     );
                     println!("[{}/{}] {}", i + 1, count, console::human_path(plan.path()));
@@ -440,12 +454,12 @@ fn show(cli: &Cli) -> Result<()> {
             ui::Outcome::Empty(report) => report,
         }
     } else if progress {
-        match ui::progress::watch(scan, !cli.no_motion)? {
+        match ui::progress::watch(scan()?, !cli.no_motion)? {
             Some(report) => report,
             None => return Ok(()),
         }
     } else {
-        scan.wait()?
+        scan()?.wait()?
     };
     let plan = matches!(cli.cmd, Some(Cmd::Clean { .. } | Cmd::Plan { .. }));
     // A report names the worktrees whose commits the main branch lacks. The
@@ -1160,17 +1174,7 @@ fn run(structured: bool) -> Result<()> {
     let mut failure = error.map(report::failure);
     if result.is_ok() || error.is_some() {
         let turn = Check::turn(&dir);
-        let mut check = Check {
-            at: now,
-            failure: error.map(|e| format!("{e:#}")),
-            ..Check::default()
-        };
-        if let Ok(run) = &result {
-            check.events.clone_from(&run.log);
-            check.waiting.clone_from(&run.waiting);
-            check.problems.clone_from(&run.problems);
-        }
-        check.follow(Check::load(&dir).as_ref());
+        let mut check = job::check(&dir, now, &result);
         if error.is_none() && check.failed_for() >= job::PATIENCE {
             failure = check.trouble().map(|text| report::problem(&text));
         }

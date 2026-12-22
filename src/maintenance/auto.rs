@@ -5,7 +5,12 @@
 //! A worktree that passes is set aside for an hour like any other. When it
 //! fails a check after that, it goes back to its place.
 use super::*;
-use crate::{chats::Records, journal::Project, provider};
+use crate::{
+    chats::Records,
+    journal::{Auto, Project},
+    provider,
+};
+use std::sync::atomic::AtomicUsize;
 
 /// After a longer gap someone may have just come back, so the next check
 /// decides.
@@ -126,8 +131,13 @@ fn unmerged(t: &Tree, base: &str, e: anyhow::Error) -> anyhow::Error {
 
 /// Check one worktree in full. The quick checks come first, because most
 /// worktrees wait for the same reason hour after hour.
-fn look(j: &State, rule: &Rule, t: &Tree, main_chat: bool, ctx: &Contexts<'_>) -> Result<Ready> {
-    let (a, now) = (&ctx.initial, ctx.now);
+fn look(j: &State, rule: &Rule, t: &Tree, main_chat: bool, seen: &Seen<'_>) -> Result<Ready> {
+    let Seen {
+        a,
+        provider,
+        now,
+        reading,
+    } = *seen;
     let Action::Merged {
         base,
         agents: Some(Agents { days, .. }),
@@ -161,7 +171,7 @@ fn look(j: &State, rule: &Rule, t: &Tree, main_chat: bool, ctx: &Contexts<'_>) -
     }
     let carried = carried::find(t)?;
     t.check_beside(&carried)?;
-    let proof = merge_proof(t, rule, ctx.provider, now, None).map_err(|e| unmerged(t, base, e))?;
+    let proof = merge_proof(t, rule, provider, now, None).map_err(|e| unmerged(t, base, e))?;
     if let Some(days) = proof.waiting(now) {
         let all = LOCAL_WAIT / DAY;
         let text = format!("In {base} for {days} of {all} days");
@@ -186,14 +196,153 @@ fn look(j: &State, rule: &Rule, t: &Tree, main_chat: bool, ctx: &Contexts<'_>) -
     }
     removable(&row)?;
     let bytes = Some(row.usage.estimate());
+    let latest = chat.max(j.session_end(t)).unwrap_or(0);
+    let latest = latest.max(row.usage.latest);
     let generated = verified(row);
-    let (digest, _) = read_files(t, t.owner, &generated, rule)?;
+    let (digest, _) = read_files(t, t.owner, &generated, rule, reading)?;
     Ok(Ready {
         proof,
         digest,
         generated,
         bytes,
+        latest,
     })
+}
+/// What one look at the computer and GitHub has to go by.
+struct Seen<'a> {
+    a: &'a Activity,
+    provider: &'a dyn Provider,
+    now: u64,
+    reading: Reading,
+}
+
+/// A worktree that the setting would take now.
+#[derive(Debug, Clone)]
+pub struct Goes {
+    pub tree: Tree,
+    pub bytes: u64,
+    /// When something last used it.
+    pub latest: u64,
+}
+/// What a preview found out so far.
+#[derive(Debug)]
+pub enum Step {
+    /// How many worktrees it checks.
+    Total(usize),
+    Goes(Goes),
+    Waits(Waiting),
+    Problem(String),
+}
+/// Look what the setting would take now, without changing anything. It checks
+/// several worktrees at a time and tells `each` as it goes. The setting also
+/// learns where its projects are on GitHub.
+pub fn preview(
+    state: &State,
+    auto: &mut Auto,
+    host: &dyn Host,
+    provider: &(dyn Provider + Sync),
+    now: u64,
+    stop: &AtomicBool,
+    each: &(dyn Fn(Step) + Sync),
+) {
+    let a = &host.snapshot().without_apps();
+    let mut all = vec![];
+    for project in &mut auto.projects {
+        follow_one(project, provider);
+    }
+    for project in &auto.projects {
+        let rule = auto.rule(project);
+        match rule.valid().and_then(|_| git::list(&rule.repo)) {
+            Ok(trees) => {
+                let trees = trees.collect::<Vec<_>>();
+                let main_chat = in_main(&a.chats, &project.repo, &trees, now);
+                let covered = trees.into_iter().flatten().filter(|t| rule.covers(t));
+                all.extend(covered.map(|t| (rule.clone(), t, main_chat)));
+            }
+            Err(e) => each(Step::Problem(unlisted(project, &e))),
+        }
+    }
+    each(Step::Total(all.len()));
+    let next = AtomicUsize::new(0);
+    let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
+    std::thread::scope(|scope| {
+        for _ in 0..workers.min(8).min(all.len()) {
+            scope.spawn(|| {
+                let seen = Seen {
+                    a,
+                    provider,
+                    now,
+                    // After the yes, each one is read in full.
+                    reading: Reading::Quick,
+                };
+                while let Some((rule, t, main_chat)) = all.get(next.fetch_add(1, Relaxed))
+                    && !stop.load(Relaxed)
+                {
+                    each(match look(state, rule, t, *main_chat, &seen) {
+                        Ok(ready) => Step::Goes(Goes {
+                            tree: t.clone(),
+                            bytes: ready.bytes.unwrap_or(0),
+                            latest: ready.latest,
+                        }),
+                        Err(e) => Step::Waits(Waiting::new(t, &e)),
+                    });
+                }
+            });
+        }
+    });
+}
+fn unlisted(project: &Project, e: &anyhow::Error) -> String {
+    format!("Can't check {}. {e:#}", project.repo.display())
+}
+/// The list that a person said yes to.
+#[derive(Default)]
+pub struct Looked {
+    pub goes: BTreeSet<String>,
+    /// What the preview said about the others, by the worktree's ID.
+    pub waits: BTreeMap<String, Waiting>,
+    /// Set it to end after the worktree that is being moved.
+    pub stop: AtomicBool,
+    /// How many of those that go were set aside or stayed after all.
+    pub done: AtomicUsize,
+}
+/// The first check, right after a person said yes. It sets aside only what
+/// they saw, and checks each of those again.
+pub fn first(
+    j: &mut Journal,
+    host: &dyn Host,
+    provider: &dyn Provider,
+    now: u64,
+    looked: &Looked,
+) -> Result<Run> {
+    ensure!(!j.data.paused, "{}", policy::describe("paused"));
+    ensure!(
+        j.data.last_run.is_none_or(|last| last <= now),
+        "clock moved backwards, review held receipts"
+    );
+    let host = WithoutApps(host);
+    let ctx = Contexts {
+        initial: host.snapshot(),
+        processes: &host,
+        provider,
+        now,
+        looked: Some(looked),
+    };
+    let mut out = Run::default();
+    follow(j, provider)?;
+    run(j, &ctx, &mut out)?;
+    end(j, now, &mut out)?;
+    Ok(out)
+}
+/// Note that a check ran. Someone may have turned the setting off meanwhile.
+pub(super) fn end(j: &mut Journal, now: u64, out: &mut Run) -> Result<()> {
+    j.data.last_run = Some(now);
+    j.save()?;
+    if j.off_asked() {
+        out.log.extend(turn_off(j, now)?);
+        out.waiting.clear();
+        out.problems.clear();
+    }
+    Ok(())
 }
 
 /// Follow a project whose repository on GitHub or main branch has a new name.
@@ -236,14 +385,19 @@ pub(super) fn run(j: &mut Journal, ctx: &Contexts<'_>, out: &mut Run) -> Result<
         return Ok(());
     };
     let steady = steady(&j.data, now);
+    let seen = Seen {
+        a: &ctx.initial,
+        provider: ctx.provider,
+        now,
+        reading: Reading::Full,
+    };
     for project in &auto.projects {
         let rule = auto.rule(project);
         let listed = rule.valid().and_then(|_| git::list(&rule.repo));
         let trees = match listed {
             Ok(listed) => listed.collect::<Vec<_>>(),
             Err(e) => {
-                let place = project.repo.display();
-                out.problems.push(format!("Can't check {place}. {e:#}"));
+                out.problems.push(unlisted(project, &e));
                 continue;
             }
         };
@@ -259,11 +413,18 @@ pub(super) fn run(j: &mut Journal, ctx: &Contexts<'_>, out: &mut Run) -> Result<
             if !rule.covers(&t) || t.path.starts_with(&j.dir) {
                 continue;
             }
-            if j.off_asked() {
+            if j.off_asked() || ctx.looked.is_some_and(|l| l.stop.load(Relaxed)) {
                 return Ok(());
             }
-            let ready = look(&j.data, &rule, &t, main_chat, ctx).and_then(|ready| {
-                ensure!(steady, "next_check");
+            if let Some(known) = ctx.looked.and_then(|l| l.waits.get(&t.id())) {
+                out.waiting.push(known.clone());
+                continue;
+            }
+            let ready = look(&j.data, &rule, &t, main_chat, &seen).and_then(|ready| {
+                match ctx.looked {
+                    Some(looked) => ensure!(looked.goes.contains(&t.id()), "not_listed"),
+                    None => ensure!(steady, "next_check"),
+                }
                 Ok(ready)
             });
             let taken = j.data.receipts.len();
@@ -279,6 +440,11 @@ pub(super) fn run(j: &mut Journal, ctx: &Contexts<'_>, out: &mut Run) -> Result<
                     }
                     out.waiting.push(Waiting::new(&t, &e));
                 }
+            }
+            if let Some(looked) = ctx.looked
+                && looked.goes.contains(&t.id())
+            {
+                looked.done.fetch_add(1, Relaxed);
             }
         }
     }

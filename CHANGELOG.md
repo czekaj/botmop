@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.3.11
+
+- Turn on automatic cleanup with three keys. Press `a` in `botmop`, choose your projects with Enter, look over the list and press `y`. Botmop then checks every hour and removes Codex and Claude Code worktrees that are merged, unused and quiet for three days. Your branches stay.
+- Leave the setup to Botmop. It installs its own background job, repairs it with `r` when it stops, and removes it when you turn automatic cleanup off with `x`. It needs no session hooks and no rule for each folder.
+- See when it last ran, what it removed and what waits, with `a` again. `u` brings worktrees back: all of them in the first hour, and later one at a time with the local files Botmop copied.
+- Keep a worktree with a `.env` file, a key or a database until you decide. Test reports, coverage and logs are copied for 30 days, or the time you chose, and then go.
+- Say yes yourself. When Codex or Claude Code opens Botmop, it can look at the list but can’t turn automatic cleanup on.
+- Hear about a new project once. It waits until you add it.
+- Show more worktrees in the list. The gaps between lines go away when the list needs the room.
+- Show “In use” or “Open chat” for a worktree that was also used recently. The list said “0 of 3 days idle” before.
+- Clean large installs in less time. Botmop reads several files at once when it checks what they hold.
+- Say “Has packages that Botmop can’t verify” when a worktree stays because of files in `node_modules` that no install accounts for. It read “Extra files or directories” before.
+- Say “Git tracks a file over 128 MB, which Botmop doesn’t check” for such a worktree. It read “metadata file too large” before.
+- Stay on this version or a later one while automatic cleanup is on. An earlier Botmop refuses to open a journal with this setting. Rules you approved before keep working, and the new background job runs them too.
+
 ## 0.3.10
 
 - Nothing changes in how Botmop cleans up. This version prepares the background job for automatic cleanup, and no command or screen installs it yet.

@@ -1,6 +1,7 @@
 use super::*;
 use crate::console::{days as days_label, label, unmerged_brief, unmerged_short};
 use anyhow::Context;
+use automatic::{Automatic, Banner, Flow};
 use botmop::{
     copies,
     disk::Usage,
@@ -50,6 +51,10 @@ pub(super) struct Browser {
     /// Follow the selected checkout as results arrive. Until the first
     /// selection, show the top of the list.
     anchor: Option<String>,
+    /// What the list says about automatic cleanup.
+    pub(super) banner: Banner,
+    /// What just happened there.
+    pub(super) notice: Option<String>,
 }
 
 impl Browser {
@@ -190,7 +195,11 @@ impl Browser {
         let prompt = if self.editing {
             Line::from(span(format!("Find   {}▏", self.search), t.accent))
         } else if rows.is_empty() {
-            Line::from(span("No matches. Esc clears the filter.", t.wait))
+            Line::from(if report.rows.is_empty() {
+                span("No worktrees", t.muted)
+            } else {
+                span("No matches. Esc clears the filter.", t.wait)
+            })
         } else if !finished.is_empty() {
             let size = Usage::together(finished.iter().map(|(r, _)| &r.usage));
             Line::from(vec![
@@ -209,14 +218,41 @@ impl Browser {
             Line::from(span("No finished worktrees yet", t.muted))
         };
         let tall = area.height >= 17;
-        let top = if tall { 3 } else { 2 };
+        let mut top = if tall { 3 } else { 2 };
         let width = area.width as usize;
+        let mut under = None;
+        match &self.banner {
+            // The keys at the bottom have it in a short window.
+            Banner::Hidden => {}
+            Banner::Off | Banner::On(_) if !tall => {}
+            Banner::Off => under = Some(("Turn on automatic cleanup", String::new())),
+            Banner::On(more) => under = Some(("Automatic cleanup is on", more.clone())),
+            Banner::Trouble(text, fix) => {
+                let text = Paragraph::new(span(safe(text), t.wait)).wrap(Wrap { trim: true });
+                let height = text.line_count(area.width.saturating_sub(3)) as u16;
+                let start = top - 1;
+                f.render_widget(span(" ! ", t.wait), row(area, start));
+                let place = Rect::new(area.x + 3, area.y + start, area.width - 3, height);
+                f.render_widget(text, place.intersection(area));
+                let fix = Line::from(vec![span(" r ", t.accent), span(*fix, t.title)]);
+                f.render_widget(fix, row(area, start + height));
+                top = start + height + if tall { 2 } else { 1 };
+            }
+        }
         let status_width = if width >= 62 { 22 } else { 0 };
         // A narrow window needs its other line for the status.
         let note = report.notes.first().filter(|_| status_width == 0);
         let foot = if tall { 4 } else { 2 } + u16::from(note.is_some());
-        let [_, list, foot] = Layout::vertical([Length(top + 2), Min(1), Length(foot)]).areas(area);
+        let head = top + 2 + u16::from(under.is_some());
+        let [_, list, foot] = Layout::vertical([Length(head), Min(1), Length(foot)]).areas(area);
         f.render_widget(prompt, row(area, top));
+        if let Some((text, more)) = under {
+            let mut line = Line::from(vec![span(" a ", t.accent), span(text, t.title)]);
+            if !more.is_empty() {
+                line.push_span(span(format!("  ·  {more}"), t.muted));
+            }
+            f.render_widget(line, row(area, top + 1));
+        }
         let items = rows.iter().enumerate().map(|(i, r)| {
             let focus = self.index == i;
             let skipped = self.excluded.contains(&r.id);
@@ -275,6 +311,8 @@ impl Browser {
         // stays on the card until requested.
         let info = if self.editing {
             String::new()
+        } else if let Some(notice) = &self.notice {
+            safe(notice)
         } else if !self.search.is_empty() {
             format!("Filter   {}    esc clears", self.search)
         } else if let Some(path) = &self.project {
@@ -330,6 +368,13 @@ impl Browser {
                         },
                     ),
                     ("q", "quit"),
+                    (
+                        "a",
+                        match self.banner {
+                            Banner::Off | Banner::On(_) if !tall => "automatic",
+                            _ => "",
+                        },
+                    ),
                     ("s", "sort"),
                     ("p", "projects"),
                     ("/", "find"),
@@ -406,14 +451,16 @@ pub struct Start {
     pub explicit: Option<Method>,
     /// Also offer the folders that wait for an app to quit.
     pub when_quiet: bool,
+    /// For the screens of automatic cleanup.
+    pub world: Option<World>,
 }
 
 /// How a visit to the list ended.
 pub enum Outcome {
     Quit,
-    /// The person approved these folders.
-    Clean(cleanup::Approved),
-    Remove(Vec<Checkout>),
+    /// The person approved these folders, from a list of this time.
+    Clean(cleanup::Approved, u64),
+    Remove(Vec<Checkout>, u64),
     /// There was no worktree to list.
     Empty(Report),
 }
@@ -516,7 +563,7 @@ fn checkout_review(
 
 /// Open the list as soon as the worktrees are known, and fill each row in when
 /// its check ends. Only completed rows can enter review.
-pub fn browse(scan: Scan, motion: bool, start: Start) -> Result<Outcome> {
+pub fn browse(scan: &dyn Fn() -> Result<Scan>, motion: bool, start: Start) -> Result<Outcome> {
     let dir = journal::location()?;
     let cache = std::sync::Arc::new(Comparisons::load(&dir));
     let result = show(scan, motion, start, cache.clone());
@@ -525,11 +572,13 @@ pub fn browse(scan: Scan, motion: bool, start: Start) -> Result<Outcome> {
 }
 
 fn show(
-    scan: Scan,
+    look: &dyn Fn() -> Result<Scan>,
     motion: bool,
-    start: Start,
+    mut start: Start,
     cache: std::sync::Arc<Comparisons>,
 ) -> Result<Outcome> {
+    let scan = look()?;
+    let mut auto = start.world.take().map(Automatic::new).transpose()?;
     let mut ui = Ui::open()?;
     let mut b = Browser {
         when_quiet: start.when_quiet,
@@ -576,7 +625,7 @@ fn show(
                 scan = None;
                 b.checking = None;
                 b.commits.limit = 6;
-                if view.rows.is_empty() {
+                if view.rows.is_empty() && !auto.as_ref().is_some_and(|a| a.on() || a.active()) {
                     return Ok(Outcome::Empty(view));
                 }
             } else {
@@ -584,6 +633,41 @@ fn show(
             }
         }
         let report = &view;
+        if let Some(auto) = auto.as_mut().filter(|a| a.active()) {
+            let mut flow = auto.poll()?;
+            if flow == Flow::Stay {
+                let live = scan.is_some();
+                let wait = auto.wait(motion).or(live.then(|| progress::tick(motion)));
+                let key = ui.turn(wait, &mut |f, area, t| {
+                    auto.draw(f, area, t, &report.rows, live, &mut spin)
+                })?;
+                spin.calc_next();
+                if let Some(key) = key {
+                    flow = auto.key(key, &report.rows, live)?;
+                }
+            }
+            let again = match flow {
+                Flow::Quit => break,
+                Flow::Stay => false,
+                Flow::Scan => true,
+                Flow::List => {
+                    b.notice = auto.notice.take();
+                    std::mem::take(&mut auto.changed)
+                }
+            };
+            if again {
+                scan = Some(look()?);
+                listed = false;
+                view.rows.clear();
+                b.index = 0;
+                b.anchor = None;
+            }
+            continue;
+        }
+        if let Some(auto) = &mut auto {
+            auto.poll()?;
+            b.banner = auto.banner(&report.rows);
+        }
         if let Some(live) = scan.as_ref().filter(|_| report.rows.is_empty()) {
             let status = progress::Status::of(&live.tally);
             ui.terminal
@@ -628,6 +712,7 @@ fn show(
         if key == Key::Null {
             break;
         }
+        b.notice = None;
         if b.editing {
             match key {
                 Key::Char(c) if !c.is_control() => b.search.push(c),
@@ -677,6 +762,16 @@ fn show(
             Key::Esc if b.details => b.details = false,
             Key::Esc if !b.search.is_empty() => b.search.clear(),
             Key::Esc => b.project = None,
+            Key::Char('a') if !b.details => {
+                if let Some(auto) = &mut auto {
+                    auto.open();
+                }
+            }
+            Key::Char('r') if !b.details => {
+                if let Some(auto) = &mut auto {
+                    auto.repair();
+                }
+            }
             Key::Char('p') if !b.details => {
                 selected_project = b.project.clone();
                 overview = true;
@@ -693,7 +788,9 @@ fn show(
                     continue;
                 }
                 match checkout_review(&mut ui, &finished, report.days, &report.notes)? {
-                    form::Decision::Next(plan) => return Ok(Outcome::Remove(plan)),
+                    form::Decision::Next(plan) => {
+                        return Ok(Outcome::Remove(plan, report.scanned_at));
+                    }
                     form::Decision::Cancel => break,
                     form::Decision::Back => {}
                 }
@@ -756,7 +853,9 @@ fn show(
                     notes: &report.notes,
                 };
                 match cleanup::pick(&mut ui, batch, motion)? {
-                    form::Decision::Next(batch) => return Ok(Outcome::Clean(batch)),
+                    form::Decision::Next(batch) => {
+                        return Ok(Outcome::Clean(batch, report.scanned_at));
+                    }
                     form::Decision::Cancel => break,
                     form::Decision::Back => {}
                 }

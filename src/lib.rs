@@ -4,6 +4,7 @@
 pub mod activity;
 pub mod arrival;
 pub mod artifact;
+pub mod caller;
 pub mod carried;
 pub mod chats;
 pub mod clock;

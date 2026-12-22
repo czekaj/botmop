@@ -115,7 +115,7 @@ dependencies = [
 
 [[package]]
 name = "botmop"
-version = "0.3.10"
+version = "0.3.11"
 dependencies = [
  "anyhow",
  "blake3",

@@ -190,6 +190,6 @@ Both interactive removal and the [merged PR rule](automation.md#merged-pull-requ
 
 **Keep the state directory while receipts are pending.** It can contain staged files and [copies of local files](#local-files), which may include secrets. The default is `~/.local/state/botmop`, or `$XDG_STATE_HOME/botmop` when set. The journal stores paths, file identities, commit IDs, content hashes, rules, hashed session IDs and decisions.
 
-The scanner runs locally, without telemetry or builds. It reads the folders and dates of your [Claude Code and Codex chats](#chats), and never what was said. Only a rule for merged PRs contacts GitHub. It uses `gh` to read repository and PR metadata, including source branch names.
+The scanner runs locally, without telemetry or builds. It reads the folders and dates of your [Claude Code and Codex chats](#chats), and never what was said. Only [automatic cleanup](automation.md#turn-on-automatic-cleanup) and a rule for merged PRs contact GitHub. They use `gh` to read repository and PR metadata, including source branch names.
 
 Before uninstalling, [stop the hourly job](automation.md#change-or-stop-automation), remove hooks you configured and resolve pending receipts. Restore any worktree whose local files you still need first. Deleting the state directory deletes their copies.
