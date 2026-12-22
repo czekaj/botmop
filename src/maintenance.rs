@@ -496,19 +496,37 @@ fn moved_matches(a: &Tree, b: &Tree) -> bool {
     }
     &copy == b
 }
-/// Read every file of a checkout that a rule removes whole. Only an agent's
-/// may hold what its tool copied from the main checkout, which is returned.
+/// What a checkout that a rule removes whole may hold besides the work and
+/// the `generated` folders.
+#[derive(Default)]
+struct Extras {
+    /// What an agent's tool copied from the main checkout.
+    carried: Manifest,
+    /// The other ignored files, for a rule that copies those first.
+    ignored: Manifest,
+}
+/// Read every file of a checkout that a rule removes whole.
 fn read_files(
     t: &Tree,
     owner: Owner,
     generated: &BTreeMap<PathBuf, String>,
-) -> Result<(String, Manifest)> {
-    if owner == Owner::Git {
-        return Ok((t.pristine(generated)?, Manifest::default()));
+    rule: &Rule,
+) -> Result<(String, Extras)> {
+    let mut extras = Extras::default();
+    if owner != Owner::Git {
+        extras.carried = carried::find(t)?;
     }
-    let carried = carried::find(t)?;
-    let digest = t.pristine_beside(generated, &carried)?;
-    Ok((format!("{digest}-{}", carried.digest), carried))
+    if rule.copies_ignored() {
+        extras.ignored = carried::ignored(t, generated, &extras.carried)?;
+    }
+    let mut digest = t.pristine_beside(generated, &extras.carried, &extras.ignored)?;
+    for part in [&extras.carried.digest, &extras.ignored.digest] {
+        if !part.is_empty() {
+            digest.push('-');
+            digest.push_str(part);
+        }
+    }
+    Ok((digest, extras))
 }
 struct Contexts<'a> {
     initial: Activity,
@@ -546,7 +564,7 @@ fn stage_checkout(
     );
     ensure!(
         merge_proof(t, rule, ctx.provider, now)? == proof
-            && read_files(t, t.owner, &generated)?.0 == digest,
+            && read_files(t, t.owner, &generated, rule)?.0 == digest,
         "merge or files changed"
     );
     check_idle(j, ctx.processes, t, &t.path)?;
@@ -574,7 +592,7 @@ fn stage_checkout(
     let current = git::lookup(&t.repo, &j.stage(&id))?;
     ensure!(
         moved_matches(t, &current)
-            && read_files(&current, t.owner, &generated)?.0 == digest
+            && read_files(&current, t.owner, &generated, rule)?.0 == digest
             && disk::vacant(&t.path),
         "staged checkout changed"
     );
@@ -788,7 +806,7 @@ fn purge(j: &mut Journal, i: usize, ctx: &Contexts<'_>) -> Result<()> {
     let current = git::lookup(&t.repo, &staged)?;
     ensure!(
         moved_matches(t, &current)
-            && read_files(&current, t.owner, &retire.generated)?.0 == retire.digest,
+            && read_files(&current, t.owner, &retire.generated, &rule)?.0 == retire.digest,
         "staged checkout changed"
     );
     let proof = merge_proof(&current, &rule, ctx.provider, ctx.now)?;
@@ -797,7 +815,7 @@ fn purge(j: &mut Journal, i: usize, ctx: &Contexts<'_>) -> Result<()> {
         "merge changed"
     );
     reference(&current, &retire.recovery_ref)?;
-    let (digest, carried) = read_files(&current, t.owner, &retire.generated)?;
+    let (digest, extras) = read_files(&current, t.owner, &retire.generated, &rule)?;
     ensure!(
         current.refresh()? == current && digest == retire.digest,
         "checkout changed"
@@ -821,9 +839,12 @@ fn purge(j: &mut Journal, i: usize, ctx: &Contexts<'_>) -> Result<()> {
         j.data.receipts[i].phase == Phase::Staged && disk::vacant(&t.path),
         "original path reused"
     );
-    // The main checkout has these files too, but may not have them for long.
-    let generated = |rel: &Path| retire.generated.contains_key(rel);
-    copies::save(&j.dir, &r.id, &current, &generated, ctx.now)?;
+    // The main checkout has some of these files too, but may not have them for
+    // long. Nothing else has the other ignored ones.
+    let caches = copies::caches(&current, &extras.ignored);
+    let rebuilt = |rel: &Path| retire.generated.contains_key(rel) || caches.contains(rel);
+    let saved = copies::save(&j.dir, &r.id, &current, &rebuilt, ctx.now)?;
+    copies::complete(saved.as_ref(), &extras.ignored, &caches)?;
     // Scheduled removal covers only the generated folders in the rule.
     let before = disk::settled(&j.dir)?;
     let ended = j.data.release_time(t);
@@ -837,20 +858,28 @@ fn purge(j: &mut Journal, i: usize, ctx: &Contexts<'_>) -> Result<()> {
         merged()?;
         disk::discard(&folder, &frozen)?;
     }
-    if !carried.entries.is_empty() {
+    let Extras { carried, ignored } = extras;
+    if !carried.entries.is_empty() || !ignored.entries.is_empty() {
         check_idle(j, ctx.processes, &current, &t.path)?;
         no_session_since(j, t, ended)?;
         merged()?;
         // Deleting the folders above took a while. The main checkout must
-        // still have each of these, because it keeps the only other one.
+        // still have each of the carried ones, because it keeps the only
+        // other one.
         ensure!(
-            carried::find(&current)?.digest == carried.digest,
+            carried.entries.is_empty() || carried::find(&current)?.digest == carried.digest,
             "copy_changed"
         );
-        // The copy has these too, and the last look comes after they went.
+        // The copy has all of these too, and the last look comes after they
+        // went. A file that changed since it was read stops the deletion.
         copies::unchanged(&j.dir, &r.id, &staged)
             .with_context(|| format!("Recover with botmop restore {}", r.id))?;
-        disk::discard(&staged, &carried)?;
+        // An ignored folder can hold a carried file, so the folder goes last.
+        for extra in [&carried, &ignored] {
+            if !extra.entries.is_empty() {
+                disk::discard(&staged, extra)?;
+            }
+        }
     }
     let checks = Final {
         host: ctx.processes,
@@ -1067,7 +1096,7 @@ fn run_rule(
                 let ready = row.outputs.into_iter().filter(|o| o.reason == "ready");
                 generated.extend(ready.filter_map(|o| o.target).map(|t| (t.rel, t.digest)));
             }
-            let (digest, _) = read_files(t, t.owner, &generated)?;
+            let (digest, _) = read_files(t, t.owner, &generated, rule)?;
             let proof = merge_proof(t, rule, ctx.provider, now)?;
             let mut seen = serde_json::to_vec(&(t, &proof.evidence, &digest, &generated))?;
             if agents.is_some() {

@@ -107,6 +107,11 @@ pub enum Action {
         /// know this field finds no repository in `remote` and skips the rule.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         local: bool,
+        /// Ignored files that Botmop can't verify go too, once it has a copy
+        /// of them. An earlier Botmop that doesn't know this field drops it
+        /// and keeps such a worktree.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        ignored: bool,
     },
 }
 /// The Codex and Claude Code worktrees that a merged rule covers.
@@ -144,6 +149,11 @@ impl Rule {
             && self.repo_id == t.repo_id
             && t.path.starts_with(&self.root)
             && t.path != self.root
+    }
+    /// Whether ignored files that Botmop can't verify go with a worktree once
+    /// it has a copy of them.
+    pub fn copies_ignored(&self) -> bool {
+        matches!(self.action, Action::Merged { ignored: true, .. })
     }
     /// Whether an earlier Botmop dropped a part of this rule that it doesn't
     /// know. The rule covers nothing then.

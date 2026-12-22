@@ -106,6 +106,7 @@ Worktree IDs start with `W`. A unique prefix works. Use full IDs for receipts (`
 | `auto merged --root DIR --prefix agent/ --base main` | Preview a GitHub merge rule |
 | `auto merged --local …` | Preview one for [merges on this computer](automation.md#merges-on-this-computer), without pull requests |
 | `auto merged --agents --any-branch --days 3 …` | Preview one for [Codex and Claude Code worktrees](automation.md#finished-codex-and-claude-code-worktrees) on every branch. Use `--prefix` to cover only some. |
+| `auto merged --copy-ignored …` | Preview one that [copies other ignored files](automation.md#copy-other-ignored-files) and then removes them with the worktree |
 | `auto disable <RULE_ID>` | Revoke a rule and hold its staged worktrees |
 | `status` | See the last run and any failure, rules, queued folders, pins and pending receipts |
 | `run` | Process all queued folders and enabled rules once |

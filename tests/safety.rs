@@ -156,8 +156,11 @@ impl Fixture {
     /// the one in the image. So it is pointed at this copy, as an install in
     /// this place leaves it.
     fn pnpm() -> Option<Self> {
-        let f = Self::real("pnpm", &["node_modules"])?;
-        let built = PathBuf::from(std::env::var_os("BOTMOP_REAL_OUTPUT")?).join("pnpm");
+        Self::pnpm_at("pnpm")
+    }
+    fn pnpm_at(project: &str) -> Option<Self> {
+        let f = Self::real(project, &["node_modules"])?;
+        let built = PathBuf::from(std::env::var_os("BOTMOP_REAL_OUTPUT")?).join(project);
         f.store_moved(&built, &f.tree.path);
         Some(f)
     }
@@ -377,6 +380,7 @@ impl Fixture {
             generated: true,
             agents: None,
             local: false,
+            ignored: false,
         });
         let provider = Local {
             merged: self.now,
@@ -652,6 +656,7 @@ fn retired(f: &mut Fixture, generated: bool) -> bool {
         generated,
         agents: None,
         local: false,
+        ignored: false,
     });
     let provider = Local {
         merged: f.now,
@@ -931,6 +936,46 @@ fn browser_consumers_block_removal() {
     f.put("node_modules/.cache/playwright/.links/consumer", "other");
     assert!(candidate().is_none());
 }
+/// A package can bring others in its own download, and npm records no checksum
+/// for those.
+#[test]
+fn npm_accepts_packages_that_another_brings_in_its_download() {
+    let lock = |place: &str, mark: &str| {
+        format!(
+            r#"{{"lockfileVersion":3,"packages":{{"node_modules/demo":{{"version":"1.0.0","integrity":"sha512-ZGVtbw==","resolved":"https://example.invalid/demo.tgz"}},"{place}":{{"version":"2.0.0"{mark}}}}}}}"#
+        )
+    };
+    let inside = "node_modules/demo/node_modules/inner";
+    let brought = r#","inBundle":true"#;
+    for (place, tracked, installed, version, expected) in [
+        (inside, brought, brought, "2.0.0", "ready"),
+        (inside, brought, brought, "2.0.1", "installed_version"),
+        (inside, brought, "", "2.0.0", "lock_mismatch"),
+        (inside, "", brought, "2.0.0", "lock_mismatch"),
+        (inside, "", "", "2.0.0", "lock_mismatch"),
+        // Nothing around it has a checksum that covers it.
+        (
+            "node_modules/inner",
+            brought,
+            brought,
+            "2.0.0",
+            "lock_mismatch",
+        ),
+    ] {
+        let mut f = Fixture::new();
+        f.put("package-lock.json", &lock(place, tracked));
+        git(&f.tree.path, &["add", "package-lock.json"]);
+        git(&f.tree.path, &["commit", "-m", "Tracked package lock"]);
+        f.tree = f.tree.refresh().unwrap();
+        f.put("node_modules/demo/package.json", r#"{"version":"1.0.0"}"#);
+        let package = format!(r#"{{"version":"{version}"}}"#);
+        f.put(&format!("{place}/package.json"), &package);
+        let record = lock(place, installed);
+        f.put("node_modules/.package-lock.json", &record);
+        let found = f.downloads().outputs[0].reason.clone();
+        assert_eq!(found, expected, "{place} {tracked} {installed} {version}");
+    }
+}
 #[test]
 fn npm_accepts_its_own_links_and_caches_but_nothing_else() {
     let mut f = Fixture::new();
@@ -975,6 +1020,75 @@ fn npm_accepts_its_own_links_and_caches_but_nothing_else() {
     fs::hard_link(&program, &outside).unwrap();
     assert_eq!(reason(), "unsafe_entry");
     fs::remove_file(&outside).unwrap();
+
+    // A package can ship a sample of its settings. Real settings, a sample
+    // anywhere else and one written after the install stay.
+    for name in [".env.sample", ".env.example"] {
+        let shipped = f.put(&format!("node_modules/demo/{name}"), "KEY=");
+        let file = fs::File::options().write(true).open(&shipped).unwrap();
+        file.set_modified(SystemTime::now() + Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(reason(), "later_writes");
+        // Even in the same second.
+        let path = root.join(".package-lock.json");
+        let ended = path.metadata().unwrap().modified().unwrap();
+        let since = ended.duration_since(std::time::UNIX_EPOCH).unwrap();
+        let start = ended - Duration::from_nanos(since.subsec_nanos().into());
+        let record = fs::File::options().write(true).open(&path).unwrap();
+        record.set_modified(start).unwrap();
+        file.set_modified(start + Duration::from_nanos(1)).unwrap();
+        assert_eq!(reason(), "later_writes");
+        file.set_modified(start).unwrap();
+        assert_eq!(reason(), "ready");
+        record.set_modified(ended).unwrap();
+        age(&shipped);
+        assert_eq!(reason(), "ready");
+        fs::remove_file(shipped).unwrap();
+        // A folder inside a package isn't one the install lists, even with a
+        // package file of its own.
+        age(&f.put("node_modules/demo/bin/package.json", "{}"));
+        for file in [
+            "node_modules/demo/.env".into(),
+            "node_modules/demo/.env.local".into(),
+            format!("node_modules/{name}"),
+            format!("node_modules/demo/bin/{name}"),
+            format!("node_modules/demo/{name}/key.pem"),
+        ] {
+            let found = f.install_reason_with("node_modules", &file, "KEY=mine");
+            assert_eq!(found, "sensitive_file", "{file}");
+        }
+        fs::remove_file(root.join("demo/bin/package.json")).unwrap();
+        fs::remove_dir(root.join("demo").join(name)).unwrap();
+        let mine = format!("node_modules/mine/{name}");
+        age(&f.put("node_modules/mine/package.json", "{}"));
+        age(&f.put(&mine, "KEY=mine"));
+        assert_eq!(reason(), "sensitive_file");
+        fs::remove_dir_all(root.join("mine")).unwrap();
+    }
+    assert_eq!(reason(), "ready");
+
+    // A package names its folders as it likes. The files in them are still
+    // checked, and so is such a folder outside the packages.
+    for (folder, file, expected) in [
+        ("demo/Log", "read.js", "ready"),
+        ("demo/bin/key", "read.js", "ready"),
+        ("demo/Log", "notes.db", "sensitive_file"),
+        ("demo/.aws", "config", "sensitive_file"),
+        ("secrets", "notes.txt", "sensitive_file"),
+        (".tmp/secrets", "notes.txt", "sensitive_file"),
+    ] {
+        let path = format!("node_modules/{folder}/{file}");
+        let found = f.install_reason_with("node_modules", &path, "mine");
+        assert_eq!(found, expected, "{path}");
+        fs::remove_dir(root.join(folder)).unwrap();
+    }
+    let late = f.put("node_modules/demo/Log/read.js", "mine");
+    let file = fs::File::options().write(true).open(&late).unwrap();
+    file.set_modified(SystemTime::now() + Duration::from_secs(5))
+        .unwrap();
+    assert_eq!(reason(), "later_writes");
+    fs::remove_dir_all(root.join("demo/Log")).unwrap();
+    assert_eq!(reason(), "ready");
 
     // Caches are written after the install and follow their own rules.
     f.put(
@@ -1428,6 +1542,20 @@ fn a_changed_pnpm_install_keeps_its_worktree_and_says_why() {
     age(&data);
     assert_eq!(reason(top), "sensitive_file");
     fs::remove_file(&data).unwrap();
+    // It can also ship a sample of its settings, which real ones aren't.
+    let nested = "node_modules/.pnpm/vue@3.5.22/node_modules/vue/dist/package.json";
+    age(&f.put(nested, "{}"));
+    for (name, expected) in [
+        (".env.sample", "ready"),
+        (".env", "sensitive_file"),
+        ("dist/.env.sample", "sensitive_file"),
+        ("../.env.sample", "sensitive_file"),
+    ] {
+        let file = format!("node_modules/.pnpm/vue@3.5.22/node_modules/vue/{name}");
+        let found = f.install_reason_with(top, &file, "KEY=");
+        assert_eq!(found, expected, "{name}");
+    }
+    fs::remove_file(f.tree.path.join(nested)).unwrap();
     // A write in the second the install ended, after pnpm's record.
     let index = vue.join("index.js");
     let lock = f.tree.path.join("node_modules/.pnpm/lock.yaml");
@@ -1481,16 +1609,122 @@ fn a_changed_pnpm_install_keeps_its_worktree_and_says_why() {
     assert_eq!(pnpm_installs(&f), both("missing_install_record"));
     fs::rename(&aside, &record).unwrap();
 
-    // A store that the record doesn't name is no part of the install. One in
-    // the home folder isn't in it at all.
+    // The record can name a store in the home folder while an earlier install
+    // left its own here.
     let text = fs::read_to_string(&record).unwrap();
     let store = f.tree.path.join("node_modules/.pnpm-store");
     let home = text.replace(store.to_str().unwrap(), "/home/dev/.local/share/pnpm/store");
     assert_ne!(text, home);
-    rewrite(&record, &home);
-    assert_eq!(reason(top), "unknown_package");
+    kept_time(&record, &home);
+    assert_eq!(pnpm_installs(&f), both("ready"));
+    // Only pnpm's own files count as such a store. One that other checkouts
+    // link into notes where they are, and has to stay for them.
+    for file in [
+        "notes.txt",
+        "v11/notes.txt",
+        "v11/files/00/notes.txt",
+        "v11/projects/2d953e471efed0cb732b74bb72fed43c",
+        "mine/files/index.js",
+    ] {
+        let file = format!("node_modules/.pnpm-store/{file}");
+        let reason = f.install_reason_with(top, &file, "mine");
+        assert_eq!(reason, "unknown_package", "{file}");
+    }
     fs::remove_dir_all(&store).unwrap();
     assert_eq!(pnpm_installs(&f), both("ready"));
+}
+/// pnpm leaves the packages of earlier installs in place for a while, and
+/// neither lockfile lists them. They go with the install, unless the project
+/// still uses one or someone changed one.
+#[test]
+fn packages_from_an_earlier_pnpm_install_go_with_the_newer_one() {
+    let Some(mut f) = Fixture::pnpm_at("pnpm-earlier") else {
+        return;
+    };
+    let (top, web) = ("node_modules", "packages/web/node_modules");
+    let earlier = "node_modules/.pnpm/vue@3.5.21/node_modules/vue";
+    let stored = "node_modules/.pnpm-store/v11/links/@/vue/3.5.21";
+    let lock = f.tree.path.join("node_modules/.pnpm/lock.yaml");
+    let text = fs::read_to_string(&lock).unwrap();
+    assert!(text.contains("vue@3.5.22:") && !text.contains("vue@3.5.21"));
+    for left in [earlier, stored] {
+        assert!(f.tree.path.join(left).is_dir(), "{left}");
+    }
+    assert_eq!(pnpm_installs(&f), both("ready"));
+
+    // Someone's file beside or in an earlier package.
+    let hash = fs::read_dir(f.tree.path.join(stored)).unwrap().next();
+    let hash = hash.unwrap().unwrap().file_name().into_string().unwrap();
+    for file in [
+        "node_modules/.pnpm/vue@3.5.21/notes.txt".into(),
+        "node_modules/.pnpm/vue@3.5.21/node_modules/notes.txt".into(),
+        "node_modules/.pnpm/mine@1.0.0/notes.txt".into(),
+        format!("{stored}/notes.txt"),
+        format!("{stored}/{hash}/notes.txt"),
+        format!("{stored}/{hash}/node_modules/mine/index.js"),
+    ] {
+        let reason = f.install_reason_with(top, &file, "mine");
+        assert_eq!(reason, "unknown_package", "{file}");
+    }
+    for file in [
+        format!("{earlier}/index.js"),
+        format!("{stored}/{hash}/node_modules/vue/index.js"),
+    ] {
+        edited(&f.tree.path.join(&file), "mine", || {
+            assert_eq!(f.install_reason(top), "later_writes", "{file}")
+        });
+    }
+    // A link in the store to anything but a package there.
+    let link = f
+        .tree
+        .path
+        .join(stored)
+        .join(&hash)
+        .join("node_modules/other");
+    for to in ["../../../../../../../../../packages/util", "/elsewhere"] {
+        symlink(to, &link).unwrap();
+        assert_eq!(f.install_reason(top), "unsafe_entry", "{to}");
+        fs::remove_file(&link).unwrap();
+    }
+    // A folder that holds another package than its name says.
+    let package = f.tree.path.join(earlier).join("package.json");
+    let before = fs::read_to_string(&package).unwrap();
+    let other = before.replace(r#""version": "3.5.21""#, r#""version": "3.5.20""#);
+    assert_ne!(before, other);
+    kept_time(&package, &other);
+    assert_eq!(f.install_reason(top), "installed_version");
+    kept_time(&package, &before);
+
+    // A project that still uses an earlier package isn't up to date, and
+    // neither is a command that runs one.
+    let link = f.tree.path.join(web).join("vue");
+    let to = fs::read_link(&link).unwrap();
+    let old = to.to_str().unwrap().replace("vue@3.5.22", "vue@3.5.21");
+    assert_ne!(to, Path::new(&old));
+    fs::remove_file(&link).unwrap();
+    symlink(&old, &link).unwrap();
+    assert_eq!(f.install_reason(web), "lock_mismatch");
+    fs::remove_file(&link).unwrap();
+    symlink(&to, &link).unwrap();
+    let hoisted = f.tree.path.join("node_modules/.pnpm/node_modules/mine");
+    symlink("../vue@3.5.21/node_modules/vue", &hoisted).unwrap();
+    assert_eq!(f.install_reason(top), "lock_mismatch");
+    fs::remove_file(&hoisted).unwrap();
+
+    // Only one of the lockfiles lists it, so the install isn't the one that
+    // the project asks for.
+    let entry = "packages:\n\n  vue@3.5.21:\n    resolution: {integrity: sha512-AAAA}\n";
+    let listed = text.replacen("packages:\n", entry, 1);
+    assert_ne!(text, listed);
+    let tracked = f.tree.path.join("pnpm-lock.yaml");
+    let ours = fs::read_to_string(&tracked).unwrap();
+    kept_time(&lock, &listed);
+    assert_eq!(f.install_reason(top), "lock_mismatch");
+    kept_time(&lock, &text);
+    kept_time(&tracked, &ours.replacen("packages:\n", entry, 1));
+    git(&f.tree.path, &["commit", "-am", "List an earlier package"]);
+    f.tree = f.tree.refresh().unwrap();
+    assert_eq!(f.install_reason(top), "lock_mismatch");
 }
 /// A project's install holds links to the workspace's packages and to its
 /// other projects. Cleaning it removes the links and nothing they lead to.
@@ -1824,9 +2058,53 @@ fn a_browser_folder_copied_from_another_checkout_can_go() {
     assert_eq!(check(&f).reason, "ready");
     // A list of its own that Botmop can't read still keeps the folder.
     let unnamed = r#"{"browsers":[{"revision":"123"}]}"#;
-    f.put(index, unnamed);
-    assert_eq!(check(&f).reason, "missing_browser_index");
+    for list in [unnamed, "not a list"] {
+        f.put(index, list);
+        assert_eq!(check(&f).reason, "missing_browser_index", "{list}");
+    }
     fs::remove_dir_all(&core).unwrap();
+    // One that pnpm links to is read where the link leads. This one uses a
+    // browser that the main checkout doesn't have.
+    let own =
+        r#"{"browsers":[{"name":"chromium","revision":"123"},{"name":"firefox","revision":"9"}]}"#;
+    let firefox = f.put(&format!("{cache}/firefox-9/INSTALLATION_COMPLETE"), "");
+    let packages = f.tree.path.join("node_modules/.pnpm");
+    let list =
+        "node_modules/.pnpm/playwright-core@1.0.0/node_modules/playwright-core/browsers.json";
+    f.put(list, own);
+    f.put("node_modules/elsewhere/playwright-core/browsers.json", own);
+    let whole = f.tree.path.join(list);
+    for (target, reason) in [
+        (
+            ".pnpm/playwright-core@1.0.0/node_modules/playwright-core",
+            "ready",
+        ),
+        ("elsewhere/playwright-core", "missing_browser_index"),
+        (
+            whole.parent().unwrap().to_str().unwrap(),
+            "missing_browser_index",
+        ),
+        // pnpm's own place, but nothing is there, so it uses no browser.
+        (
+            ".pnpm/playwright-core@2.0.0/node_modules/playwright-core",
+            "unknown_browser",
+        ),
+    ] {
+        symlink(target, &core).unwrap();
+        assert_eq!(check(&f).reason, reason, "{target}");
+        fs::remove_file(&core).unwrap();
+    }
+    symlink(
+        ".pnpm/playwright-core@1.0.0/node_modules/playwright-core",
+        &core,
+    )
+    .unwrap();
+    f.put(list, "not a list");
+    assert_eq!(check(&f).reason, "missing_browser_index");
+    fs::remove_file(&core).unwrap();
+    fs::remove_dir_all(&packages).unwrap();
+    fs::remove_dir_all(f.tree.path.join("node_modules/elsewhere")).unwrap();
+    fs::remove_dir_all(firefox.parent().unwrap()).unwrap();
     fs::rename(main.join(&done), &aside).unwrap();
     assert_eq!(check(&f).reason, "browser_consumers");
     fs::rename(&aside, main.join(&done)).unwrap();
@@ -1854,8 +2132,6 @@ fn a_browser_folder_copied_from_another_checkout_can_go() {
     // entry says, not through the link pnpm makes to it.
     f.put(&format!("{cache}/firefox-9/INSTALLATION_COMPLETE"), "");
     assert_eq!(check(&f).reason, "unknown_browser");
-    let own =
-        r#"{"browsers":[{"name":"chromium","revision":"123"},{"name":"firefox","revision":"9"}]}"#;
     f.put(&format!("{pnpm_core}/browsers.json"), own);
     symlink(
         ".pnpm/playwright-core@1.0.0/node_modules/playwright-core",
@@ -1894,6 +2170,7 @@ fn a_browser_folder_copied_from_another_checkout_can_go() {
         (plain, "ready"),
         (needs, "browser_consumers"),
         (unnamed, "missing_browser_index"),
+        ("not a list", "missing_browser_index"),
     ] {
         fs::write(&theirs, list).unwrap();
         assert_eq!(check(&f).reason, reason);
@@ -3103,6 +3380,7 @@ fn merged_into_main(agent_days: Option<u64>) -> Action {
             days,
         }),
         local: false,
+        ignored: false,
     }
 }
 /// Something that happens at the given look at running programs.
@@ -3519,10 +3797,22 @@ fn with_copies(path: &str) -> Fixture {
 const SETTINGS: &str = ".claude/settings.local.json";
 #[test]
 fn copies_from_the_main_checkout_go_with_an_agent_worktree() {
+    let ignored = [
+        "",
+        ".claude/settings.local.json\nnode_modules\n",
+        ".claude/\nnode_modules\n",
+    ];
     for path in [CLAUDE, CODEX] {
-        for ignored in ["", ".claude/settings.local.json\nnode_modules\n"] {
+        for (ignored, copies) in ignored.iter().flat_map(|i| [(i, false), (i, true)]) {
             let mut f = with_copies(path);
+            copy_ignored(&mut f, copies);
             fs::write(f.tree.repo.join(".git/info/exclude"), ignored).unwrap();
+            // The rule can take another file from the same folder along.
+            let other = ".claude/run/notes.json";
+            let more = copies && ignored.starts_with(".claude/\n");
+            if more {
+                f.put(other, "notes");
+            }
             for hour in &CHECKS[..3] {
                 check_at(&mut f, &Idle, *hour);
             }
@@ -3546,10 +3836,288 @@ fn copies_from_the_main_checkout_go_with_an_agent_worktree() {
             fs::write(f.tree.repo.join(SETTINGS), "changed").unwrap();
             let now = f.now + 9999 * HOUR;
             let back = maintenance::restore(&mut f.j, "R000002", now).unwrap();
-            assert_eq!(back, 1);
+            assert_eq!(back, 1 + usize::from(more));
             let settings = fs::read_to_string(f.tree.path.join(SETTINGS)).unwrap();
             assert_eq!(settings, r#"{"permissions":{}}"#);
+            assert_eq!(f.tree.path.join(other).is_file(), more);
         }
+    }
+}
+/// An update can come between the two steps of a removal. 0.3.6 noted the
+/// folders that hold these files too, and the worktree has to match its note.
+#[test]
+fn copies_from_the_main_checkout_read_as_they_did_in_0_3_6() {
+    use std::os::unix::fs::MetadataExt;
+    let f = with_copies(CLAUDE);
+    let places = [".claude", ".claude/.cc-writes", SETTINGS, "node_modules"];
+    let seen = places.map(|rel| {
+        let path = f.tree.path.join(rel);
+        let m = path.symlink_metadata().unwrap();
+        let digest = m.is_file().then(|| disk::digest(&path).unwrap());
+        let link = path.read_link().ok();
+        let digest = digest.unwrap_or_default();
+        (rel, disk::Identity::from(&m), m.mtime(), link, digest)
+    });
+    let noted = botmop::id(&serde_json::to_vec(&seen).unwrap());
+    assert_eq!(botmop::carried::find(&f.tree).unwrap().digest, noted);
+}
+/// An agent tool leaves empty folders where it worked. They hold nothing, so
+/// they never keep a finished worktree. A file in one does.
+#[test]
+fn an_empty_folder_goes_with_a_finished_worktree() {
+    for path in [CLAUDE, CODEX] {
+        let mut f = finished(path);
+        fs::write(f.tree.repo.join(".git/info/exclude"), ".claude/\n").unwrap();
+        let writes = f.tree.path.join("src/.claude/.cc-writes");
+        fs::create_dir_all(&writes).unwrap();
+        fs::create_dir_all(f.tree.path.join(".wrangler/state")).unwrap();
+        let note = f.put("src/.claude/.cc-writes/note", "mine");
+        for hour in CHECKS {
+            let log = check_at(&mut f, &Idle, hour);
+            assert!(log.ends_with("Extra files or directories"), "{log}");
+        }
+        fs::remove_file(note).unwrap();
+        for hour in CHECKS {
+            check_at(&mut f, &Idle, 200 + hour);
+        }
+        assert_eq!(f.j.data.receipts[0].phase, Phase::Removed);
+        assert!(!f.tree.path.exists());
+    }
+}
+/// Ignored files that Botmop can't verify: an extra page in a build, a build
+/// that no tool of its own names, a file a script writes, and what Wrangler
+/// writes beside its local databases.
+const UNVERIFIED: [&str; 5] = [
+    "dist/notes.html",
+    "tools/dist/lib/bin.js",
+    "src/versions.generated.json",
+    "app/.wrangler/tmp/bundle-1/index.js",
+    "app/.wrangler/deploy/config.json",
+];
+/// A finished worktree with those files, and a rule that copies them first
+/// or doesn't.
+fn with_unverified(path: &str, copies: bool) -> Fixture {
+    let mut f = finished(path);
+    let exclude = f.tree.repo.join(".git/info/exclude");
+    fs::write(exclude, "*.generated.json\ncache/\n.wrangler/\n").unwrap();
+    for file in UNVERIFIED {
+        f.put(file, file);
+    }
+    copy_ignored(&mut f, copies);
+    f
+}
+/// Whether the fixture's rule copies ignored files and takes them along.
+fn copy_ignored(f: &mut Fixture, copies: bool) {
+    let Action::Merged { ignored, .. } = &mut f.j.data.rules[0].action else {
+        panic!("another rule")
+    };
+    *ignored = copies;
+    f.j.save().unwrap();
+}
+#[test]
+fn a_rule_can_copy_ignored_files_and_then_remove_the_worktree() {
+    // Without the option they keep the worktree.
+    let mut f = with_unverified(CLAUDE, false);
+    for hour in CHECKS {
+        let log = check_at(&mut f, &Idle, hour);
+        assert!(log.ends_with("Extra files or directories"), "{log}");
+    }
+    assert!(f.tree.path.exists() && f.j.data.receipts.is_empty());
+
+    for path in [CLAUDE, CODEX] {
+        let mut f = with_unverified(path, true);
+        // A cache that says so is made again, so it goes without a copy.
+        f.put(
+            "cache/CACHEDIR.TAG",
+            "Signature: 8a477f597d28d172789f06886806bc55",
+        );
+        f.put("cache/part", "again");
+        // An empty folder holds nothing, whatever its name.
+        fs::create_dir_all(f.tree.path.join("tools/dist/node_modules/none")).unwrap();
+        for hour in &CHECKS[..3] {
+            check_at(&mut f, &Idle, *hour);
+        }
+        assert_eq!(f.j.data.receipts[0].phase, Phase::Staged);
+        // Undo needs no copy, because nothing is gone yet.
+        maintenance::restore(&mut f.j, "R000001", f.now + 101 * HOUR).unwrap();
+        for file in UNVERIFIED {
+            let text = fs::read_to_string(f.tree.path.join(file)).unwrap();
+            assert_eq!(text, file);
+        }
+        f.j.data.pins.clear();
+        for hour in CHECKS {
+            check_at(&mut f, &Idle, 200 + hour);
+        }
+        assert_eq!(f.j.data.receipts[1].phase, Phase::Removed);
+        assert!(!f.tree.path.exists() && !f.j.stage("R000002").exists());
+        // The copy brings them back with the commit, long after the undo hour.
+        let now = f.now + 9999 * HOUR;
+        maintenance::restore(&mut f.j, "R000002", now).unwrap();
+        for file in UNVERIFIED {
+            let text = fs::read_to_string(f.tree.path.join(file)).unwrap();
+            assert_eq!(text, file);
+        }
+        assert!(!f.tree.path.join("cache").exists());
+    }
+}
+#[test]
+fn a_rule_that_copies_ignored_files_still_keeps_what_it_must_not_take() {
+    let data = "Local data or credentials inside";
+    let extra = "Extra files or directories";
+    for (file, reason) in [
+        (".env", data),
+        ("tools/dist/notes.db", data),
+        ("tools/dist/secrets/key.txt", data),
+        ("app/.wrangler/state/v3/d1/notes.txt", data),
+        ("app/.wrangler/state/.wrangler/tmp/notes.txt", data),
+        ("app/.wrangler/tmp/notes.sqlite", data),
+        ("app/.wrangler/deploy/notes.txt", data),
+        ("app/.wrangler/notes.txt", data),
+        ("tools/dist/clone/.git/HEAD", "Incomplete inventory"),
+        ("notes.txt", "Local changes or untracked files"),
+        ("node_modules/left-behind.js", extra),
+        ("tools/dist/node_modules/left/index.js", extra),
+    ] {
+        let mut f = with_unverified(CLAUDE, true);
+        f.put(file, "mine");
+        for hour in CHECKS {
+            let log = check_at(&mut f, &Idle, hour);
+            assert!(log.ends_with(reason), "{file}: {log}");
+        }
+        assert!(f.j.data.receipts.is_empty());
+        let kept = fs::read_to_string(f.tree.path.join(file)).unwrap();
+        assert_eq!(kept, "mine");
+    }
+    // A repository needs no `.git` around it, and a cache can hold one too.
+    for parent in ["tools/dist", "cache"] {
+        let mut f = with_unverified(CLAUDE, true);
+        let parent = f.tree.path.join(parent);
+        fs::create_dir_all(&parent).unwrap();
+        git(&parent, &["init", "--quiet", "--bare", "mirror"]);
+        for hour in CHECKS {
+            let log = check_at(&mut f, &Idle, hour);
+            assert!(log.ends_with("Incomplete inventory"), "{log}");
+        }
+        assert!(f.j.data.receipts.is_empty());
+        assert!(parent.join("mirror/HEAD").exists());
+    }
+    // A link in place of a file is copied as a link, and what it leads to
+    // stays.
+    let mut f = with_unverified(CLAUDE, true);
+    let outside = f.tree.repo.parent().unwrap().join("outside.txt");
+    fs::write(&outside, "theirs").unwrap();
+    symlink(&outside, f.tree.path.join("tools/dist/link")).unwrap();
+    for hour in CHECKS {
+        check_at(&mut f, &Idle, hour);
+    }
+    assert_eq!(f.j.data.receipts[0].phase, Phase::Removed);
+    assert_eq!(fs::read_to_string(&outside).unwrap(), "theirs");
+}
+/// Someone writes to such a file, or adds one, while the worktree is checked
+/// for the last time. Whatever they wrote is still there afterwards.
+#[test]
+fn a_change_to_a_copied_file_stops_the_removal() {
+    let mut held = 0;
+    for at in 1..=5 {
+        for name in ["tools/dist/lib/bin.js", "tools/dist/lib/new.js"] {
+            let mut f = with_unverified(CLAUDE, true);
+            for hour in &CHECKS[..3] {
+                check_at(&mut f, &Idle, *hour);
+            }
+            let file = f.j.stage("R000001").join(name);
+            let looks = Cell::new(0);
+            let host = During {
+                looks,
+                at,
+                act: || {
+                    if file.parent().unwrap().is_dir() {
+                        fs::write(&file, "changed").unwrap();
+                    }
+                },
+            };
+            let log = check_at(&mut f, &host, 102);
+            if f.j.data.receipts[0].phase == Phase::Removed {
+                // Its folder had gone, so there was nothing to change.
+                assert!(at > 3, "{at} {name}: {log}");
+                continue;
+            }
+            held += 1;
+            let phase = f.j.data.receipts[0].phase.clone();
+            let stopped = matches!(phase, Phase::Held | Phase::Removing);
+            assert!(stopped, "{at} {name}: {phase:?}");
+            assert_eq!(fs::read_to_string(&file).unwrap(), "changed");
+            // Undo brings back what had gone and leaves their version alone.
+            // It says so when the copy has another one.
+            let back = maintenance::restore(&mut f.j, "R000001", f.now + 103 * HOUR);
+            let text = |name: &str| fs::read_to_string(f.tree.path.join(name)).unwrap();
+            assert_eq!(text(name), "changed", "{at} {name}: {back:?}");
+            for other in UNVERIFIED.iter().filter(|other| **other != name) {
+                assert_eq!(text(other), *other, "{at} {name}: {back:?}");
+            }
+        }
+    }
+    assert!(held >= 6, "{held}");
+}
+/// Someone's program writes to such a file while Botmop copies it, then puts
+/// the old contents and time back. The copy has the other version then, so
+/// the file has to stay.
+#[test]
+fn a_file_goes_only_when_the_copy_has_the_same_version() {
+    struct Swaps {
+        file: PathBuf,
+        other: &'static str,
+        looks: Cell<u32>,
+        at: u32,
+    }
+    impl Host for Swaps {
+        fn snapshot(&self) -> Activity {
+            self.looks.set(self.looks.get() + 1);
+            if self.file.exists() {
+                let other = self.looks.get() == self.at;
+                kept_time(&self.file, if other { self.other } else { "mine" });
+            }
+            Activity::default()
+        }
+    }
+    // The tag of a cache says that its folder needs no copy, so another
+    // version of that can't count either.
+    let tag = "Signature: 8a477f597d28d172789f06886806bc55";
+    let notes = "cache/notes.txt";
+    for (name, other) in [
+        ("tools/dist/lib/bin.js", "other"),
+        ("cache/CACHEDIR.TAG", tag),
+    ] {
+        let mut held = 0;
+        for at in 1..=5 {
+            let mut f = with_unverified(CLAUDE, true);
+            f.put(name, "mine");
+            f.put(notes, "mine");
+            for hour in &CHECKS[..3] {
+                check_at(&mut f, &Idle, *hour);
+            }
+            assert_eq!(f.j.data.receipts[0].phase, Phase::Staged);
+            let file = f.j.stage("R000001").join(name);
+            let host = Swaps {
+                file: file.clone(),
+                other,
+                looks: Cell::new(0),
+                at,
+            };
+            let log = check_at(&mut f, &host, 102);
+            if f.j.data.receipts[0].phase != Phase::Removed {
+                held += 1;
+            }
+            if file.exists() {
+                kept_time(&file, "mine");
+            }
+            // Whatever happened, the versions that were there come back.
+            maintenance::restore(&mut f.j, "R000001", f.now + 103 * HOUR).unwrap();
+            for file in [name, notes] {
+                let back = fs::read_to_string(f.tree.path.join(file)).unwrap();
+                assert_eq!(back, "mine", "{name} {at} {file}: {log}");
+            }
+        }
+        assert!(held > 0, "{name}");
     }
 }
 #[test]
@@ -4030,6 +4598,63 @@ fn changed_and_unknown_links_keep_the_worktree() {
         assert!(f.tree.path.exists() && f.j.data.receipts.is_empty());
     }
 }
+/// A project can ask Git for Windows line endings, so a file on disk differs
+/// from the one Git keeps. It still goes, and comes back the same.
+#[test]
+fn a_file_that_git_writes_with_windows_line_endings_goes() {
+    let calendar = "BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n";
+    let with_calendar = |content: &str, ending: &str, ignores: &str| {
+        let mut f = worked(CLAUDE, Some(3));
+        fs::write(f.tree.repo.join(".git/info/exclude"), ignores).unwrap();
+        f.put(".gitattributes", &format!("*.ics text eol={ending}\n"));
+        f.put("launch.ics", content);
+        git(&f.tree.path, &["add", "."]);
+        git(&f.tree.path, &["commit", "-m", "Calendar"]);
+        f.tree = f.tree.refresh().unwrap();
+        on_main(&f, 0, &MERGE);
+        let kept = git_output(&f.tree.path, &["show", "HEAD:launch.ics"]);
+        assert_eq!(kept, calendar.replace('\r', ""));
+        f
+    };
+    let mut f = with_calendar(calendar, "crlf", "");
+    for hour in CHECKS {
+        check_here(&mut f, &Idle, hour);
+    }
+    assert_eq!(f.j.data.receipts[0].phase, Phase::Removed);
+    assert!(!f.tree.path.exists());
+    maintenance::restore(&mut f.j, "R000001", f.now + 9999 * HOUR).unwrap();
+    let back = fs::read_to_string(f.tree.path.join("launch.ics")).unwrap();
+    assert_eq!(back, calendar);
+
+    // Git calls these unchanged too, but a new checkout would have another
+    // file: one kind of line ending in place of two, or the other kind.
+    let mixed = "BEGIN:VCALENDAR\r\nEND:VCALENDAR\n";
+    for (content, ending) in [(mixed, "crlf"), (calendar, "lf")] {
+        let mut f = with_calendar(content, ending, "");
+        for hour in CHECKS {
+            let log = check_here(&mut f, &Idle, hour);
+            assert!(log.ends_with("Tracked files changed"), "{ending}: {log}");
+        }
+        assert!(f.tree.path.exists());
+    }
+    // Attributes that Git ignores would go with the worktree, and a new
+    // checkout wouldn't have them.
+    let mut f = with_calendar(calendar, "crlf", ".gitattributes\n");
+    copy_ignored(&mut f, true);
+    for hour in CHECKS {
+        let log = check_here(&mut f, &Idle, hour);
+        assert!(log.ends_with("Tracked files changed"), "{log}");
+    }
+    assert!(f.tree.path.exists() && f.j.data.receipts.is_empty());
+    // An edit keeps the worktree as in any other file.
+    let mut f = with_calendar(calendar, "crlf", "");
+    f.put("launch.ics", &calendar.replace("END", "MINE"));
+    for hour in CHECKS {
+        let log = check_here(&mut f, &Idle, hour);
+        assert!(log.ends_with("Local changes or untracked files"), "{log}");
+    }
+    assert!(f.tree.path.exists() && f.j.data.receipts.is_empty());
+}
 /// Let the fixture's rule for agent worktrees take every branch.
 fn every_branch(f: &mut Fixture) {
     if let Action::Merged {
@@ -4191,6 +4816,17 @@ fn agent_worktrees_need_their_own_approval_on_the_command_line() {
     assert!(ok && text.contains("7 quiet days"), "{text}");
     assert!(text.contains("Codex and Claude Code worktrees for agent/*"));
     assert!(text.contains("1 hour to undo  ·  branches kept"), "{text}");
+
+    // Other ignored files keep a worktree unless the rule copies them first.
+    assert!(
+        text.contains("Any other ignored file blocks removal"),
+        "{text}"
+    );
+    for more in [&["--agents", "--copy-ignored"][..], &["--agents"]] {
+        let (ok, text) = preview(&[&["--prefix", "agent/"], more].concat());
+        let copies = text.contains("once Botmop has copied it. The copy stays for 30 days");
+        assert!(ok && copies == (more.len() == 2), "{text}");
+    }
 
     // Every branch has to be asked for, and only agent worktrees can have it.
     let (ok, text) = preview(&["--agents", "--any-branch"]);

@@ -83,7 +83,7 @@ fn json(path: &Path) -> Result<Value> {
     )?)?)
 }
 
-fn suspect(rel: &Path) -> bool {
+pub(crate) fn suspect(rel: &Path) -> bool {
     let name = rel
         .file_name()
         .unwrap_or_default()
@@ -200,14 +200,26 @@ pub(crate) fn assess(t: &Tree, rel: &Path, kind: Kind) -> Result<(Manifest, Opti
     ensure!(m.entries.iter().any(|e| !e.directory), "empty");
     // SwiftPM gives some of its own files names that mean local data
     // elsewhere, so its check applies this rule itself. So does pnpm, for
-    // the index and folders of a store it keeps in the install.
-    let own = |e: &Entry| pnpm.as_ref().is_some_and(|p| p.keeps(&root, e));
+    // the index and folders of a store it keeps in the install. Both kinds of
+    // install check where a package's sample settings are, and npm's where a
+    // folder with such a name is.
+    let own = |e: &Entry| match &pnpm {
+        Some(p) => sample(e) || p.keeps(&root, e),
+        None => kind == Kind::Npm && (sample(e) || e.directory),
+    };
     ensure!(
         kind == Kind::Swift || !m.entries.iter().any(|e| suspect(&e.relative) && !own(e)),
         "sensitive_file"
     );
     let review = contents(t, pkg, &root, kind, &meta, &m, pnpm.as_ref())?;
     Ok((m, review))
+}
+/// A file named like a sample of the settings that a package reads. It can go
+/// with an install only when it is right in the folder of one of its packages.
+fn sample(e: &Entry) -> bool {
+    let named = [".env.sample", ".env.example"];
+    let name = e.relative.file_name().and_then(|s| s.to_str());
+    !e.directory && e.link.is_none() && name.is_some_and(|n| named.contains(&n))
 }
 fn contents(
     t: &Tree,
@@ -793,11 +805,11 @@ fn vitepress_site<'a>(
 /// Starts the file a tool leaves in a folder it can make again.
 const CACHE_TAG: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55";
 pub(crate) fn cache_tag(path: &Path) -> Result<()> {
-    ensure!(
-        disk::read(path, 8192)?.starts_with(CACHE_TAG),
-        "cache_signature"
-    );
+    ensure!(tags_cache(&disk::read(path, 8192)?), "cache_signature");
     Ok(())
+}
+pub(crate) fn tags_cache(text: &[u8]) -> bool {
+    text.starts_with(CACHE_TAG)
 }
 /// Vitest keeps the last run's timings inside Vite's cache, in one folder per
 /// project. Return whether this entry is a results file.
@@ -1036,17 +1048,30 @@ fn npm(t: &Tree, pkg: &Path, root: &Path, meta: &Value, m: &Manifest) -> Result<
         !pkgs.is_empty() && installed["lockfileVersion"] == 3,
         "old_install_record"
     );
+    // A package can bring others in its own download. They have no checksum,
+    // and the one of the package around them covers them.
+    let bundled = |path: &Path, record: &Value| {
+        let mut around = path
+            .ancestors()
+            .skip(1)
+            .filter_map(|p| pkgs.get(p.to_str()?));
+        record["inBundle"] == true
+            && record["integrity"].is_null()
+            && record["resolved"].is_null()
+            && around.any(|r| r["inBundle"] != true)
+    };
     for (key, record) in pkgs {
         let path = Path::new(key);
         ensure!(
             path.starts_with("node_modules")
                 && disk::valid_path(path)
                 && !path.is_absolute()
-                && record["integrity"]
+                && (record["integrity"]
                     .as_str()
                     .is_some_and(|s| s.starts_with("sha512-"))
+                    || bundled(path, record))
                 && record["version"].is_string()
-                && ["integrity", "version", "resolved"]
+                && ["integrity", "version", "resolved", "inBundle"]
                     .iter()
                     .all(|k| expected["packages"][key][k] == record[*k]),
             "lock_mismatch"
@@ -1063,7 +1088,23 @@ fn npm(t: &Tree, pkg: &Path, root: &Path, meta: &Value, m: &Manifest) -> Result<
         .context("missing_install_record")?
         .mtime;
     let caches = caches(t, pkg, root, meta, m)?;
+    let listed = |p: &Path| p.to_str().is_some_and(|p| pkgs.contains_key(p));
     for e in m.entries.iter().skip(1) {
+        // A package names its folders as it likes, such as `Log` for the code
+        // that reads logs. The files in it are checked one by one.
+        if e.directory && suspect(&e.relative) {
+            let key = Path::new("node_modules").join(&e.relative);
+            let hidden = key.file_name().unwrap().as_encoded_bytes()[0] == b'.';
+            ensure!(!hidden && key.ancestors().any(listed), "sensitive_file");
+        }
+        if sample(e) {
+            let package = Path::new("node_modules").join(e.relative.parent().unwrap());
+            ensure!(listed(&package), "sensitive_file");
+            // Several files share the install's last second.
+            let record = pnpm::written(&root.join(".package-lock.json"))?;
+            let written = pnpm::written(&root.join(&e.relative))?;
+            ensure!(written <= record, "later_writes");
+        }
         if e.directory || caches.iter().any(|dir| e.relative.starts_with(dir)) {
             continue;
         }
@@ -1079,11 +1120,7 @@ fn npm(t: &Tree, pkg: &Path, root: &Path, meta: &Value, m: &Manifest) -> Result<
             continue;
         }
         let key = Path::new("node_modules").join(&e.relative);
-        ensure!(
-            key.ancestors()
-                .any(|p| pkgs.contains_key(p.to_str().unwrap())),
-            "unknown_package"
-        );
+        ensure!(key.ancestors().any(listed), "unknown_package");
     }
     Ok(())
 }
@@ -1143,7 +1180,7 @@ fn browsers(root: &Path, pkg: &Path, m: &Manifest) -> Result<()> {
     let revisions = match revisions {
         Some(revisions) => revisions,
         None => {
-            let ours = pkg.join("node_modules/playwright-core");
+            let ours = own_playwright(pkg).context("missing_browser_index")?;
             match index(&ours) {
                 Ok(revisions) => revisions,
                 Err(_) if !others.is_empty() && disk::vacant(&ours) => vec![],
@@ -1188,7 +1225,9 @@ fn browsers(root: &Path, pkg: &Path, m: &Manifest) -> Result<()> {
 /// kind's name counts, whichever computer this is.
 fn index(playwright: &Path) -> Result<Vec<String>> {
     const MISSING: &str = "missing_browser_index";
-    let meta = json(&playwright.join("browsers.json"))?;
+    let meta = json(&playwright.join("browsers.json"))
+        .ok()
+        .context(MISSING)?;
     let listed = meta["browsers"].as_array().context(MISSING)?;
     fn text(v: &Value) -> Result<&str> {
         v.as_str().filter(|s| !s.is_empty()).context(MISSING)
@@ -1216,6 +1255,19 @@ fn used(playwright: &Path) -> Result<Option<Vec<String>>> {
         Err(_) if disk::vacant(playwright) => Ok(None),
         Err(e) => Err(e),
     }
+}
+/// Where this package's Playwright is. pnpm makes a link to it, which only
+/// counts when it leads to pnpm's own folder of packages, here or in the
+/// workspace around it. Nothing is followed.
+fn own_playwright(pkg: &Path) -> Option<PathBuf> {
+    let at = pkg.join("node_modules/playwright-core");
+    if !at.is_symlink() {
+        return Some(at);
+    }
+    let to = pnpm::land(at.parent()?, &disk::read_link(&at).ok()?)?;
+    let owner = playwright(&to)?;
+    let pnpm = to.starts_with(owner.join("node_modules/.pnpm"));
+    (pnpm && pkg.starts_with(owner)).then_some(to)
 }
 /// The package whose Playwright a `.links` entry names: the part of its
 /// whole path before `node_modules/playwright-core`, or before

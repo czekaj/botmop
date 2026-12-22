@@ -68,6 +68,7 @@ pub fn rule(rule: &botmop::journal::Rule) {
             generated,
             agents,
             local,
+            ignored,
             ..
         } => println!(
             "  Retire merged {}worktrees  ·  {} → {}{}  ·  {}  ·  {}{}",
@@ -83,7 +84,9 @@ pub fn rule(rule: &botmop::journal::Rule) {
             } else {
                 "Future merges only"
             },
-            if *generated {
+            if *ignored {
+                "Includes build and package folders, and copies other ignored files first"
+            } else if *generated {
                 "Includes build and package folders"
             } else {
                 "Any ignored file blocks removal"

@@ -1,32 +1,46 @@
-//! What an agent tool puts in a worktree besides the work itself: the main
-//! checkout's settings, a link to its packages and an empty folder. Deleting
-//! these loses nothing, because the main checkout has the original. Anything
-//! that differs from it counts as someone's own file.
+//! What a finished worktree holds besides the work itself and the folders
+//! that Botmop verifies.
+//!
+//! An agent tool puts the main checkout's settings and a link to its packages
+//! there. Deleting these loses nothing, because the main checkout has the
+//! original. Anything that differs from it counts as someone's own file.
+//!
+//! The project's own scripts leave ignored files too, and nothing says which
+//! ones they can make again. A rule can take them along once Botmop has a
+//! copy of each.
 use crate::{
+    artifact,
     disk::{self, Entry, Manifest},
     git::Tree,
 };
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use std::{
+    collections::BTreeMap,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
 
-const FOLDER: &str = ".claude";
+/// The folders that hold what an agent tool leaves.
+const FOLDERS: [&str; 2] = [".claude", ".claude/.cc-writes"];
 const SETTINGS: &str = ".claude/settings.local.json";
-const WRITES: &str = ".claude/.cc-writes";
 const PACKAGES: &str = "node_modules";
+const REPOSITORY: [&str; 3] = ["HEAD", "objects", "refs"];
 
-/// Record the ones that are here. A folder comes before what it holds, and
-/// having a record doesn't mean that the folder holds nothing else.
+/// Record what matches the main checkout. The digest also covers the folders
+/// it is in, as in 0.3.6, so a worktree that 0.3.6 set aside still matches.
 pub fn find(t: &Tree) -> Result<Manifest> {
     let mut found = Manifest::default();
-    for rel in [FOLDER, WRITES, SETTINGS, PACKAGES] {
+    for rel in FOLDERS.into_iter().chain([SETTINGS, PACKAGES]) {
         if !t.files(&t.path.join(rel))?.is_empty() {
             continue;
         }
         found.entries.extend(entry(t, Path::new(rel)));
     }
+    let mut found = recorded(found)?;
+    found.entries.retain(|e| !e.directory);
+    Ok(found)
+}
+fn recorded(mut found: Manifest) -> Result<Manifest> {
     let seen: Vec<_> = found
         .entries
         .iter()
@@ -34,6 +48,82 @@ pub fn find(t: &Tree) -> Result<Manifest> {
         .collect();
     found.digest = crate::id(&serde_json::to_vec(&seen)?);
     Ok(found)
+}
+/// Record every file that the project's rules ignore, outside the `generated`
+/// folders and what matches the main checkout. A folder comes before what it
+/// holds. A name that means local data or credentials stops it, and so does an
+/// install that Botmop couldn't verify, because a copy leaves installs out. So
+/// does a repository, because the copy of its history wouldn't last.
+pub fn ignored(
+    t: &Tree,
+    generated: &BTreeMap<PathBuf, String>,
+    carried: &Manifest,
+) -> Result<Manifest> {
+    let known = |rel: &Path| {
+        generated.contains_key(rel) || carried.entries.iter().any(|e| e.relative == rel)
+    };
+    let mut found = Manifest::default();
+    for top in t.ignored_files()? {
+        let mut walk = walkdir::WalkDir::new(t.path.join(top))
+            .follow_root_links(false)
+            .sort_by_file_name()
+            .into_iter();
+        while let Some(e) = walk.next() {
+            let e = e?;
+            let (rel, m) = (e.path().strip_prefix(&t.path)?, e.metadata()?);
+            if known(rel) {
+                if m.is_dir() {
+                    walk.skip_current_dir();
+                }
+                continue;
+            }
+            let part = REPOSITORY.iter().any(|name| rel.ends_with(name));
+            let inside = part && e.path().parent().is_some_and(repository);
+            ensure!(!inside, "incomplete");
+            // An empty folder holds no data, whatever its name.
+            let package = !m.is_dir() && rel.iter().any(|part| part == PACKAGES);
+            ensure!(!package, "extra_files");
+            let data = |p: &Path| artifact::suspect(p) && !built(p, rel);
+            let named = !m.is_dir() && rel.ancestors().any(data);
+            ensure!(!named, "sensitive_file");
+            let single = (m.is_file() || m.is_symlink()) && m.nlink() == 1;
+            ensure!(
+                disk::valid_path(rel)
+                    && m.dev() == t.root_id.dev
+                    && m.uid() == disk::uid()
+                    && (m.is_dir() || single),
+                "unsafe_entry"
+            );
+            let link = m.is_symlink().then(|| disk::read_link(e.path()));
+            found.entries.push(Entry {
+                relative: rel.into(),
+                directory: m.is_dir(),
+                link: link.transpose()?,
+                shared: false,
+                mtime: m.mtime(),
+                digest: if m.is_file() {
+                    disk::digest(e.path())?
+                } else {
+                    String::new()
+                },
+                identity: (&m).into(),
+            });
+        }
+    }
+    recorded(found)
+}
+/// What Git itself looks for in a repository, which needs no `.git` around it.
+fn repository(dir: &Path) -> bool {
+    let [head, folders @ ..] = REPOSITORY.map(|name| dir.join(name));
+    !disk::vacant(&head) && folders.iter().all(|folder| folder.is_dir())
+}
+/// Wrangler keeps local databases in `.wrangler`, so that name means data.
+/// What it bundles in `tmp` isn't data, and neither is the file that tells it
+/// where a build is.
+fn built(folder: &Path, rel: &Path) -> bool {
+    let below = rel.strip_prefix(folder);
+    folder.ends_with(".wrangler")
+        && below.is_ok_and(|p| p.starts_with("tmp") || p == Path::new("deploy/config.json"))
 }
 
 fn entry(t: &Tree, rel: &Path) -> Option<Entry> {
@@ -47,11 +137,11 @@ fn entry(t: &Tree, rel: &Path) -> Option<Entry> {
     let expected = if rel == Path::new(SETTINGS) {
         digest = disk::digest(&path).ok()?;
         m.nlink() == 1 && disk::digest(&original).ok()? == digest
-    } else if rel == Path::new(PACKAGES) {
+    } else if FOLDERS.iter().any(|folder| rel == Path::new(folder)) {
+        m.is_dir()
+    } else {
         link = path.read_link().ok();
         link.as_ref() == Some(&original) && disk::identity(&original).is_ok()
-    } else {
-        m.is_dir()
     };
     expected.then(|| Entry {
         relative: rel.into(),

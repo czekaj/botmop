@@ -203,6 +203,10 @@ enum Auto {
         /// Cover Codex and Claude Code worktrees instead of ordinary ones.
         #[arg(long)]
         agents: bool,
+        /// Copy ignored files that Botmop can't verify, then remove them with
+        /// the worktree. botmop config copies says how long the copy stays.
+        #[arg(long)]
+        copy_ignored: bool,
         /// Required quiet days with --agents, at least three (default 3).
         #[arg(long, requires = "agents", value_parser=clap::value_parser!(u64).range(3..=3650))]
         days: Option<u64>,
@@ -793,6 +797,7 @@ fn auto(cli: &Cli, auto: &Auto, mut form: Option<ui::Wizard>) -> Result<()> {
             agents,
             days,
             local,
+            copy_ignored,
             ..
         } => {
             let prefix = prefix.as_deref();
@@ -839,16 +844,24 @@ fn auto(cli: &Cli, auto: &Auto, mut form: Option<ui::Wizard>) -> Result<()> {
             } else {
                 "Future merges only"
             };
+            let others = if *copy_ignored {
+                let kept = console::days(copies::limit(&journal::location()?)?);
+                format!(
+                    "Any other ignored file goes too, once Botmop has copied it. The copy stays for {kept}. A folder marked as a cache goes without one. A file named like local data or credentials, such as .env, blocks removal, and so does an install that Botmop can't verify."
+                )
+            } else {
+                "Any other ignored file blocks removal.".into()
+            };
             if *agents {
                 let days = days.unwrap_or(AGENT_DAYS);
                 let branches = prefix.map_or("every branch".into(), |p| format!("{p}* branches"));
                 format!(
-                    "{proof}Remove finished Codex and Claude Code worktrees for {branches} merged into {base}.\nBuild and package folders that Botmop can verify go with them. So do Claude settings and a node_modules link that match the main checkout. Any other ignored file blocks removal.\nEvery recorded session in a worktree has to end first. The app can stay open.\n{past}  ·  {days} quiet days  ·  1 hour to undo  ·  branches kept"
+                    "{proof}Remove finished Codex and Claude Code worktrees for {branches} merged into {base}.\nBuild and package folders that Botmop can verify go with them. So do Claude settings and a node_modules link that match the main checkout. {others}\nEvery recorded session in a worktree has to end first. The app can stay open.\n{past}  ·  {days} quiet days  ·  1 hour to undo  ·  branches kept"
                 )
             } else {
                 let prefix = prefix.unwrap_or_default();
                 format!(
-                    "{proof}Retire clean checkouts for {prefix}* branches merged into {base}.\nBuild and package folders that Botmop can verify go with them. Any other ignored file blocks removal.\n{past}  ·  24 quiet hours  ·  1 hour to undo  ·  branches kept"
+                    "{proof}Retire clean checkouts for {prefix}* branches merged into {base}.\nBuild and package folders that Botmop can verify go with them. {others}\n{past}  ·  24 quiet hours  ·  1 hour to undo  ·  branches kept"
                 )
             }
         }
@@ -924,6 +937,7 @@ fn auto(cli: &Cli, auto: &Auto, mut form: Option<ui::Wizard>) -> Result<()> {
             agents,
             days,
             local,
+            copy_ignored,
             ..
         } => Action::Merged {
             remote: if *local {
@@ -936,6 +950,7 @@ fn auto(cli: &Cli, auto: &Auto, mut form: Option<ui::Wizard>) -> Result<()> {
             prefix: prefix.clone().filter(|_| !agents).unwrap_or_default(),
             existing: *include_existing,
             generated: true,
+            ignored: *copy_ignored,
             agents: agents.then(|| Agents {
                 prefix: prefix.clone().unwrap_or_default(),
                 days: days.unwrap_or(AGENT_DAYS),

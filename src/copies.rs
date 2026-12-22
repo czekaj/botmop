@@ -4,7 +4,7 @@
 //! because an earlier Botmop would drop that and leave the copy forever.
 use crate::{
     artifact::{self, Kind},
-    disk,
+    disk::{self, Manifest},
     git::Tree,
     journal::{self, Receipt},
     policy::DAY,
@@ -12,6 +12,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::{BTreeMap, BTreeSet},
     fs,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
@@ -188,6 +189,39 @@ pub fn rebuilt(t: &Tree, rel: &Path) -> bool {
         || Kind::at(rel).is_some_and(|kind| artifact::verify(t, rel, kind).is_ok())
 }
 
+/// The folders that say they are a cache, among files that a rule takes along.
+/// A copy leaves these out, so the tag has to be the recorded one, not one
+/// that a program just wrote.
+pub fn caches(t: &Tree, found: &Manifest) -> BTreeSet<PathBuf> {
+    let recorded = |e: &disk::Entry, text: &[u8]| {
+        artifact::tags_cache(text) && blake3::hash(text).to_hex().as_str() == e.digest
+    };
+    let tagged = found.entries.iter().filter(|e| {
+        e.relative.ends_with("CACHEDIR.TAG")
+            && disk::read(&t.path.join(&e.relative), 8192).is_ok_and(|text| recorded(e, &text))
+    });
+    let folders = tagged.filter_map(|e| e.relative.parent());
+    let inside = folders.filter(|p| !p.as_os_str().is_empty());
+    inside.map(Path::to_path_buf).collect()
+}
+/// Nothing else has these files, so the copy has to hold the very version that
+/// goes. A program can write to one while Botmop copies it, and then put the
+/// earlier contents and time back.
+pub fn complete(saved: Option<&Saved>, found: &Manifest, caches: &BTreeSet<PathBuf>) -> Result<()> {
+    let items = saved.iter().flat_map(|s| &s.items);
+    let items: BTreeMap<_, _> = items.map(|i| (i.path.as_path(), &i.content)).collect();
+    for e in found.entries.iter().filter(|e| !e.directory) {
+        let same = match items.get(e.relative.as_path()) {
+            Some(Content::File { digest, .. }) => e.link.is_none() && *digest == e.digest,
+            Some(Content::Link(to)) => e.link.as_ref() == Some(to),
+            Some(Content::Folder) => false,
+            None => e.relative.ancestors().skip(1).any(|p| caches.contains(p)),
+        };
+        ensure!(same, "copy_incomplete");
+    }
+    Ok(())
+}
+
 /// Copy what Git doesn't have and nothing can rebuild. Nothing may be removed
 /// before this succeeds. Returns None when there is nothing to keep.
 pub fn save(
@@ -296,7 +330,7 @@ pub fn save(
     let files = to.join(FILES);
     // A copy of links alone has no folder for files yet.
     disk::private_folder(&files)?;
-    let mut folders = std::collections::BTreeSet::from([files.clone()]);
+    let mut folders = BTreeSet::from([files.clone()]);
     for item in &saved.items {
         let place = files.join(&item.path);
         if matches!(item.content, Content::Folder) {
@@ -323,12 +357,12 @@ pub fn save(
 /// The worktree and each folder above an item that the copy doesn't have.
 fn around(t: &Tree, items: &[Item]) -> Result<Vec<Around>> {
     let folder = |i: &&Item| matches!(i.content, Content::Folder);
-    let copied: std::collections::BTreeSet<_> = items
+    let copied: BTreeSet<_> = items
         .iter()
         .filter(folder)
         .map(|i| i.path.as_path())
         .collect();
-    let mut found = std::collections::BTreeMap::new();
+    let mut found = BTreeMap::new();
     for item in items {
         for above in item.path.ancestors().skip(1) {
             if copied.contains(above) || found.contains_key(above) {
@@ -504,7 +538,7 @@ pub fn put_back_into(dir: &Path, id: &str, root: &Path, into: &disk::Identity) -
         // before any folder gets settings that would keep Botmop from reading it.
         // That is each folder on the way to a file, Git's too, and the worktree's
         // own name, which Git gave it again.
-        let mut folders = std::collections::BTreeSet::new();
+        let mut folders = BTreeSet::new();
         for item in &saved.items {
             let place = root.join(&item.path);
             let above = place.ancestors().skip(1);
