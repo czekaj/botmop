@@ -54,21 +54,22 @@ fn unreadable(chats: &Chats, owner: Owner) -> Option<&'static str> {
 }
 /// Look once more whether the records can tell who uses this worktree. Its
 /// files may be in `at` now.
-pub(super) fn known(chats: &Chats, t: &Tree, at: &Path) -> Result<()> {
+pub(super) fn known(chats: &Chats, t: &Tree, at: &Path, began: u64) -> Result<()> {
     if let Some(code) = unreadable(chats, t.owner) {
         bail!("{code}")
     }
     if chats.used_moved(&t.path, at).is_none() {
         let trees = git::list(&t.repo)?.collect::<Vec<_>>();
-        ensure!(!in_main(chats, &t.repo, &trees), "main_chat");
+        ensure!(!in_main(chats, &t.repo, &trees, began), "main_chat");
     }
     Ok(())
 }
-/// Whether a chat in the main checkout could be using one of its worktrees. A
-/// worktree that can't be read counts as part of the main checkout.
-fn in_main(chats: &Chats, repo: &Path, trees: &[Result<Tree>]) -> bool {
+/// Whether a chat in the main checkout could be using one of its worktrees in
+/// a check that began at `began`. A worktree that can't be read counts as part
+/// of the main checkout.
+fn in_main(chats: &Chats, repo: &Path, trees: &[Result<Tree>], began: u64) -> bool {
     let places = trees.iter().flatten().map(|t| t.path.clone());
-    chats.open_in_main(repo, &places.collect::<Vec<_>>())
+    chats.active_in_main(repo, &places.collect::<Vec<_>>(), began)
 }
 
 /// A merge on this computer counts once it has stayed for a while, and a pull
@@ -153,7 +154,7 @@ fn look(j: &State, rule: &Rule, t: &Tree, main_chat: bool, ctx: &Contexts<'_>) -
     let chat = a.chats.used(&t.path);
     ensure!(chat.is_some() || !main_chat, "main_chat");
     if let Some(at) = chat
-        .max(j.release_time(t))
+        .max(j.session_end(t))
         .filter(|at| *at + days * DAY > now)
     {
         return Err(quiet(at, now, *days));
@@ -196,7 +197,18 @@ fn look(j: &State, rule: &Rule, t: &Tree, main_chat: bool, ctx: &Contexts<'_>) -
 }
 
 /// Follow a project whose repository on GitHub or main branch has a new name.
-fn follow(project: &mut Project, provider: &dyn Provider) {
+/// This comes first in a check, so what is in its undo hour goes by the new
+/// ones too.
+pub(super) fn follow(j: &mut Journal, provider: &dyn Provider) -> Result<()> {
+    let Some(auto) = &mut j.data.auto else {
+        return Ok(());
+    };
+    for project in &mut auto.projects {
+        follow_one(project, provider);
+    }
+    j.save()
+}
+fn follow_one(project: &mut Project, provider: &dyn Provider) {
     if let Ok(name) = provider::origin(&project.repo)
         && project.remote.as_ref().is_none_or(|r| r.name != name)
         && let Ok(remote) = provider.identify(&project.repo)
@@ -220,15 +232,10 @@ pub(super) fn steady(j: &State, now: u64) -> bool {
 /// that pass.
 pub(super) fn run(j: &mut Journal, ctx: &Contexts<'_>, out: &mut Run) -> Result<()> {
     let now = ctx.now;
-    let Some(mut auto) = j.data.auto.clone() else {
+    let Some(auto) = j.data.auto.clone() else {
         return Ok(());
     };
     let steady = steady(&j.data, now);
-    for project in &mut auto.projects {
-        follow(project, ctx.provider);
-    }
-    j.data.auto = Some(auto.clone());
-    j.save()?;
     for project in &auto.projects {
         let rule = auto.rule(project);
         let listed = rule.valid().and_then(|_| git::list(&rule.repo));
@@ -240,7 +247,7 @@ pub(super) fn run(j: &mut Journal, ctx: &Contexts<'_>, out: &mut Run) -> Result<
                 continue;
             }
         };
-        let main_chat = in_main(&ctx.initial.chats, &project.repo, &trees);
+        let main_chat = in_main(&ctx.initial.chats, &project.repo, &trees, now);
         for t in trees {
             let t = match t {
                 Ok(t) => t,
@@ -284,8 +291,19 @@ pub(super) fn run(j: &mut Journal, ctx: &Contexts<'_>, out: &mut Run) -> Result<
     Ok(())
 }
 
-/// How long a worktree stays aside while Botmop can't make its last check.
+/// How long a worktree stays aside while Botmop can't make its last check, and
+/// how long Botmop goes on with one that it couldn't put back in full.
 const PATIENCE: u64 = DAY;
+/// Whether a worktree that the setting took came back without all of its local
+/// files. Nothing is left to do once someone deleted it. After a day the copy
+/// stays for `botmop restore`.
+pub(super) fn unfinished(j: &Journal, r: &Receipt, now: u64) -> bool {
+    r.auto()
+        && r.phase == Phase::Restored
+        && now.saturating_sub(r.created) < PATIENCE
+        && !disk::vacant(&r.tree.path)
+        && matches!(copies::of(&j.dir, r), Ok(Some(saved)) if saved.handed())
+}
 /// What to do with a worktree that was set aside and failed its last check.
 pub(super) fn failed(j: &mut Journal, i: usize, e: &anyhow::Error, now: u64) -> Result<String> {
     let r = &j.data.receipts[i];
@@ -329,11 +347,13 @@ pub fn put_back(j: &mut Journal, i: usize, now: u64) -> Result<()> {
     let r = &j.data.receipts[i];
     let (id, tree) = (r.id.clone(), r.tree.id());
     let kept = j.data.pins.contains(&tree);
-    restore(j, &id, now)?;
-    if !kept && j.data.pins.remove(&tree) {
+    let result = restore(j, &id, now);
+    // It can be back without all of its local files. The next check goes on.
+    let back = j.data.receipts[i].phase == Phase::Restored;
+    if back && !kept && j.data.pins.remove(&tree) {
         j.save()?;
     }
-    Ok(())
+    result.map(drop)
 }
 /// Turn the setting off and put back whatever is in its undo hour.
 pub fn turn_off(j: &mut Journal, now: u64) -> Result<Vec<String>> {
@@ -341,6 +361,10 @@ pub fn turn_off(j: &mut Journal, now: u64) -> Result<Vec<String>> {
     for i in 0..j.data.receipts.len() {
         let r = &j.data.receipts[i];
         if r.auto() && r.pending() {
+            // One that can't go back stays aside for `botmop restore`.
+            if r.phase == Phase::Staged {
+                j.mark(i, Phase::Held, now)?;
+            }
             log.push(undo(j, i, None, now));
         }
     }

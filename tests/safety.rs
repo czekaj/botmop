@@ -8654,11 +8654,19 @@ fn test_reports_go_with_a_copy_and_local_data_never_goes() {
         // The folder's name means data. What a build leaves there isn't.
         ".wrangler/deploy/config.json",
         ".local/preview/run.txt",
+        // A cache is made again, but not what a run reported there.
+        "target/deep/run.log",
+        "target/coverage/lcov.info",
     ];
+    let cache = ["target/deep/part.o", "target/other/part.o", "cache/part.o"];
     let (mut f, mut hub) = automatic(CLAUDE);
     ignore(&mut f, &mut hub);
     let agents = quiet_chats(&f);
-    for name in reports {
+    let tag = "Signature: 8a477f597d28d172789f06886806bc55";
+    for tagged in ["target/CACHEDIR.TAG", "cache/CACHEDIR.TAG"] {
+        age(&f.put(tagged, tag));
+    }
+    for name in reports.iter().chain(&cache) {
         age(&f.put(name, name));
     }
     hourly(&mut f, &agents, &hub, 0);
@@ -8670,10 +8678,13 @@ fn test_reports_go_with_a_copy_and_local_data_never_goes() {
         let text = fs::read_to_string(f.tree.path.join(name)).unwrap();
         assert_eq!(text, name);
     }
+    let gone = |name: &str| !f.tree.path.join(name).exists();
+    assert!(cache.into_iter().all(gone) && gone("target/other") && gone("cache"));
     for name in [
         ".env",
         ".env.local",
         ".env.log",
+        ".dev.vars.log",
         "server.pem",
         "data/app.sqlite",
         "app.db",
@@ -8691,6 +8702,164 @@ fn test_reports_go_with_a_copy_and_local_data_never_goes() {
         assert_eq!(waits(&run).0, "sensitive_file", "{name}");
         assert!(f.tree.path.join(name).is_file());
     }
+}
+#[test]
+fn a_damaged_session_event_starts_the_quiet_days_again() {
+    let damage = |dir: &Path, at: u64| {
+        let path = dir.join("sessions.jsonl");
+        fs::write(&path, "{\"tree\":").unwrap();
+        let time = SystemTime::UNIX_EPOCH + Duration::from_secs(at);
+        let file = fs::File::options().append(true).open(&path).unwrap();
+        file.set_modified(time).unwrap();
+    };
+    let (mut f, hub) = automatic(CLAUDE);
+    let agents = quiet_chats(&f);
+    f.j.receive().unwrap();
+    damage(&f.j.dir, f.now - 2 * DAY);
+    f.j.receive().unwrap();
+    for hour in [0, 23] {
+        let run = hourly(&mut f, &agents, &hub, hour);
+        assert_eq!(waits(&run), ("recent", "2 of 3 days quiet"));
+    }
+    let run = hourly(&mut f, &agents, &hub, 24);
+    assert!(run.log[0].contains("Staged"), "{run:?}");
+
+    // One can come at any look, also in the undo hour. Only the last one there
+    // goes by the agents' own records alone.
+    for (hour, looks) in [(0, 3), (1, 4)] {
+        for at in 1..=looks {
+            let (mut f, hub) = automatic(CLAUDE);
+            let agents = quiet_chats(&f);
+            f.j.receive().unwrap();
+            if hour == 1 {
+                hourly(&mut f, &agents, &hub, 0);
+            }
+            let (dir, now) = (f.j.dir.clone(), f.now + hour * HOUR);
+            let breaks = |_: &AgentRecords| damage(&dir, now);
+            let mut agents = AgentRecords {
+                act: &breaks,
+                ..agents
+            };
+            (agents.looks, agents.at) = (Cell::new(0), at);
+            let run = hourly(&mut f, &agents, &hub, hour);
+            assert!(agents.looks.get() >= at, "{hour} {at}: {run:?}");
+            let kept = f.tree.path.join("feature.js");
+            assert!(kept.is_file(), "{hour} {at}: {run:?}");
+        }
+    }
+}
+#[test]
+fn a_codex_chat_that_starts_in_the_main_folder_keeps_a_worktree_without_records() {
+    let mut looks = 0;
+    for at in 1..20 {
+        let (mut f, hub) = automatic(CODEX);
+        let agents = AgentRecords::new(&f);
+        let codex = agents.dir.join("codex");
+        // Nothing shows who made this one or works in it.
+        codex_chat(&codex, &f.tree.repo, f.now - 9 * DAY);
+        let run = hourly(&mut f, &agents, &hub, 0);
+        assert!(run.log[0].contains("Staged"), "{run:?}");
+        let now = f.now + HOUR;
+        let starts = |_: &AgentRecords| {
+            let db = rusqlite::Connection::open(codex.join("state_5.sqlite")).unwrap();
+            db.execute("UPDATE threads SET updated_at = ?1", [now as i64])
+                .unwrap();
+        };
+        let mut agents = AgentRecords {
+            act: &starts,
+            ..agents
+        };
+        (agents.looks, agents.at) = (Cell::new(0), at);
+        let run = hourly(&mut f, &agents, &hub, 1);
+        if agents.looks.get() < at {
+            assert!(run.log[0].contains("Removed"), "{at}: {run:?}");
+            break;
+        }
+        looks = at;
+        assert!(run.log[0].contains("Put back"), "{at}: {run:?}");
+        assert!(f.tree.path.join("feature.js").is_file(), "{at}");
+    }
+    assert!(looks > 3, "{looks}");
+}
+#[test]
+fn work_that_left_the_main_branch_when_the_branch_changed_goes_back() {
+    let (mut f, hub) = automatic(CLAUDE);
+    hub.says.set(Some(provider::UNREAD));
+    let agents = quiet_chats(&f);
+    on_main(&f, 0, &MERGE);
+    for hour in 0..72 {
+        hourly(&mut f, &agents, &hub, hour);
+    }
+    let run = hourly(&mut f, &agents, &hub, 72);
+    assert!(run.log[0].contains("Staged"), "{run:?}");
+    // The project's main branch is another one now, without this work.
+    let repo = f.tree.repo.clone();
+    let develop = "refs/remotes/origin/develop";
+    git(&repo, &["update-ref", develop, "main~1"]);
+    git(
+        &repo,
+        &["symbolic-ref", "refs/remotes/origin/HEAD", develop],
+    );
+    let run = hourly(&mut f, &agents, &hub, 73);
+    assert!(run.log[0].contains("Put back"), "{run:?}");
+    assert_eq!(f.j.data.auto.as_ref().unwrap().projects[0].base, "develop");
+    assert!(f.tree.path.join("feature.js").is_file());
+}
+#[test]
+fn a_put_back_that_stops_partway_is_finished_by_a_later_check() {
+    let mut stopped = 0;
+    for at in 1..20 {
+        let (mut f, hub) = automatic(CLAUDE);
+        fs::write(f.tree.repo.join(".git/info/exclude"), "*.log\n").unwrap();
+        let agents = quiet_chats(&f);
+        for name in ["one.log", "two.log"] {
+            age(&f.put(name, "passed"));
+        }
+        hourly(&mut f, &agents, &hub, 0);
+        let (tree, now) = (f.tree.path.clone(), f.now + HOUR);
+        let staged = f.j.stage("R000001").join("two.log");
+        let copy = copies::folder(&f.j.dir, "R000001").join("files/two.log");
+        // A chat starts after the files went, and the disk damages the copy.
+        let stops = |agents: &AgentRecords| {
+            if !staged.exists() {
+                agents.runs(&tree, "one", now);
+                chmod(&copy, 0o600);
+                fs::write(&copy, "damaged").unwrap();
+            }
+        };
+        let mut agents = AgentRecords {
+            act: &stops,
+            ..agents
+        };
+        (agents.looks, agents.at) = (Cell::new(0), at);
+        let run = hourly(&mut f, &agents, &hub, 1);
+        if agents.looks.get() < at {
+            break;
+        }
+        let r = &f.j.data.receipts[0];
+        if r.phase == Phase::Removed {
+            // Nothing had gone yet when the test looked.
+            continue;
+        }
+        stopped += 1;
+        let two = f.tree.path.join("two.log");
+        assert!(run.log[0].contains("but not all"), "{at}: {run:?}");
+        assert!(r.phase == Phase::Restored && !two.exists(), "{at}: {run:?}");
+        assert!(f.tree.path.join("one.log").is_file() && f.j.data.pins.is_empty());
+
+        agents.stops();
+        let run = hourly(&mut f, &agents, &hub, 2);
+        assert!(run.log[0].contains("but not all"), "{at}: {run:?}");
+        // Nothing takes it again meanwhile.
+        assert_eq!(waits(&run).0, "put_back", "{at}");
+
+        fs::write(&copy, "passed").unwrap();
+        let run = hourly(&mut f, &agents, &hub, 3);
+        assert!(run.log[0].contains("Put back"), "{at}: {run:?}");
+        assert_eq!(fs::read_to_string(two).unwrap(), "passed");
+        assert!(!copy.exists() && f.j.data.receipts.len() == 1);
+    }
+    assert!(stopped > 0);
 }
 #[test]
 fn turning_the_setting_off_during_a_check_puts_everything_back() {
@@ -8734,6 +8903,24 @@ fn turning_the_setting_off_during_a_check_puts_everything_back() {
         let run = hourly(&mut f, &agents, &hub, 2);
         assert!(run.log.is_empty() && run.waiting.is_empty(), "{run:?}");
     }
+}
+#[test]
+fn turning_the_setting_off_leaves_one_aside_whose_place_is_taken() {
+    let (mut f, hub) = automatic(CLAUDE);
+    let agents = quiet_chats(&f);
+    hourly(&mut f, &agents, &hub, 0);
+    let mine = f.put("notes.md", "mine");
+    let log = maintenance::turn_off(&mut f.j, f.now + 1).unwrap();
+    assert!(
+        log[0].contains("R000001  Held · destination occupied"),
+        "{log:?}"
+    );
+    assert_eq!(fs::read_to_string(&mine).unwrap(), "mine");
+    // An earlier Botmop can bring it back too.
+    assert!(f.j.data.version == 2 && f.j.data.receipts[0].phase == Phase::Held);
+    fs::rename(&f.tree.path, f.tree.path.with_file_name("mine")).unwrap();
+    maintenance::restore(&mut f.j, "R000001", f.now + DAY).unwrap();
+    assert!(f.tree.path.join("dist/index.html").is_file());
 }
 #[test]
 fn an_earlier_botmop_cannot_use_a_journal_with_the_setting() {

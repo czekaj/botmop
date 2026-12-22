@@ -134,7 +134,8 @@ pub(crate) fn report(rel: &Path) -> bool {
     let name = rel.file_name().unwrap_or_default().to_string_lossy();
     let name = name.to_ascii_lowercase();
     let folders = ["test-results", "coverage", "playwright-report", ".local"];
-    folders.contains(&name.as_str()) || (name.ends_with(".log") && !name.starts_with(".env"))
+    let settings = [".env", ".dev.vars"].iter().any(|s| name.starts_with(s));
+    folders.contains(&name.as_str()) || (name.ends_with(".log") && !settings)
 }
 
 /// The package folder that an output belongs to.

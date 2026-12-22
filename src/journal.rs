@@ -210,7 +210,9 @@ impl Rule {
     }
     pub fn covers(&self, t: &Tree) -> bool {
         let place = if self.auto {
-            // Wherever the agent put it. A person's own worktrees stay.
+            // Only in the agents' own folders. Nothing says for sure who made
+            // one there, because an agent forgets its chats after a while. A
+            // worktree anywhere else stays.
             matches!(t.owner, Owner::Codex | Owner::Claude)
         } else {
             t.path.starts_with(&self.root) && t.path != self.root
@@ -328,6 +330,9 @@ pub struct State {
     pub receipts: Vec<Receipt>,
     pub sessions: BTreeMap<PathBuf, BTreeSet<String>>,
     pub released: BTreeMap<PathBuf, (Identity, u64)>,
+    /// When the last session event came that couldn't be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub damaged: Option<u64>,
     pub last_run: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto: Option<Auto>,
@@ -344,6 +349,11 @@ impl State {
             .get(&t.path)
             .filter(|(id, _)| id == &t.root_id)
             .map(|(_, time)| *time)
+    }
+    /// The last time that a session here ended, or could have. An event that
+    /// can't be read may be about any worktree.
+    pub fn session_end(&self, t: &Tree) -> Option<u64> {
+        self.release_time(t).max(self.damaged)
     }
     pub fn session(&mut self, t: &Tree, id: String, start: bool, now: u64) {
         let active = self.sessions.entry(t.path.clone()).or_default();
@@ -378,6 +388,7 @@ impl State {
     }
     fn replay(&mut self, log: &File) -> Result<bool> {
         let mut events = vec![];
+        let written = disk::latest(&log.metadata()?);
         log.take(64 * 1024 * 1024).read_to_end(&mut events)?;
         for line in events.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
             if let Ok(e) = serde_json::from_slice::<Event>(line) {
@@ -385,6 +396,7 @@ impl State {
             } else {
                 // A session may have started anywhere, so wait everywhere.
                 self.released.clear();
+                self.damaged = self.damaged.max(Some(written));
                 self.freeze(None);
             }
         }

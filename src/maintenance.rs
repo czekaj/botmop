@@ -589,14 +589,14 @@ fn still_quiet(j: &mut Journal, rule: &Rule, t: &Tree, at: &Tree, ctx: &Contexts
     let a = check_idle(j, ctx.processes, at, &t.path)?;
     ensure!(
         if rule.auto {
-            j.data.release_time(t).is_none_or(|end| end < ctx.now)
+            j.data.session_end(t).is_none_or(|end| end < ctx.now)
         } else {
             j.data.watches.contains_key(&watch_key(rule, t))
         },
         "session_ran"
     );
     if rule.auto {
-        auto::known(&a.chats, t, &at.path)?;
+        auto::known(&a.chats, t, &at.path, ctx.now)?;
     }
     no_chat_since(&a.chats, &t.path, &at.path, ctx.now)
 }
@@ -803,7 +803,7 @@ pub fn remove_checkout(
     current.check()?;
     reference(t, &format!("refs/botmop/recovery/{id}"))?;
     let before = disk::settled(&j.dir)?;
-    let ended = j.data.release_time(t);
+    let ended = j.data.session_end(t);
     j.mark(i, Phase::Removing, now)?;
     let checks = Final {
         host,
@@ -823,13 +823,14 @@ fn check_unused(
     r: &Receipt,
     current: &Tree,
     ended: Option<u64>,
+    now: u64,
 ) -> Result<()> {
     let path = &r.tree.path;
     let a = check_idle(j, p, current, path)?;
     if r.auto() {
-        auto::known(&a.chats, &r.tree, &current.path)?;
+        auto::known(&a.chats, &r.tree, &current.path, now)?;
     }
-    ensure!(j.data.release_time(&r.tree) == ended, "session_ran");
+    ensure!(j.data.session_end(&r.tree) == ended, "session_ran");
     no_chat_since(&a.chats, path, &current.path, r.created)
 }
 
@@ -900,8 +901,8 @@ fn purge(j: &mut Journal, i: usize, ctx: &Contexts<'_>) -> Result<()> {
         current.refresh()? == current && digest == retire.digest,
         "checkout changed"
     );
-    let ended = j.data.release_time(t);
-    check_unused(j, ctx.processes, &r, &current, ended)?;
+    let ended = j.data.session_end(t);
+    check_unused(j, ctx.processes, &r, &current, ended, ctx.now)?;
     // Anyone can move a branch on this computer at any moment, up to the last
     // look before Git removes the worktree. Work that left the branch and came
     // back waits again. A merged PR stays merged.
@@ -933,13 +934,13 @@ fn purge(j: &mut Journal, i: usize, ctx: &Contexts<'_>) -> Result<()> {
         let folder = staged.join(rel);
         let frozen = disk::manifest(&folder)?;
         ensure!(frozen.matches(digest), "generated_files_changed");
-        check_unused(j, ctx.processes, &r, &current, ended)?;
+        check_unused(j, ctx.processes, &r, &current, ended, ctx.now)?;
         merged()?;
         disk::discard(&folder, &frozen)?;
     }
     let Extras { carried, ignored } = extras;
     if !carried.entries.is_empty() || !ignored.entries.is_empty() {
-        check_unused(j, ctx.processes, &r, &current, ended)?;
+        check_unused(j, ctx.processes, &r, &current, ended, ctx.now)?;
         merged()?;
         // Deleting the folders above took a while. The main checkout must
         // still have each of the carried ones, because it keeps the only
@@ -989,7 +990,7 @@ fn finish_checkout(
         current.refresh()? == *current && disk::vacant(&t.path),
         "checkout changed"
     );
-    check_unused(j, checks.host, &r, current, ended)?;
+    check_unused(j, checks.host, &r, current, ended, now)?;
     let remove = [
         "worktree",
         "remove",
@@ -1005,7 +1006,7 @@ fn finish_checkout(
         let chats = checks.host.chats();
         ensure!(!chats.open_moved(&t.path, &current.path), "chat_open");
         if r.auto() {
-            auto::known(&chats, t, &current.path)?;
+            auto::known(&chats, t, &current.path, now)?;
         }
         no_chat_since(&chats, &t.path, &current.path, r.created)
     };
@@ -1349,6 +1350,7 @@ pub fn check(j: &mut Journal, p: &dyn Host, provider: &dyn Provider, now: u64) -
         Ok(deleted) => log.extend(deleted),
         Err(e) => log.push(format!("Cannot check the copies of local files. {e}")),
     }
+    auto::follow(j, provider)?;
     let steady = auto::steady(&j.data, now);
     for i in 0..j.data.receipts.len() {
         let r = &j.data.receipts[i];
@@ -1363,6 +1365,12 @@ pub fn check(j: &mut Journal, p: &dyn Host, provider: &dyn Provider, now: u64) -
         }
         if r.auto() && r.pending() && r.phase != Phase::Staged {
             // Someone held it, or an earlier check stopped partway.
+            log.push(auto::undo(j, i, None, now));
+            continue;
+        }
+        if auto::unfinished(j, r, now) {
+            // The setting leaves it alone in this check.
+            j.mark(i, Phase::Restored, now)?;
             log.push(auto::undo(j, i, None, now));
             continue;
         }
