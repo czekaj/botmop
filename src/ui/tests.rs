@@ -475,11 +475,9 @@ fn the_list_names_an_open_chat_and_chats_it_cannot_read() {
             });
             let status = ["Open chat", "chat is open"];
             let named = status.iter().any(|text| view.contains(text));
-            // The card of a short window scrolls down to it.
-            assert!(
-                named && (details && height < 16 || view.contains(note)),
-                "{view}"
-            );
+            // A narrow card wraps the note. The card of a short window scrolls down to it.
+            let noted = view.contains("Botmop can't read Codex chats.");
+            assert!(named && (details && height < 16 || noted), "{view}");
         }
     }
 }
