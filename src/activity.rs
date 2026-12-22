@@ -1,5 +1,5 @@
 //! Current-user process evidence. Missing visibility is a veto.
-use crate::{disk, git::Owner};
+use crate::{chats::Chats, disk, git::Owner};
 use anyhow::Result;
 use std::{
     collections::BTreeSet,
@@ -15,6 +15,8 @@ pub struct Activity {
     /// An agent whose files we can't see could be working anywhere.
     hidden_agent: bool,
     pub unavailable: bool,
+    /// What the agents' own records say about their chats.
+    pub chats: Chats,
 }
 /// What the system reports about the current user's processes.
 #[derive(Debug, Default)]
@@ -60,6 +62,7 @@ impl Activity {
     fn inspect() -> Result<Self> {
         let seen = processes(disk::uid())?;
         Ok(Self {
+            chats: Chats::read(&seen.paths),
             paths: seen.paths,
             codex: seen.codex,
             claude: seen.claude,
@@ -94,6 +97,7 @@ impl Activity {
             Owner::Codex if self.codex => Some("app_open"),
             Owner::Claude if self.claude => Some("app_open"),
             Owner::Unknown => Some("owner_unknown"),
+            _ if self.chats.open(path) => Some("chat_open"),
             _ => None,
         }
     }

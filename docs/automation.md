@@ -32,7 +32,7 @@ This rule moves verified builds and Vite caches to macOS Trash after three quiet
 
 Botmop looks for these signs at each hourly check.
 
-- **Starts the idle period again:** a file or Git change, a new session, a program using the worktree or a clock that moves backward. Botmop’s own cleanup doesn’t count.
+- **Starts the idle period again:** a file or Git change, a new session, a [chat](safety.md#chats) in the worktree, a program using the worktree or a clock that moves backward. Botmop’s own cleanup doesn’t count.
 - **Only delays cleanup:** a check that can’t read open files, or an agent that hides which files it’s using.
 
 **Codex and Claude Code can stay open.** Once every recorded session in a worktree has ended, only activity in that worktree protects it.
@@ -141,9 +141,9 @@ The [merge checks](#choose-how-you-merge) and the undo hour are the same as for 
 - **Nothing is using it.** A program that runs in the worktree or has a file open there keeps it. Codex and Claude Code can stay open for other work.
 - **The Codex app is done with it.** The app keeps a record of each worktree it manages in the worktree’s folder inside `.git`. While that record is there, the worktree stays for the app to remove.
 
-A new session during the undo hour stops the removal. [Restore the worktree](safety.md#recovery) to continue in it.
+A new session or chat in the worktree during the undo hour stops the removal. [Restore the worktree](safety.md#recovery) to continue in it.
 
-**An idle session that nobody recorded doesn’t protect its worktree.** Botmop notices it only while its program runs in the worktree or has a file open there. A desktop app can keep a chat without either. If that worktree meets every other requirement, Botmop removes it and the chat loses its folder. The commits stay on the branch, and an uncommitted change keeps the worktree. Pin a worktree you want to come back to with `botmop keep <WORKTREE_ID>`.
+**An idle session that nobody recorded can lose its worktree.** Botmop notices it while its program runs in the worktree or has a file open there, and when [the agent’s own records](safety.md#chats) link an open or recent chat to the worktree. A chat can sit idle without any of these. If that worktree meets every other requirement, Botmop removes it and the chat loses its folder. The commits stay on the branch, and an uncommitted change keeps the worktree. Pin a worktree you want to come back to with `botmop keep <WORKTREE_ID>`.
 
 Two things that agent tools copy from the main checkout can go along. Each has to match it exactly.
 

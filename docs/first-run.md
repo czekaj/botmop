@@ -62,9 +62,9 @@ Open a row with Enter and press `d` for all folder sizes, checks and commit mess
 
 **Nothing supported** means the checkout has ignored folders outside Botmop’s supported types. **Filtered out** means the current filters excluded every matching folder. Either way, you can still review the whole worktree.
 
-**1 of 3 days idle** means one full day has passed since the last change. Botmop needs three by default. File and directory changes, Git activity and recorded session endings can restart the clock. Botmop’s own cleanup doesn’t. Age alone can’t tell you whether an agent has finished.
+**1 of 3 days idle** means one full day has passed since the last change. Botmop needs three by default. File and directory changes, Git activity, [chats](safety.md#chats) and recorded session endings can restart the clock. Botmop’s own cleanup doesn’t. Age alone can’t tell you whether an agent has finished.
 
-**Codex and Claude Code can stay open during interactive cleanup.** Botmop holds a worktree while a program is using it or a session recorded there is still open. A running app alone doesn’t hold it.
+**Codex and Claude Code can stay open during interactive cleanup.** Botmop holds a worktree while a program is using it, or a chat or recorded session there is still open. A running app alone doesn’t hold it.
 
 ## Choose folders
 

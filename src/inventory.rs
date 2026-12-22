@@ -290,7 +290,10 @@ pub struct Report {
     pub scanned_at: u64,
     pub days: u64,
     pub rows: Vec<Row>,
+    /// What couldn't be checked, which stops a cleanup without a person.
     pub warnings: Vec<String>,
+    /// What a person should look at themselves.
+    pub notes: Vec<String>,
     pub ready_bytes: u64,
     pub waiting_bytes: u64,
     /// What the installs that only wait to be asked for would add.
@@ -335,6 +338,7 @@ impl Report {
             unknown_bytes: rows.iter().map(|r| r.usage.unknown).sum(),
             rows,
             warnings,
+            notes: vec![],
         }
     }
     pub fn targets(&self, reason: &str) -> Vec<Target> {
@@ -393,6 +397,8 @@ impl Report {
 }
 /// What a scan reports while it works.
 pub enum Event {
+    /// What a person should look at themselves.
+    Note(String),
     /// How many repositories it has found so far.
     Repos(usize),
     /// How many worktrees it has found so far.
@@ -419,6 +425,9 @@ pub fn stream(
     let mut activity = Activity::observe();
     if !options.unattended {
         activity = activity.without_apps();
+    }
+    if let Some(note) = activity.chats.note() {
+        tell(Event::Note(note));
     }
     ensure!(!stop.load(Relaxed), "stopped");
     let found = find(&mut |n| tell(Event::Repos(n)))?;
@@ -506,6 +515,7 @@ pub fn check(
 /// Puts a scan's events back together, whatever order the checks end in.
 #[derive(Default)]
 pub struct Tally {
+    pub notes: Vec<String>,
     pub repos: usize,
     pub listed: usize,
     /// Empty until every worktree is found.
@@ -521,6 +531,7 @@ impl Tally {
     /// Returns the place of a worktree whose check just ended.
     pub fn accept(&mut self, event: Event) -> Result<Option<usize>> {
         match event {
+            Event::Note(note) => self.notes.push(note),
             Event::Repos(n) => self.repos = n,
             Event::Listed(n) => self.listed = n,
             Event::Trees(trees) => {
@@ -563,7 +574,10 @@ impl Tally {
     }
     pub fn report(self, options: &Options) -> Report {
         let warnings = self.warnings();
-        Report::new(self.rows.into_iter().flatten().collect(), warnings, options)
+        Report {
+            notes: self.notes,
+            ..Report::new(self.rows.into_iter().flatten().collect(), warnings, options)
+        }
     }
 }
 
@@ -717,6 +731,7 @@ pub(crate) fn worktree(
         }
     }
     latest = latest.max(state.release_time(t).unwrap_or(0));
+    latest = latest.max(activity.chats.used(&t.path).unwrap_or(0));
     if latest == 0 || latest > options.at || options.at.saturating_sub(latest) < options.days * DAY
     {
         reasons.push("recent".into());

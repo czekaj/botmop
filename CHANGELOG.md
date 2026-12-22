@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.8
+
+- Hold a worktree while a Claude Code or Codex chat is open in it, and count a recent chat like a recent change. Botmop reads this from the records both agents keep, so it needs no hooks and covers older chats. It reads folder names, dates and which chats are open, never what was said, and it never writes to an agent’s folder. The list shows “Open chat” for such a worktree.
+- Stop a cleanup or a scheduled removal when a chat starts in the worktree meanwhile, including during the undo hour.
+- Say so when Botmop can’t read an agent’s chats, such as after an update changed how the agent keeps them. Cleanup works as before then, so look for open chats yourself.
+- Rules you approved for agent worktrees still need the session hooks. A chat now restarts their quiet period too.
+
 ## 0.3.7
 
 - Clean a pnpm install that still holds packages from an earlier one. pnpm leaves them for about a week after an update, and neither lockfile lists them. They go with the install when only other packages link to them. A project that still links to one, a package that only one lockfile lists, and a write after the install keep the folder. So does a store in the install that notes other checkouts using it. Such an install read “Installed packages differ from the lockfile” before.

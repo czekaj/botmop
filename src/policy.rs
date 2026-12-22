@@ -56,7 +56,7 @@ fn explain(code: &str) -> Option<&'static str> {
         "paused" => "Cleanup is paused",
         "kept" => "Pinned in Botmop",
         "locked" => "Locked in Git",
-        "recent" => "Recent changes or new checkout",
+        "recent" => "Recent changes, a recent chat or a new checkout",
         "local_changes" => "Local changes or untracked files",
         "hidden_index" => "Hidden index changes or submodule",
         "unsupported_git_config" => "Custom Git configuration needs review",
@@ -67,6 +67,7 @@ fn explain(code: &str) -> Option<&'static str> {
         "in_use" => "Open file or working directory",
         "app_open" => "Agent app or helper still running. Quit it and check again",
         "session_open" => "A recorded session is still open",
+        "chat_open" => "A Claude Code or Codex chat is open here",
         "owner_unknown" => "Conflicting owner evidence",
         "downloads_off" => "An install. Choose it on the cleanup screen or add --downloads",
         "shared_space" => "Shares its disk space with copies in other folders",
@@ -172,6 +173,8 @@ mod tests {
             "snake_case",
             "id_rsa",
             "default_days",
+            // A folder of Codex.
+            "archived_sessions",
             // Fields in GitHub's answers.
             "full_name",
             "merged_at",

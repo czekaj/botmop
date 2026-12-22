@@ -18,6 +18,9 @@ use std::{
 use throbber_widgets_tui::ThrobberState;
 use unicode_width::UnicodeWidthStr;
 
+/// Someone or something works in a worktree with one of these reasons.
+const ACTIVE: [&str; 4] = ["in_use", "session_open", "chat_open", "app_open"];
+
 #[derive(Default)]
 enum Order {
     #[default]
@@ -70,11 +73,7 @@ impl Browser {
             Group::Finished
         } else if self.cleanable(&[row]) {
             Group::Folders
-        } else if row
-            .reasons
-            .iter()
-            .any(|s| matches!(s.as_str(), "in_use" | "session_open" | "app_open"))
-        {
+        } else if row.reasons.iter().any(|s| ACTIVE.contains(&s.as_str())) {
             Group::Active
         } else if row.reasons.iter().any(|s| s == "local_changes")
             || commits.and_then(card::Commits::unmerged).is_some()
@@ -292,7 +291,7 @@ impl Browser {
             } else if status_width == 0 {
                 self.status(r, report).2
             } else {
-                String::new()
+                report.notes.first().cloned().unwrap_or_default()
             }
         } else {
             String::new()
@@ -432,6 +431,7 @@ fn checkout_review(
     ui: &mut Ui,
     rows: &[(&Row, &History)],
     days: u64,
+    notes: &[String],
 ) -> Result<form::Decision<Vec<Checkout>>> {
     use form::Decision::{Back, Cancel, Next};
     let total = Usage::together(rows.iter().map(|(row, _)| &row.usage));
@@ -451,7 +451,7 @@ fn checkout_review(
             let tall = area.height >= 16;
             let [_, intro, content, _] = Layout::vertical([
                 Length(if tall { 3 } else { 2 }),
-                Length(if tall { 5 } else { 3 }),
+                Length(if tall { 5 } else { 3 } + notes.len() as u16),
                 Min(1),
                 Length(if tall { 2 } else { 1 }),
             ])
@@ -460,6 +460,10 @@ fn checkout_review(
             let note = if tall { 2 } else { 1 };
             f.render_widget(span(goes, t.danger), row(intro, note));
             f.render_widget(span(stays, t.muted), row(intro, note + 1));
+            for (at, text) in (note + 2..).zip(notes) {
+                let text = fit(text, area.width.into());
+                f.render_widget(span(text, t.wait), row(intro, at));
+            }
             let lines = rows
                 .iter()
                 .map(|(r, h)| {
@@ -536,6 +540,7 @@ fn show(
         if let Some(live) = &mut scan {
             let checked = live.poll()?;
             let tally = &mut live.tally;
+            view.notes.clone_from(&tally.notes);
             if let Some(trees) = tally.trees.as_ref().filter(|_| !listed) {
                 view.rows = trees.iter().map(Row::waiting).collect();
                 listed = true;
@@ -557,7 +562,10 @@ fn show(
                 view.warnings = tally.warnings();
             }
             if tally.finished() {
-                view = Report::new(view.rows, tally.warnings(), &live.options);
+                view = Report {
+                    notes: view.notes,
+                    ..Report::new(view.rows, tally.warnings(), &live.options)
+                };
                 scan = None;
                 b.checking = None;
                 b.commits.limit = 6;
@@ -677,7 +685,7 @@ fn show(
                 if finished.is_empty() {
                     continue;
                 }
-                match checkout_review(&mut ui, &finished, report.days)? {
+                match checkout_review(&mut ui, &finished, report.days, &report.notes)? {
                     form::Decision::Next(plan) => return Ok(Outcome::Remove(plan)),
                     form::Decision::Cancel => break,
                     form::Decision::Back => {}

@@ -155,7 +155,11 @@ pub(super) fn advice(r: &Row, report: &Report) -> Option<String> {
             app_name(r.tree.owner)
         )),
         "recent" => Some(format!(
-            "Needs {} full days without changes before cleanup.",
+            "Needs {} full days without changes or chats before cleanup.",
+            report.days
+        )),
+        "chat_open" => Some(format!(
+            "Close the chat. Then it needs {} full days without changes or chats.",
             report.days
         )),
         OFFERED => Some("Press c, then i to check installs.".into()),

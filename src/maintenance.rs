@@ -71,7 +71,7 @@ impl Host for WithoutApps<'_> {
 }
 
 /// Sessions can start while Botmop works, so look for new ones each time.
-fn check_idle(j: &mut Journal, p: &dyn Host, t: &Tree, additional: &Path) -> Result<()> {
+fn check_idle(j: &mut Journal, p: &dyn Host, t: &Tree, additional: &Path) -> Result<Activity> {
     j.receive()?;
     let a = p.snapshot();
     // Also catch sessions that ran during the process snapshot.
@@ -84,7 +84,8 @@ fn check_idle(j: &mut Journal, p: &dyn Host, t: &Tree, additional: &Path) -> Res
         bail!("{code}")
     }
     ensure!(!a.using(additional) && !a.using(&t.admin), "in_use");
-    Ok(())
+    ensure!(!a.chats.open_moved(additional, &t.path), "chat_open");
+    Ok(a)
 }
 fn commit_delta(j: &mut Journal, i: usize, before: u64, now: u64) -> Result<()> {
     j.data.receipts[i].observed_delta = disk::settled(&j.dir)
@@ -105,7 +106,8 @@ fn check_target(j: &mut Journal, target: &Target, p: &dyn Host) -> Result<()> {
         inventory::assess(t, &target.rel, target.kind, target.bytes)?.0 == *target,
         "target changed"
     );
-    check_idle(j, p, t, &target.path())
+    check_idle(j, p, t, &target.path())?;
+    Ok(())
 }
 fn clean_one(
     j: &mut Journal,
@@ -744,10 +746,26 @@ pub fn remove_checkout(
     finish_checkout(j, i, &current, &checks, (before, ended), now)?;
     Ok(id)
 }
+/// Whether a worktree that was moved aside is as unused as it was then.
+///
 /// A session that starts once the files have begun to go can't hold the
-/// receipt any more. When it ends, the time its last session ended moves.
-fn no_session_since(j: &Journal, t: &Tree, ended: Option<u64>) -> Result<()> {
-    ensure!(j.data.release_time(t) == ended, "session_ran");
+/// receipt any more. When it ends, the time its last session ended moves. A
+/// chat leaves a later date in the agent's own records.
+fn check_unused(
+    j: &mut Journal,
+    p: &dyn Host,
+    r: &Receipt,
+    current: &Tree,
+    ended: Option<u64>,
+) -> Result<()> {
+    let path = &r.tree.path;
+    let used = check_idle(j, p, current, path)?
+        .chats
+        .used_moved(path, &current.path);
+    ensure!(
+        j.data.release_time(&r.tree) == ended && used.is_none_or(|at| at < r.created),
+        "session_ran"
+    );
     Ok(())
 }
 
@@ -786,7 +804,7 @@ fn move_checkout(j: &mut Journal, t: &Tree, mut retirement: Retirement, now: u64
 fn purge(j: &mut Journal, i: usize, ctx: &Contexts<'_>) -> Result<()> {
     let r = j.data.receipts[i].clone();
     let t = &r.tree;
-    let retire = r.retirement.context("missing evidence")?;
+    let retire = r.retirement.clone().context("missing evidence")?;
     let rule = j
         .data
         .rules
@@ -820,7 +838,8 @@ fn purge(j: &mut Journal, i: usize, ctx: &Contexts<'_>) -> Result<()> {
         current.refresh()? == current && digest == retire.digest,
         "checkout changed"
     );
-    check_idle(j, ctx.processes, &current, &t.path)?;
+    let ended = j.data.release_time(t);
+    check_unused(j, ctx.processes, &r, &current, ended)?;
     // Anyone can move a branch on this computer at any moment, up to the last
     // look before Git removes the worktree. Work that left the branch and came
     // back waits again. A merged PR stays merged.
@@ -847,21 +866,18 @@ fn purge(j: &mut Journal, i: usize, ctx: &Contexts<'_>) -> Result<()> {
     copies::complete(saved.as_ref(), &extras.ignored, &caches)?;
     // Scheduled removal covers only the generated folders in the rule.
     let before = disk::settled(&j.dir)?;
-    let ended = j.data.release_time(t);
     j.mark(i, Phase::Removing, ctx.now)?;
     for (rel, digest) in &retire.generated {
         let folder = staged.join(rel);
         let frozen = disk::manifest(&folder)?;
         ensure!(frozen.matches(digest), "generated_files_changed");
-        check_idle(j, ctx.processes, &current, &t.path)?;
-        no_session_since(j, t, ended)?;
+        check_unused(j, ctx.processes, &r, &current, ended)?;
         merged()?;
         disk::discard(&folder, &frozen)?;
     }
     let Extras { carried, ignored } = extras;
     if !carried.entries.is_empty() || !ignored.entries.is_empty() {
-        check_idle(j, ctx.processes, &current, &t.path)?;
-        no_session_since(j, t, ended)?;
+        check_unused(j, ctx.processes, &r, &current, ended)?;
         merged()?;
         // Deleting the folders above took a while. The main checkout must
         // still have each of the carried ones, because it keeps the only
@@ -906,13 +922,12 @@ fn finish_checkout(
     let r = j.data.receipts[i].clone();
     let t = &r.tree;
     let staged = j.stage(&r.id);
-    let retire = r.retirement.context("missing evidence")?;
+    let retire = r.retirement.clone().context("missing evidence")?;
     ensure!(
         current.refresh()? == *current && disk::vacant(&t.path),
         "checkout changed"
     );
-    check_idle(j, checks.host, current, &t.path)?;
-    no_session_since(j, t, ended)?;
+    check_unused(j, checks.host, &r, current, ended)?;
     let remove = [
         "worktree",
         "remove",
@@ -1099,6 +1114,9 @@ fn run_rule(
             let (digest, _) = read_files(t, t.owner, &generated, rule)?;
             let proof = merge_proof(t, rule, ctx.provider, now)?;
             let mut seen = serde_json::to_vec(&(t, &proof.evidence, &digest, &generated))?;
+            if let Some(at) = activity.chats.used(&t.path) {
+                seen.extend(at.to_le_bytes());
+            }
             if agents.is_some() {
                 // Also notice a change that leaves every file as it was.
                 seen.extend(latest.to_le_bytes());

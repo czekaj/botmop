@@ -213,6 +213,7 @@ fn preview_explains_eligibility_and_names_the_blocker() {
             sample("recent", Owner::Codex),
         ],
         warnings: vec![],
+        notes: vec![],
         ready_bytes: 1_000_000,
         waiting_bytes: 1_000_000,
         offered_bytes: 0,
@@ -452,6 +453,24 @@ fn history(ahead: usize, behind: usize) -> History {
     }
 }
 /// The card as Enter opens it on the only row of a list.
+#[test]
+fn the_list_names_an_open_chat_and_chats_it_cannot_read() {
+    let note = "Botmop can't read Codex chats. Check for open ones yourself.";
+    let report = Report {
+        notes: vec![note.into()],
+        ..Report::new(
+            vec![sample("chat_open", Owner::Claude)],
+            vec![],
+            &Options::default(),
+        )
+    };
+    let rows = report.rows.iter().collect::<Vec<_>>();
+    let theme = Theme::palette(true, true, false);
+    let view = render(80, 21, |f| {
+        browser::Browser::default().draw(f, f.area(), theme, &report, &rows)
+    });
+    assert!(view.contains("Open chat") && view.contains(note), "{view}");
+}
 fn card(size: (u16, u16), row: Row, commits: card::Commits, color: bool) -> String {
     show_card(size, row, commits, color, true)
 }
@@ -468,6 +487,7 @@ fn show_card(
         days: 3,
         rows: vec![row],
         warnings: vec![],
+        notes: vec![],
         ready_bytes: 0,
         waiting_bytes: 0,
         offered_bytes: 0,
