@@ -24,6 +24,7 @@ use std::{
 const FOLDERS: [&str; 2] = [".claude", ".claude/.cc-writes"];
 const SETTINGS: &str = ".claude/settings.local.json";
 const PACKAGES: &str = "node_modules";
+const REPOSITORY: [&str; 3] = ["HEAD", "objects", "refs"];
 
 /// Record what matches the main checkout. The digest also covers the folders
 /// it is in, as in 0.3.6, so a worktree that 0.3.6 set aside still matches.
@@ -51,7 +52,8 @@ fn recorded(mut found: Manifest) -> Result<Manifest> {
 /// Record every file that the project's rules ignore, outside the `generated`
 /// folders and what matches the main checkout. A folder comes before what it
 /// holds. A name that means local data or credentials stops it, and so does an
-/// install that Botmop couldn't verify, because a copy leaves installs out.
+/// install that Botmop couldn't verify, because a copy leaves installs out. So
+/// does a repository, because the copy of its history wouldn't last.
 pub fn ignored(
     t: &Tree,
     generated: &BTreeMap<PathBuf, String>,
@@ -75,6 +77,9 @@ pub fn ignored(
                 }
                 continue;
             }
+            let part = REPOSITORY.iter().any(|name| rel.ends_with(name));
+            let inside = part && e.path().parent().is_some_and(repository);
+            ensure!(!inside, "incomplete");
             // An empty folder holds no data, whatever its name.
             let package = !m.is_dir() && rel.iter().any(|part| part == PACKAGES);
             ensure!(!package, "extra_files");
@@ -106,6 +111,11 @@ pub fn ignored(
         }
     }
     recorded(found)
+}
+/// What Git itself looks for in a repository, which needs no `.git` around it.
+fn repository(dir: &Path) -> bool {
+    let [head, folders @ ..] = REPOSITORY.map(|name| dir.join(name));
+    !disk::vacant(&head) && folders.iter().all(|folder| folder.is_dir())
 }
 /// Wrangler keeps local databases in `.wrangler`, so that name means data.
 /// What it bundles in `tmp` isn't data, and neither is the file that tells it

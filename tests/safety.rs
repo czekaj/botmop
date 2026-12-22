@@ -3925,6 +3925,19 @@ fn a_rule_that_copies_ignored_files_still_keeps_what_it_must_not_take() {
         let kept = fs::read_to_string(f.tree.path.join(file)).unwrap();
         assert_eq!(kept, "mine");
     }
+    // A repository needs no `.git` around it, and a cache can hold one too.
+    for parent in ["tools/dist", "cache"] {
+        let mut f = with_unverified(CLAUDE, true);
+        let parent = f.tree.path.join(parent);
+        fs::create_dir_all(&parent).unwrap();
+        git(&parent, &["init", "--quiet", "--bare", "mirror"]);
+        for hour in CHECKS {
+            let log = check_at(&mut f, &Idle, hour);
+            assert!(log.ends_with("Incomplete inventory"), "{log}");
+        }
+        assert!(f.j.data.receipts.is_empty());
+        assert!(parent.join("mirror/HEAD").exists());
+    }
     // A link in place of a file is copied as a link, and what it leads to
     // stays.
     let mut f = with_unverified(CLAUDE, true);
@@ -4527,8 +4540,9 @@ fn changed_and_unknown_links_keep_the_worktree() {
 #[test]
 fn a_file_that_git_writes_with_windows_line_endings_goes() {
     let calendar = "BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n";
-    let with_calendar = |content: &str, ending: &str| {
+    let with_calendar = |content: &str, ending: &str, ignores: &str| {
         let mut f = worked(CLAUDE, Some(3));
+        fs::write(f.tree.repo.join(".git/info/exclude"), ignores).unwrap();
         f.put(".gitattributes", &format!("*.ics text eol={ending}\n"));
         f.put("launch.ics", content);
         git(&f.tree.path, &["add", "."]);
@@ -4539,7 +4553,7 @@ fn a_file_that_git_writes_with_windows_line_endings_goes() {
         assert_eq!(kept, calendar.replace('\r', ""));
         f
     };
-    let mut f = with_calendar(calendar, "crlf");
+    let mut f = with_calendar(calendar, "crlf", "");
     for hour in CHECKS {
         check_here(&mut f, &Idle, hour);
     }
@@ -4553,15 +4567,24 @@ fn a_file_that_git_writes_with_windows_line_endings_goes() {
     // file: one kind of line ending in place of two, or the other kind.
     let mixed = "BEGIN:VCALENDAR\r\nEND:VCALENDAR\n";
     for (content, ending) in [(mixed, "crlf"), (calendar, "lf")] {
-        let mut f = with_calendar(content, ending);
+        let mut f = with_calendar(content, ending, "");
         for hour in CHECKS {
             let log = check_here(&mut f, &Idle, hour);
             assert!(log.ends_with("Tracked files changed"), "{ending}: {log}");
         }
         assert!(f.tree.path.exists());
     }
+    // Attributes that Git ignores would go with the worktree, and a new
+    // checkout wouldn't have them.
+    let mut f = with_calendar(calendar, "crlf", ".gitattributes\n");
+    copy_ignored(&mut f, true);
+    for hour in CHECKS {
+        let log = check_here(&mut f, &Idle, hour);
+        assert!(log.ends_with("Tracked files changed"), "{log}");
+    }
+    assert!(f.tree.path.exists() && f.j.data.receipts.is_empty());
     // An edit keeps the worktree as in any other file.
-    let mut f = with_calendar(calendar, "crlf");
+    let mut f = with_calendar(calendar, "crlf", "");
     f.put("launch.ics", &calendar.replace("END", "MINE"));
     for hour in CHECKS {
         let log = check_here(&mut f, &Idle, hour);

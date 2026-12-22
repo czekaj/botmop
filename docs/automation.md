@@ -170,7 +170,7 @@ These still keep the worktree.
 - **A file that Git neither has nor ignores,** such as new code or notes.
 - **A file named like local data or credentials,** such as `.env`, `notes.db` or anything in a `secrets` folder. The [list of names](safety.md#local-data-names) also covers logs, test results and `.wrangler`, where Wrangler keeps local databases. What Wrangler bundles in `.wrangler/tmp`, and its `.wrangler/deploy/config.json`, are copied like other files.
 - **A `node_modules` folder that doesn’t pass Botmop’s checks.** Botmop makes no copy of those.
-- **A Git repository** inside the worktree.
+- **A Git repository** inside the worktree, with or without a `.git` folder around it.
 
 Update the Botmop that your schedule and session hooks run to 0.3.7 or later before you approve such a rule. An earlier version keeps these worktrees and can drop the option from the rule.
 

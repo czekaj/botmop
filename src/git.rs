@@ -621,6 +621,13 @@ impl Tree {
         let expected = run(&self.path, &["ls-tree", "-r", "-z", "HEAD"])?;
         let mut files = BTreeSet::new();
         let mut links = BTreeSet::new();
+        // A file with attributes that goes with the worktree. A new checkout
+        // wouldn't have what it asks for.
+        let spared = || [carried, ignored].into_iter().flat_map(|m| &m.entries);
+        let gone = |rel: &Path| {
+            let mut around = spared().filter(|e| e.relative.ends_with(".gitattributes"));
+            around.any(|e| e.relative.parent().is_some_and(|dir| rel.starts_with(dir)))
+        };
         let mut windows = None;
         for line in expected.split_terminator('\0') {
             let (meta, name) = line.split_once('\t').context("invalid Git tree")?;
@@ -647,7 +654,7 @@ impl Tree {
             };
             if !recorded(&content) {
                 let same = !link && unix_lines(&content).is_some_and(|text| recorded(&text));
-                ensure!(same, "tracked_content_changed");
+                ensure!(same && !gone(rel), "tracked_content_changed");
                 if windows.is_none() {
                     windows = Some(self.windows_files()?);
                 }
@@ -664,9 +671,7 @@ impl Tree {
         }
         // Only files and links are left out. A folder in either list may hold
         // something else, so the walk looks inside it.
-        let spare: BTreeSet<&Path> = [carried, ignored]
-            .iter()
-            .flat_map(|m| &m.entries)
+        let spare: BTreeSet<&Path> = spared()
             .filter(|e| !e.directory)
             .map(|e| e.relative.as_path())
             .collect();
