@@ -486,6 +486,8 @@ impl Automatic {
             View::Busy(_) => Some(progress::tick(motion)),
             View::Review(r) if !r.done => Some(progress::tick(motion)),
             View::On(_) => Some(Duration::from_secs(4)),
+            // The line above the list says when something is wrong.
+            View::List if self.on() => Some(Duration::from_secs(30)),
             _ => None,
         }
     }
@@ -694,8 +696,8 @@ impl Automatic {
         let View::Review(review) = &mut self.view else {
             return;
         };
-        let shown = review.shown().into_iter().map(|g| g.tree.id());
-        let goes: BTreeSet<_> = shown.filter(|id| !review.kept.contains(id)).collect();
+        let shown = review.shown().into_iter().map(|g| (g.tree.id(), g.latest));
+        let goes: BTreeMap<_, _> = shown.filter(|(id, _)| !review.kept.contains(id)).collect();
         // One that got hidden by more days stays kept as well.
         let kept = std::mem::take(&mut review.kept);
         let text = match goes.len() {

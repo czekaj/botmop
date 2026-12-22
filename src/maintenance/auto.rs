@@ -297,7 +297,8 @@ fn unlisted(project: &Project, e: &anyhow::Error) -> String {
 /// The list that a person said yes to.
 #[derive(Default)]
 pub struct Looked {
-    pub goes: BTreeSet<String>,
+    /// The worktrees that go, each with its last use as the list had it.
+    pub goes: BTreeMap<String, u64>,
     /// What the preview said about the others, by the worktree's ID.
     pub waits: BTreeMap<String, Waiting>,
     /// Set it to end after the worktree that is being moved.
@@ -422,7 +423,12 @@ pub(super) fn run(j: &mut Journal, ctx: &Contexts<'_>, out: &mut Run) -> Result<
             }
             let ready = look(&j.data, &rule, &t, main_chat, &seen).and_then(|ready| {
                 match ctx.looked {
-                    Some(looked) => ensure!(looked.goes.contains(&t.id()), "not_listed"),
+                    // Someone may have used it since, even days ago when the
+                    // list was open for that long.
+                    Some(looked) => ensure!(
+                        looked.goes.get(&t.id()) == Some(&ready.latest),
+                        "not_listed"
+                    ),
                     None => ensure!(steady, "next_check"),
                 }
                 Ok(ready)
@@ -442,7 +448,7 @@ pub(super) fn run(j: &mut Journal, ctx: &Contexts<'_>, out: &mut Run) -> Result<
                 }
             }
             if let Some(looked) = ctx.looked
-                && looked.goes.contains(&t.id())
+                && looked.goes.contains_key(&t.id())
             {
                 looked.done.fetch_add(1, Relaxed);
             }

@@ -562,6 +562,24 @@ fn time_alone_adds_no_worktree_to_the_list() {
 }
 
 #[test]
+fn a_worktree_used_since_the_list_was_made_waits_however_long_ago() {
+    let mut s = Sample::new();
+    let checkout = s.path("atlas", "checkout");
+    s.ui.open();
+    s.press("⏎");
+    s.shows(&["Goes now: 1 worktree "]);
+    // A test writes its report, and the list stays open for days.
+    let report = fs::File::create(checkout.join("test.log")).unwrap();
+    let at = SystemTime::now() + Duration::from_secs(HOUR);
+    report.set_modified(at).unwrap();
+    s.press("y");
+    assert!(s.ui.on() && checkout.exists());
+    s.shows(&["The next check decides"]);
+    s.hourly();
+    assert!(!checkout.exists());
+}
+
+#[test]
 fn a_yes_needs_the_changed_list_on_the_screen() {
     let mut s = Sample::new();
     s.ui.open();
@@ -609,6 +627,14 @@ fn an_open_screen_notices_a_job_that_stopped() {
     (s.ui.looked, s.ui.facts.read) = (before(4).unwrap(), before(31).unwrap());
     s.ui.poll().unwrap();
     s.shows(&["! Needs a look", "The background job is off.", "r repair"]);
+    // So does the first screen while nobody presses a key.
+    s.press("r⎋");
+    assert_eq!(s.banner(), "on 1 worktree set aside");
+    assert!(s.ui.wait(true).is_some());
+    fs::remove_file(s.root.join("timer-on")).unwrap();
+    (s.ui.looked, s.ui.facts.read) = (before(4).unwrap(), before(31).unwrap());
+    s.ui.poll().unwrap();
+    assert!(s.banner().contains("The background job is off."));
 }
 
 #[test]

@@ -681,6 +681,7 @@ fn show(
         }
         let reading = b.commits.poll();
         let wait = (scan.is_some() || reading).then(|| progress::tick(motion));
+        let wait = wait.or(auto.as_ref().and_then(|a| a.wait(motion)));
         if overview {
             let projects = projects::Chart::new(&report.rows, &b, selected_project.as_deref());
             let Some(key) = ui.turn(wait, &mut |f, area, t| projects.draw(f, area, t))? else {

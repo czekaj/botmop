@@ -26,7 +26,7 @@ Press `a` again to see when it last ran, what it removed and what waits.
 | Tab | Switch between what was removed and what waits |
 | Space | Keep a worktree that waits, or let it go after all |
 | `p` | Change the projects |
-| `x`, then `y` | Turn it off, put back what is aside and remove the background job |
+| `x`, then `y` | Turn it off, put back what is aside and remove the background job. A line for cron is yours to delete |
 
 **The background job.** Botmop installs it for launchd on macOS or systemd on Linux. On a Linux system without systemd, the screen shows one line to add with `crontab -e`. If the job stops, such as after you moved Botmop, the first screen says so and `r` repairs it. Turn automatic cleanup off before you uninstall Botmop. If you added the line for cron, delete it with `crontab -e` as well, because Botmop can’t.
 
