@@ -543,6 +543,24 @@ pub fn put_back(j: &mut Journal, i: usize, now: u64) -> Result<()> {
     }
     result.map(drop)
 }
+/// Put back what older rules had taken, before the setting stands in for them.
+/// It decides about those worktrees from then on. Returns what couldn't go
+/// back. Without its rule, nothing deletes that any more.
+pub fn hand_over(j: &mut Journal, rules: &BTreeSet<String>, now: u64) -> Vec<String> {
+    let mut held = vec![];
+    for i in 0..j.data.receipts.len() {
+        let r = &j.data.receipts[i];
+        let grant = r.retirement.as_ref().and_then(|r| r.grant.as_ref());
+        if r.pending() && grant.is_some_and(|id| rules.contains(id)) {
+            let line = undo(j, i, None, now);
+            let r = &j.data.receipts[i];
+            if r.pending() || copies::unfinished(&j.dir, r) {
+                held.push(line);
+            }
+        }
+    }
+    held
+}
 /// Turn the setting off and put back whatever is in its undo hour.
 pub fn turn_off(j: &mut Journal, now: u64) -> Result<Vec<String>> {
     let mut log = vec![];

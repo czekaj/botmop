@@ -1,12 +1,13 @@
 //! Automatic cleanup, as the screens and the commands both use it: what is
 //! written down about it, the list before a yes, and turning it on and off.
 use crate::commands::{ALLOW, scripts_allowed};
-use crate::console::bytes;
+use crate::console::{bytes, days, human_path, project};
 use anyhow::{Context, Result, ensure};
 use botmop::{
     caller, clock, copies,
+    hooks::{self, Hooks, Settings},
     job::{self, Job, Kind, Scheduler},
-    journal::{self, Auto, Check, Journal, Phase, Receipt, State, Waiting},
+    journal::{self, Auto, Check, Journal, Phase, Receipt, Rule, State, Waiting},
     maintenance::{self, Host, Looked, Step, System},
     policy::DAY,
     provider::{Github, Provider},
@@ -26,6 +27,8 @@ pub struct World {
     pub host: Box<dyn Host + Send + Sync>,
     pub provider: Box<dyn Provider + Send + Sync>,
     pub system: Scheduler,
+    /// Where the agents have their settings.
+    pub agents: Settings,
     /// The program that the background job starts, if its place lasts.
     pub program: Box<dyn Fn() -> Result<PathBuf> + Send + Sync>,
     pub now: Box<dyn Fn() -> u64 + Send + Sync>,
@@ -39,6 +42,7 @@ impl World {
             host: Box::new(System),
             provider: Box::new(Github),
             system: Scheduler::here()?,
+            agents: Settings::here(),
             program: Box::new(job::program),
             now: Box::new(botmop::now),
             agent: caller::agent(),
@@ -214,16 +218,22 @@ pub fn look(
     at: u64,
     stop: &AtomicBool,
     each: &(dyn Fn(Step) + Sync),
-) -> Auto {
+) -> (Auto, Older) {
+    let older = Older::find(w, state, auto);
+    let mut state = state.clone();
+    if older.forgets() {
+        state.sessions.clear();
+    }
     let mut look = auto.clone();
+    look.keep_waits(&state.rules);
     let all = std::mem::take(&mut look.projects);
     let (new, old) = all
         .into_iter()
         .partition(|p| adds.is_empty() || adds.contains(&p.repo));
     look.projects = new;
-    maintenance::preview(state, &mut look, &*w.host, &*w.provider, at, stop, each);
+    maintenance::preview(&state, &mut look, &*w.host, &*w.provider, at, stop, each);
     look.projects.extend::<Vec<_>>(old);
-    look
+    (look, older)
 }
 /// What the last check said about the worktrees that `look` leaves out.
 pub fn others(facts: &Facts, adds: &[PathBuf]) -> BTreeMap<String, Waiting> {
@@ -273,17 +283,167 @@ pub fn choice(auto: &Option<Auto>) -> impl PartialEq {
 pub const CHANGED: &str =
     "Automatic cleanup changed in another window meanwhile. Look at your projects again.";
 
-/// Turn it on and set aside what was listed. `before` is the setting that the
-/// list went on from, and `person` says whether a person gave the yes. When only
-/// the first check failed, it's on and this says why.
+/// The rules and session hooks of an earlier setup that the setting makes
+/// needless.
+#[derive(Debug, Clone, Default)]
+pub struct Older {
+    pub rules: Vec<Rule>,
+    /// Botmop's hooks, unless another rule still needs them.
+    pub hooks: Vec<Hooks>,
+    /// Another rule goes by the sessions that hooks report.
+    needed: bool,
+}
+impl Older {
+    pub fn find(w: &World, state: &State, auto: &Auto) -> Self {
+        let (rules, stay): (Vec<_>, Vec<_>) =
+            state.rules.iter().cloned().partition(|r| auto.replaces(r));
+        let needed = stay.iter().any(Rule::needs_hooks);
+        Self {
+            rules,
+            hooks: if needed { vec![] } else { w.agents.find() },
+            needed,
+        }
+    }
+    /// Whether the sessions that hooks reported say nothing any more. Without
+    /// the hooks nobody would hear of their end, and the agents' own records
+    /// show which chats are open.
+    fn forgets(&self) -> bool {
+        !self.needed && self.hooks.iter().all(|h| h.edit.is_ok())
+    }
+    /// What a yes does about them.
+    pub fn texts(&self, auto: &Auto) -> Vec<String> {
+        let mut all = vec![];
+        let names: BTreeSet<_> = self.rules.iter().map(|r| project(&r.repo)).collect();
+        let names: Vec<_> = names.into_iter().collect();
+        let mut text = match (self.rules.len(), names.len()) {
+            (0, _) => String::new(),
+            (1, _) => format!("Replaces your rule for {}.", names[0]),
+            (n, 4..) => format!("Replaces {n} of your older rules."),
+            _ => format!("Replaces your rules for {}.", list(&names)),
+        };
+        let own = |p: &&journal::Project| self.rules.iter().any(|r| r.repo == p.repo);
+        let longer = auto.projects.iter().filter(own);
+        let longer = longer.filter_map(|p| Some((p, p.days.filter(|d| *d > auto.days)?)));
+        let longer: Vec<_> = longer.collect();
+        match longer[..] {
+            [] => {}
+            [(_, n)] if self.rules.len() == 1 => {
+                text = format!(
+                    "Replaces your rule for {} and keeps its {}.",
+                    names[0],
+                    days(n)
+                );
+            }
+            [(p, n)] => text += &format!(" {} still waits {}.", project(&p.repo), days(n)),
+            _ => text += &format!(" {} projects keep their longer wait.", longer.len()),
+        }
+        if !text.is_empty() {
+            all.push(text);
+        }
+        if let Some(agents) = self.agents(|h| h.edit.is_ok()) {
+            all.push(format!("Removes Botmop's old hooks from {agents}."));
+        }
+        let stuck = self.hooks.iter();
+        all.extend(stuck.filter_map(|h| Some(by_hand(h, h.edit.as_ref().err()?))));
+        all
+    }
+    /// The names of the agents with such hooks.
+    fn agents(&self, test: impl Fn(&Hooks) -> bool) -> Option<String> {
+        let names = self.hooks.iter().filter(|h| test(h)).map(|h| h.agent);
+        let mut names: Vec<String> = names.map(String::from).collect();
+        names.dedup();
+        (!names.is_empty()).then(|| list(&names))
+    }
+    /// Remove the hooks. Returns what is left for the person to do.
+    fn remove_hooks(&self, j: &mut Journal) -> Vec<String> {
+        // Someone may have approved another rule since.
+        if j.data.rules.iter().any(Rule::needs_hooks) {
+            let stay = "Botmop's old hooks stay, because a rule needs them.";
+            return match self.hooks.is_empty() {
+                true => vec![],
+                false => vec![stay.into()],
+            };
+        }
+        let mut notes = vec![];
+        let mut gone = true;
+        for found in &self.hooks {
+            let why = match found.remove(j) {
+                Ok(None) => continue,
+                Ok(Some(repo)) => {
+                    notes.push(format!(
+                        "{} has a change to commit, without Botmop's old hooks.",
+                        human_path(&repo)
+                    ));
+                    continue;
+                }
+                Err(e) => format!("{e:#}"),
+            };
+            // The lines may have moved, or the agent took them out itself.
+            if let Some(now) = found.again() {
+                gone = false;
+                notes.push(by_hand(&now, &why));
+            } else if why != hooks::CHANGED {
+                notes.push(format!("Look at {}: {why}", human_path(&found.path)));
+            }
+        }
+        if gone && !j.data.sessions.is_empty() {
+            j.data.sessions.clear();
+            if let Err(e) = j.save() {
+                notes.push(format!("{e:#}"));
+            }
+        }
+        notes
+    }
+}
+/// How someone removes hooks that Botmop leaves alone.
+fn by_hand(hooks: &Hooks, why: &str) -> String {
+    let path = human_path(&hooks.path);
+    let line = |(from, to): &(usize, usize)| match from == to {
+        true => from.to_string(),
+        false => format!("{from}–{to}"),
+    };
+    let lines: Vec<_> = hooks.lines.iter().map(line).collect();
+    match lines.len() {
+        0 => format!(
+            "Botmop's old hooks may still be in {path}, because {why}. Look for botmop hook there."
+        ),
+        n => format!(
+            "Botmop's old hooks stay in {path}, because {why}. Delete the {} in line{} {} yourself.",
+            if n == 1 { "entry" } else { "entries" },
+            if n == 1 { "" } else { "s" },
+            list(&lines)
+        ),
+    }
+}
+/// Names as in a sentence.
+fn list(names: &[String]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => one.clone(),
+        [all @ .., last] => format!("{} and {last}", all.join(", ")),
+    }
+}
+
+/// What turning it on leaves to say.
+#[derive(Debug, Default)]
+pub struct Done {
+    /// It's on, but its first check failed.
+    pub failed: Option<String>,
+    /// What is left for the person to do.
+    pub notes: Vec<String>,
+}
+/// Turn it on in place of an older setup, and set aside what was listed.
+/// `before` is the setting that the list went on from, and `person` says whether a
+/// person gave the yes.
 pub fn turn_on(
     w: &World,
     auto: Auto,
     before: &Option<Auto>,
     kept: BTreeSet<String>,
     looked: &Looked,
+    older: &Older,
     person: bool,
-) -> Result<Option<String>> {
+) -> Result<Done> {
     let program = (w.program)()?;
     let mut j = open(w)?;
     // Taking the permission back needs the journal too, so it can't change now.
@@ -294,12 +454,18 @@ pub fn turn_on(
     );
     ensure!(choice(&j.data.auto) == choice(before), CHANGED);
     j.data.pins.extend(kept);
-    job::turn_on(&mut j, auto, program, &w.system)?;
     let now = (w.now)();
+    let rules = older.rules.iter().map(|r| r.id.clone()).collect();
+    let mut notes = maintenance::hand_over(&mut j, &rules, now);
+    job::turn_on(&mut j, auto, &rules, program, &w.system)?;
+    notes.extend(older.remove_hooks(&mut j));
     let result = maintenance::first(&mut j, &*w.host, &*w.provider, now, looked);
     record(w, now, &result)?;
     let failed = |e| format!("Automatic cleanup is on, but its first check failed. {e:#}");
-    Ok(result.err().map(failed))
+    Ok(Done {
+        failed: result.err().map(failed),
+        notes,
+    })
 }
 
 /// Save what a check from this screen did, like one from the job.
@@ -321,7 +487,7 @@ pub fn repair(w: &World) -> Result<&'static str> {
         !j.data.paused,
         "Cleanup is paused. Run botmop resume, then repair this."
     );
-    job::turn_on(&mut j, auto, program, &w.system)?;
+    job::turn_on(&mut j, auto, &BTreeSet::new(), program, &w.system)?;
     let now = (w.now)();
     let result = maintenance::check(&mut j, &*w.host, &*w.provider, now);
     record(w, now, &result)?;
@@ -343,13 +509,15 @@ pub struct Off {
     pub held: Vec<String>,
     /// The line for cron, which only the person can delete.
     pub cron: Option<String>,
+    /// What it did about old hooks.
+    pub notes: Vec<String>,
 }
 impl Off {
     /// Whether everything went back as it was.
     pub fn whole(&self) -> bool {
         self.left == 0 && self.held.is_empty()
     }
-    pub fn text(&self) -> String {
+    pub fn lines(&self) -> Vec<String> {
         let back = match self.back {
             0 => String::new(),
             n => format!(" {} went back.", worktrees(n)),
@@ -367,7 +535,8 @@ impl Off {
             lines.push("Delete this line with crontab -e:".into());
             lines.push(line.clone());
         }
-        lines.join("\n")
+        lines.extend(self.notes.clone());
+        lines
     }
 }
 pub fn turn_off(w: &World) -> Result<Off> {
@@ -400,7 +569,27 @@ pub fn turn_off(w: &World) -> Result<Off> {
         left,
         held: log,
         cron: cron.filter(|_| job::idle(&j.data)).map(|job| job.cron()),
+        notes: drop_hooks(w, &mut j),
     })
+}
+/// Whether an earlier setup left hooks that no rule needs.
+pub fn idle_hooks(w: &World, state: &State) -> bool {
+    !state.rules.iter().any(Rule::needs_hooks) && !w.agents.find().is_empty()
+}
+/// Remove Botmop's hooks, unless a rule needs them.
+pub fn drop_hooks(w: &World, j: &mut Journal) -> Vec<String> {
+    let needed = j.data.rules.iter().any(Rule::needs_hooks);
+    let older = Older {
+        hooks: if needed { vec![] } else { w.agents.find() },
+        needed,
+        ..Older::default()
+    };
+    let removes = older.agents(|h| h.edit.is_ok());
+    let mut notes = older.remove_hooks(j);
+    if let Some(agents) = removes.filter(|_| !notes.iter().any(|n| n.contains("stay in"))) {
+        notes.insert(0, format!("Removed Botmop's old hooks from {agents}."));
+    }
+    notes
 }
 
 /// What the last check did, in a few words.

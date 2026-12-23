@@ -1,7 +1,7 @@
 //! `botmop on`, `botmop off` and `botmop status`: what the screens do about
 //! automatic cleanup, from the command line.
 use crate::automatic::{
-    self, Facts, World, count, did, open, others, set_aside, summary, waits, worktrees,
+    self, Facts, Older, World, count, did, open, others, set_aside, summary, waits, worktrees,
 };
 use crate::console::{bytes, days, human_path, name, project};
 use anyhow::{Context, Result, bail, ensure};
@@ -62,6 +62,7 @@ struct Plan {
     goes: Vec<Goes>,
     waits: BTreeMap<String, Waiting>,
     problems: Vec<String>,
+    older: Older,
 }
 pub const ALLOW: &str = "Only you can turn this on. Run botmop on in your own terminal, or let agents and scripts do it with botmop config scripts allow";
 
@@ -148,6 +149,7 @@ pub fn on(w: &World, shell: &mut Shell, ask: &On) -> Result<()> {
                 goes: vec![],
                 waits: BTreeMap::new(),
                 problems: vec![],
+                older: Older::default(),
             };
             return shell.json(&plan.json(w, true, changed));
         }
@@ -206,18 +208,20 @@ pub fn on(w: &World, shell: &mut Shell, ask: &On) -> Result<()> {
         waits: plan.waits.clone(),
         ..Looked::default()
     };
-    let failed = automatic::turn_on(
+    let done = automatic::turn_on(
         w,
         plan.auto.clone(),
         &facts.state.auto,
         BTreeSet::new(),
         &looked,
+        &plan.older,
         person,
     )?;
     let facts = Facts::read(w)?;
     if shell.json {
         let mut value = plan.json(w, true, true);
         value["cron"] = facts.cron().into();
+        value["notes"] = done.notes.into();
         shell.json(&value)?;
     } else {
         shell.say("\nAutomatic cleanup is on.")?;
@@ -226,13 +230,16 @@ pub fn on(w: &World, shell: &mut Shell, ask: &On) -> Result<()> {
             shell.say(&set_aside(&facts, &aside))?;
             shell.say("botmop off brings them back. botmop status shows each one.")?;
         }
+        for note in &done.notes {
+            shell.say(note)?;
+        }
         if let Some(line) = facts.cron() {
             shell
                 .say("Add this line with crontab -e, because this system starts jobs with cron:")?;
             shell.say(&line)?;
         }
     }
-    failed.map_or(Ok(()), |why| bail!(why))
+    done.failed.map_or(Ok(()), |why| bail!(why))
 }
 fn has_agents(repo: &Path) -> bool {
     let agent = |t: &git::Tree| matches!(t.owner, Owner::Codex | Owner::Claude);
@@ -249,6 +256,7 @@ impl Plan {
             goes: vec![],
             waits: others(facts, adds),
             problems: vec![],
+            older: Older::default(),
         });
         let held = || plan.lock().unwrap_or_else(PoisonError::into_inner);
         let each = |step| match step {
@@ -258,10 +266,11 @@ impl Plan {
             Step::Problem(text) => held().problems.push(text),
         };
         let stop = AtomicBool::new(false);
-        let auto = automatic::look(w, &facts.state, auto, adds, (w.now)(), &stop, &each);
+        let look = automatic::look(w, &facts.state, auto, adds, (w.now)(), &stop, &each);
+        let (auto, older) = look;
         let mut plan = plan.into_inner().unwrap_or_else(PoisonError::into_inner);
         plan.goes.sort_by_key(|g| Reverse(g.bytes));
-        plan.auto = auto;
+        (plan.auto, plan.older) = (auto, older);
         plan
     }
     fn write(&self, w: &World, shell: &mut Shell) -> Result<()> {
@@ -286,6 +295,13 @@ impl Plan {
         for text in &self.problems {
             shell.say(text)?;
         }
+        let older = self.older.texts(&self.auto);
+        if !older.is_empty() {
+            shell.say("")?;
+        }
+        for text in older {
+            shell.say(&text)?;
+        }
         shell.say(&format!(
             "\nAfter that, every hour: Claude Code and Codex worktrees that are merged, unused and quiet for {}.\nBranches stay. Test reports and other extra files are copied for {}. A worktree with a .env file or a database waits for you.",
             days(self.auto.days),
@@ -306,6 +322,10 @@ impl Plan {
             "goes": goes.collect::<Vec<_>>(),
             "waiting": self.waits.values().map(waiting).collect::<Vec<_>>(),
             "problems": self.problems,
+            "replaces": self.older.rules.iter().map(|r| &r.id).collect::<Vec<_>>(),
+            "hooks": self.older.hooks.iter().map(|h| serde_json::json!({
+                "path": h.path, "removes": h.edit.is_ok(), "lines": h.lines,
+            })).collect::<Vec<_>>(),
         })
     }
 }
@@ -325,21 +345,22 @@ pub fn off(w: &World, shell: &mut Shell, everything: bool) -> Result<()> {
     let (mut left, mut whole) = (0, true);
     // An earlier `off` may have left something to finish.
     let open = |r: &Receipt| r.auto() && (r.pending() || copies::unfinished(&w.dir, r));
-    let open = facts.state.receipts.iter().any(open);
+    let open = facts.state.receipts.iter().any(open) || automatic::idle_hooks(w, &facts.state);
     if facts.auto().is_some() || facts.job.is_some() || open {
         let off = automatic::turn_off(w)?;
         if shell.json {
             shell.json(&serde_json::json!({
                 "schema": 1, "on": false, "put_back": off.back, "held": off.held, "cron": off.cron,
+                "notes": off.notes,
             }))?;
         } else {
-            shell.say(&off.text())?;
+            shell.say(&off.lines().join("\n"))?;
         }
         (left, whole) = (off.left, off.whole());
     } else if shell.json {
-        shell.json(
-            &serde_json::json!({"schema": 1, "on": false, "put_back": 0, "held": [], "cron": null}),
-        )?;
+        shell.json(&serde_json::json!({
+            "schema": 1, "on": false, "put_back": 0, "held": [], "cron": null, "notes": [],
+        }))?;
     } else {
         shell.say("Automatic cleanup is off.")?;
     }
@@ -354,7 +375,7 @@ pub fn off(w: &World, shell: &mut Shell, everything: bool) -> Result<()> {
 }
 /// Delete what Botmop keeps about this computer.
 fn erase(w: &World, shell: &mut Shell) -> Result<()> {
-    let j = open(w)?;
+    let mut j = open(w)?;
     let pending = j.data.receipts.iter().filter(|r| r.pending()).count();
     ensure!(
         pending == 0,
@@ -402,6 +423,11 @@ fn erase(w: &World, shell: &mut Shell) -> Result<()> {
         shell.say("Delete this line with crontab -e:")?;
         shell.say(&job.cron())?;
     }
+    // Without rules, nothing needs the hooks.
+    j.data.rules.clear();
+    for note in automatic::drop_hooks(w, &mut j) {
+        shell.say(&note)?;
+    }
     let left = j.erase()?;
     for path in &left {
         shell.say(&format!("Left {}, which isn't Botmop's", human_path(path)))?;
@@ -428,7 +454,15 @@ pub fn status(facts: &Facts) -> Vec<String> {
         "Turned on",
         format!("{}{}", clock::when(auto.since, now), by.unwrap_or_default()),
     );
-    row("Waits for", format!("{} without use", days(auto.days)));
+    let longer = auto.projects.iter().filter_map(|p| {
+        let own = p.days.filter(|own| *own > auto.days)?;
+        Some(format!(", {} {}", project(&p.repo), days(own)))
+    });
+    let longer = longer.collect::<String>();
+    row(
+        "Waits for",
+        format!("{} without use{longer}", days(auto.days)),
+    );
     row(
         "Last run",
         match &facts.last {

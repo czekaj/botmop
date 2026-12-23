@@ -949,6 +949,14 @@ pub fn move_unique(
     Ok([before, after])
 }
 
+/// Let two files in one folder trade places in one step.
+pub(crate) fn swap(a: &Path, b: &Path) -> Result<()> {
+    let (from, x) = parent(a)?;
+    let (to, y) = parent(b)?;
+    at::renameat_with(&from, x, &to, y, RenameFlags::EXCHANGE)?;
+    Ok(())
+}
+
 /// Remove one file or link that Botmop itself wrote.
 pub(crate) fn unlink(path: &Path) -> Result<()> {
     let (dir, name) = parent(path)?;

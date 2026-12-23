@@ -12,7 +12,7 @@ use crate::{
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     env,
     ffi::OsStr,
     fs::{self, DirBuilder, File, Permissions},
@@ -668,13 +668,25 @@ fn write(path: &Path, text: &[u8]) -> Result<()> {
 }
 
 /// Turn automatic cleanup on or change it, with a job that starts its checks.
-/// Nothing changes when the system refuses the job.
-pub fn turn_on(j: &mut Journal, auto: Auto, program: PathBuf, system: &Scheduler) -> Result<Job> {
-    let before = j.data.auto.clone();
+/// The rules it replaces go in the same step. Nothing changes when the system
+/// refuses the job.
+pub fn turn_on(
+    j: &mut Journal,
+    auto: Auto,
+    replaces: &BTreeSet<String>,
+    program: PathBuf,
+    system: &Scheduler,
+) -> Result<Job> {
+    let (before, rules) = (j.data.auto.clone(), j.data.rules.clone());
+    let watches = j.data.watches.clone();
+    j.data.rules.retain(|r| !replaces.contains(&r.id));
+    let own = |key: &String| replaces.iter().any(|id| key.starts_with(id));
+    j.data.watches.retain(|key, _| !own(key));
     j.set_auto(Some(auto))?;
     let minute = Job::load(&j.dir).map(|job| job.minute);
     let job = system.install(&j.dir, program, minute);
     if job.is_err() {
+        (j.data.rules, j.data.watches) = (rules, watches);
         j.set_auto(before)?;
     }
     job
@@ -1040,21 +1052,28 @@ mod tests {
         let mut j = Journal::open(state.clone()).unwrap();
         // The system refuses the job, so the setting stays off.
         c.on.lock().unwrap().1 = true;
-        assert!(turn_on(&mut j, setting(NOW), c.program(), &system).is_err());
+        assert!(turn_on(&mut j, setting(NOW), &BTreeSet::new(), c.program(), &system).is_err());
         assert!(j.data.auto.is_none() && c.files().is_empty());
         assert!(Job::load(&state).is_none());
 
         c.on.lock().unwrap().1 = false;
-        let job = turn_on(&mut j, setting(NOW), c.program(), &system).unwrap();
+        let job = turn_on(&mut j, setting(NOW), &BTreeSet::new(), c.program(), &system).unwrap();
         assert!(j.data.auto.is_some() && c.files().len() == 1);
         // Changing it keeps the minute.
-        let again = turn_on(&mut j, setting(NOW + 9), c.program(), &system).unwrap();
+        let again = turn_on(
+            &mut j,
+            setting(NOW + 9),
+            &BTreeSet::new(),
+            c.program(),
+            &system,
+        )
+        .unwrap();
         assert_eq!(again, job);
         // A refusal then keeps the setting and the job that work.
         c.on.lock().unwrap().1 = true;
         let other = c.dir.join("other");
         fs::write(&other, "").unwrap();
-        assert!(turn_on(&mut j, setting(NOW + 20), other, &system).is_err());
+        assert!(turn_on(&mut j, setting(NOW + 20), &BTreeSet::new(), other, &system).is_err());
         assert_eq!(j.data.auto.as_ref().unwrap().since, NOW + 9);
         assert_eq!(Job::load(&state), Some(job));
 
@@ -1077,7 +1096,7 @@ mod tests {
             system.look(&j.data, &state, now, up("one", seconds), |_| None)
         };
         assert_eq!(look(&j, NOW, 50), None, "it is off");
-        turn_on(&mut j, setting(NOW), c.program(), &system).unwrap();
+        turn_on(&mut j, setting(NOW), &BTreeSet::new(), c.program(), &system).unwrap();
         assert_eq!(look(&j, NOW + 60, 50), None);
         let mut check = Check {
             at: NOW,
@@ -1189,7 +1208,10 @@ mod tests {
                 }
                 std::thread::sleep(Duration::from_millis(250));
             }
-            assert_eq!(fs::read_to_string(&ran).unwrap(), "run 1\n");
+            // The timer can start it too, when its minute is now.
+            let text = fs::read_to_string(&ran).unwrap();
+            let right = !text.is_empty() && text.lines().all(|line| line == "run 1");
+            assert!(right, "{text:?} at minute {}", job.minute);
             fs::remove_file(&ran).unwrap();
         }
         system.remove(&state).unwrap();
@@ -1256,7 +1278,7 @@ mod tests {
         assert_eq!(c.files().len(), 2);
         // The setting goes off all the same, and says what is left.
         let mut j = Journal::open(state.clone()).unwrap();
-        turn_on(&mut j, setting(NOW), c.program(), &system).unwrap();
+        turn_on(&mut j, setting(NOW), &BTreeSet::new(), c.program(), &system).unwrap();
         let e = turn_off(&mut j, NOW, &silent).unwrap_err().to_string();
         assert!(e.starts_with("Automatic cleanup is off, but"), "{e}");
         assert!(j.data.auto.is_none() && c.files().len() == 2);

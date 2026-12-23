@@ -2,8 +2,8 @@
 //! what it did. The work happens on other threads, so the screen keeps up.
 use super::*;
 use crate::automatic::{
-    self, CHANGED, Facts, World, choice, count, did, open, set_aside, stamp, summary, waits,
-    worktrees,
+    self, CHANGED, Done, Facts, Older, World, choice, count, did, open, set_aside, stamp, summary,
+    waits, worktrees,
 };
 use crate::console::{days as days_label, name, project};
 use anyhow::ensure;
@@ -69,7 +69,7 @@ enum View {
     /// Nothing of this is open.
     List,
     Projects(Projects),
-    Review(Review),
+    Review(Box<Review>),
     Busy(Busy),
     On(On),
     Off,
@@ -109,6 +109,8 @@ struct Review {
     waits: BTreeMap<String, Waiting>,
     problems: Vec<String>,
     kept: BTreeSet<String>,
+    /// The older setup that the yes takes over.
+    older: Older,
     done: bool,
     index: usize,
     /// Whether the window shows all of what a person says yes to. It has to
@@ -118,7 +120,7 @@ struct Review {
 enum Found {
     Step(Step),
     /// The end, with what the check learned about the projects.
-    End(Auto),
+    End(Auto, Older),
 }
 impl Drop for Review {
     fn drop(&mut self) {
@@ -136,6 +138,8 @@ struct Busy {
 /// Where to go when the work is done.
 enum After {
     Show(Option<String>),
+    /// It was just turned on.
+    Done(Done),
     Leave(String),
     Tell(Vec<String>),
 }
@@ -145,6 +149,8 @@ struct On {
     /// Show what waits, though something was removed too.
     waiting: bool,
     message: Option<String>,
+    /// What turning it on left for the person to do.
+    note: Option<String>,
 }
 
 fn agent(row: &Row) -> bool {
@@ -171,7 +177,11 @@ fn cursor(focus: bool, t: Theme) -> Span<'static> {
     span(if focus { "› " } else { "  " }, t.accent)
 }
 fn wrapped(text: impl Into<String>, style: Style, width: u16) -> (Paragraph<'static>, u16) {
-    let text = Paragraph::new(span(text, style)).wrap(Wrap { trim: true });
+    let text: String = text.into();
+    let lines = text
+        .split('\n')
+        .map(|l| Line::from(span(l.to_owned(), style)));
+    let text = Paragraph::new(lines.collect::<Vec<_>>()).wrap(Wrap { trim: true });
     let height = text.line_count(width) as u16;
     (text, height)
 }
@@ -299,6 +309,7 @@ impl Automatic {
         let from = match &self.view {
             View::On(on) => On {
                 message: None,
+                note: None,
                 ..*on
             },
             _ => On::default(),
@@ -330,6 +341,11 @@ impl Automatic {
                 self.facts = Facts::read(&self.world)?;
                 self.view = match result {
                     Ok(After::Show(message)) => View::On(On { message, ..from }),
+                    Ok(After::Done(done)) => View::On(On {
+                        message: done.failed,
+                        note: (!done.notes.is_empty()).then(|| done.notes.join(" ")),
+                        ..from
+                    }),
                     Ok(After::Leave(notice)) => {
                         self.notice = Some(notice);
                         View::List
@@ -447,11 +463,11 @@ impl Automatic {
             View::Off => match key {
                 Key::Esc | Key::Char('n') => self.view = View::On(On::default()),
                 Key::Char('y') => self.work("Turning off automatic cleanup", None, |w| {
-                    let off = automatic::turn_off(w)?;
-                    // A line to delete or a worktree to look at stays on the screen.
-                    Ok(match off.whole() && off.cron.is_none() {
-                        true => After::Leave(off.text()),
-                        false => After::Tell(off.text().lines().map(String::from).collect()),
+                    let mut lines = automatic::turn_off(w)?.lines();
+                    // What is left for the person to do stays on the screen.
+                    Ok(match lines.len() {
+                        1 => After::Leave(lines.remove(0)),
+                        _ => After::Tell(lines),
                     })
                 }),
                 _ => {}
@@ -531,7 +547,7 @@ impl Automatic {
             return;
         }
         let adds = if auto.is_some() { adds } else { vec![] };
-        self.view = View::Review(self.review(new, &adds));
+        self.view = View::Review(Box::new(self.review(new, &adds)));
     }
     fn review(&self, auto: Auto, adds: &[PathBuf]) -> Review {
         let stop = Arc::new(AtomicBool::new(false));
@@ -546,8 +562,9 @@ impl Automatic {
         let new = adds.to_vec();
         std::thread::spawn(move || {
             let each = |step| drop(tx.send(Found::Step(step)));
-            let seen = automatic::look(&world, &state, &look, &new, at, &flag, &each);
-            tx.send(Found::End(seen)).ok();
+            let look = automatic::look(&world, &state, &look, &new, at, &flag, &each);
+            let (seen, older) = look;
+            tx.send(Found::End(seen, older)).ok();
         });
         Review {
             auto,
@@ -562,6 +579,7 @@ impl Automatic {
             waits: automatic::others(&self.facts, adds),
             problems: vec![],
             kept: BTreeSet::new(),
+            older: Older::default(),
             done: false,
             index: 0,
             fits: false,
@@ -585,10 +603,12 @@ impl Automatic {
             ..Looked::default()
         });
         let (auto, before) = (review.auto.clone(), review.before.take());
+        let older = review.older.clone();
         let list = looked.clone();
         self.work(text, Some(looked), move |w| {
-            let failed = automatic::turn_on(w, auto, &before, kept, &list, w.agent.is_none())?;
-            Ok(After::Show(failed))
+            let person = w.agent.is_none();
+            let done = automatic::turn_on(w, auto, &before, kept, &list, &older, person)?;
+            Ok(After::Done(done))
         });
     }
     /// Bring back the selected worktree, or all that were just set aside.
@@ -727,9 +747,10 @@ impl Review {
                     self.waits.insert(w.tree.id(), w);
                 }
                 Found::Step(Step::Problem(text)) => self.problems.push(text),
-                Found::End(auto) => {
+                Found::End(auto, older) => {
                     let days = self.auto.days;
                     self.auto = Auto { days, ..auto };
+                    self.older = older;
                     (self.done, self.fits) = (true, false);
                 }
             }
@@ -960,6 +981,12 @@ impl Review {
                 unread.push(format!("{} {wait}. {why}.", worktrees(n)));
             }
         }
+        let older = self.older.texts(&self.auto);
+        let older = older.iter().map(|text| safe(text));
+        let older = older.collect::<Vec<_>>().join("\n");
+        if !older.is_empty() {
+            texts.push((older, Style::default()));
+        }
         if !unread.is_empty() && self.done {
             texts.insert(0, (unread.join(" "), t.wait));
         }
@@ -1136,6 +1163,9 @@ impl On {
         {
             let text = "Automatic cleanup is on. Nothing to remove right now.";
             say(f, &mut y, text.into(), t.title);
+        }
+        if let Some(text) = &self.note {
+            say(f, &mut y, safe(text), t.wait);
         }
         for (name, value) in self.numbers(facts, &removed) {
             let line = Line::from(vec![

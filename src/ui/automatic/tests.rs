@@ -586,10 +586,14 @@ fn a_moved_program_is_named_and_one_key_repairs_it() {
 fn a_system_that_refuses_the_job_leaves_it_off() {
     let mut s = Sample::new();
     s.works.store(false, Relaxed);
+    s.rule("atlas", "", 3);
+    s.reopen();
     s.ui.open();
     s.press("⏎y");
     s.shows(&["The system didn't start the background job", "esc back"]);
     assert!(s.state().auto.is_none() && s.path("atlas", "checkout").exists());
+    // The older rule still does its work then.
+    assert_eq!(s.state().rules.len(), 1);
     assert!(!s.root.join("jobs/botmop.timer").exists());
     assert_eq!(s.press("⎋"), Flow::List);
     assert_eq!(s.banner(), "off");
@@ -911,4 +915,50 @@ fn the_commands_do_what_the_screens_do() {
     let said = give(&b, |w, shell| off(w, shell, false));
     assert_eq!(said.trim(), a.ui.notice.clone().unwrap());
     both(&a, &b);
+}
+
+#[test]
+fn the_yes_names_the_older_setup_that_it_takes_over() {
+    let mut s = Sample::new();
+    s.rule("atlas", "", 7);
+    let files = s.hooks();
+    s.at(8 * DAY);
+    s.reopen();
+    s.ui.open();
+    s.press("⏎");
+    s.shows(&[
+        "Goes now: 1 worktree",
+        "Replaces your rule for atlas and keeps its 7 days.",
+        "Removes Botmop's old hooks from Claude Code and Codex.",
+        "Branches stay.",
+        "y turn on",
+    ]);
+    // With more days for all, that is nothing special.
+    s.press("++++");
+    s.shows(&["Replaces your rule for atlas.", "quiet for 7 days."]);
+    s.press("----");
+    // The agent saves its settings after the list was made, and the entries
+    // are on other lines now.
+    let text = format!("\n{}", fs::read_to_string(&files[0]).unwrap());
+    fs::write(&files[0], &text).unwrap();
+    s.press("y");
+    s.shows(&["● On", "Set aside 1 worktree"]);
+    // The path is longer on some systems, so the lines break elsewhere.
+    let view = s.screen(80, 24);
+    let words = view.split_whitespace().collect::<Vec<_>>().join(" ");
+    let note = "because it changed meanwhile. Delete the entries in lines 5 and 6 yourself.";
+    assert!(words.contains(note), "{view}");
+    assert_eq!(fs::read_to_string(&files[0]).unwrap(), text);
+    assert!(!fs::read_to_string(&files[1]).unwrap().contains("botmop"));
+    assert!(s.state().rules.is_empty());
+    s.press("u");
+    s.hides(&["old hooks"]);
+    // Turning it off gets the rest, each on its own line.
+    s.press("xy");
+    s.shows(&[
+        "Automatic cleanup is off.",
+        "Removed Botmop's old hooks from Claude Code.",
+    ]);
+    s.hides(&["\u{fffd}"]);
+    assert!(!fs::read_to_string(&files[0]).unwrap().contains("botmop"));
 }
