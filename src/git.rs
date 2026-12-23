@@ -8,7 +8,7 @@ use std::{
     ffi::{OsStr, OsString},
     fs,
     io::{Read, Write},
-    os::unix::ffi::OsStrExt,
+    os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{Arc, Mutex, OnceLock, mpsc},
@@ -353,15 +353,26 @@ fn unchanged(
         };
     Ok(same.then_some(submodules))
 }
+/// Whether a line in Git's log of a branch is a fetch from `origin`, which is
+/// also where a fetch goes that names no other place.
+fn from_origin(what: &str) -> bool {
+    let command = what.rsplit_once(": ").map_or("", |(command, _)| command);
+    let mut words = command.split(' ');
+    let fetch = words.next() == Some("fetch");
+    fetch
+        && words
+            .find(|word| !word.starts_with('-'))
+            .is_none_or(|place| place == "origin")
+}
 /// Whether the server a submodule was fetched from has everything that the
 /// submodule's repository stores, as of the last fetch. The repository keeps
 /// its commits itself, so it can hold the only copy of a commit, a stash or a
 /// staged file, also after the files are back as they were.
 ///
-/// Git says what the server had: its branches, the tags a clone brings and
-/// the commit that was asked for by name. Everything stored has to be part of
-/// those. The commit in use doesn't count by itself, because the server can
-/// have dropped it since.
+/// Git's own logs say what the server had: the branches and tags of the
+/// clone, the branches fetched from it since, and the commit that was asked
+/// for by name. Everything stored has to be part of those. The commit in use
+/// doesn't count by itself, because the server can have dropped it since.
 fn published(
     git: impl Fn() -> Command,
     dir: &Path,
@@ -377,19 +388,45 @@ fn published(
         path if disk::vacant(&path) => Ok(String::new()),
         path => fs::read_to_string(path),
     };
-    // A clone writes the server's tags to one list, and then which branch is
-    // the server's main one. Git adds somebody's own tags to that list when it
-    // tidies up, and nobody can tell them apart. The list is newer then.
+    // The log starts with the clone, its address and its time. Later commands
+    // only add to it.
+    let log = read("logs/HEAD")?;
+    let first = log.lines().next().and_then(|line| line.split_once('\t'));
+    let Some((note, _)) = first.filter(|(_, what)| *what == format!("clone: from {from}")) else {
+        return Ok(false);
+    };
+    let cloned = note.rsplit(' ').nth(1).context("unsupported log")?;
+    let cloned: i64 = cloned.parse()?;
+    // A clone writes the server's branches and tags to one list. Git adds
+    // somebody's own to it when it tidies up, and nobody can tell them apart.
+    // The list is newer than the clone then.
+    let list = store.join("packed-refs");
+    if !disk::vacant(&list) && list.symlink_metadata()?.mtime() > cloned {
+        return Ok(false);
+    }
     let packed = read("packed-refs")?;
     let names = packed.lines().filter_map(|line| line.split_once(' '));
     let tags = names.filter(|(_, name)| name.starts_with("refs/tags/"));
     let mut known: Vec<&str> = tags.map(|(id, _)| id).collect();
-    let written = |name: &str| {
-        let file = store.join(name).symlink_metadata();
-        file.and_then(|m| m.modified()).ok()
-    };
-    if !known.is_empty() && written("packed-refs") > written("refs/remotes/origin/HEAD") {
-        return Ok(false);
+    // A branch the server had is in that list, or in a file of its own once a
+    // fetch has moved it. The log of that one says where it was fetched from.
+    let format = "--format=%(objectname) %(refname) %(symref)";
+    let branches = ["for-each-ref", format, "refs/remotes/origin"];
+    let branches = finish(git(), dir, &branches)?;
+    for line in branches.lines() {
+        let mut words = line.split(' ');
+        let (Some(id), Some(name), Some("")) = (words.next(), words.next(), words.next()) else {
+            continue;
+        };
+        if !disk::vacant(&store.join(name)) {
+            let log = read(&format!("logs/{name}"))?;
+            let mut moves = log.lines().map(|line| line.split_once('\t'));
+            if log.is_empty() || !moves.all(|line| line.is_some_and(|(_, what)| from_origin(what)))
+            {
+                return Ok(false);
+            }
+        }
+        known.push(id);
     }
     // Git notes the address without its ending.
     let address = from.trim_end_matches('/');
@@ -406,8 +443,7 @@ fn published(
         c.args(args);
         Ok(String::from_utf8(fed(c, input.into_bytes(), until)?)?)
     };
-    let reach = ["rev-list", "--objects", "--no-object-names"];
-    let reach = [&reach[..], &["--remotes=origin", "--stdin"]].concat();
+    let reach = ["rev-list", "--objects", "--no-object-names", "--stdin"];
     let had = list(&reach, known.iter().map(|id| format!("{id}\n")).collect())?;
     let had: HashSet<&str> = had.lines().collect();
     let every = ["cat-file", "--batch-all-objects", "--unordered"];

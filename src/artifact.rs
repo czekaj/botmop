@@ -1572,15 +1572,18 @@ fn swift(t: &Tree, pkg: &Path, root: &Path, m: &Manifest) -> Result<()> {
         (e.directory && on_the_way.any(|leads| leads))
             || below.is_some_and(|below| git_keeps(root, e, &below, Repository::Submodule))
     };
+    // A folder that is itself a repository, without one named `.git` in it.
+    let bare = |dir: &Path| {
+        let stored = folder(&dir.join("objects")) && folder(&dir.join("refs"));
+        stored && entries.get(&*dir.join("HEAD")).is_some_and(|e| plain(e))
+    };
     // A copy of a dependency's repository, as Git stores one, and an entry
     // in it that Git keeps there.
     let repository = |dir: &Path, name: &str, e: &Entry| {
-        let stored = folder(&dir.join("objects")) && folder(&dir.join("refs"));
-        let whole = stored && entries.get(&*dir.join("HEAD")).is_some_and(|e| plain(e));
         let below = e.relative.strip_prefix(dir).ok();
         let below: Option<Vec<&str>> = below.and_then(|p| p.iter().map(|s| s.to_str()).collect());
         let kept = below.is_some_and(|below| git_keeps(root, e, &below, Repository::Copy));
-        copies.contains(name) && whole && kept
+        copies.contains(name) && bare(dir) && kept
     };
     // SwiftPM fills the copy under `repositories` by copying, file for file,
     // the one in its cache. A copy in a cache kept here has that name too,
@@ -1700,9 +1703,11 @@ fn swift(t: &Tree, pkg: &Path, root: &Path, m: &Manifest) -> Result<()> {
                 repository(&Path::new("repositories").join(name), name, e)
             }
             ["artifacts", ..] => {
-                e.directory || fetched.artifacts.iter().any(|p| e.relative.starts_with(p))
+                let inside = fetched.artifacts.iter().any(|p| e.relative.starts_with(p));
+                (e.directory || inside) && !bare(&e.relative)
             }
-            [top, ..] => kept(top),
+            // A build makes no repository, so one here is somebody's own.
+            [top, ..] => kept(top) && (is(&caches, top) || !bare(&e.relative)),
             [] => false,
         };
         ensure!(known, UNEXPECTED);
