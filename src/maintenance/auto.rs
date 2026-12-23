@@ -191,10 +191,14 @@ fn look(j: &State, rule: &Rule, t: &Tree, main_chat: bool, seen: &Seen<'_>) -> R
     let row = inventory::inspect(t, &options, j, a)?;
     match row.reasons.first() {
         Some(code) if code == "recent" => return Err(quiet(row.usage.latest, now, *days)),
-        Some(code) => bail!("{code}"),
+        Some(code) => {
+            if code == "incomplete" {
+                removable(&row)?;
+            }
+            bail!("{code}")
+        }
         None => {}
     }
-    removable(&row)?;
     let bytes = Some(row.usage.estimate());
     let latest = chat.max(j.session_end(t)).unwrap_or(0);
     let latest = latest.max(row.usage.latest);

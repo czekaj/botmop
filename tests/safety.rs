@@ -2838,27 +2838,114 @@ fn swift_dependency_holds_the_worktree_while_its_build_folder_does_not_pass() {
     assert_eq!(copied.reason(".build"), "changed_checkout");
     assert_eq!(copied.inspect().reasons, ["incomplete"]);
 }
-/// A worktree with a repository inside it is never removed whole. A Swift
-/// dependency's repository goes when its build folder is cleaned, and the
-/// worktree can be removed after that.
-#[test]
-fn whole_worktree_removal_waits_until_a_swift_build_folder_is_cleaned() {
-    let Some(mut f) = Fixture::swift("swift") else {
-        return;
-    };
-    // The sample's commit is on the base.
+/// The sample package in a worktree whose work is on the base branch.
+fn finished_swift() -> Option<Fixture> {
+    let f = Fixture::swift("swift")?;
     let base = ["update-ref", "refs/remotes/origin/main", "agent/fix"];
     git(&f.tree.repo, &base);
-    // The build folder passes, so nothing holds the worktree's folders.
+    Some(f)
+}
+/// A Swift dependency's repository is part of a build folder that passes, so
+/// a finished worktree goes whole with it, after one confirmation.
+#[test]
+fn a_finished_worktree_goes_whole_with_its_swift_build_folder() {
+    let Some(mut f) = finished_swift() else {
+        return;
+    };
     let row = f.inspect();
     assert!(row.reasons.is_empty(), "{:?}", row.reasons);
-    assert!(!row.finished(&f.tree.history().unwrap().unwrap()));
-    assert!(f.review().is_none());
+    assert!(row.finished(&f.tree.history().unwrap().unwrap()));
+    assert!(f.tree.path.join(SWIFT_WRAP_LENDER).is_file());
 
-    f.clean(".build");
     let plan = f.review().unwrap();
-    maintenance::remove_checkout(&mut f.j, plan, &Idle, f.now).unwrap();
-    assert!(!f.tree.path.exists());
+    let id = maintenance::remove_checkout(&mut f.j, plan, &Idle, f.now).unwrap();
+    assert!(!f.tree.path.exists() && !f.j.stage(&id).exists());
+    assert_eq!(f.j.data.receipts[0].phase, Phase::Removed);
+    // The next build makes the folder again, so Botmop keeps no copy of it.
+    assert!(!f.j.dir.join("copies").join(&id).exists());
+    maintenance::restore(&mut f.j, &id, f.now).unwrap();
+    assert!(f.tree.path.join("Package.swift").is_file());
+    assert!(!f.tree.path.join(".build").exists());
+}
+/// Whatever keeps the build folder keeps the worktree, and so does a
+/// repository anywhere else. Nothing moves, whether it was there at the review
+/// or came after it.
+#[test]
+fn a_finished_worktree_stays_while_its_swift_build_folder_does_not_pass() {
+    let Some(mut f) = finished_swift() else {
+        return;
+    };
+    let source = ".build/checkouts/swift-dep/Sources/Dep/Dep.swift";
+    let written = fs::read_to_string(f.tree.path.join(source)).unwrap();
+    let stray: &[&str] = &[
+        // A file SwiftPM doesn't know, one it could have built, and one in a
+        // dependency's repository.
+        ".build/notes.txt",
+        ".build/out/Products/notes.txt",
+        ".build/checkouts/swift-dep/.git/notes.txt",
+        // A repository outside the folders SwiftPM fetches into, and outside
+        // the build folder.
+        ".build/out/.git/HEAD",
+        "vendor/mine/.git/HEAD",
+        source,
+    ];
+    for file in stray {
+        let plan = f.review().unwrap_or_else(|| panic!("before {file}"));
+        rewritten(&f.tree.path.join(file), "kept");
+        assert!(f.review().is_none(), "{file} at the review");
+        let gone = maintenance::remove_checkout(&mut f.j, plan, &Idle, f.now);
+        assert!(gone.is_err(), "{file} after the review");
+        assert!(f.j.data.receipts.is_empty() && f.tree.path.is_dir());
+        let path = f.tree.path.join(file);
+        match *file == source {
+            true => rewrite(&path, &written),
+            false => fs::remove_file(&path).unwrap(),
+        }
+        for folder in [".build/out/.git", "vendor"] {
+            fs::remove_dir_all(f.tree.path.join(folder)).ok();
+        }
+    }
+    assert!(f.review().is_some());
+}
+/// The last look comes once the worktree has moved aside. A dependency still
+/// names the old place then, so the build folder can't be checked again as
+/// SwiftPM's. Every file in it is compared with the review instead.
+#[test]
+fn a_change_in_a_swift_build_folder_during_removal_keeps_the_worktree() {
+    let dependency = ".build/checkouts/swift-dep";
+    for file in [
+        ".build/out/Products/notes.txt",
+        &format!("{dependency}/Sources/Dep/Dep.swift"),
+        &format!("{dependency}/.git/refs/heads/mine"),
+        ".build/mine/.git/HEAD",
+    ] {
+        let Some(mut f) = finished_swift() else {
+            return;
+        };
+        let plan = f.review().unwrap();
+        let id = f.j.new_id();
+        let staged = f.j.stage(&id);
+        let host = During {
+            looks: Cell::new(0),
+            at: 3,
+            act: || rewritten(&staged.join(file), "kept"),
+        };
+        let e = maintenance::remove_checkout(&mut f.j, plan, &host, f.now).unwrap_err();
+        let said = format!("{e:#}");
+        assert!(said.contains(&format!("botmop restore {id}")), "{said}");
+        assert!(staged.join(file).is_file() && !f.tree.path.exists());
+
+        maintenance::restore(&mut f.j, &id, f.now).unwrap();
+        let back = fs::read_to_string(f.tree.path.join(file)).unwrap();
+        assert_eq!(back, "kept", "{file}");
+        assert!(f.tree.path.join(SWIFT_LENDER).is_file());
+    }
+}
+/// Write a file as someone would, also over a read-only one.
+fn rewritten(path: &Path, content: &str) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::remove_file(path).ok();
+    fs::write(path, content).unwrap();
 }
 fn swift_build_folder_is_cleaned(mut f: Fixture) {
     let row = f.inspect();
@@ -3890,10 +3977,11 @@ fn a_session_inside_the_moved_folder_stops_the_removal() {
     f.j.receive().unwrap();
     assert!(!f.j.data.active(&f.tree.path));
 }
-/// A Swift dependency's repository keeps the whole worktree, by a rule as by
-/// hand. The worktree can go once its build folder was cleaned by itself.
+/// A rule takes a Swift build folder along with a finished worktree, as a
+/// person does. While the folder doesn't pass, the worktree stays and the check
+/// says what is wrong with it.
 #[test]
-fn a_rule_waits_until_a_swift_build_folder_is_cleaned() {
+fn a_rule_removes_a_worktree_with_its_swift_build_folder_once_that_passes() {
     for agent_days in [None, Some(3)] {
         let Some(mut f) = Fixture::swift("swift") else {
             return;
@@ -3918,19 +4006,23 @@ fn a_rule_waits_until_a_swift_build_folder_is_cleaned() {
             let now = f.now + hour * HOUR;
             maintenance::run(&mut f.j, &Idle, &provider, now).unwrap()
         };
+        let notes = f.tree.path.join(".build/checkouts/swift-dep/notes.txt");
+        fs::write(&notes, "kept").unwrap();
+        age(&notes);
         for hour in CHECKS {
             let log = check(&mut f, hour);
-            assert!(log[0].ends_with("Clean .build first"), "{log:?}");
+            let changed = "A dependency was changed after SwiftPM fetched it";
+            assert!(log[0].ends_with(changed), "{log:?}");
         }
-        assert!(f.tree.path.join(".build").exists() && f.j.data.receipts.is_empty());
+        assert!(notes.is_file() && f.j.data.receipts.is_empty());
 
-        // The session has to have ended three days ago for this too.
+        // The quiet period starts again once the folder is as it was.
+        fs::remove_file(&notes).unwrap();
         f.now += 200 * HOUR;
-        f.clean(".build");
         for hour in CHECKS {
             check(&mut f, hour);
         }
-        assert_eq!(f.j.data.receipts[1].phase, Phase::Removed);
+        assert_eq!(f.j.data.receipts[0].phase, Phase::Removed);
         assert!(!f.tree.path.exists());
     }
 }
@@ -8569,6 +8661,39 @@ fn the_automatic_setting_removes_finished_agent_worktrees_without_hooks_or_rules
         let run = hourly(&mut f, &agents, &hub, hour + 1);
         assert_eq!(waits(&run).0, "kept");
     }
+}
+#[test]
+fn the_automatic_setting_takes_a_swift_build_folder_that_passes_along() {
+    let Some(built) = Fixture::swift("swift") else {
+        return;
+    };
+    let (mut f, mut hub) = automatic(CLAUDE);
+    fs::remove_dir_all(f.tree.path.join("dist")).unwrap();
+    for e in fs::read_dir(&built.tree.path).unwrap() {
+        let name = e.unwrap().file_name();
+        if name != ".git" {
+            f.copy(&built.tree.path, Path::new(&name));
+        }
+    }
+    f.checkouts_moved(&built.tree.path, &f.tree.path);
+    git(&f.tree.path, &["add", "."]);
+    git(&f.tree.path, &["commit", "--quiet", "-m", "Swift package"]);
+    f.tree = f.tree.refresh().unwrap();
+    hub.merged = f.tree.head.clone();
+    let agents = quiet_chats(&f);
+
+    let notes = f.tree.path.join(".build/checkouts/swift-dep/notes.txt");
+    fs::write(&notes, "kept").unwrap();
+    age(&notes);
+    let run = hourly(&mut f, &agents, &hub, 0);
+    assert_eq!(waits(&run).0, "changed_checkout");
+    fs::remove_file(&notes).unwrap();
+
+    let run = hourly(&mut f, &agents, &hub, 1);
+    assert!(run.log[0].contains("Staged"), "{run:?}");
+    let run = hourly(&mut f, &agents, &hub, 2);
+    assert!(run.log[0].contains("Removed checkout"), "{run:?}");
+    assert!(!f.tree.path.exists() && !f.j.stage("R000001").exists());
 }
 type Setup = fn(&mut Fixture, &mut Hub, &AgentRecords);
 #[test]

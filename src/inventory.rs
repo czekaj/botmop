@@ -69,7 +69,7 @@ pub struct Row {
     pub reasons: Vec<String>,
     /// Metadata observed during the size scan, for a whole-checkout review.
     /// None where the worktree can't be removed whole: it holds a file of
-    /// another owner, or a repository in a build folder.
+    /// another owner, or a build folder with a repository that didn't pass.
     #[serde(skip)]
     pub stamp: Option<String>,
     pub outputs: Vec<Output>,
@@ -653,9 +653,9 @@ pub fn inspect(t: &Tree, options: &Options, state: &State, activity: &Activity) 
 /// Whole-checkout eligibility only depends on Git, activity and age.
 /// The folder scan counts sizes during this same walk.
 ///
-/// A worktree with a repository inside it is never removed whole, so it gets
-/// no stamp, even where the repository counts as part of a build folder for
-/// the folder scan.
+/// A worktree with a repository inside it gets a stamp only where every one
+/// is part of a build folder that passes as its tool's. The stamp then covers
+/// each entry of those repositories too, so a later look only has to compare.
 pub(crate) fn worktree(
     t: &Tree,
     options: &Options,
@@ -746,19 +746,17 @@ pub(crate) fn worktree(
     // only for a folder that passes as its build tool's, whether or not a
     // filter leaves it out of a list. In any other folder it is a repository
     // Botmop can't see into, which holds the whole worktree back as it would
-    // anywhere else.
-    //
-    // Cleaning the folder is the only way such a repository goes. Removing
-    // the worktree whole refuses any repository once the worktree is staged,
-    // so one that holds a repository is not offered for that.
-    let whole = owned && lenders.is_empty();
+    // anywhere else. One that wasn't checked doesn't pass either.
+    let mut whole = owned && lenders.is_empty();
     let mut checked = Checked::new();
     if matches!(reasons.first().map(String::as_str), None | Some("app_open")) {
         for (path, kind) in lenders {
             let found = artifact::assess(t, &path, kind);
             checked.insert(path, found.map_err(|e| policy::code(&e)));
         }
-        if !checked.values().all(|found| matches!(found, Ok((_, None)))) {
+        if checked.values().all(|found| matches!(found, Ok((_, None)))) {
+            whole = owned;
+        } else {
             reasons.insert(walked, "incomplete".into());
         }
     }

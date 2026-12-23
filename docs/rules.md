@@ -156,7 +156,7 @@ Two things that agent tools copy from the main checkout can go along. Each has t
 - `.claude/settings.local.json` with the same contents as the main checkout’s file
 - A `node_modules` link to the main checkout’s own folder, which stays in place
 
-Build and package folders that pass Botmop’s checks go too, as with other worktrees, and so do empty folders. Any other extra file keeps the worktree, such as `.env`, your own notes or edited settings. So does a Swift `.build` folder that holds a dependency’s repository, until you [clean that folder](#generated-files). `botmop status` gives the reason for each worktree it kept. A rule can also [copy other ignored files first](#copy-other-ignored-files) and then remove them.
+Build and package folders that pass Botmop’s checks go too, as with other worktrees, and so do empty folders. Any other extra file keeps the worktree, such as `.env`, your own notes or edited settings. So does a Swift `.build` folder that holds a dependency’s repository and [doesn’t pass](safety.md#supported-outputs). `botmop status` gives the reason for each worktree it kept. A rule can also [copy other ignored files first](#copy-other-ignored-files) and then remove them.
 
 **A rule keeps the scope you approved.** One without `--agents` never removes a Codex or Claude Code worktree, and one with it never removes any other.
 
