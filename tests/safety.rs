@@ -2634,7 +2634,7 @@ fn swift_dependency_submodule_holds_the_folder_once_it_is_changed() {
     git(&f.tree.repo, &["init", "--quiet", "mine"]);
     git(&mine, &["commit", "--quiet", "--allow-empty", "-m", "Mine"]);
     git(&mine, &["tag", "mine"]);
-    let changes: [(&str, &str, &dyn Fn()); 27] = [
+    let changes: [(&str, &str, &dyn Fn()); 28] = [
         ("nothing", "ready", &|| {}),
         ("a file added", "changed_checkout", &|| {
             write(&code.join("notes.txt"), "kept")
@@ -2692,6 +2692,15 @@ fn swift_dependency_submodule_holds_the_folder_once_it_is_changed() {
             git(&code, &["add", "notes.txt"]);
             git(&code, &["reset", "--quiet"]);
             fs::remove_file(code.join("notes.txt")).unwrap();
+        }),
+        // This tidies up tags and leaves the branches where they are.
+        ("a commit under a packed tag", "changed_checkout", &|| {
+            write(&code.join("code.c"), "int wrapped(void) { return 3; }");
+            commit(&code);
+            git(&code, &["tag", "mine"]);
+            back(&code, &pin);
+            git(&code, &["pack-refs"]);
+            forget(&store);
         }),
         ("a file kept under a tag", "changed_checkout", &|| {
             let notes = f.tree.repo.join("notes.txt");

@@ -49,6 +49,8 @@ publish c-inner 2.0.0
 cd /srv/c-code
 $git submodule --quiet add git://127.0.0.1/c-inner.git deps/inner
 git config --file .gitmodules submodule.deps/inner.shallow true
+# The address can also start from where the C code itself was fetched.
+git config --file .gitmodules submodule.deps/inner.url ../c-inner.git
 printf '#include "deps/inner/inner.h"\nint wrapped(void) { return WRAPPED; }\n' > code.c
 publish c-code 1.0.0
 # The commit it names is not the newest one by the time it is fetched, so Git

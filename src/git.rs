@@ -259,7 +259,8 @@ pub fn exact(dir: &Path, commit: &str, stores: &BTreeMap<PathBuf, PathBuf>) -> R
                     let name = name.to_str().context("unsupported name")?;
                     let key = format!("submodule.{name}.url");
                     let asked = ["config", "--file", ".gitmodules", "--get", &key];
-                    let from = run(around, &asked)?.trim_end_matches('\n').to_owned();
+                    let given = run(around, &asked)?;
+                    let from = address(given.trim_end_matches('\n'), from.as_deref());
                     left.push((at, own.clone(), commit, Some(from)));
                 }
                 // One that was never fetched is an empty folder. Git says
@@ -272,6 +273,24 @@ pub fn exact(dir: &Path, commit: &str, stores: &BTreeMap<PathBuf, PathBuf>) -> R
     // Git says nothing about a repository in an ordinary folder either, so one
     // that no checkout names as its submodule is somebody's own.
     Ok(seen == stores.keys().filter(|at| at.starts_with(dir)).count())
+}
+/// The full address of a submodule. A project can give one that starts from
+/// where the project itself was fetched, such as `../other.git`.
+fn address(given: &str, around: Option<&str>) -> String {
+    let (Some(around), true) = (around, given.starts_with("./") || given.starts_with("../")) else {
+        return given.into();
+    };
+    let (mut base, mut rest) = (around.trim_end_matches('/'), given.trim_end_matches('/'));
+    loop {
+        if let Some(after) = rest.strip_prefix("../") {
+            base = base.rsplit_once('/').map_or("", |(above, _)| above);
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix("./") {
+            rest = after;
+        } else {
+            return format!("{base}/{rest}");
+        }
+    }
 }
 /// The same for one checkout and the folder Git keeps for it. This answers
 /// with the submodules it names, or with nothing where it was changed. `from`
@@ -358,16 +377,20 @@ fn published(
         path if disk::vacant(&path) => Ok(String::new()),
         path => fs::read_to_string(path),
     };
-    // A clone writes the server's tags to one list. Git puts local branches
-    // and tags there too when it tidies up, and nobody can tell them apart.
+    // A clone writes the server's tags to one list, and then which branch is
+    // the server's main one. Git adds somebody's own tags to that list when it
+    // tidies up, and nobody can tell them apart. The list is newer then.
     let packed = read("packed-refs")?;
-    let mut names = packed.lines().filter_map(|line| line.split_once(' '));
-    if names.any(|(_, name)| name.starts_with("refs/heads/")) {
-        return Ok(false);
-    }
     let names = packed.lines().filter_map(|line| line.split_once(' '));
     let tags = names.filter(|(_, name)| name.starts_with("refs/tags/"));
     let mut known: Vec<&str> = tags.map(|(id, _)| id).collect();
+    let written = |name: &str| {
+        let file = store.join(name).symlink_metadata();
+        file.and_then(|m| m.modified()).ok()
+    };
+    if !known.is_empty() && written("packed-refs") > written("refs/remotes/origin/HEAD") {
+        return Ok(false);
+    }
     // Git notes the address without its ending.
     let address = from.trim_end_matches('/');
     let address = address.strip_suffix(".git").unwrap_or(address);
@@ -1690,6 +1713,20 @@ pub fn containing(repo: &Path, folder: &Path) -> Result<Tree> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_submodule_address_can_start_from_the_project_around_it() {
+        let around = Some("https://example.invalid/team/app.git");
+        for (given, full) in [
+            ("../lib.git", "https://example.invalid/team/lib.git"),
+            ("../../other/lib/", "https://example.invalid/other/lib"),
+            ("./lib.git", "https://example.invalid/team/app.git/lib.git"),
+            ("https://example.invalid/lib", "https://example.invalid/lib"),
+        ] {
+            assert_eq!(address(given, around), full);
+        }
+        assert_eq!(address("../lib.git", None), "../lib.git");
+    }
 
     #[test]
     fn an_edit_is_placed_by_the_lines_changed_above_it() {
