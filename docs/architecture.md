@@ -19,7 +19,7 @@ GitHub PR or local merge ─── merged rule only ─────────�
 | --- | --- |
 | [projects](../src/projects.rs) | Find repositories in the current folder, agent storage and project folders |
 | [git](../src/git.rs) | Verify worktree registration and Git state, compare changes against the base and cache comparisons |
-| [carried](../src/carried.rs) | Recognize what an agent tool copied from the main checkout, and list the other ignored files |
+| [carried](../src/carried.rs) | Recognize what an agent tool copied from the main checkout and what Finder left, and list the other ignored files |
 | [disk](../src/disk.rs) | Account for private storage, record outlines and manifests, anchor filesystem operations to directory handles and rename without overwriting |
 | [artifact](../src/artifact.rs) | Check supported output formats and identify entries that require individual review |
 | [chats](../src/chats.rs) | Read which folders Claude Code and Codex chats use, and when, from the records both agents keep |

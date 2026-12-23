@@ -8,6 +8,9 @@
 //! The project's own scripts leave ignored files too, and nothing says which
 //! ones they can make again. A rule can take them along once Botmop has a
 //! copy of each.
+//!
+//! Finder leaves a file in each folder that someone opens. It only stores how
+//! the folder looks, so any rule can take it along.
 use crate::{
     artifact,
     disk::{self, Entry, Manifest, Reading},
@@ -25,6 +28,11 @@ const FOLDERS: [&str; 2] = [".claude", ".claude/.cc-writes"];
 const SETTINGS: &str = ".claude/settings.local.json";
 const PACKAGES: &str = "node_modules";
 const REPOSITORY: [&str; 3] = ["HEAD", "objects", "refs"];
+const FINDER: &str = ".DS_Store";
+/// How Finder starts that file.
+const SIGNATURE: &[u8] = b"\0\0\0\x01Bud1";
+/// Far more than Finder needs for the look of one folder.
+const FINDER_LIMIT: u64 = 16 * 1024 * 1024;
 
 /// Record what matches the main checkout. The digest also covers the folders
 /// it is in, as in 0.3.6, so a worktree that 0.3.6 set aside still matches.
@@ -112,6 +120,63 @@ pub fn ignored(
             });
         }
     }
+    recorded(found)
+}
+/// Add the files that Finder left to the ones that go along. Git may list one
+/// as ignored only because of someone's personal rules, and it goes too. A
+/// file with that name that doesn't start as Finder's does isn't added.
+pub fn finder(
+    t: &Tree,
+    generated: &BTreeMap<PathBuf, String>,
+    carried: &Manifest,
+    mut found: Manifest,
+) -> Result<Manifest> {
+    let mut left = vec![];
+    for top in t.untracked()? {
+        let mut walk = walkdir::WalkDir::new(t.path.join(top))
+            .follow_root_links(false)
+            .sort_by_file_name()
+            .into_iter();
+        while let Some(e) = walk.next() {
+            let e = e?;
+            let rel = e.path().strip_prefix(&t.path)?;
+            if e.file_type().is_dir() {
+                if generated.contains_key(rel) {
+                    walk.skip_current_dir();
+                }
+                continue;
+            }
+            let listed = || [carried, &found].into_iter().flat_map(|m| &m.entries);
+            if e.file_name() != FINDER || listed().any(|e| e.relative == rel) {
+                continue;
+            }
+            let m = e.metadata()?;
+            let own = m.is_file() && m.nlink() == 1 && m.uid() == disk::uid();
+            if !own || m.dev() != t.root_id.dev || !disk::valid_path(rel) {
+                continue;
+            }
+            let Ok(text) = disk::read(e.path(), FINDER_LIMIT) else {
+                continue;
+            };
+            if !text.starts_with(SIGNATURE) {
+                continue;
+            }
+            left.push(Entry {
+                relative: rel.into(),
+                directory: false,
+                link: None,
+                shared: false,
+                mtime: m.mtime(),
+                digest: blake3::hash(&text).to_hex().to_string(),
+                identity: (&m).into(),
+            });
+        }
+    }
+    // Without one, a worktree that an earlier version set aside still matches.
+    if left.is_empty() {
+        return Ok(found);
+    }
+    found.entries.extend(left);
     recorded(found)
 }
 /// Whether an ignored file or folder holds local data or credentials, going

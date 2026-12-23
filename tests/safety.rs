@@ -4258,6 +4258,74 @@ fn an_empty_folder_goes_with_a_finished_worktree() {
         assert!(!f.tree.path.exists());
     }
 }
+/// Finder starts the file it leaves in a folder like this.
+const FINDER: &[u8] = b"\0\0\0\x01Bud1\0\0\x10\0\0\0\x08\0";
+/// Finder's file goes with a finished worktree, whether the project or only a
+/// personal list ignores it. Another file with its name keeps the worktree.
+#[test]
+fn a_finder_file_goes_with_a_finished_worktree() {
+    let name = ".claude/.DS_Store";
+    let ignore = |f: &Fixture, personal: bool| {
+        let list = f.tree.repo.join(".git/info/exclude");
+        if !personal {
+            return fs::write(list, ".DS_Store\n").unwrap();
+        }
+        let list = f.tree.repo.parent().unwrap().join("personal");
+        fs::write(&list, ".DS_Store\n").unwrap();
+        let set = ["config", "core.excludesFile", list.to_str().unwrap()];
+        git(&f.tree.repo, &set);
+    };
+    for path in [CLAUDE, CODEX] {
+        for (personal, copies) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut f = finished(path);
+            ignore(&f, personal);
+            copy_ignored(&mut f, copies);
+            let file = f.put(name, "notes");
+            // A rule that copies every file the project ignores takes this too.
+            if personal || !copies {
+                for hour in CHECKS {
+                    let log = check_at(&mut f, &Idle, hour);
+                    assert!(log.ends_with("Extra files or directories"), "{log}");
+                }
+                assert_eq!(fs::read_to_string(&file).unwrap(), "notes");
+            }
+            fs::write(&file, FINDER).unwrap();
+            for hour in CHECKS {
+                check_at(&mut f, &Idle, 200 + hour);
+            }
+            let phase = &f.j.data.receipts[0].phase;
+            assert_eq!(*phase, Phase::Removed, "{path} {personal} {copies}");
+            assert!(!f.tree.path.exists() && !f.j.stage("R000001").exists());
+            // Like any local file, it comes back with the commit.
+            let now = f.now + 9999 * HOUR;
+            assert_eq!(maintenance::restore(&mut f.j, "R000001", now).unwrap(), 1);
+            assert_eq!(fs::read(&file).unwrap(), FINDER);
+        }
+    }
+    // A link isn't Finder's, even when it leads to such a file.
+    let mut f = finished(CLAUDE);
+    ignore(&f, false);
+    let outside = f.tree.repo.parent().unwrap().join("outside");
+    fs::write(&outside, FINDER).unwrap();
+    symlink(&outside, f.tree.path.join(".DS_Store")).unwrap();
+    for hour in CHECKS {
+        check_at(&mut f, &Idle, hour);
+    }
+    assert!(f.tree.path.exists() && f.j.data.receipts.is_empty());
+
+    // The same goes for a worktree of your own, unless its rule is from 0.1.0
+    // and takes nothing that is ignored.
+    for generated in [true, false] {
+        let mut f = Fixture::new();
+        ignore(&f, false);
+        let file = f.put(name, "notes");
+        assert!(!retired(&mut f, generated));
+        fs::write(&file, FINDER).unwrap();
+        f.j.data.rules.clear();
+        f.now += 3 * DAY;
+        assert_eq!(retired(&mut f, generated), generated);
+    }
+}
 /// Ignored files that Botmop can't verify: an extra page in a build, a build
 /// that no tool of its own names, a file a script writes, and what Wrangler
 /// writes beside its local databases.

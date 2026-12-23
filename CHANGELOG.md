@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.16
+
+- Remove a finished worktree that Finder left a `.DS_Store` in. Finder writes one when someone opens the folder, and a rule without `--copy-ignored` used to keep the worktree because of it. Automatic cleanup and every other rule did too when only your personal Git settings ignore the file. Botmop checks that the file starts the way Finder’s does, and any other file with that name still keeps the worktree. Rules you approved in 0.1.0 still refuse every ignored file.
+
 ## 0.3.15
 
 - Remove a finished worktree in one step when it holds a Swift build folder. Before, you had to clean `.build` first and then remove the worktree. Automatic cleanup and rules take such a worktree too. They used to keep it until you cleaned `.build` yourself.
