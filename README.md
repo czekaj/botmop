@@ -43,7 +43,7 @@ Run `botmop` to start. The list updates as each worktree is checked.
 **From then on, Botmop checks every hour.** It removes Codex and Claude Code worktrees that are merged, unused and quiet for three days. Worktrees with local changes, a `.env` file, a key or a database wait for you. Your branches stay.
 
 - **Undo:** press `a`, then `u`, in the hour before a worktree is deleted.
-- **Turn off:** press `a`, then `x` and `y`. This removes the background job too, unless [a rule](docs/rules.md) still needs it.
+- **Turn off:** press `a`, then `x` and `y`. This removes the background job too, unless [a rule or a queued folder](docs/rules.md) still needs it.
 
 `botmop on`, `botmop off` and `botmop status` do the same from the command line. [See how it decides](docs/automation.md#how-it-decides).
 
