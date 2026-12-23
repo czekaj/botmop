@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.15
+
+- Remove a finished worktree in one step when it holds a Swift build folder. Before, you had to clean `.build` first and then remove the worktree. Automatic cleanup and rules take such a worktree too. They used to keep it until you cleaned `.build` yourself.
+- Clean a Swift package’s `.build` when a dependency uses Git submodules, as packages around a C library often do. Botmop checks each submodule the way it checks the dependency, and keeps the folder if someone changed a file or made a commit in one.
+- Keep a `.build` when someone made a Git repository inside one of a dependency’s own folders. Git doesn’t mention such a repository, so Botmop missed it and cleaned the folder with it.
+- See what is wrong with a Swift build folder when it keeps a worktree from automatic cleanup or a rule, such as a dependency that was changed.
+- Read in the command guide what `ignored` in `--json` means when Git couldn’t be asked.
+
 ## 0.3.14
 
 - Nothing changes in how Botmop works. This version comes with a new guide.
