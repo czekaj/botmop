@@ -25,6 +25,17 @@ h2 {
   line-height: 1.2;
 }
 p, pre { margin-top: 1rem; }
+.shot {
+  display: block;
+  margin-block: 1.5rem;
+}
+.shot img {
+  display: block;
+  inline-size: 100%;
+  block-size: auto;
+  border: 1px solid var(--edge);
+  border-radius: .5rem;
+}
 article a {
   color: var(--mint);
   text-decoration: underline;

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.14
+
+- Nothing changes in how Botmop works. This version comes with a new guide.
+- Turn on automatic cleanup from the README alone. It has the three steps, a picture of the list you say yes to, and how to undo or stop it.
+- Read about automatic cleanup on one short page: what goes, what waits, moving over from an older setup, and removing Botmop. Rules for build folders and your own worktrees have a page of their own.
+- See the current screens in the pictures and the video. The old ones said that removing a worktree deletes ignored files for good, but since 0.3.4 Botmop copies local files first.
+
 ## 0.3.13
 
 - Move over from rules and session hooks with the same `y`. When you turn automatic cleanup on, it replaces your rules for the agents’ worktrees in the projects you choose, and the list says which. A longer wait stays. Rules for some branches, for build folders or for your own worktrees stay as they are.
