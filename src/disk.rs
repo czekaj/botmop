@@ -496,6 +496,10 @@ pub(crate) fn stamp_entry(hash: &mut blake3::Hasher, rel: &Path, m: &Metadata) {
     }
 }
 
+/// The stamp of a worktree that was moved aside, to compare with the reviewed
+/// one. A repository inside counts like any other folder. The review gives no
+/// stamp to a worktree with one that didn't pass, and one that someone added
+/// since, or changed in any way, gives another stamp.
 pub(crate) fn checkout_stamp(root: &Path) -> Result<String> {
     let mut hash = blake3::Hasher::new();
     let volume = identity(root)?.dev;
@@ -511,10 +515,7 @@ pub(crate) fn checkout_stamp(root: &Path) -> Result<String> {
         }
         let meta = item.metadata()?;
         ensure!(
-            valid_path(rel)
-                && meta.dev() == volume
-                && meta.uid() == uid()
-                && !rel.ends_with(".git"),
+            valid_path(rel) && meta.dev() == volume && meta.uid() == uid(),
             "Cannot verify {}",
             rel.display()
         );

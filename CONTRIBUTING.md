@@ -26,6 +26,25 @@ In a new test, get folders from `botmop::disposable::folder()`. The lint check r
 
 The container covers Linux. GitHub’s hosted macOS runners check behavior that Linux can’t, such as APFS sizes.
 
+## Pictures
+
+Retake the pictures in `docs/media` when a change alters a screen they show. This takes about a minute.
+
+```sh
+scripts/demo/retake.sh
+```
+
+It needs a container tool, Python 3 with [Pillow](https://pillow.readthedocs.io/) and [ffmpeg](https://ffmpeg.org/). The fonts come with macOS. On Linux, install the DejaVu fonts, which look slightly different.
+
+Botmop runs on sample projects in the test container. Your computer only draws the screens it recorded. The command writes `worktrees.png`, `projects.png`, `review.png`, `cleanup.png`, `botmop.gif` and `botmop.mp4`. To compare them with the current ones first, add a folder to write to.
+
+If a screen no longer says what the pictures are about, the command stops and shows that screen. Update the sample projects or key presses in [record.sh](scripts/demo/record.sh), or the expected words and captions in [pictures.py](scripts/demo/pictures.py). Then check the image descriptions in the README and guides.
+
+These pictures are made another way, because the Linux container can't show their screens:
+
+- `method.png` and `folders.png` show the macOS steps. Linux has no Trash, so it has no step to choose a method.
+- `automatic-review.png` and `automatic-status.png` need a background job and several days of cleanup.
+
 ## Website
 
 Open [site/index.html](site/index.html) in a browser. For a local Cloudflare preview, use Node.js 22.19 or later and run these commands from the repository root.

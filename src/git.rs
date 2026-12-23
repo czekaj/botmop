@@ -3,12 +3,12 @@ use crate::disk::{self, Identity, Manifest, Reading, Walk};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     env,
     ffi::{OsStr, OsString},
     fs,
     io::{Read, Write},
-    os::unix::ffi::OsStrExt,
+    os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{Arc, Mutex, OnceLock, mpsc},
@@ -184,40 +184,47 @@ fn finish(mut c: Command, dir: &Path, args: &[&str]) -> Result<String> {
 }
 /// A checkout's own settings can make Git start a program, read settings
 /// from another file or leave part of the checkout out. Git answers for a
-/// checkout only where none of them is set. `git` is Git pointed at it.
-fn plain_settings(git: Command, dir: &Path) -> Result<()> {
+/// checkout only where none of them is set. `git` is Git pointed at it, and
+/// `own` knows the ones that Git set there itself.
+fn plain_settings(git: Command, dir: &Path, own: impl Fn(&str) -> bool) -> Result<()> {
     let config = finish(git, dir, &["config", "--name-only", "--list", "-z"])?;
     for key in config.split('\0') {
         let k = key.to_ascii_lowercase();
         ensure!(
-            !k.starts_with("filter.")
-                && (!k.starts_with("submodule.") || k == "submodule.recurse")
-                && !k.starts_with("include")
-                && !matches!(
-                    k.as_str(),
-                    "core.worktree"
-                        | "core.sparsecheckout"
-                        | "core.ignorestat"
-                        | "core.sshcommand"
-                        | "core.fsmonitorhookversion"
-                ),
+            own(&k)
+                || !k.starts_with("filter.")
+                    && (!k.starts_with("submodule.") || k == "submodule.recurse")
+                    && !k.starts_with("include")
+                    && !matches!(
+                        k.as_str(),
+                        "core.worktree"
+                            | "core.sparsecheckout"
+                            | "core.ignorestat"
+                            | "core.sshcommand"
+                            | "core.fsmonitorhookversion"
+                    ),
             "unsupported_git_config"
         );
     }
     Ok(())
 }
 /// Git can be told not to look at a file again, and then calls it unchanged
-/// after an edit. A submodule is a repository of its own that the checkout's
-/// Git doesn't answer for.
-fn nothing_hidden(git: Command, dir: &Path) -> Result<()> {
+/// after an edit. This answers with the submodules, each with the commit the
+/// checkout names for it. A submodule is a repository of its own that the
+/// checkout's Git doesn't answer for.
+fn nothing_hidden(git: Command, dir: &Path) -> Result<Vec<(PathBuf, String)>> {
+    const HIDDEN: &str = "hidden_index";
     let files = finish(git, dir, &["ls-files", "-v", "--stage", "-z"])?;
-    ensure!(
-        files
-            .split_terminator('\0')
-            .all(|s| s.starts_with("H ") && !s.starts_with("H 160000")),
-        "hidden_index"
-    );
-    Ok(())
+    let mut submodules = vec![];
+    for line in files.split_terminator('\0') {
+        let file = line.strip_prefix("H ").context(HIDDEN)?;
+        if let Some(submodule) = file.strip_prefix("160000 ") {
+            let (named, path) = submodule.split_once('\t').context(HIDDEN)?;
+            let commit = named.strip_suffix(" 0").context(HIDDEN)?;
+            submodules.push((path.into(), commit.into()));
+        }
+    }
+    Ok(submodules)
 }
 /// Whether a folder is a checkout of exactly this commit: nothing in it is
 /// changed, added or ignored. A build tool that fetches a dependency with Git
@@ -228,26 +235,106 @@ fn nothing_hidden(git: Command, dir: &Path) -> Result<()> {
 /// the checks a worktree gets before Git is asked what changed. Otherwise a
 /// filter set there would run, and a file marked to be skipped would pass as
 /// unchanged after an edit.
-pub fn exact(dir: &Path, commit: &str) -> Result<bool> {
-    let store = dir.join(".git");
+///
+/// `stores` has every submodule below the folder that is checked out, with the
+/// folder Git keeps for it. Each has to be the commit that the checkout around
+/// it names, and gets the same checks.
+pub fn exact(dir: &Path, commit: &str, stores: &BTreeMap<PathBuf, PathBuf>) -> Result<bool> {
+    // Checkouts still to look at, each submodule with the address that the
+    // checkout around it gives for it. A submodule can have its own.
+    let mut left = vec![(dir.to_owned(), dir.join(".git"), commit.to_owned(), None)];
+    let mut seen = 0;
+    while let Some((at, store, commit, from)) = left.pop() {
+        let Some(below) = unchanged(&at, &store, &commit, from.as_deref())? else {
+            return Ok(false);
+        };
+        seen += usize::from(from.is_some());
+        for (path, commit) in below {
+            let around = &at;
+            let at = around.join(path);
+            match stores.get(&at) {
+                Some(own) => {
+                    // Git stores a submodule under its name.
+                    let name = own.strip_prefix(store.join("modules"))?;
+                    let name = name.to_str().context("unsupported name")?;
+                    let key = format!("submodule.{name}.url");
+                    let asked = ["config", "--file", ".gitmodules", "--get", &key];
+                    let given = run(around, &asked)?;
+                    let from = address(given.trim_end_matches('\n'), from.as_deref());
+                    left.push((at, own.clone(), commit, Some(from)));
+                }
+                // One that was never fetched is an empty folder. Git says
+                // nothing about a file that someone puts there.
+                None if fs::read_dir(&at)?.next().is_none() => {}
+                None => return Ok(false),
+            }
+        }
+    }
+    // Git says nothing about a repository in an ordinary folder either, so one
+    // that no checkout names as its submodule is somebody's own.
+    Ok(seen == stores.keys().filter(|at| at.starts_with(dir)).count())
+}
+/// The full address of a submodule. A project can give one that starts from
+/// where the project itself was fetched, such as `../other.git`.
+fn address(given: &str, around: Option<&str>) -> String {
+    let (Some(around), true) = (around, given.starts_with("./") || given.starts_with("../")) else {
+        return given.into();
+    };
+    let (mut base, mut rest) = (around.trim_end_matches('/'), given.trim_end_matches('/'));
+    loop {
+        if let Some(after) = rest.strip_prefix("../") {
+            base = base.rsplit_once('/').map_or("", |(above, _)| above);
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix("./") {
+            rest = after;
+        } else {
+            return format!("{base}/{rest}");
+        }
+    }
+}
+/// The same for one checkout and the folder Git keeps for it. This answers
+/// with the submodules it names, or with nothing where it was changed. `from`
+/// is where a submodule was fetched from.
+fn unchanged(
+    dir: &Path,
+    store: &Path,
+    commit: &str,
+    from: Option<&str>,
+) -> Result<Option<Vec<(PathBuf, String)>>> {
     if !store.symlink_metadata().is_ok_and(|m| m.is_dir()) {
-        return Ok(false);
+        return Ok(None);
     }
     let name = |p: &Path| p.to_str().map(str::to_owned).context("unsupported name");
-    let (store, tree) = (name(&store)?, name(dir)?);
+    let (git_dir, tree) = (name(store)?, name(dir)?);
     let git = || {
         let mut c = command(dir);
-        c.arg(format!("--git-dir={store}"))
+        c.arg(format!("--git-dir={git_dir}"))
             .arg(format!("--work-tree={tree}"));
         c
     };
-    if plain_settings(git(), dir).is_err()
-        || !disk::vacant(&dir.join(".gitmodules"))
-        || nothing_hidden(git(), dir).is_err()
-    {
-        return Ok(false);
+    // Git notes each submodule's address in the checkout around it, and in the
+    // submodule's own settings where it is checked out. Neither is used here.
+    let own = |key: &str| {
+        let noted = key
+            .strip_prefix("submodule.")
+            .and_then(|k| k.rsplit_once('.'));
+        noted.is_some_and(|(_, what)| matches!(what, "active" | "url" | "update"))
+            || (from.is_some() && key == "core.worktree")
+    };
+    if plain_settings(git(), dir, own).is_err() {
+        return Ok(None);
     }
-    let options = ["--porcelain=v2", "--branch", "-z"];
+    let Ok(submodules) = nothing_hidden(git(), dir) else {
+        return Ok(None);
+    };
+    // Git would start another Git in each submodule to look for edits, with
+    // the submodule's own settings. Those are checked first, one by one.
+    let options = [
+        "--porcelain=v2",
+        "--branch",
+        "-z",
+        "--ignore-submodules=dirty",
+    ];
     let every = ["--untracked-files=all", "--ignored"];
     let listed = finish(git(), dir, &[&["status"][..], &options, &every].concat())?;
     // A line that starts with `#` describes the checkout. Any other line is a
@@ -255,11 +342,141 @@ pub fn exact(dir: &Path, commit: &str) -> Result<bool> {
     let mut head = None;
     for line in listed.split(['\0', '\n']).filter(|line| !line.is_empty()) {
         let Some(note) = line.strip_prefix("# ") else {
-            return Ok(false);
+            return Ok(None);
         };
         head = note.strip_prefix("branch.oid ").or(head);
     }
-    Ok(head == Some(commit))
+    let same = head == Some(commit)
+        && match from {
+            Some(from) => published(git, dir, store, commit, from)?,
+            None => true,
+        };
+    Ok(same.then_some(submodules))
+}
+/// Whether a line in Git's log of a branch is a fetch from `origin`, which is
+/// also where a fetch goes that names no place when there is no other.
+fn from_origin(what: &str) -> bool {
+    let command = what.rsplit_once(": ").map_or("", |(command, _)| command);
+    let mut words = command.split(' ');
+    let fetch = words.next() == Some("fetch");
+    fetch
+        && words
+            .find(|word| !word.starts_with('-'))
+            .is_none_or(|place| place == "origin")
+}
+/// Whether the server a submodule was fetched from has everything that the
+/// submodule's repository stores, as of the last fetch. The repository keeps
+/// its commits itself, so it can hold the only copy of a commit, a stash or a
+/// staged file, also after the files are back as they were.
+///
+/// Git's own logs say what the server had: the branches and tags of the
+/// clone, the branches fetched from it since, and the commit that was asked
+/// for by name. Everything stored has to be part of those. The commit in use
+/// doesn't count by itself, because the server can have dropped it since.
+fn published(
+    git: impl Fn() -> Command,
+    dir: &Path,
+    store: &Path,
+    commit: &str,
+    from: &str,
+) -> Result<bool> {
+    let origin = finish(git(), dir, &["config", "--get-all", "remote.origin.url"])?;
+    if origin.strip_suffix('\n') != Some(from) {
+        return Ok(false);
+    }
+    // A fetch that names no place goes to the branch's own, so the server has
+    // to be the only one the settings name.
+    let places = [
+        "config",
+        "--get-regexp",
+        r"^(remote\..*|branch\..*\.remote)$",
+    ];
+    let places = finish(git(), dir, &places)?;
+    let ours = |line: &str| {
+        line.starts_with("remote.origin.")
+            || (line.starts_with("branch.") && line.ends_with(".remote origin"))
+    };
+    if !places.lines().all(ours) {
+        return Ok(false);
+    }
+    let read = |name: &str| match store.join(name) {
+        path if disk::vacant(&path) => Ok(String::new()),
+        path => fs::read_to_string(path),
+    };
+    // The log starts with the clone, its address and its time. Later commands
+    // only add to it.
+    let log = read("logs/HEAD")?;
+    let first = log.lines().next().and_then(|line| line.split_once('\t'));
+    let Some((note, _)) = first.filter(|(_, what)| *what == format!("clone: from {from}")) else {
+        return Ok(false);
+    };
+    let cloned = note.rsplit(' ').nth(1).context("unsupported log")?;
+    let cloned: i64 = cloned.parse()?;
+    // A clone writes the server's branches and tags to one list. Git adds
+    // somebody's own to it when it tidies up, and nobody can tell them apart.
+    // The list is newer than the clone then.
+    let list = store.join("packed-refs");
+    if !disk::vacant(&list) && list.symlink_metadata()?.mtime() > cloned {
+        return Ok(false);
+    }
+    let packed = read("packed-refs")?;
+    let names = packed.lines().filter_map(|line| line.split_once(' '));
+    let tags = names.filter(|(_, name)| name.starts_with("refs/tags/"));
+    let mut known: Vec<&str> = tags.map(|(id, _)| id).collect();
+    // A branch the server had is in that list, or in a file of its own once a
+    // fetch has moved it. The log of that one says where it was fetched from.
+    let format = "--format=%(objectname) %(refname) %(symref)";
+    let branches = ["for-each-ref", format, "refs/remotes/origin"];
+    let branches = finish(git(), dir, &branches)?;
+    for line in branches.lines() {
+        let mut words = line.split(' ');
+        let (Some(id), Some(name), Some("")) = (words.next(), words.next(), words.next()) else {
+            continue;
+        };
+        if !disk::vacant(&store.join(name)) {
+            let log = read(&format!("logs/{name}"))?;
+            let mut moves = log.lines().map(|line| line.split_once('\t'));
+            if log.is_empty() || !moves.all(|line| line.is_some_and(|(_, what)| from_origin(what)))
+            {
+                return Ok(false);
+            }
+        }
+        known.push(id);
+    }
+    // Git notes the address without its ending.
+    let address = from.trim_end_matches('/');
+    let address = address.strip_suffix(".git").unwrap_or(address);
+    let asked = format!("'{commit}' of {address}");
+    let fetched = read("FETCH_HEAD")?;
+    if fetched.lines().any(|line| line.ends_with(&asked)) {
+        known.push(commit);
+    }
+    // A history can be long, so Botmop doesn't wait for this forever.
+    let until = Instant::now() + Duration::from_secs(60);
+    let list = |args: &[&str], input: String| -> Result<String> {
+        let mut c = git();
+        c.args(args);
+        Ok(String::from_utf8(fed(c, input.into_bytes(), until)?)?)
+    };
+    let reach = ["rev-list", "--objects", "--no-object-names", "--stdin"];
+    let had = list(&reach, known.iter().map(|id| format!("{id}\n")).collect())?;
+    let had: HashSet<&str> = had.lines().collect();
+    let every = ["cat-file", "--batch-all-objects", "--unordered"];
+    let every = [&every[..], &["--batch-check=%(objectname)"]].concat();
+    let stored = list(&every, String::new())?;
+    let mut extra: BTreeSet<&str> = stored.lines().filter(|id| !had.contains(id)).collect();
+    // An update brings the tags of the commits it fetches, each in a file of
+    // its own.
+    if !extra.is_empty() {
+        let tags = ["for-each-ref", "--format=%(objectname) %(*objectname)"];
+        let tags = finish(git(), dir, &[&tags[..], &["refs/tags"]].concat())?;
+        for (tag, of) in tags.lines().filter_map(|line| line.split_once(' ')) {
+            if had.contains(of) {
+                extra.remove(tag);
+            }
+        }
+    }
+    Ok(had.contains(commit) && extra.is_empty())
 }
 pub fn primary(dir: &Path) -> Result<PathBuf> {
     let common = PathBuf::from(
@@ -469,9 +686,10 @@ impl Tree {
         ] {
             ensure!(disk::vacant(&self.admin.join(p)), code);
         }
-        plain_settings(command(&self.path), &self.path)?;
+        plain_settings(command(&self.path), &self.path, |_| false)?;
         ensure!(disk::vacant(&self.path.join(".gitmodules")), "submodule");
-        nothing_hidden(command(&self.path), &self.path)?;
+        let submodules = nothing_hidden(command(&self.path), &self.path)?;
+        ensure!(submodules.is_empty(), "hidden_index");
         let status = with_ignores(
             &self.path,
             &self.path,
@@ -1546,6 +1764,20 @@ pub fn containing(repo: &Path, folder: &Path) -> Result<Tree> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_submodule_address_can_start_from_the_project_around_it() {
+        let around = Some("https://example.invalid/team/app.git");
+        for (given, full) in [
+            ("../lib.git", "https://example.invalid/team/lib.git"),
+            ("../../other/lib/", "https://example.invalid/other/lib"),
+            ("./lib.git", "https://example.invalid/team/app.git/lib.git"),
+            ("https://example.invalid/lib", "https://example.invalid/lib"),
+        ] {
+            assert_eq!(address(given, around), full);
+        }
+        assert_eq!(address("../lib.git", None), "../lib.git");
+    }
 
     #[test]
     fn an_edit_is_placed_by_the_lines_changed_above_it() {

@@ -1066,12 +1066,15 @@ fn observe(
 fn watch_key(rule: &Rule, t: &Tree) -> String {
     format!("{}-{}", rule.id, t.id())
 }
-/// Interactive removal refuses a worktree with a repository in a build folder
-/// too. That folder has to be cleaned by itself first.
+/// A Swift build folder can hold repositories, and goes with its worktree only
+/// when it passes. Otherwise this says what is wrong with the folder.
 fn removable(row: &inventory::Row) -> Result<()> {
-    let swift = row.outputs.iter().any(|o| o.kind == Kind::Swift);
-    ensure!(row.stamp.is_some() || !swift, "build_repository");
-    Ok(())
+    let mut outputs = row.outputs.iter();
+    let failed = outputs.find(|o| o.kind == Kind::Swift && o.reason != "ready");
+    match failed.filter(|_| row.stamp.is_none()) {
+        Some(output) => bail!("{}", output.reason),
+        None => Ok(()),
+    }
 }
 /// The build and package folders here that passed their check.
 fn verified(row: inventory::Row) -> BTreeMap<PathBuf, String> {

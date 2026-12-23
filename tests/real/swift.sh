@@ -29,6 +29,58 @@ $git tag 1.0.0
 git clone --quiet --bare /srv/source /srv/git/swift-dep.git
 git daemon --base-path=/srv/git --export-all --listen=127.0.0.1 --detach
 
+# A second one wraps C code that it keeps in a submodule, as packages around a
+# C library do. That code has a submodule too, fetched without its history.
+publish() {
+  $git -C "/srv/$1" add .
+  $git -C "/srv/$1" commit --quiet --message "Sample $2"
+  $git -C "/srv/$1" tag --annotate --message "Sample $2" "$2"
+  git -C "/srv/$1" push --quiet --all "/srv/git/$1.git"
+  git -C "/srv/$1" push --quiet --tags "/srv/git/$1.git"
+}
+for name in c-inner c-code swift-wrap; do
+  $git init --quiet "/srv/$name"
+  $git init --quiet --bare "/srv/git/$name.git"
+done
+echo '#define WRAPPED 1' > /srv/c-inner/inner.h
+publish c-inner 1.0.0
+echo '#define WRAPPED 2' > /srv/c-inner/inner.h
+publish c-inner 2.0.0
+cd /srv/c-code
+$git submodule --quiet add git://127.0.0.1/c-inner.git deps/inner
+git config --file .gitmodules submodule.deps/inner.shallow true
+# The address can also start from where the C code itself was fetched.
+git config --file .gitmodules submodule.deps/inner.url ../c-inner.git
+printf '#include "deps/inner/inner.h"\nint wrapped(void) { return WRAPPED; }\n' > code.c
+publish c-code 1.0.0
+# The commit it names is not the newest one by the time it is fetched, so Git
+# has to ask the server for it by its name.
+echo '#define WRAPPED 3' > /srv/c-inner/inner.h
+publish c-inner 3.0.0
+# A release that is on no branch, as projects that patch an old version have.
+$git checkout --quiet --detach
+echo 'A patch.' > PATCH
+$git add .
+$git commit --quiet --message "A patch"
+$git tag --annotate --message "A patch" 1.0.1
+git push --quiet /srv/git/c-code.git 1.0.1
+$git checkout --quiet main
+mkdir -p /srv/swift-wrap/Sources/Wrap/include
+cd /srv/swift-wrap
+$git submodule --quiet add git://127.0.0.1/c-code.git Sources/Wrap/code
+echo 'int wrapped(void);' > Sources/Wrap/include/wrap.h
+cat > Package.swift <<'END'
+// swift-tools-version:5.9
+import PackageDescription
+
+let package = Package(
+    name: "Wrap",
+    products: [.library(name: "Wrap", targets: ["Wrap"])],
+    targets: [.target(name: "Wrap", sources: ["code/code.c"])]
+)
+END
+publish swift-wrap 1.0.0
+
 # A prebuilt tool, packed the way SwiftPM downloads one.
 cd /real/swift
 mkdir -p Tool.artifactbundle/bin
@@ -57,6 +109,20 @@ rm -r Tool.artifactbundle
 
 cp -R /real/swift /real/swift-native
 cp -R /real/swift /real/swift-caches
+
+# The first copy fetches the wrapper before its next version is out and then
+# updates it. That leaves the C code's new commits stored one file at a time,
+# where a new clone has them all in one.
+cd /real/swift
+swift package resolve
+cd /srv/c-code
+echo '/* The next version. */' >> code.c
+publish c-code 1.1.0
+git -C /srv/swift-wrap/Sources/Wrap/code pull --quiet
+publish swift-wrap 1.1.0
+cd /real/swift
+swift package update
+
 run() {
   swift build "$@" --configuration release
   swift test "$@"
