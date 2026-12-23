@@ -70,6 +70,10 @@ def draw_text(canvas, x, y, char, style):
                 if SHADES[char](across, down):
                     left, top = x + across * 2, y + down * 2
                     canvas.rectangle([left, top, left + 1, top + 1], fill=front)
+    elif char == "━":
+        # Neither font has it. The thin line next to it is in the middle too.
+        middle = y + CELL_HEIGHT // 2
+        canvas.rectangle([x, middle - 2, x + CELL_WIDTH - 1, middle + 2], fill=front)
     elif char != " ":
         family = "mono" if has(char) else "symbols"
         canvas.text((x, y + BASELINE), char, font=font(family, style["bold"], 27), fill=front, anchor="ls")

@@ -44,6 +44,14 @@ These pictures are made another way, because the Linux container can't show thei
 
 - `method.png` and `folders.png` show the macOS steps. Linux has no Trash, so it has no step to choose a method.
 - `automatic-review.png` and `automatic-status.png` need a background job and several days of cleanup.
+- `automatic-working.png` shows a moment in the middle of the work. This records automatic cleanup on eight larger sample worktrees in the container, which takes about three minutes, and draws that moment.
+
+  ```sh
+  scripts/test.sh env DEMO_DISK=12 sh scripts/demo/working.sh > run.txt
+  python3 scripts/demo/moment.py run.txt 'Comparing files  1\.\d of 2' docs/media/automatic-working.png
+  ```
+
+  `DEMO_DISK` slows down the container's file system so that it takes about as long as a Mac's. The script also prints how long the work took, so you can compare two versions.
 
 ## Website
 
