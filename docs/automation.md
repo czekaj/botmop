@@ -10,7 +10,7 @@ Botmop can remove finished Codex and Claude Code worktrees by itself. Your branc
 
 ![Three finished worktrees go now. After that, Botmop checks every hour for worktrees that are merged, unused and quiet for three days.](media/automatic-review.png)
 
-Botmop moves those worktrees aside and deletes them an hour or two later. Press `u` until then to bring them all back.
+Botmop moves those worktrees aside and deletes them an hour or two later. Press `u` until then to bring them back.
 
 **After that, it checks every hour.** A worktree goes when its work is merged, no chat or program uses it and it was quiet for three days. Press `+` in step 3 for more days.
 
@@ -29,7 +29,7 @@ Press `a` again.
 | Space | Keep a worktree that waits, or let it go after all |
 | `p` | Change the projects |
 | `r` | Repair what stopped, such as after you moved Botmop |
-| `x`, then `y` | Turn it off, put back what is aside and remove the background job |
+| `x`, then `y` | Turn it off and put back what is aside. This also removes the background job, unless [a rule](rules.md) still needs it. |
 
 `botmop on`, `botmop off` and `botmop status` do the same [from the command line](cli.md#automatic-cleanup).
 
@@ -90,7 +90,7 @@ Reports use `curl`, which comes with macOS and most Linux systems.
 
 ## Remove Botmop
 
-Run `botmop off` before you uninstall Botmop, because Homebrew can’t remove the background job. `botmop off --everything` also deletes Botmop’s settings, history and copies of local files. Your branches and worktrees stay.
+Run `botmop off` before you uninstall Botmop, because Homebrew can’t remove the background job. The job stays while you have [rules](rules.md). `botmop off --everything` removes it with your rules, and also deletes Botmop’s settings, history and copies of local files. Your branches and worktrees stay.
 
 If Botmop is already gone, remove the job yourself. It does nothing without Botmop.
 

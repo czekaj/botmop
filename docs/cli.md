@@ -104,8 +104,8 @@ Worktree IDs start with `W`. A unique prefix works. Use full IDs for receipts (`
 | `on --project DIR` | Turn it on for one project, or add one later. Repeat `--project` for more. |
 | `on --days 7` | Wait for more quiet days than three. You can change this later too. |
 | `on --yes` | Say yes to the list without being asked. A script or a coding agent needs [your permission](automation.md#let-agents-and-scripts-turn-it-on). |
-| `off` | Turn it off, put back what is set aside and remove the background job. Never asks. |
-| `off --everything` | Also delete Botmop’s settings, history and copies of local files. Type `DELETE` to confirm. |
+| `off` | Turn it off and put back what is set aside. This also removes the background job, unless [a rule](rules.md) or a queued folder still needs it. Never asks. |
+| `off --everything` | Also delete Botmop’s rules, settings, history and copies of local files. Type `DELETE` to confirm. |
 | `status` | See whether it works, when it last ran, what it removed and what waits. Fails when automatic cleanup does. |
 | `config scripts` | Show whether agents and scripts may turn it on. `allow` lets them and `deny` takes that back. |
 

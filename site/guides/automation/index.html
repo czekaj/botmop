@@ -72,7 +72,7 @@
 
       <h2 id="rule">Turn it on</h2>
       <p><a href="../../#install">Install Botmop</a>, run <code>botmop</code> and press <kbd>a</kbd>. It finds the projects where you use Codex and Claude Code. Leave one out with <kbd>Space</kbd>, then press <kbd>Enter</kbd>.</p>
-      <p>Look over the worktrees that go now and press <kbd>y</kbd>. Botmop moves them aside and deletes them an hour or two later. Press <kbd>u</kbd> until then to bring them all back.</p>
+      <p>Look over the worktrees that go now and press <kbd>y</kbd>. Botmop moves them aside and deletes them an hour or two later. Press <kbd>u</kbd> until then to bring them back.</p>
       <a class="shot" href="../../assets/automatic-review.webp"><img src="../../assets/automatic-review.webp" width="1440" height="836" alt="Botmop asks whether to turn on automatic cleanup for three sample projects. Three finished worktrees totaling 5.70 GB go now. After that, Botmop checks every hour. The keys are y to turn it on, Space to keep a worktree, + and - for the days and Esc to go back."></a>
       <p>From then on, it checks every hour. To do this from the command line, run <code>botmop on</code>.</p>
 
@@ -93,7 +93,7 @@
       <p>To see results in Discord or Fluxer, run <code>botmop config reports</code> and paste a channel’s webhook address. <a href="https://github.com/czekaj/botmop/blob/main/docs/automation.md#get-reports-in-discord-or-fluxer">See what a report contains</a>.</p>
 
       <h2 id="off">Turn it off</h2>
-      <p>Press <kbd>a</kbd>, then <kbd>x</kbd> and <kbd>y</kbd>, or run <code>botmop off</code>. Botmop puts back the worktrees that are still aside and removes its hourly job. Do this <a href="https://github.com/czekaj/botmop/blob/main/docs/automation.md#remove-botmop">before you uninstall Botmop</a>.</p>
+      <p>Press <kbd>a</kbd>, then <kbd>x</kbd> and <kbd>y</kbd>, or run <code>botmop off</code>. Botmop puts back the worktrees that are still aside and removes its hourly job, unless <a href="https://github.com/czekaj/botmop/blob/main/docs/rules.md">a rule</a> still needs it. Do this <a href="https://github.com/czekaj/botmop/blob/main/docs/automation.md#remove-botmop">before you uninstall Botmop</a>.</p>
 
       <h2 id="rules">Clean other folders and worktrees</h2>
       <p>To clear build folders every hour and keep the worktrees, or to remove worktrees you made yourself, <a href="https://github.com/czekaj/botmop/blob/main/docs/rules.md">set a rule</a> with <code>botmop init</code>. If you already have rules and session hooks, turning on automatic cleanup <a href="https://github.com/czekaj/botmop/blob/main/docs/automation.md#move-over-from-rules-and-session-hooks">moves over the ones it replaces</a>.</p>

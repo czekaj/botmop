@@ -243,4 +243,7 @@ On Linux, turn off the timer.
 systemctl --user disable --now botmop.timer
 ```
 
-Use `botmop resume` to restart observation for enabled rules. If you stopped the job, start it again on [macOS](#schedule-on-macos) or [Linux](#schedule-on-linux) to resume hourly checks.
+Use `botmop resume` to restart observation for enabled rules. If you stopped the job, start it again too:
+
+- **With automatic cleanup on,** run `botmop`, press `a` and then `r`.
+- **With rules only,** follow the steps for [macOS](#schedule-on-macos) or [Linux](#schedule-on-linux).
