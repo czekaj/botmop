@@ -3167,11 +3167,9 @@ fn swift_build_folder_stays_when_a_file_in_it_is_not_from_swiftpm() {
     assert_eq!(f.reason(".build"), "incomplete");
     fs::remove_dir_all(build.join("out/.git")).unwrap();
     assert_eq!(f.reason(".build"), "ready");
-    // One without that name too, also when SwiftPM has run again since.
-    let marker = build.join("CACHEDIR.TAG");
-    let run_again = || fs::write(&marker, fs::read(&marker).unwrap()).unwrap();
+    // One without that name too, also when it is older than the build.
     git(&build, &["init", "--quiet", "--bare", "out/mine"]);
-    run_again();
+    age_all_locked(&build.join("out/mine"));
     assert_eq!(f.reason(".build"), "unexpected_build_entry");
     fs::remove_dir_all(build.join("out/mine")).unwrap();
     assert_eq!(f.reason(".build"), "ready");
@@ -3191,7 +3189,8 @@ fn swift_build_folder_stays_when_a_file_in_it_is_not_from_swiftpm() {
     fs::write(&work, "local work").unwrap();
     git(&checkout, &["hash-object", "-w", work.to_str().unwrap()]);
     assert_eq!(f.reason(".build"), "later_writes");
-    run_again();
+    let marker = build.join("CACHEDIR.TAG");
+    fs::write(&marker, fs::read(&marker).unwrap()).unwrap();
     assert_eq!(f.reason(".build"), "changed_checkout");
 }
 #[test]
