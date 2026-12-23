@@ -1,6 +1,7 @@
 mod automatic;
 mod commands;
 mod console;
+mod live;
 #[cfg(test)]
 mod sample;
 mod setup;
@@ -18,16 +19,19 @@ use botmop::{
     journal::{self, Action, Agents, Check, Event, Journal, Rule, Target},
     maintenance::{self, System},
     policy::{self, DAY, UNDO},
+    progress::{self, Progress},
     projects,
     provider::{self, Github, Provider, Remote},
     report::{self, Channel},
-    safe,
+    safe, signals,
 };
 use clap::{Args, CommandFactory, Parser, Subcommand};
+use live::Shown;
 use std::{
     collections::BTreeSet,
     io::{self, IsTerminal, Read, Write},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 #[derive(Parser, Debug)]
@@ -439,45 +443,18 @@ fn show(cli: &Cli) -> Result<()> {
             world: Some(automatic::World::here(dir.clone())?),
         };
         match ui::browse(&scan, !cli.no_motion, start)? {
-            ui::Outcome::Quit => return Ok(()),
+            ui::Outcome::Quit(rest) => {
+                // The window may be gone.
+                for line in rest.iter().flat_map(|text| text.lines()) {
+                    writeln!(io::stdout(), "{}", safe(line)).ok();
+                }
+                return Ok(());
+            }
             ui::Outcome::Clean(approved, at) => {
                 return execute_batch(approved, at, options.days, cli);
             }
             ui::Outcome::Remove(plans, at) => {
-                let mut j = Journal::open(dir)?;
-                let host = maintenance::WithoutApps(&System);
-                let count = plans.len();
-                let mut failures = 0;
-                // Copies get old without a schedule too.
-                for line in copies::expire(&j.dir, &j.data.receipts, botmop::now())? {
-                    println!("{}", safe(&line));
-                }
-                for (i, plan) in plans.into_iter().enumerate() {
-                    let now = botmop::now();
-                    ensure!(
-                        (at..=at + 900).contains(&now),
-                        "Preview expired. Start a new scan for the remaining worktrees."
-                    );
-                    println!("[{}/{}] {}", i + 1, count, console::human_path(plan.path()));
-                    match maintenance::remove_checkout(&mut j, plan, &host, now) {
-                        Ok(id) => {
-                            println!("Removed · Recover it with botmop restore {id}");
-                            if let Some(kept) = copies::load(&j.dir, &id)? {
-                                let days = console::days(copies::limit(&j.dir)?);
-                                println!("Kept {} for {days}", console::local_files(&kept));
-                            }
-                        }
-                        Err(e) => {
-                            failures += 1;
-                            eprintln!("{}", safe(&format!("{e:#}")));
-                        }
-                    }
-                }
-                ensure!(
-                    failures == 0,
-                    "{failures} of {count} had errors. See botmop history."
-                );
-                return Ok(());
+                return remove(plans, at, !cli.no_motion);
             }
             ui::Outcome::Empty(report) => report,
         }
@@ -487,7 +464,10 @@ fn show(cli: &Cli) -> Result<()> {
             None => return Ok(()),
         }
     } else {
-        scan()?.wait()?
+        let scan = scan()?;
+        let progress = scan.progress.clone();
+        let shown = Shown::here(cli.json, cli.plain || cli.no_motion);
+        live::watch(shown, "Checking worktrees", &progress, || scan.wait())?
     };
     let plan = matches!(cli.cmd, Some(Cmd::Clean { .. } | Cmd::Plan { .. }));
     // A report names the worktrees whose commits the main branch lacks. The
@@ -647,6 +627,74 @@ fn show(cli: &Cli) -> Result<()> {
     }
     Ok(())
 }
+/// Remove the worktrees that someone reviewed.
+fn remove(plans: Vec<maintenance::Checkout>, at: u64, motion: bool) -> Result<()> {
+    let mut j = Journal::open(journal::location()?)?;
+    let host = maintenance::WithoutApps(&System);
+    let count = plans.len();
+    // Copies get old without a schedule too.
+    let mut said = copies::expire(&j.dir, &j.data.receipts, botmop::now())?;
+    let days = console::days(copies::limit(&j.dir)?);
+    let items = plans.iter().map(maintenance::Checkout::item).collect();
+    let progress = Arc::new(Progress::new(items));
+    let words = ui::progress::Words {
+        head: "Remove worktrees",
+        title: format!("Removing {}", automatic::worktrees(count)),
+        safe: format!("Branches stay. So do copies of local files, for {days}."),
+    };
+    let mut failures = 0;
+    let mut done = 0;
+    let each = || -> Result<()> {
+        for (i, plan) in plans.into_iter().enumerate() {
+            if progress.stopping() {
+                break;
+            }
+            let now = botmop::now();
+            ensure!(
+                (at..=at + 900).contains(&now),
+                "Preview expired. Start a new scan for the remaining worktrees."
+            );
+            let title = format!("[{}/{count}] {}", i + 1, console::human_path(plan.path()));
+            match maintenance::remove_checkout(&mut j, plan, &host, now) {
+                Ok(id) => {
+                    said.push(title);
+                    said.push(format!("Removed · Recover it with botmop restore {id}"));
+                    if let Some(kept) = copies::load(&j.dir, &id)? {
+                        said.push(format!("Kept {} for {days}", console::local_files(&kept)));
+                    }
+                }
+                Err(e) if e.to_string() == progress::STOPPED => break,
+                Err(e) => {
+                    failures += 1;
+                    said.push(title);
+                    said.push(format!("Stays · {e:#}"));
+                }
+            }
+            done += 1;
+        }
+        Ok(())
+    };
+    let hold = signals::hold();
+    let ended = ui::progress::clean(motion, &words, &progress, || {
+        let _shown = progress::show(&progress);
+        each()
+    });
+    drop(hold);
+    if ended.is_ok() && done < count {
+        let left = count - done;
+        said.push(format!("Stopped. {left} of {count} stay as they were."));
+    }
+    // The screen is gone now, so this stays in the terminal.
+    for line in said {
+        writeln!(io::stdout(), "{}", safe(&line)).ok();
+    }
+    ended?;
+    ensure!(
+        failures == 0,
+        "{failures} of {count} had errors. See botmop history."
+    );
+    Ok(())
+}
 fn execute_batch(approved: ui::Approved, scanned_at: u64, days: u64, cli: &Cli) -> Result<()> {
     let ui::Approved {
         ready,
@@ -670,20 +718,36 @@ fn execute_batch(approved: ui::Approved, scanned_at: u64, days: u64, cli: &Cli) 
         j.save()?;
     }
     let interactive = cli.cmd.is_none() && ui::enabled(cli);
-    let mut log = ui::progress::clean(
-        interactive && io::stderr().is_terminal() && !ready.is_empty(),
-        !cli.no_motion,
-        ready.len(),
-        |stop, place| {
-            let control = maintenance::Control {
-                stop,
-                each: &mut |i, target| place(i, &target.path()),
-            };
-            let reviewed = maintenance::WithoutApps(&System);
-            let host: &dyn maintenance::Host = if interactive { &reviewed } else { &System };
-            maintenance::clean_with(&mut j, &ready, method, days, host, now, control)
-        },
-    )?;
+    let progress = Arc::new(Progress::default());
+    let folders = automatic::count(ready.len(), "folder", "folders");
+    let mut work = || {
+        let control = maintenance::Control {
+            stop: &progress.stop,
+            each: &mut |_, _| {},
+        };
+        let reviewed = maintenance::WithoutApps(&System);
+        let host: &dyn maintenance::Host = if interactive { &reviewed } else { &System };
+        maintenance::clean_with(&mut j, &ready, method, days, host, now, control)
+    };
+    let mut log = if interactive && io::stderr().is_terminal() && !ready.is_empty() {
+        let words = ui::progress::Words {
+            head: "Clean folders",
+            title: format!("Cleaning {folders}"),
+            safe: match method {
+                Method::Trash => "Everything stays in Trash until you empty it.",
+                Method::Permanent => "Only the folders on this list go.",
+            }
+            .into(),
+        };
+        let _hold = signals::hold();
+        ui::progress::clean(!cli.no_motion, &words, &progress, || {
+            let _shown = progress::show(&progress);
+            work()
+        })
+    } else {
+        let shown = Shown::here(cli.json, cli.plain || cli.no_motion);
+        live::work(shown, &format!("Cleaning {folders}"), &progress, work)
+    }?;
     let new = &j.data.receipts[start..];
     if interactive {
         return ui::receipts(&log, new, method, queued, remember);
@@ -1183,7 +1247,7 @@ fn reports(remove: bool) -> Result<()> {
     );
     Ok(())
 }
-fn run(structured: bool) -> Result<()> {
+fn run(structured: bool, still: bool) -> Result<()> {
     if cfg!(debug_assertions) {
         botmop::disposable::check()?;
     }
@@ -1201,7 +1265,10 @@ fn run(structured: bool) -> Result<()> {
     // another Botmop command.
     let result = Journal::open(dir.clone()).and_then(|mut j| {
         let before = report::before(&j.data);
-        let run = maintenance::check(&mut j, &System, &Github, now);
+        let shown = Shown::here(structured, still);
+        let run = live::work(shown, "Checking your worktrees", &Arc::default(), || {
+            maintenance::check(&mut j, &System, &Github, now)
+        });
         changes = report::changes(&before, &j.data);
         run
     });
@@ -1403,7 +1470,10 @@ fn discard(cli: &Cli, id: &str) -> Result<()> {
         return Ok(());
     }
     let mut j = Journal::open(dir)?;
-    maintenance::discard(&mut j, id, &System, botmop::now())?;
+    let shown = Shown::here(false, cli.plain || cli.no_motion);
+    live::work(shown, &format!("Deleting {id}"), &Arc::default(), || {
+        maintenance::discard(&mut j, id, &System, botmop::now())
+    })?;
     write_log(&[format!("Discarded {id}")], false)
 }
 /// Say when Botmop last ran and what it skipped or couldn't do.
@@ -1449,6 +1519,7 @@ fn with_shell(
         out: &mut io::stdout(),
         json: cli.json,
         terminal: tty(),
+        live: Shown::here(cli.json, cli.plain || cli.no_motion),
         ask: &confirm,
         find: &find,
     };
@@ -1515,7 +1586,7 @@ fn execute(cli: Cli) -> Result<()> {
         Some(Cmd::Off { everything }) => {
             with_shell(&cli, |w, shell| commands::off(w, shell, *everything))
         }
-        Some(Cmd::Run) => run(cli.json),
+        Some(Cmd::Run) => run(cli.json, cli.plain || cli.no_motion),
         Some(Cmd::Discard { receipt }) => discard(&cli, receipt),
         Some(Cmd::Launchd) => {
             newer(&cli);
@@ -1771,7 +1842,12 @@ fn execute(cli: Cli) -> Result<()> {
             let mut j = Journal::open(journal::location()?)?;
             match &cli.cmd {
                 Some(Cmd::Restore { receipt }) => {
-                    let files = match maintenance::restore(&mut j, receipt, botmop::now())? {
+                    let shown = Shown::here(cli.json, cli.plain || cli.no_motion);
+                    let what = format!("Putting back {receipt}");
+                    let files = live::work(shown, &what, &Arc::default(), || {
+                        maintenance::restore(&mut j, receipt, botmop::now())
+                    })?;
+                    let files = match files {
                         0 => "",
                         1 => " with 1 local file",
                         n => &format!(" with {n} local files"),
@@ -1812,7 +1888,8 @@ fn main() {
         {
             return;
         }
-        eprintln!("botmop · {}", safe(&format!("{e:#}")));
+        // The window may be gone.
+        writeln!(io::stderr(), "botmop · {}", safe(&format!("{e:#}"))).ok();
         std::process::exit(1)
     }
 }

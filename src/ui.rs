@@ -10,10 +10,11 @@ mod cleanup;
 mod form;
 pub mod progress;
 mod projects;
+mod working;
 
 use super::console::{SHARED, bytes, fit, fit_path, human_path};
 use anyhow::Result;
-use botmop::{removal::Method, safe};
+use botmop::{removal::Method, safe, signals};
 pub use browser::{Outcome, Start, browse};
 pub use cleanup::Approved;
 use crossterm::event::{self, Event, KeyCode as Key, KeyEventKind, KeyModifiers};
@@ -108,7 +109,8 @@ struct Ui {
 }
 impl Drop for Ui {
     fn drop(&mut self) {
-        ratatui::restore()
+        // The window may be gone, and then there is nothing to put right.
+        ratatui::try_restore().ok();
     }
 }
 impl Ui {
@@ -149,6 +151,11 @@ impl Ui {
             };
             render(f, area, self.theme);
         })?;
+        if signals::asked() {
+            // The window closes. What still goes on has to end first.
+            std::thread::sleep(Duration::from_millis(50));
+            return Ok(Some(Key::Null));
+        }
         if let Some(wait) = wait
             && !event::poll(wait)?
         {
@@ -218,6 +225,17 @@ fn gauge(ratio: f64, t: Theme) -> ratatui::widgets::LineGauge<'static> {
         .unfilled_symbol("─")
         .filled_style(t.accent)
         .unfilled_style(t.edge)
+}
+/// A gauge that starts where the text above it starts.
+fn bar(f: &mut Frame, area: Rect, ratio: f64, t: Theme) {
+    // The widget leaves a gap for a label in front, even for an empty one.
+    let gap = area.x.min(1);
+    let area = Rect {
+        x: area.x - gap,
+        width: area.width + gap,
+        ..area
+    };
+    f.render_widget(gauge(ratio, t), area);
 }
 fn header(f: &mut Frame, area: Rect, t: Theme, title: &str, right: Line) {
     let mut left = Line::default();
@@ -307,4 +325,43 @@ fn scrollbar(f: &mut Frame, gutter: Rect, t: Theme, offset: usize, max: usize) {
         gutter,
         &mut state,
     )
+}
+/// A list with one line each, and a bar beside it when there are more.
+fn table(f: &mut Frame, area: Rect, t: Theme, index: Option<usize>, lines: Vec<Line>) {
+    follow(f, area, t, index.unwrap_or(0), index.is_some(), lines)
+}
+/// The same with line `at` in sight, which someone may have chosen.
+fn follow(f: &mut Frame, area: Rect, t: Theme, at: usize, chosen: bool, lines: Vec<Line>) {
+    let page = area.height as usize;
+    let start = at.saturating_sub(page / 2);
+    let start = start.min(lines.len().saturating_sub(page));
+    if lines.len() > page && area.right() < f.area().right() {
+        let rail = Rect::new(area.right(), area.top(), 1, area.height);
+        scrollbar(f, rail, t, start, lines.len() - page);
+    }
+    for (y, (i, line)) in lines.into_iter().enumerate().skip(start).enumerate() {
+        let focus = chosen && at == i;
+        f.render_widget(
+            if focus { line.style(t.focus) } else { line },
+            row(area, y as u16),
+        );
+    }
+}
+fn cursor(focus: bool, t: Theme) -> Span<'static> {
+    span(if focus { "› " } else { "  " }, t.accent)
+}
+fn wrapped(text: impl Into<String>, style: Style, width: u16) -> (Paragraph<'static>, u16) {
+    let text: String = text.into();
+    let lines = text
+        .split('\n')
+        .map(|l| Line::from(span(l.to_owned(), style)));
+    let text = Paragraph::new(lines.collect::<Vec<_>>()).wrap(Wrap { trim: true });
+    let height = text.line_count(width) as u16;
+    (text, height)
+}
+
+/// The rows between the first `top` and the last `bottom` ones.
+fn inside(area: Rect, top: u16, bottom: u16) -> Rect {
+    let [_, body, _] = Layout::vertical([Length(top), Min(0), Length(bottom)]).areas(area);
+    body
 }

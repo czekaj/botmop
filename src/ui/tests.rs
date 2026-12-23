@@ -6,8 +6,10 @@ use botmop::{
     inventory::{Event, Options, Output, Report, Row, Tally},
     journal::Target,
     policy::DAY,
+    progress::{self as work, Progress, Size, State, Step},
 };
 use ratatui::{Terminal, backend::TestBackend};
+use std::sync::Arc;
 
 fn render(w: u16, h: u16, render: impl FnOnce(&mut Frame)) -> String {
     let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
@@ -62,8 +64,6 @@ fn motion_is_optional_and_independent_of_the_gauge() {
                     title: "Checking worktrees".into(),
                     count: Some("3 of 8".into()),
                     gauge: Some((0.375, "/worktrees/demo".into())),
-                    key: Some("quit"),
-                    note: None,
                 },
                 &mut Default::default(),
                 frame,
@@ -84,7 +84,7 @@ fn motion_is_optional_and_independent_of_the_gauge() {
         .position(|l| l.contains("Checking worktrees"))
         .unwrap();
     let indent = |l: &String| l.chars().take_while(|c| *c == ' ').count();
-    assert_eq!(indent(&still[at]) + 1, indent(&still[at + 1]), "{still:#?}");
+    assert_eq!(indent(&still[at]), indent(&still[at + 1]), "{still:#?}");
     let bar = render(9, 1, |f| {
         f.render_widget(gauge(0.375, Theme::palette(true, true, false)), f.area());
     });
@@ -385,33 +385,112 @@ fn the_list_opens_before_every_worktree_is_checked() {
     assert!(!done.contains("━━"));
     assert!(done.contains(" c Choose folders") && done.contains("2 worktrees"));
 }
-#[test]
-fn the_cleaning_screen_counts_folders_and_says_when_it_is_stopping() {
-    let view = |place: Option<(usize, &str)>, stopping| {
-        let place = place.map(|(i, path)| (i, path.to_owned()));
-        let status = progress::Status::cleaning(place, 200, stopping);
-        render(86, 23, |f| {
-            let theme = Theme::palette(true, true, false);
-            progress::draw(f, theme, &status, &mut Default::default(), 0, false);
-        })
-    };
-    let start = view(None, false);
-    assert!(start.contains("Rechecking and cleaning folders") && start.contains("q stop"));
-    let middle = view(Some((11, "~/dev/app/dist")), false);
-    for part in ["12 of 200", "~/dev/app/dist", "q stop"] {
-        assert!(middle.contains(part), "lost {part}");
+/// Work on made-up worktrees, seen from another thread.
+struct Shown {
+    progress: Arc<Progress>,
+    trees: Vec<botmop::git::Tree>,
+}
+impl Shown {
+    fn new(names: &[(&str, u64)]) -> Self {
+        let tree = |name: &str| {
+            let mut tree = sample("ready", Owner::Claude).tree;
+            tree.repo = "/dev/atlas".into();
+            tree.branch = Some(format!("claude/{name}"));
+            tree.admin_id.ino = name.len() as u64 + 1000;
+            tree
+        };
+        let trees: Vec<_> = names.iter().map(|(name, _)| tree(name)).collect();
+        let size = |length| Size { files: 10, length };
+        let items = trees.iter().zip(names);
+        let items = items.map(|(t, (_, n))| work::Item::new(t, *n, size(*n)));
+        Self {
+            progress: Arc::new(Progress::new(items.collect())),
+            trees,
+        }
     }
-    let stopping = view(Some((11, "~/dev/app/dist")), true);
-    assert!(stopping.contains("Stopping after this folder"));
-    assert!(stopping.contains("12 of 200") && !stopping.contains("q stop"));
+    fn screen(&self, width: u16, height: u16, color: bool) -> String {
+        render(width, height, |f| {
+            let theme = Theme::palette(color, true, false);
+            let screen = working::Screen {
+                head: "Automatic cleanup",
+                title: "Setting aside 4 worktrees".into(),
+                progress: &self.progress,
+                over: None,
+                notes: vec![("Nothing is deleted yet.".into(), theme.accent)],
+                keys: &[("q", "stop and quit")],
+                motion: false,
+            };
+            let area = viewport(f.area()).unwrap();
+            screen.draw(f, area, theme, &mut Default::default());
+        })
+    }
+}
+#[test]
+fn the_list_shows_how_far_each_worktree_is() {
+    let gb = 1_000_000_000;
+    let all = [
+        ("search", 3 * gb),
+        ("menu", 2 * gb),
+        ("checkout", gb),
+        ("a", gb),
+    ];
+    let shown = Shown::new(&all);
+    let _here = work::show(&shown.progress);
+    work::turn(&shown.trees[0], None).end(State::Aside);
+    let why = anyhow::anyhow!("local_changes");
+    work::turn(&shown.trees[1], None).end(State::stays(&why));
+    let turn = work::turn(&shown.trees[2], None);
+    work::step(Step::Compare);
+    work::read(340_000_000);
+    for color in [true, false] {
+        for (w, h) in [(36, 10), (60, 16), (80, 24), (120, 40)] {
+            let view = shown.screen(w, h, color);
+            for part in [
+                "2 of 4",
+                "✓ atlas / claude/search",
+                "− atlas / claude/menu",
+                "▸ atlas / claude/checkout",
+                "0.3 of 1.0 GB",
+            ] {
+                assert!(view.contains(part), "{w}×{h} lost {part:?}:\n{view}");
+            }
+        }
+        let view = shown.screen(80, 24, color);
+        for part in [
+            "Set aside",
+            "Stays · Local changes",
+            "Comparing files  0.3 of 1.0 GB",
+            "· atlas / claude/a ",
+            "Nothing is deleted yet.",
+        ] {
+            assert!(view.contains(part), "lost {part:?}:\n{view}");
+        }
+    }
+    // More of the bar is full, and a step that ends counts from the start.
+    let before = shown.progress.ratio();
+    work::read(600_000_000);
+    assert!(shown.progress.ratio() > before);
+    work::step(Step::Unused);
+    assert!(
+        shown
+            .screen(80, 24, true)
+            .contains("Making sure nothing uses it")
+    );
+    drop(turn);
+    // Nobody said how it ended, so its turn still comes.
+    assert!(
+        shown
+            .screen(80, 24, true)
+            .contains("· atlas / claude/checkout")
+    );
 }
 #[test]
 fn progress_counts_what_is_found_and_then_what_is_checked() {
     let mut tally = Tally::default();
+    let checks = Arc::new(Progress::default());
     let mut step = |event| {
         tally.accept(event).unwrap();
-        let status = progress::Status::of(&tally);
-        assert_eq!(status.key, Some("quit"));
+        let status = progress::Status::of(&tally, &checks);
         (status.title, status.count, status.gauge)
     };
     let finding = |count: &str| ("Finding worktrees".into(), Some(count.to_owned()), None);
@@ -426,9 +505,16 @@ fn progress_counts_what_is_found_and_then_what_is_checked() {
         ("Checking worktrees", Some("0 of 2"))
     );
     assert_eq!(gauge, Some((0., String::new())));
+    // The line below the bar names the one that is being checked.
+    let _here = work::show(&checks);
+    let _turn = work::turn(&row.tree, None);
+    work::step(Step::Count);
+    (0..1200).for_each(|_| work::file());
+    let name = crate::console::name(&row.tree);
     let (_, count, gauge) = step(Event::Checked(1, Box::new(Ok(row))));
     assert_eq!(count.as_deref(), Some("1 of 2"));
-    assert_eq!(gauge, Some((0.5, "/trees/site".into())));
+    let now = format!("{name}  ·  Counting files  1,200");
+    assert_eq!(gauge, Some((0.5, now)));
 }
 
 fn history(ahead: usize, behind: usize) -> History {

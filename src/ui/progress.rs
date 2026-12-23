@@ -1,16 +1,13 @@
-//! Two phases: a spinner when the amount of work is unknown, a gauge
-//! once Git has enumerated the worktrees. The UI never delays real work.
+//! Two phases of a scan: a spinner when the amount of work is unknown, a gauge
+//! once Git has enumerated the worktrees. A cleanup shows its list instead.
+//! The UI never delays real work.
 use super::*;
-use botmop::inventory::{Report, Scan, Tally};
-use std::{
-    path::Path,
-    sync::{
-        Mutex,
-        atomic::{AtomicBool, Ordering::Relaxed},
-        mpsc,
-    },
-    time::Instant,
+use crate::live;
+use botmop::{
+    inventory::{Report, Scan, Tally},
+    progress::Progress,
 };
+use std::sync::{Arc, atomic::Ordering::Relaxed, mpsc};
 use throbber_widgets_tui::{BRAILLE_EIGHT, Throbber, ThrobberState, WhichUse};
 
 /// What the screen says about the work so far.
@@ -19,15 +16,11 @@ pub(super) struct Status {
     pub title: String,
     /// How far along, such as `3 of 8`.
     pub count: Option<String>,
-    /// The share that is done, and what was done last.
+    /// The share that is done, and what is being done.
     pub gauge: Option<(f64, String)>,
-    /// What `q` does, when a key ends the work.
-    pub key: Option<&'static str>,
-    /// What the screen says in place of the key once it was pressed.
-    pub note: Option<&'static str>,
 }
 impl Status {
-    pub fn of(tally: &Tally) -> Self {
+    pub fn of(tally: &Tally, progress: &Progress) -> Self {
         let some = |n: usize, one: &str, many: &str| {
             (n > 0).then(|| format!("{n} {}", if n == 1 { one } else { many }))
         };
@@ -37,31 +30,15 @@ impl Status {
                 count: some(tally.listed, "worktree", "worktrees")
                     .or_else(|| some(tally.repos, "repository", "repositories")),
                 gauge: None,
-                key: Some("quit"),
-                note: None,
             };
         };
-        let latest = tally.latest.and_then(|i| trees.get(i));
         Self {
             title: "Checking worktrees".into(),
             count: Some(format!("{} of {}", tally.checked, trees.len())),
             gauge: Some((
                 tally.checked as f64 / trees.len().max(1) as f64,
-                latest.map_or_else(String::new, |t| human_path(&t.path)),
+                live::now(progress).unwrap_or_default(),
             )),
-            key: Some("quit"),
-            note: None,
-        }
-    }
-    /// A cleanup of `total` folders. `place` is the folder it is on, counted
-    /// from 0, and that folder's path.
-    pub fn cleaning(place: Option<(usize, String)>, total: usize, stopping: bool) -> Self {
-        Self {
-            title: "Rechecking and cleaning folders".into(),
-            count: place.as_ref().map(|(i, _)| format!("{} of {total}", i + 1)),
-            gauge: place.map(|(i, path)| (i as f64 / total.max(1) as f64, path)),
-            key: (!stopping).then_some("stop"),
-            note: stopping.then_some("Stopping after this folder"),
         }
     }
 }
@@ -234,21 +211,13 @@ pub(super) fn draw(
             Line::from(span(count.clone(), t.muted)),
         );
     }
-    if let Some((ratio, latest)) = &status.gauge {
-        f.render_widget(gauge(*ratio, t), row(r, y + 2));
-        f.render_widget(span(latest.clone(), t.muted), row(r, y + 3));
+    if let Some((ratio, now)) = &status.gauge {
+        bar(f, row(r, y + 2), *ratio, t);
+        let now = fit(now, r.width.into());
+        f.render_widget(span(now, t.muted), row(r, y + 3));
     }
-    if let Some(note) = status.note {
-        pair(
-            f,
-            row(r, y + 4),
-            Line::default(),
-            Line::from(span(note, t.wait)),
-        );
-    } else if let Some(word) = status.key {
-        let hint = Line::from(vec![span("q ", t.accent), span(word, t.muted)]);
-        pair(f, row(r, y + 4), Line::default(), hint);
-    }
+    let hint = Line::from(vec![span("q ", t.accent), span("quit", t.muted)]);
+    pair(f, row(r, y + 4), Line::default(), hint);
 }
 
 /// Show a scan until it ends. `None` means the person stopped it.
@@ -264,7 +233,7 @@ pub fn watch(mut scan: Scan, motion: bool) -> Result<Option<Report>> {
         if scan.tally.finished() {
             return Ok(Some(scan.report()));
         }
-        let status = Status::of(&scan.tally);
+        let status = Status::of(&scan.tally, &scan.progress);
         ui.terminal
             .draw(|f| draw(f, ui.theme, &status, &mut spin, frame, motion))?;
         spin.calc_next();
@@ -286,59 +255,70 @@ pub(super) fn stopped(wait: Duration) -> Result<bool> {
         && (interrupts(&key) || matches!(key.code, Key::Char('q') | Key::Esc)))
 }
 
-/// Show a cleanup while `work` runs. `q`, Esc or Ctrl-C sets the flag that
-/// `work` is given, and `work` decides where it is safe to end. `work` reports
-/// the folder it is on, counted from 0, with the folder's path.
+/// What a list of folders or worktrees says around it.
+pub struct Words<'a> {
+    pub head: &'a str,
+    pub title: String,
+    /// What becomes of the files.
+    pub safe: String,
+}
+/// Show the list of a cleanup while `work` runs. `q`, Esc or Ctrl-C asks the
+/// work to stop, and the work decides where it is safe to end.
 pub fn clean<T>(
-    enabled: bool,
     motion: bool,
-    total: usize,
-    work: impl FnOnce(&AtomicBool, &mut dyn FnMut(usize, &Path)) -> T,
+    words: &Words,
+    progress: &Arc<Progress>,
+    work: impl FnOnce() -> T,
 ) -> T {
-    let stop = AtomicBool::new(false);
-    if !enabled {
-        return work(&stop, &mut |_, _| {});
-    }
-    let place = Mutex::new(None);
     // Closes when the work ends, even if it panics.
     let (tx, rx) = mpsc::channel::<()>();
     std::thread::scope(|scope| {
-        // The screen's thread owns the receiving end and borrows the rest.
-        let (shown, asked) = (&place, &stop);
         scope.spawn(move || {
             let Ok(mut ui) = Ui::open() else { return };
-            let mut spin = ThrobberState::default();
-            let mut frame = 0;
-            let working = || rx.try_recv() == Err(mpsc::TryRecvError::Empty);
-            while working() {
-                let at = shown.lock().ok().and_then(|at| at.clone());
-                let status = Status::cleaning(at, total, asked.load(Relaxed));
-                if ui
-                    .terminal
-                    .draw(|f| draw(f, ui.theme, &status, &mut spin, frame, motion))
-                    .is_err()
-                {
-                    return;
-                }
-                spin.calc_next();
-                frame += 1;
-                // Look for a key often, so the end of the work isn't kept
-                // waiting for a frame.
-                let next = Instant::now() + tick(motion);
-                while working() && Instant::now() < next {
-                    if stopped(Duration::from_millis(25)).unwrap_or(false) {
-                        asked.store(true, Relaxed);
-                        break;
-                    }
-                }
-            }
+            let works = || rx.try_recv() == Err(mpsc::TryRecvError::Empty);
+            // Without its screen, the work still goes on.
+            list(&mut ui, motion, words, progress, works).ok();
         });
-        let done = work(&stop, &mut |i, path| {
-            if let Ok(mut at) = place.lock() {
-                *at = Some((i, human_path(path)));
-            }
-        });
+        let done = work();
         drop(tx);
         done
     })
+}
+/// Show the list for as long as something `works`.
+pub(super) fn list(
+    ui: &mut Ui,
+    motion: bool,
+    words: &Words,
+    progress: &Progress,
+    mut works: impl FnMut() -> bool,
+) -> Result<()> {
+    let mut place = working::Place::default();
+    while works() {
+        let stopping = progress.stopping();
+        let key = ui.turn(Some(tick(motion)), &mut |f, area, t| {
+            let leave = match stopping {
+                true => ("Stopping after this one. The rest stays as it is.", t.wait),
+                false => ("Quit any time. The rest stays as it is.", t.muted),
+            };
+            let mut notes = vec![(words.safe.clone(), t.muted)];
+            notes.push((leave.0.into(), leave.1));
+            notes.retain(|(text, _)| !text.is_empty());
+            let screen = working::Screen {
+                head: words.head,
+                title: words.title.clone(),
+                progress,
+                over: None,
+                notes,
+                keys: if stopping { &[] } else { &[("q", "stop")] },
+                motion,
+            };
+            screen.draw(f, area, t, &mut place);
+        })?;
+        match key {
+            Some(Key::Null | Key::Esc | Key::Char('q')) => progress.stop.store(true, Relaxed),
+            Some(key) => drop(place.key(key, progress)),
+            None => {}
+        }
+    }
+    Ok(())
 }

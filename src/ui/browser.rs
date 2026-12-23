@@ -49,6 +49,8 @@ pub(super) struct Browser {
     pub(super) excluded: BTreeSet<String>,
     /// How many worktrees are checked, and how many there are, until all are.
     pub(super) checking: Option<(usize, usize)>,
+    /// Which one is being checked, and how far that is.
+    pub(super) now: Option<String>,
     /// Follow the selected checkout as results arrive. Until the first
     /// selection, show the top of the list.
     anchor: Option<String>,
@@ -226,8 +228,9 @@ impl Browser {
             // The keys at the bottom have it in a short window.
             Banner::Hidden => {}
             Banner::Off | Banner::On(_) if !tall => {}
-            Banner::Off => under = Some(("Turn on automatic cleanup", String::new())),
-            Banner::On(more) => under = Some(("Automatic cleanup is on", more.clone())),
+            Banner::Off => under = Some(("Turn on automatic cleanup".into(), String::new())),
+            Banner::On(more) => under = Some(("Automatic cleanup is on".into(), more.clone())),
+            Banner::Work(text, more) => under = Some((text.clone(), more.clone())),
             Banner::Trouble(text, fix) => {
                 let text = Paragraph::new(span(safe(text), t.wait)).wrap(Wrap { trim: true });
                 let height = text.line_count(area.width.saturating_sub(3)) as u16;
@@ -335,6 +338,11 @@ impl Browser {
             }
         } else {
             String::new()
+        };
+        // Until every worktree has its row, say which one takes so long.
+        let info = match &self.now {
+            Some(now) if self.notice.is_none() && !self.editing => now.clone(),
+            _ => info,
         };
         f.render_widget(span(fit(&info, width), t.muted), row(foot, u16::from(tall)));
         if let Some(note) = note {
@@ -458,7 +466,8 @@ pub struct Start {
 
 /// How a visit to the list ended.
 pub enum Outcome {
-    Quit,
+    /// With what is left to say in the terminal.
+    Quit(Option<String>),
     /// The person approved these folders, from a list of this time.
     Clean(cleanup::Approved, u64),
     Remove(Vec<Checkout>, u64),
@@ -588,6 +597,7 @@ fn show(
     b.commits.cache = cache;
     let mut spin = ThrobberState::default();
     let mut frame = 0;
+    let mut quit = false;
     let mut view = Report::new(vec![], vec![], &scan.options);
     let mut listed = false;
     let mut overview = false;
@@ -624,14 +634,18 @@ fn show(
                     ..Report::new(view.rows, tally.warnings(), &live.options)
                 };
                 scan = None;
-                b.checking = None;
+                (b.checking, b.now) = (None, None);
                 b.commits.limit = 6;
                 if view.rows.is_empty() && !auto.as_ref().is_some_and(|a| a.on() || a.active()) {
                     return Ok(Outcome::Empty(view));
                 }
             } else {
                 b.checking = tally.trees.as_ref().map(|t| (tally.checked, t.len()));
+                b.now = crate::live::now(&live.progress);
             }
+        }
+        if let Some(auto) = &auto {
+            view.rows.retain(|r| !auto.gone.contains(&r.id));
         }
         let report = &view;
         if let Some(auto) = auto.as_mut().filter(|a| a.active()) {
@@ -640,9 +654,8 @@ fn show(
                 let live = scan.is_some();
                 let wait = auto.wait(motion).or(live.then(|| progress::tick(motion)));
                 let key = ui.turn(wait, &mut |f, area, t| {
-                    auto.draw(f, area, t, &report.rows, live, &mut spin)
+                    auto.draw(f, area, t, &report.rows, live, motion)
                 })?;
-                spin.calc_next();
                 if let Some(key) = key {
                     flow = auto.key(key, &report.rows, live)?;
                 }
@@ -658,6 +671,7 @@ fn show(
             };
             if again {
                 scan = Some(look()?);
+                auto.gone.clear();
                 listed = false;
                 view.rows.clear();
                 b.index = 0;
@@ -666,18 +680,26 @@ fn show(
             continue;
         }
         if let Some(auto) = &mut auto {
+            if quit && auto.quits() {
+                break;
+            }
+            quit = false;
             auto.poll()?;
+            if auto.active() {
+                continue;
+            }
+            b.notice = auto.notice.take().or(b.notice);
             b.banner = auto.banner(&report.rows);
+        } else if quit {
+            break;
         }
         if let Some(live) = scan.as_ref().filter(|_| report.rows.is_empty()) {
-            let status = progress::Status::of(&live.tally);
+            let status = progress::Status::of(&live.tally, &live.progress);
             ui.terminal
                 .draw(|f| progress::draw(f, ui.theme, &status, &mut spin, frame, motion))?;
             spin.calc_next();
             frame += 1;
-            if progress::stopped(progress::tick(motion))? {
-                return Ok(Outcome::Quit);
-            }
+            quit = progress::stopped(progress::tick(motion))?;
             continue;
         }
         let reading = b.commits.poll();
@@ -689,7 +711,7 @@ fn show(
                 continue;
             };
             match key {
-                Key::Null | Key::Char('q') => break,
+                Key::Null | Key::Char('q') => quit = true,
                 Key::Esc | Key::Char('p') => overview = false,
                 Key::Enter => {
                     b.project = projects.selected();
@@ -712,7 +734,8 @@ fn show(
             continue;
         };
         if key == Key::Null {
-            break;
+            quit = true;
+            continue;
         }
         b.notice = None;
         if b.editing {
@@ -759,8 +782,15 @@ fn show(
             }
             continue;
         }
+        // Only one of these can move worktrees at a time.
+        let working = auto.as_ref().is_some_and(Automatic::working);
+        if working && matches!(key, Key::Char('w' | 'c' | 'C')) {
+            b.notice =
+                Some("Botmop is still moving worktrees. Press a to see how far it is.".into());
+            continue;
+        }
         match key {
-            Key::Char('q') => break,
+            Key::Char('q') => quit = true,
             Key::Esc if b.details => b.details = false,
             Key::Esc if !b.search.is_empty() => b.search.clear(),
             Key::Esc => b.project = None,
@@ -874,5 +904,6 @@ fn show(
             _ => {}
         }
     }
-    Ok(Outcome::Quit)
+    drop(ui);
+    Ok(Outcome::Quit(auto.and_then(|a| a.farewell())))
 }

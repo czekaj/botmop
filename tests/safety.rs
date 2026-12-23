@@ -26,7 +26,10 @@ use std::{
     os::unix::fs::{MetadataExt, PermissionsExt, symlink},
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::atomic::{AtomicBool, Ordering::Relaxed},
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
     time::{Duration, SystemTime},
 };
 
@@ -394,7 +397,7 @@ impl Fixture {
         });
         let provider = Local {
             merged: self.now,
-            failed: Cell::new(false),
+            failed: AtomicBool::new(false),
         };
         for i in 0..=24 {
             let log = maintenance::run(&mut self.j, &Idle, &provider, self.now + i * HOUR).unwrap();
@@ -470,14 +473,14 @@ impl Host for Idle {
 }
 struct Local {
     merged: u64,
-    failed: Cell<bool>,
+    failed: AtomicBool,
 }
 impl Provider for Local {
     fn identify(&self, _: &Path) -> Result<Remote> {
         panic!("unexpected network setup")
     }
     fn check(&self, _: &Tree, _: &Remote, _: &str) -> Result<Merge> {
-        if self.failed.get() {
+        if self.failed.load(Relaxed) {
             bail!("offline")
         }
         Ok(Merge {
@@ -612,7 +615,7 @@ fn queue_expires_without_deleting() {
         &Idle,
         &Local {
             merged: 0,
-            failed: Cell::new(true),
+            failed: AtomicBool::new(true),
         },
         f.now + DAY,
     )
@@ -684,7 +687,7 @@ fn retired(f: &mut Fixture, generated: bool) -> bool {
     });
     let provider = Local {
         merged: f.now,
-        failed: Cell::new(false),
+        failed: AtomicBool::new(false),
     };
     for i in 0..=48 {
         maintenance::run(&mut f.j, &Idle, &provider, f.now + i * HOUR).unwrap();
@@ -744,7 +747,7 @@ fn staged_checkout_can_be_undone() {
 fn offline_provider_freezes_purge() {
     let mut f = Fixture::new();
     let provider = f.retire();
-    provider.failed.set(true);
+    provider.failed.store(true, Relaxed);
     maintenance::run(&mut f.j, &Idle, &provider, f.now + DAY + HOUR).unwrap();
     assert_eq!(f.j.data.receipts[0].phase, Phase::Held);
     assert!(f.j.stage("R000001").exists());
@@ -779,7 +782,7 @@ fn rule_can_discard_only_its_selected_path_after_observation() {
     });
     let provider = Local {
         merged: 0,
-        failed: Cell::new(true),
+        failed: AtomicBool::new(true),
     };
     for i in 0..=36 {
         assert!(f.tree.path.join("dist").exists());
@@ -1266,7 +1269,7 @@ fn a_new_default_cannot_change_an_approved_queue() {
         &bin,
         &Local {
             merged: 0,
-            failed: Cell::new(true),
+            failed: AtomicBool::new(true),
         },
         f.now + 1,
     )
@@ -1287,7 +1290,7 @@ fn output_rule_keeps_its_own_method_and_age() {
     let bin = Bin(f.tree.repo.clone());
     let provider = Local {
         merged: 0,
-        failed: Cell::new(true),
+        failed: AtomicBool::new(true),
     };
     for hour in (0..=120).step_by(2) {
         assert!(f.tree.path.join("dist").exists());
@@ -1508,7 +1511,7 @@ fn a_rule_removes_a_finished_agent_worktree_with_its_pnpm_installs() {
     f.j.data.session(&f.tree, "one".into(), false, f.now);
     let provider = Local {
         merged: f.now,
-        failed: Cell::new(false),
+        failed: AtomicBool::new(false),
     };
     for hour in CHECKS {
         maintenance::run(&mut f.j, &Idle, &provider, f.now + hour * HOUR).unwrap();
@@ -3495,7 +3498,7 @@ impl Host for At {
 fn cleaned_after(f: &mut Fixture, host: impl Fn(u64) -> Option<Activity>) -> Option<u64> {
     let provider = Local {
         merged: 0,
-        failed: Cell::new(true),
+        failed: AtomicBool::new(true),
     };
     (0..240).find(|hour| {
         if let Some(activity) = host(*hour) {
@@ -3620,7 +3623,7 @@ fn an_approved_cleanup_looks_past_an_agent_app_that_is_only_open() {
     maintenance::queue(&mut f.j, vec![target], method, 3, f.now).unwrap();
     let provider = Local {
         merged: 0,
-        failed: Cell::new(true),
+        failed: AtomicBool::new(true),
     };
     maintenance::run(&mut f.j, &open, &provider, f.now + 1).unwrap();
     assert!(f.tree.path.join("dist").exists());
@@ -3667,7 +3670,7 @@ fn a_session_that_starts_during_cleanup_stops_it() {
     }
     let provider = Local {
         merged: 0,
-        failed: Cell::new(true),
+        failed: AtomicBool::new(true),
     };
     let mut stopped = [0, 0];
     for at in 1..=4 {
@@ -4096,7 +4099,7 @@ fn a_rule_removes_a_worktree_with_its_swift_build_folder_once_that_passes() {
         f.j.data.session(&f.tree, "one".into(), false, f.now);
         let provider = Local {
             merged: f.now,
-            failed: Cell::new(false),
+            failed: AtomicBool::new(false),
         };
         let check = |f: &mut Fixture, hour| {
             let now = f.now + hour * HOUR;
@@ -5623,7 +5626,7 @@ fn one_rule_does_not_make_another_wait_longer() {
     std::thread::sleep(std::time::Duration::from_millis(1100));
     let provider = Local {
         merged: 0,
-        failed: Cell::new(true),
+        failed: AtomicBool::new(true),
     };
     let cache = f.tree.path.join("node_modules/.vite");
     for hour in (0..=120).step_by(2) {
@@ -5648,7 +5651,7 @@ fn a_new_size_estimate_does_not_block_an_approved_folder() {
     maintenance::queue(&mut f.j, vec![target], Method::Permanent, 3, f.now).unwrap();
     let provider = Local {
         merged: 0,
-        failed: Cell::new(true),
+        failed: AtomicBool::new(true),
     };
     maintenance::run(&mut f.j, &Idle, &provider, f.now + 1).unwrap();
     assert!(!f.tree.path.join("dist").exists());
@@ -8654,11 +8657,16 @@ struct Hub {
     merged: String,
     at: u64,
     /// What it says instead.
-    says: Cell<Option<&'static str>>,
+    says: Mutex<Option<&'static str>>,
+}
+impl Hub {
+    fn answer(&self, says: Option<&'static str>) {
+        *self.says.lock().unwrap() = says;
+    }
 }
 impl Provider for Hub {
     fn identify(&self, _: &Path) -> Result<Remote> {
-        if self.says.get() == Some(provider::UNREAD) {
+        if *self.says.lock().unwrap() == Some(provider::UNREAD) {
             bail!(provider::UNREAD)
         }
         Ok(Remote {
@@ -8667,7 +8675,7 @@ impl Provider for Hub {
         })
     }
     fn check(&self, t: &Tree, _: &Remote, _: &str) -> Result<Merge> {
-        if let Some(says) = self.says.get() {
+        if let Some(says) = *self.says.lock().unwrap() {
             bail!(says)
         }
         if t.head != self.merged {
@@ -8705,7 +8713,7 @@ fn automatic(path: &str) -> (Fixture, Hub) {
     let hub = Hub {
         merged: f.tree.head.clone(),
         at: f.now - 4 * DAY,
-        says: Cell::new(None),
+        says: Mutex::new(None),
     };
     (f, hub)
 }
@@ -8835,7 +8843,7 @@ fn the_automatic_setting_leaves_other_worktrees_and_says_why() {
         (
             "pull_request_open",
             "Its pull request is still open",
-            |_, hub, _| hub.says.set(Some("pull_request_open")),
+            |_, hub, _| hub.answer(Some("pull_request_open")),
         ),
         ("kept", "Pinned in Botmop", |f, _, _| {
             f.j.data.pins.insert(f.tree.id());
@@ -8948,7 +8956,7 @@ fn a_worktree_goes_back_when_something_uses_it_in_the_undo_hour() {
             fs::write(f.j.stage("R000001").join("idea.md"), "new").unwrap()
         }),
         ("reopened", "still open", |_, hub, _| {
-            hub.says.set(Some("pull_request_open"))
+            hub.answer(Some("pull_request_open"))
         }),
     ];
     for path in [CLAUDE, CODEX] {
@@ -8977,7 +8985,7 @@ fn a_worktree_stays_aside_for_a_day_when_its_last_check_cannot_be_made() {
         let records = unknown_records();
         match records.iter().find(|(name, _)| *name == case) {
             Some((_, change)) => change(&agents.dir),
-            None => hub.says.set(Some(provider::UNREAD)),
+            None => hub.answer(Some(provider::UNREAD)),
         }
         for hour in 1..24 {
             let run = hourly(&mut f, &agents, &hub, hour);
@@ -8992,9 +9000,9 @@ fn a_worktree_stays_aside_for_a_day_when_its_last_check_cannot_be_made() {
         let (mut f, hub) = automatic(CODEX);
         let agents = quiet_chats(&f);
         let first = hourly(&mut f, &agents, &hub, 0);
-        hub.says.set(Some(provider::UNREAD));
+        hub.answer(Some(provider::UNREAD));
         let second = hourly(&mut f, &agents, &hub, 1);
-        hub.says.set(None);
+        hub.answer(None);
         let run = hourly(&mut f, &agents, &hub, 2);
         let gone = run.log.iter().any(|l| l.contains("Removed checkout"));
         assert!(gone, "{case}: {first:?}\n{second:?}\n{run:?}");
@@ -9191,7 +9199,7 @@ fn a_codex_chat_that_starts_in_the_main_folder_keeps_a_worktree_without_records(
 #[test]
 fn work_that_left_the_main_branch_when_the_branch_changed_goes_back() {
     let (mut f, hub) = automatic(CLAUDE);
-    hub.says.set(Some(provider::UNREAD));
+    hub.answer(Some(provider::UNREAD));
     let agents = quiet_chats(&f);
     on_main(&f, 0, &MERGE);
     for hour in 0..72 {
@@ -9346,7 +9354,7 @@ fn an_earlier_botmop_cannot_use_a_journal_with_the_setting() {
 #[test]
 fn the_setting_counts_local_merges_after_three_days_without_github() {
     let (mut f, hub) = automatic(CODEX);
-    hub.says.set(Some(provider::UNREAD));
+    hub.answer(Some(provider::UNREAD));
     let agents = quiet_chats(&f);
     let run = hourly(&mut f, &agents, &hub, 0);
     assert_eq!(waits(&run).0, "github_failed");

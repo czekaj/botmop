@@ -1,5 +1,6 @@
 //! Ask ps and lsof. Any warning or failure means the picture is incomplete.
 use super::Seen;
+use crate::signals;
 use anyhow::{Result, ensure};
 use std::{
     collections::BTreeSet, ffi::OsStr, os::unix::ffi::OsStrExt, path::PathBuf, process::Command,
@@ -9,7 +10,9 @@ use std::{
 /// launchd jobs start without one, so never inherit it.
 fn lsof() -> Command {
     let mut c = Command::new("/usr/sbin/lsof");
-    c.env("LC_ALL", "en_US.UTF-8").args(["-nP", "-F0pn"]);
+    signals::apart(&mut c)
+        .env("LC_ALL", "en_US.UTF-8")
+        .args(["-nP", "-F0pn"]);
     c
 }
 /// Keep both readings of a name that contains an escape. A literal backslash
@@ -45,7 +48,7 @@ fn unescape(name: &[u8]) -> Vec<u8> {
 
 pub(super) fn processes(uid: u32) -> Result<Seen> {
     let uid = uid.to_string();
-    let ps = Command::new("/bin/ps")
+    let ps = signals::apart(&mut Command::new("/bin/ps"))
         .args(["-U", &uid, "-o", "comm="])
         .output()?;
     ensure!(

@@ -9,7 +9,7 @@ use botmop::{
     job::{self, Job, Kind, Scheduler},
     journal::{self, Auto, Check, Journal, Phase, Receipt, Rule, State, Waiting},
     maintenance::{self, Host, Looked, Step, System},
-    policy::DAY,
+    policy::{self, DAY},
     provider::{Github, Provider},
     report,
 };
@@ -69,6 +69,8 @@ pub struct Facts {
     /// Until when Botmop keeps the local files of a removed worktree.
     pub until: BTreeMap<String, u64>,
     pub now: u64,
+    /// The background job is at work, so nothing can come back until it ends.
+    pub running: bool,
     pub stamp: Stamp,
     pub read: Instant,
 }
@@ -98,11 +100,19 @@ impl Facts {
                 (at.unwrap_or(ORDER.len()), Reverse(w.text.clone()))
             });
         }
+        let job = Job::load(&w.dir);
+        let running = job.as_ref().is_some_and(|job| {
+            // Only well after its start, so this look can't get in its way.
+            let start = clock::next(job.minute, now.saturating_sub(policy::HOUR));
+            let since = last.as_ref().is_none_or(|c| c.at < start);
+            since && now > start + 2 * job::SPARE && journal::busy(&w.dir)
+        });
         Ok(Self {
             trouble: w.system.health(&state, &w.dir, now),
             state,
             last,
-            job: Job::load(&w.dir),
+            job,
+            running,
             until: kept.map(|(id, c)| (id, c.at + days * DAY)).collect(),
             now,
             stamp,
@@ -125,7 +135,7 @@ impl Facts {
     }
     /// When a worktree that was set aside is deleted.
     pub fn deletion(&self, r: &Receipt) -> Option<u64> {
-        let at = clock::next(self.job.as_ref()?.minute, r.due() - job::SPARE - 1);
+        let at = deleted(self.job.as_ref()?, r.changed);
         (r.phase == Phase::Staged && at > self.now && !self.stopped()).then_some(at)
     }
     /// Whether the background job doesn't start Botmop. Without a run, the job
@@ -165,6 +175,11 @@ impl Facts {
     }
 }
 
+/// When the background job deletes what was set aside at `at`.
+pub fn deleted(job: &Job, at: u64) -> u64 {
+    clock::next(job.minute, at + policy::UNDO - job::SPARE - 1)
+}
+
 pub fn count(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
 }
@@ -185,8 +200,12 @@ const ORDER: [&str; 6] = [
 /// Why a worktree waits, in a few words for its line and in one or two for a
 /// count of all that wait.
 pub fn waits(w: &Waiting) -> (String, &'static str) {
-    let said = || w.text.clone();
-    match w.code.as_str() {
+    brief(&w.code, &w.text)
+}
+/// The same for a reason with this code and these words.
+pub fn brief(code: &str, text: &str) -> (String, &'static str) {
+    let said = || text.to_string();
+    match code {
         "recent" => (said(), "Recently used"),
         "local_changes" => ("Local changes".into(), "Local changes"),
         "chat_open" | "session_open" => ("A chat is open".into(), "In use"),
@@ -200,6 +219,8 @@ pub fn waits(w: &Waiting) -> (String, &'static str) {
         "claude_chats" | "codex_chats" => (said(), "Not checked"),
         "activity_unavailable" => (said(), "Not checked"),
         "next_check" | "not_listed" | "put_back" => ("The next check decides".into(), "Next check"),
+        "not_reached" => ("Its turn comes at the next run".into(), "Next check"),
+        "changed_since" => ("Changed or in use again".into(), "In use"),
         "kept" => ("Kept by you".into(), "Kept"),
         "locked" => (said(), "Kept"),
         "sensitive_file" => ("Has a .env file, a key or a database".into(), "Local data"),
@@ -617,15 +638,34 @@ pub fn did(c: &Check) -> String {
 /// What is in its undo hour, and until when.
 pub fn set_aside(facts: &Facts, aside: &[&Receipt]) -> String {
     let size: u64 = aside.iter().filter_map(|r| r.bytes).sum();
+    let (all, when) = (worktrees(aside.len()), deletion(facts, aside));
+    format!("Set aside {all} · {}. {when}", bytes(size))
+}
+/// Until when these can come back.
+pub fn deletion(facts: &Facts, aside: &[&Receipt]) -> String {
     let they = if aside.len() == 1 { "It's" } else { "They're" };
     let at = aside.iter().filter_map(|r| facts.deletion(r)).max();
-    let when = match at {
+    match at {
+        Some(at) => format!("{they} deleted at {}.", clock::local(at).time()),
+        None => format!("{they} deleted at the next run."),
+    }
+}
+/// How to bring them back, for a screen that takes `u` for that.
+pub fn undo(facts: &Facts) -> &'static str {
+    match facts.running {
+        true => " The hourly run is at work. Undo once it ends.",
+        false => " Press u to undo.",
+    }
+}
+/// When `left` worktrees have their turn that a person stopped before that.
+pub fn rest(facts: &Facts, left: usize) -> Option<String> {
+    let when = match facts.next().filter(|_| facts.cron().is_none()) {
         Some(at) => format!("at {}", clock::local(at).time()),
         None => "at the next run".into(),
     };
-    format!(
-        "Set aside {} · {}. {they} deleted {when}.",
-        worktrees(aside.len()),
-        bytes(size)
-    )
+    match left {
+        0 => None,
+        1 => Some(format!("1 is left. It goes on {when}.")),
+        n => Some(format!("{n} are left. They go on {when}.")),
+    }
 }

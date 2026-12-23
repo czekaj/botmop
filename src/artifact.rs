@@ -1024,8 +1024,6 @@ fn caches<'a>(
             continue;
         };
         let part = Manifest {
-            outline: String::new(),
-            digest: String::new(),
             entries: m
                 .entries
                 .iter()
@@ -1036,6 +1034,7 @@ fn caches<'a>(
                     })
                 })
                 .collect(),
+            ..Manifest::default()
         };
         if let Some(review) = contents(t, pkg, &path, kind, meta, &part, None)? {
             // Selecting the install must never approve the cache inside it.

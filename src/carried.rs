@@ -30,8 +30,10 @@ const REPOSITORY: [&str; 3] = ["HEAD", "objects", "refs"];
 /// it is in, as in 0.3.6, so a worktree that 0.3.6 set aside still matches.
 pub fn find(t: &Tree) -> Result<Manifest> {
     let mut found = Manifest::default();
-    for rel in FOLDERS.into_iter().chain([SETTINGS, PACKAGES]) {
-        if !t.files(&t.path.join(rel))?.is_empty() {
+    let places = [FOLDERS[0], FOLDERS[1], SETTINGS, PACKAGES];
+    let tracked = t.tracked_at(&places)?;
+    for rel in places {
+        if tracked.iter().any(|file| file.starts_with(rel)) {
             continue;
         }
         found.entries.extend(entry(t, Path::new(rel)));
@@ -67,6 +69,7 @@ pub fn ignored(
         generated.contains_key(rel) || carried.entries.iter().any(|e| e.relative == rel)
     };
     let mut found = Manifest::default();
+    let (mut outline, mut files) = (blake3::Hasher::new(), vec![]);
     for top in t.ignored_files()? {
         let mut walk = walkdir::WalkDir::new(t.path.join(top))
             .follow_root_links(false)
@@ -97,21 +100,24 @@ pub fn ignored(
                 "unsafe_entry"
             );
             let link = m.is_symlink().then(|| disk::read_link(e.path()));
+            let link = link.transpose()?;
+            disk::trace(&mut outline, false, rel, &m, link.as_ref())?;
             found.entries.push(Entry {
                 relative: rel.into(),
                 directory: m.is_dir(),
-                link: link.transpose()?,
+                link,
                 shared: false,
                 mtime: m.mtime(),
-                digest: if m.is_file() && reading == Reading::Full {
-                    disk::digest(e.path())?
-                } else {
-                    String::new()
-                },
+                digest: String::new(),
                 identity: (&m).into(),
             });
+            files.push(m);
         }
     }
+    if reading == Reading::Full {
+        disk::read_found(&t.path, &mut found.entries, &files)?;
+    }
+    found.outline = disk::traced(&outline);
     recorded(found)
 }
 /// Whether an ignored file or folder holds local data or credentials, going

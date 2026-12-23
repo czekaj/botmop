@@ -643,6 +643,11 @@ pub struct Event {
     pub start: bool,
     pub at: u64,
 }
+/// Whether another Botmop command changes the journal now.
+pub fn busy(dir: &Path) -> bool {
+    let lock = File::open(dir.join("lock"));
+    lock.is_ok_and(|lock| lock.try_lock_shared().is_err())
+}
 /// The lock is held only while reading or writing events.
 fn events(dir: &Path) -> Result<File> {
     let log = private(&dir.join("sessions.jsonl"))?;
