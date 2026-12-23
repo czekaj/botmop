@@ -184,40 +184,47 @@ fn finish(mut c: Command, dir: &Path, args: &[&str]) -> Result<String> {
 }
 /// A checkout's own settings can make Git start a program, read settings
 /// from another file or leave part of the checkout out. Git answers for a
-/// checkout only where none of them is set. `git` is Git pointed at it.
-fn plain_settings(git: Command, dir: &Path) -> Result<()> {
+/// checkout only where none of them is set. `git` is Git pointed at it, and
+/// `own` knows the ones that Git set there itself.
+fn plain_settings(git: Command, dir: &Path, own: impl Fn(&str) -> bool) -> Result<()> {
     let config = finish(git, dir, &["config", "--name-only", "--list", "-z"])?;
     for key in config.split('\0') {
         let k = key.to_ascii_lowercase();
         ensure!(
-            !k.starts_with("filter.")
-                && (!k.starts_with("submodule.") || k == "submodule.recurse")
-                && !k.starts_with("include")
-                && !matches!(
-                    k.as_str(),
-                    "core.worktree"
-                        | "core.sparsecheckout"
-                        | "core.ignorestat"
-                        | "core.sshcommand"
-                        | "core.fsmonitorhookversion"
-                ),
+            own(&k)
+                || !k.starts_with("filter.")
+                    && (!k.starts_with("submodule.") || k == "submodule.recurse")
+                    && !k.starts_with("include")
+                    && !matches!(
+                        k.as_str(),
+                        "core.worktree"
+                            | "core.sparsecheckout"
+                            | "core.ignorestat"
+                            | "core.sshcommand"
+                            | "core.fsmonitorhookversion"
+                    ),
             "unsupported_git_config"
         );
     }
     Ok(())
 }
 /// Git can be told not to look at a file again, and then calls it unchanged
-/// after an edit. A submodule is a repository of its own that the checkout's
-/// Git doesn't answer for.
-fn nothing_hidden(git: Command, dir: &Path) -> Result<()> {
+/// after an edit. This answers with the submodules, each with the commit the
+/// checkout names for it. A submodule is a repository of its own that the
+/// checkout's Git doesn't answer for.
+fn nothing_hidden(git: Command, dir: &Path) -> Result<Vec<(PathBuf, String)>> {
+    const HIDDEN: &str = "hidden_index";
     let files = finish(git, dir, &["ls-files", "-v", "--stage", "-z"])?;
-    ensure!(
-        files
-            .split_terminator('\0')
-            .all(|s| s.starts_with("H ") && !s.starts_with("H 160000")),
-        "hidden_index"
-    );
-    Ok(())
+    let mut submodules = vec![];
+    for line in files.split_terminator('\0') {
+        let file = line.strip_prefix("H ").context(HIDDEN)?;
+        if let Some(submodule) = file.strip_prefix("160000 ") {
+            let (named, path) = submodule.split_once('\t').context(HIDDEN)?;
+            let commit = named.strip_suffix(" 0").context(HIDDEN)?;
+            submodules.push((path.into(), commit.into()));
+        }
+    }
+    Ok(submodules)
 }
 /// Whether a folder is a checkout of exactly this commit: nothing in it is
 /// changed, added or ignored. A build tool that fetches a dependency with Git
@@ -228,26 +235,80 @@ fn nothing_hidden(git: Command, dir: &Path) -> Result<()> {
 /// the checks a worktree gets before Git is asked what changed. Otherwise a
 /// filter set there would run, and a file marked to be skipped would pass as
 /// unchanged after an edit.
-pub fn exact(dir: &Path, commit: &str) -> Result<bool> {
-    let store = dir.join(".git");
+///
+/// `stores` has every submodule below the folder that is checked out, with the
+/// folder Git keeps for it. Each has to be the commit that the checkout around
+/// it names, and gets the same checks.
+pub fn exact(dir: &Path, commit: &str, stores: &BTreeMap<PathBuf, PathBuf>) -> Result<bool> {
+    // Checkouts still to look at. A submodule can have submodules of its own.
+    let mut left = vec![(dir.to_owned(), dir.join(".git"), commit.to_owned())];
+    let mut seen = 0;
+    while let Some((at, store, commit)) = left.pop() {
+        let submodule = at != dir;
+        let Some(below) = unchanged(&at, &store, &commit, submodule)? else {
+            return Ok(false);
+        };
+        seen += usize::from(submodule);
+        for (path, commit) in below {
+            let at = at.join(path);
+            match stores.get(&at) {
+                Some(own) if own.starts_with(store.join("modules")) => {
+                    left.push((at, own.clone(), commit));
+                }
+                Some(_) => return Ok(false),
+                // One that was never fetched is an empty folder. Git says
+                // nothing about a file that someone puts there.
+                None if fs::read_dir(&at)?.next().is_none() => {}
+                None => return Ok(false),
+            }
+        }
+    }
+    // Git says nothing about a repository in an ordinary folder either, so one
+    // that no checkout names as its submodule is somebody's own.
+    Ok(seen == stores.keys().filter(|at| at.starts_with(dir)).count())
+}
+/// The same for one checkout and the folder Git keeps for it. This answers
+/// with the submodules it names, or with nothing where it was changed.
+fn unchanged(
+    dir: &Path,
+    store: &Path,
+    commit: &str,
+    submodule: bool,
+) -> Result<Option<Vec<(PathBuf, String)>>> {
     if !store.symlink_metadata().is_ok_and(|m| m.is_dir()) {
-        return Ok(false);
+        return Ok(None);
     }
     let name = |p: &Path| p.to_str().map(str::to_owned).context("unsupported name");
-    let (store, tree) = (name(&store)?, name(dir)?);
+    let (git_dir, tree) = (name(store)?, name(dir)?);
     let git = || {
         let mut c = command(dir);
-        c.arg(format!("--git-dir={store}"))
+        c.arg(format!("--git-dir={git_dir}"))
             .arg(format!("--work-tree={tree}"));
         c
     };
-    if plain_settings(git(), dir).is_err()
-        || !disk::vacant(&dir.join(".gitmodules"))
-        || nothing_hidden(git(), dir).is_err()
-    {
-        return Ok(false);
+    // Git notes each submodule's address in the checkout around it, and in the
+    // submodule's own settings where it is checked out. Neither is used here.
+    let own = |key: &str| {
+        let noted = key
+            .strip_prefix("submodule.")
+            .and_then(|k| k.rsplit_once('.'));
+        noted.is_some_and(|(_, what)| matches!(what, "active" | "url" | "update"))
+            || (submodule && key == "core.worktree")
+    };
+    if plain_settings(git(), dir, own).is_err() {
+        return Ok(None);
     }
-    let options = ["--porcelain=v2", "--branch", "-z"];
+    let Ok(submodules) = nothing_hidden(git(), dir) else {
+        return Ok(None);
+    };
+    // Git would start another Git in each submodule to look for edits, with
+    // the submodule's own settings. Those are checked first, one by one.
+    let options = [
+        "--porcelain=v2",
+        "--branch",
+        "-z",
+        "--ignore-submodules=dirty",
+    ];
     let every = ["--untracked-files=all", "--ignored"];
     let listed = finish(git(), dir, &[&["status"][..], &options, &every].concat())?;
     // A line that starts with `#` describes the checkout. Any other line is a
@@ -255,11 +316,50 @@ pub fn exact(dir: &Path, commit: &str) -> Result<bool> {
     let mut head = None;
     for line in listed.split(['\0', '\n']).filter(|line| !line.is_empty()) {
         let Some(note) = line.strip_prefix("# ") else {
-            return Ok(false);
+            return Ok(None);
         };
         head = note.strip_prefix("branch.oid ").or(head);
     }
-    Ok(head == Some(commit))
+    let same = head == Some(commit) && (!submodule || fetched(git, dir, store, commit)?);
+    Ok(same.then_some(submodules))
+}
+/// Whether everything in a submodule's repository came from its server. It
+/// stores its commits itself, so one that someone made there is among those
+/// that were fetched, also after the files are back as they were.
+///
+/// Git's logs name each commit that was ever checked out. A tag can name a
+/// commit that is on no branch of the server, so tags don't count as local.
+/// What was added without a commit, such as a file someone staged, is stored
+/// as a file of its own that nothing fetched leads to.
+fn fetched(git: impl Fn() -> Command, dir: &Path, store: &Path, commit: &str) -> Result<bool> {
+    let ours = ["--exclude=refs/tags/*", "--all", "--reflog", "HEAD"];
+    let theirs = ["--not", "--remotes", commit];
+    let made = [&["rev-list", "--max-count=1"][..], &ours, &theirs].concat();
+    if !finish(git(), dir, &made)?.is_empty() {
+        return Ok(false);
+    }
+    let mut loose = BTreeSet::new();
+    for group in fs::read_dir(store.join("objects"))? {
+        let group = group?;
+        let start = group.file_name();
+        let Some(start) = start.to_str().filter(|name| name.len() == 2) else {
+            continue;
+        };
+        for object in fs::read_dir(group.path())? {
+            let end = object?.file_name();
+            loose.insert(format!("{start}{}", end.to_str().unwrap_or_default()));
+        }
+    }
+    // Reading the whole history takes a while, and a new clone has no such
+    // files. A small update leaves some.
+    if !loose.is_empty() {
+        let every = ["rev-list", "--objects", "--no-object-names"];
+        let every = [&every[..], &["--remotes", "--tags", commit]].concat();
+        for object in finish(git(), dir, &every)?.lines() {
+            loose.remove(object);
+        }
+    }
+    Ok(loose.is_empty())
 }
 pub fn primary(dir: &Path) -> Result<PathBuf> {
     let common = PathBuf::from(
@@ -469,9 +569,10 @@ impl Tree {
         ] {
             ensure!(disk::vacant(&self.admin.join(p)), code);
         }
-        plain_settings(command(&self.path), &self.path)?;
+        plain_settings(command(&self.path), &self.path, |_| false)?;
         ensure!(disk::vacant(&self.path.join(".gitmodules")), "submodule");
-        nothing_hidden(command(&self.path), &self.path)?;
+        let submodules = nothing_hidden(command(&self.path), &self.path)?;
+        ensure!(submodules.is_empty(), "hidden_index");
         let status = with_ignores(
             &self.path,
             &self.path,
