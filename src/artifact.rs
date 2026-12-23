@@ -1674,7 +1674,7 @@ fn swift(t: &Tree, pkg: &Path, root: &Path, m: &Manifest) -> Result<()> {
                 top.is_some_and(built)
             }
             ["checkouts" | "repositories" | "artifacts"] => e.directory,
-            [top] => e.directory && kept(top),
+            [top] => e.directory && kept(top) && !bare(&e.relative),
             // Git answers below for every file of a dependency. Its own
             // folder there holds what Git keeps in one, and nothing else.
             // Git never mentions another repository that someone made among

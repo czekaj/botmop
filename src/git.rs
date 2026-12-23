@@ -354,7 +354,7 @@ fn unchanged(
     Ok(same.then_some(submodules))
 }
 /// Whether a line in Git's log of a branch is a fetch from `origin`, which is
-/// also where a fetch goes that names no other place.
+/// also where a fetch goes that names no place when there is no other.
 fn from_origin(what: &str) -> bool {
     let command = what.rsplit_once(": ").map_or("", |(command, _)| command);
     let mut words = command.split(' ');
@@ -382,6 +382,21 @@ fn published(
 ) -> Result<bool> {
     let origin = finish(git(), dir, &["config", "--get-all", "remote.origin.url"])?;
     if origin.strip_suffix('\n') != Some(from) {
+        return Ok(false);
+    }
+    // A fetch that names no place goes to the branch's own, so the server has
+    // to be the only one the settings name.
+    let places = [
+        "config",
+        "--get-regexp",
+        r"^(remote\..*|branch\..*\.remote)$",
+    ];
+    let places = finish(git(), dir, &places)?;
+    let ours = |line: &str| {
+        line.starts_with("remote.origin.")
+            || (line.starts_with("branch.") && line.ends_with(".remote origin"))
+    };
+    if !places.lines().all(ours) {
         return Ok(false);
     }
     let read = |name: &str| match store.join(name) {

@@ -2634,7 +2634,7 @@ fn swift_dependency_submodule_holds_the_folder_once_it_is_changed() {
     git(&f.tree.repo, &["init", "--quiet", "mine"]);
     git(&mine, &["commit", "--quiet", "--allow-empty", "-m", "Mine"]);
     git(&mine, &["tag", "mine"]);
-    let changes: [(&str, &str, &dyn Fn()); 29] = [
+    let changes: [(&str, &str, &dyn Fn()); 30] = [
         ("nothing", "ready", &|| {}),
         ("a file added", "changed_checkout", &|| {
             write(&code.join("notes.txt"), "kept")
@@ -2741,6 +2741,21 @@ fn swift_dependency_submodule_holds_the_folder_once_it_is_changed() {
             &|| {
                 let branch = "+HEAD:refs/remotes/origin/mine";
                 git(&code, &["fetch", "--quiet", mine.to_str().unwrap(), branch]);
+            },
+        ),
+        (
+            "a branch that fetches from another place",
+            "changed_checkout",
+            &|| {
+                let into = "+refs/heads/*:refs/remotes/origin/mine/*";
+                git(&code, &["checkout", "--quiet", "-B", "main"]);
+                git(
+                    &code,
+                    &["config", "remote.mine.url", mine.to_str().unwrap()],
+                );
+                git(&code, &["config", "remote.mine.fetch", into]);
+                git(&code, &["config", "branch.main.remote", "mine"]);
+                git(&code, &["fetch", "--quiet"]);
             },
         ),
         ("a tag from another place", "changed_checkout", &|| {
@@ -3168,11 +3183,21 @@ fn swift_build_folder_stays_when_a_file_in_it_is_not_from_swiftpm() {
     fs::remove_dir_all(build.join("out/.git")).unwrap();
     assert_eq!(f.reason(".build"), "ready");
     // One without that name too, also when it is older than the build.
-    git(&build, &["init", "--quiet", "--bare", "out/mine"]);
-    age_all_locked(&build.join("out/mine"));
-    assert_eq!(f.reason(".build"), "unexpected_build_entry");
-    fs::remove_dir_all(build.join("out/mine")).unwrap();
-    assert_eq!(f.reason(".build"), "ready");
+    let aside = f.tree.repo.join("aside");
+    for mine in ["out/mine", "out"] {
+        let place = build.join(mine);
+        if place.exists() {
+            fs::rename(&place, &aside).unwrap();
+        }
+        git(&build, &["init", "--quiet", "--bare", mine]);
+        age_all_locked(&place);
+        assert_eq!(f.reason(".build"), "unexpected_build_entry", "{mine}");
+        fs::remove_dir_all(&place).unwrap();
+        if aside.exists() {
+            fs::rename(&aside, &place).unwrap();
+        }
+        assert_eq!(f.reason(".build"), "ready", "{mine}");
+    }
 
     // A file written after SwiftPM last ran is not from a build, whatever
     // its name. The next SwiftPM command rewrites the marker.
