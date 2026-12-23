@@ -2613,6 +2613,9 @@ fn swift_dependency_submodule_holds_the_folder_once_it_is_changed() {
     let pin = git_output(&code, &["rev-parse", "HEAD"]).trim().to_owned();
     let tagged = git_output(&code, &["branch", "--all", "--contains", "1.0.1"]);
     assert_eq!(tagged, "", "the patch is on a branch");
+    // Git had to ask the server for that one's commit by its name.
+    let named = git_output(&inner, &["branch", "--remotes", "--contains", "HEAD"]);
+    assert_eq!(named, "", "the commit is on a branch");
     assert_eq!(f.reason(".build"), "ready");
 
     // SwiftPM leaves these files read-only. Whoever works in them changes that.
@@ -2627,7 +2630,11 @@ fn swift_dependency_submodule_holds_the_folder_once_it_is_changed() {
         fs::remove_dir_all(inner).unwrap();
         fs::create_dir(inner).unwrap();
     };
-    let changes: [(&str, &str, &dyn Fn()); 20] = [
+    let mine = f.tree.repo.join("mine");
+    git(&f.tree.repo, &["init", "--quiet", "mine"]);
+    git(&mine, &["commit", "--quiet", "--allow-empty", "-m", "Mine"]);
+    git(&mine, &["tag", "mine"]);
+    let changes: [(&str, &str, &dyn Fn()); 27] = [
         ("nothing", "ready", &|| {}),
         ("a file added", "changed_checkout", &|| {
             write(&code.join("notes.txt"), "kept")
@@ -2685,6 +2692,44 @@ fn swift_dependency_submodule_holds_the_folder_once_it_is_changed() {
             git(&code, &["add", "notes.txt"]);
             git(&code, &["reset", "--quiet"]);
             fs::remove_file(code.join("notes.txt")).unwrap();
+        }),
+        ("a file kept under a tag", "changed_checkout", &|| {
+            let notes = f.tree.repo.join("notes.txt");
+            write(&notes, "kept");
+            let store = ["hash-object", "-w", notes.to_str().unwrap()];
+            let id = git_output(&code, &store);
+            git(&code, &["tag", "mine", id.trim()]);
+        }),
+        // Git moves what was staged into a pack when it tidies up.
+        ("a file staged once and packed", "changed_checkout", &|| {
+            write(&code.join("notes.txt"), "kept");
+            git(&code, &["add", "notes.txt"]);
+            git(&code, &["repack", "-a", "-d", "--quiet"]);
+            git(&code, &["reset", "--quiet"]);
+            fs::remove_file(code.join("notes.txt")).unwrap();
+        }),
+        // The server's branch went back, so it may not have the commit in use.
+        ("a commit the server dropped", "changed_checkout", &|| {
+            let main = "refs/remotes/origin/main";
+            git(&code, &["update-ref", main, "1.0.0^{commit}"]);
+        }),
+        (
+            "a commit with no word from the server",
+            "changed_checkout",
+            &|| fs::remove_file(store.join("modules/deps/inner/FETCH_HEAD")).unwrap(),
+        ),
+        // Work that was fetched, but not from the submodule's server.
+        ("a branch from another place", "changed_checkout", &|| {
+            git(&code, &["remote", "add", "mine", mine.to_str().unwrap()]);
+            git(&code, &["fetch", "--quiet", "--no-tags", "mine"]);
+        }),
+        ("a tag from another place", "changed_checkout", &|| {
+            let tag = "refs/tags/mine:refs/tags/mine";
+            git(&code, &["fetch", "--quiet", mine.to_str().unwrap(), tag]);
+        }),
+        ("another address", "changed_checkout", &|| {
+            let origin = ["config", "remote.origin.url", mine.to_str().unwrap()];
+            git(&code, &origin)
         }),
         // The dependency's own commit names another one.
         ("another commit", "changed_checkout", &|| {

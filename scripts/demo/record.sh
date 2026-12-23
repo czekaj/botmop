@@ -148,13 +148,15 @@ settle() {
 }
 screen() {
   settle
-  echo "$1 $height $(base64 -w 0 "$files/screen")" >&3
+  echo "$1 $height $(base64 -w 0 "$files/screen")" > "$screens/$1"
 }
 quit() {
   exec 4>&-
   wait "$terminal"
 }
 
+# Two sessions run at the same time, so each screen gets a file of its own.
+screens=$(mktemp -d)
 enter='\r' escape='\033'
 demo() {
   session 28
@@ -189,3 +191,4 @@ wait "$one"
 wait "$two"
 # This one deletes two folders, so it comes last.
 cleanup
+cat "$screens"/* >&3

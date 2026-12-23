@@ -51,6 +51,10 @@ $git submodule --quiet add git://127.0.0.1/c-inner.git deps/inner
 git config --file .gitmodules submodule.deps/inner.shallow true
 printf '#include "deps/inner/inner.h"\nint wrapped(void) { return WRAPPED; }\n' > code.c
 publish c-code 1.0.0
+# The commit it names is not the newest one by the time it is fetched, so Git
+# has to ask the server for it by its name.
+echo '#define WRAPPED 3' > /srv/c-inner/inner.h
+publish c-inner 3.0.0
 # A release that is on no branch, as projects that patch an old version have.
 $git checkout --quiet --detach
 echo 'A patch.' > PATCH
