@@ -9,7 +9,7 @@
 [![Latest release](https://img.shields.io/github/v/release/czekaj/botmop)](https://github.com/czekaj/botmop/releases)
 [![MIT license](https://img.shields.io/github/license/czekaj/botmop)](LICENSE)
 
-**[Botmop](https://botmop.dev/)** shows where Git worktrees use disk space on macOS and Linux. Remove finished worktrees in one batch or clear just the build files and caches. Your branches stay.
+**[Botmop](https://botmop.dev/)** shows where Git worktrees use disk space on macOS and Linux. Remove finished worktrees in one batch, clear just the build files and caches, or [let Botmop clean up](#clean-up-automatically) every hour. Your branches stay.
 
 ## Quick start
 
@@ -28,9 +28,24 @@ Run `botmop` to start. The list updates as each worktree is checked.
 | Filter, omit a worktree or inspect just one | `/`, Space or Enter |
 | [Review finished worktrees](docs/first-run.md#remove-a-finished-worktree) | `w`, then `y` to remove the listed checkouts |
 | [Clean folders](docs/first-run.md#choose-folders) and keep the checkout | `c` |
-| [Clean up automatically](docs/automation.md#turn-on-automatic-cleanup) from now on | `a`, Enter, then `y` |
+| [Clean up automatically](#clean-up-automatically) from now on | `a`, Enter, then `y` |
 
 **Removing a whole worktree deletes builds, packages and caches marked with `CACHEDIR.TAG` for good.** Botmop [keeps a copy of other local files](docs/safety.md#local-files), such as `.env`, for 30 days or the time you choose. Before your first removal, [update any scheduled jobs and agent hooks](docs/safety.md#remove-a-worktree) to 0.3.4 or later.
+
+## Clean up automatically
+
+1. Run `botmop` and press `a`.
+2. Leave out projects with Space, then press Enter.
+3. Look over the list of worktrees that go now and press `y`.
+
+![Three finished worktrees go now. After that, Botmop checks every hour for worktrees that are merged, unused and quiet for three days.](docs/media/automatic-review.png)
+
+**From then on, Botmop checks every hour.** It removes Codex and Claude Code worktrees that are merged, unused and quiet for three days. Worktrees with local changes, a `.env` file, a key or a database wait for you. Your branches stay.
+
+- **Undo:** press `a`, then `u`, in the hour before a worktree is deleted.
+- **Turn off:** press `a`, then `x` and `y`. This removes the background job too, unless [a rule or a queued folder](docs/rules.md) still needs it.
+
+`botmop on`, `botmop off` and `botmop status` do the same from the command line. [See how it decides](docs/automation.md#how-it-decides).
 
 ## Demo
 
@@ -55,15 +70,11 @@ You can clean existing worktrees on the first run, with Codex or Claude Code sti
 
 For folders, choose [macOS Trash or permanent deletion](docs/first-run.md#choose-how-to-clean) when you confirm. Files in Trash still use space until you empty it. On Linux, cleaning generated files is always permanent.
 
-## Can I automate it?
-
-**Press `a`, choose your projects and say yes to one list.** From then on, Botmop checks every hour and removes Codex and Claude Code worktrees that are merged, unused and quiet for three days. It sets up its own background job and reads which chats are open from the records both agents keep. `botmop on` does the same from the command line. [See how it works](docs/automation.md#turn-on-automatic-cleanup).
+## Can I script it?
 
 `botmop clean --repo .` previews a scripted folder cleanup. Add `--yes` and an explicit method (`--delete` or macOS `--trash`) to apply it. This command never removes whole worktrees.
 
-Use `botmop init` to [set a rule](docs/automation.md) for specific folders. Schedule checks on [macOS](docs/automation.md#schedule-on-macos) or [Linux](docs/automation.md#schedule-on-linux).
-
-A separate [merged PR rule](docs/automation.md#merged-pull-requests) can remove the whole worktree while keeping the branch. Approve one for [Codex and Claude Code worktrees](docs/automation.md#finished-codex-and-claude-code-worktrees) to clear them after their work is merged, with [a pull request or on your computer](docs/automation.md#choose-how-you-merge). You have an hour to undo the move.
+[Set a rule](docs/rules.md) with `botmop init` to clear build folders in idle worktrees every hour, or to remove worktrees you made yourself after a merge.
 
 ## Why not just an agent skill?
 
@@ -73,6 +84,8 @@ An agent can read `botmop scan --repo . --json` and explain where the space went
 
 ## Documentation
 
+- [Automatic cleanup](docs/automation.md)
+- [Rules for folders and your own worktrees](docs/rules.md)
 - [Command reference](docs/cli.md)
 - [Safety and recovery](docs/safety.md)
 - [Architecture](docs/architecture.md)

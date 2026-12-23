@@ -12,7 +12,7 @@ To build the newest code from GitHub instead, use Rust 1.89 or newer.
 cargo install --locked --git https://github.com/czekaj/botmop
 ```
 
-Botmop uses Git, plus the `ps` and `lsof` that come with macOS. On Linux, it needs only Git. Run it directly on the computer, because from inside a container it can’t see programs outside. Only a [rule for merged PRs](automation.md#merged-pull-requests) needs the GitHub CLI.
+Botmop uses Git, plus the `ps` and `lsof` that come with macOS. On Linux, it needs only Git. Run it directly on the computer, because from inside a container it can’t see programs outside. Only a [rule for merged PRs](rules.md#merged-pull-requests) needs the GitHub CLI.
 
 ## Preview one repository
 
@@ -129,7 +129,7 @@ botmop clean --repo . --yes --delete --when-quiet
 
 Scripted cleanup holds worktrees owned by an open agent app. On Linux, an agent app can hide its open files, and Botmop then holds every worktree until the app quits. With `--when-quiet`, Botmop cleans eligible folders without prompting and queues the held ones for up to 24 hours. It cancels an entry if the checkout or files change, a check fails or approval expires.
 
-Check the queue with `botmop status`. After quitting the app, run `botmop run` or wait for your next scheduled check on [macOS](automation.md#schedule-on-macos) or [Linux](automation.md#schedule-on-linux). **This processes all queued folders and enabled rules.** The queue doesn’t start a timer. Use `botmop pause` to cancel the whole queue and pause automation.
+Check the queue with `botmop status`. After quitting the app, run `botmop run` or wait for your next scheduled check on [macOS](rules.md#schedule-on-macos) or [Linux](rules.md#schedule-on-linux). **This processes all queued folders and enabled rules.** The queue doesn’t start a timer. Use `botmop pause` to cancel the whole queue and pause automation.
 
 ## Plan for a space target
 

@@ -11,21 +11,21 @@
   </script>
   <meta name="theme-color" content="#030b1b">
   <title>Automate Git worktree cleanup on macOS and Linux | Botmop</title>
-  <meta name="description" content="Set up a Botmop rule for Codex or Claude Code, check session hooks and idle time, and learn when a merge can qualify a worktree for removal.">
+  <meta name="description" content="Let Botmop remove merged Codex and Claude Code worktrees every hour. Turn it on with one confirmation, see what it did and bring a worktree back.">
   <meta name="robots" content="max-image-preview:large">
   <link rel="canonical" href="https://botmop.dev/guides/automation/">
   <meta property="og:site_name" content="Botmop">
   <meta property="og:type" content="article">
   <meta property="og:url" content="https://botmop.dev/guides/automation/">
   <meta property="og:title" content="Automate Git worktree cleanup on macOS and Linux | Botmop">
-  <meta property="og:description" content="Set up a Botmop rule for Codex or Claude Code, check session hooks and idle time, and learn when a merge can qualify a worktree for removal.">
+  <meta property="og:description" content="Let Botmop remove merged Codex and Claude Code worktrees every hour. Turn it on with one confirmation, see what it did and bring a worktree back.">
   <meta property="og:image" content="https://botmop.dev/assets/botmop-social.jpg">
   <meta property="og:image:type" content="image/jpeg">
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="630">
   <meta property="og:image:alt" content="Botmop, a pixel robot cleaning up after Codex and Claude Code">
   <meta name="twitter:title" content="Automate Git worktree cleanup on macOS and Linux | Botmop">
-  <meta name="twitter:description" content="Set up a Botmop rule for Codex or Claude Code, check session hooks and idle time, and learn when a merge can qualify a worktree for removal.">
+  <meta name="twitter:description" content="Let Botmop remove merged Codex and Claude Code worktrees every hour. Turn it on with one confirmation, see what it did and bring a worktree back.">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:image" content="https://botmop.dev/assets/botmop-social.jpg">
   <meta name="twitter:image:alt" content="Botmop, a pixel robot cleaning up after Codex and Claude Code">
@@ -38,7 +38,7 @@
         "@id": "https://botmop.dev/guides/automation/#guide",
         "url": "https://botmop.dev/guides/automation/",
         "headline": "Automate Git worktree cleanup on macOS and Linux",
-        "description": "Set up a Botmop rule for Codex or Claude Code, check session hooks and idle time, and learn when a merge can qualify a worktree for removal.",
+        "description": "Let Botmop remove merged Codex and Claude Code worktrees every hour. Turn it on with one confirmation, see what it did and bring a worktree back.",
         "inLanguage": "en",
         "isPartOf": {
           "@id": "https://botmop.dev/#website"
@@ -68,33 +68,35 @@
   <main class="wrap" id="main">
     <article>
       <h1>Automate Git worktree cleanup on macOS and Linux</h1>
-      <p>Botmop can clean generated folders in idle Codex and Claude Code worktrees without asking each time. You approve the rule once. Session hooks tell Botmop when agents finish, and an hourly check looks for activity.</p>
+      <p>Botmop can remove finished Codex and Claude Code worktrees by itself. You look over one list and say yes once. Your branches stay.</p>
 
-      <h2 id="rule">Choose what Botmop can clean</h2>
-      <p>After you <a href="../../#install">install Botmop</a>, run these commands in your main checkout.</p>
-      <pre><code>botmop init
-botmop status</code></pre>
-      <p>Choose the directory that holds your worktrees, select generated files and pick exact paths, such as <code>dist</code> and <code>node_modules/.vite</code>. Set the idle period and choose macOS Trash or permanent deletion. Trash holds the space until you empty it. Linux uses permanent deletion.</p>
-      <p>Type <code>ENABLE</code> to save the rule for current and future worktrees in that directory. Setup leaves files in place. The next <code>botmop run</code> applies all enabled rules and processes all queued folders.</p>
+      <h2 id="rule">Turn it on</h2>
+      <p><a href="../../#install">Install Botmop</a>, run <code>botmop</code> and press <kbd>a</kbd>. It finds the projects where you use Codex and Claude Code. Leave one out with <kbd>Space</kbd>, then press <kbd>Enter</kbd>.</p>
+      <p>Look over the worktrees that go now and press <kbd>y</kbd>. Botmop moves them aside and deletes them an hour or two later. Press <kbd>u</kbd> until then to bring them back.</p>
+      <a class="shot" href="../../assets/automatic-review.webp"><img src="../../assets/automatic-review.webp" width="1440" height="836" alt="Botmop asks whether to turn on automatic cleanup for three sample projects. Three finished worktrees totaling 5.70 GB go now. After that, Botmop checks every hour. The keys are y to turn it on, Space to keep a worktree, + and - for the days and Esc to go back."></a>
+      <p>From then on, it checks every hour. To do this from the command line, run <code>botmop on</code>.</p>
+
+      <h2 id="merged-prs">Which worktrees does it remove?</h2>
+      <p>A worktree goes when its work is merged, no chat or program uses it and it was quiet for three days. You can choose more days.</p>
+      <p><strong>A merged pull request counts at once</strong> if the GitHub CLI is signed in. Any other merge counts after three days in the main branch, so you can also merge on your own computer.</p>
+      <p><strong>Worktrees with something to lose wait for you.</strong> That means local changes, a <code>.env</code> file, a key or a database. Botmop copies test reports, logs and other ignored files and keeps the copies for <a href="https://github.com/czekaj/botmop/blob/main/docs/safety.md#local-files">30 days or the time you choose</a>.</p>
 
       <h2 id="sessions">How does Botmop know an agent finished?</h2>
-      <p>Run <code>command -v botmop</code> to find the executable. In <a href="https://developers.openai.com/codex/hooks/">Codex</a> or <a href="https://code.claude.com/docs/en/hooks">Claude Code</a>, set both <code>SessionStart</code> and <code>SessionEnd</code> to run that absolute path followed by <code>hook</code>. For example, a Homebrew installation on Apple silicon might use this command.</p>
-      <pre><code>/opt/homebrew/bin/botmop hook</code></pre>
-      <p>Botmop needs a matching start and end in the same worktree after you enable the rule. Every recorded session must end. A finished response or a quiet terminal can still belong to an open session. If an agent crashes, <code>botmop status</code> shows the open session and the command that clears it.</p>
-      <p>End sessions that started before you enabled the rule, because Botmop doesn’t know about them. For worktrees that predate your hooks, use a <a href="../worktree-cleanup/#preview">one-time preview</a>. Botmop can’t see remote jobs, so check for those before cleaning.</p>
+      <p>Codex and Claude Code keep records of their chats on your computer. Botmop reads which chats are open and when each was last used, never what was said. There are no session hooks to set up.</p>
+      <p>While it can’t read an agent’s records, that agent’s worktrees wait. Botmop can’t see remote jobs, and <a href="https://github.com/czekaj/botmop/blob/main/docs/automation.md#how-it-decides">a chat that left no record</a> doesn’t hold its worktree.</p>
 
-      <h2 id="schedule">Schedule hourly checks</h2>
-      <p>Use the setup commands for <a href="https://github.com/czekaj/botmop/blob/main/docs/automation.md#schedule-on-macos">macOS</a> or <a href="https://github.com/czekaj/botmop/blob/main/docs/automation.md#schedule-on-linux">Linux</a> to run Botmop hourly while you’re logged in. Check the last run with <code>botmop status</code>. To stop cleanup and cancel queued approvals, run <code>botmop pause</code>.</p>
-      <p>To see results in Discord or Fluxer, run <code>botmop config reports</code> and paste a channel’s webhook address. Botmop posts when a check cleans something, needs your review or fails. <a href="https://github.com/czekaj/botmop/blob/main/docs/automation.md#get-reports-in-discord-or-fluxer">See what a report contains</a>.</p>
+      <h2 id="idle">Why is a finished worktree still there?</h2>
+      <p>Press <kbd>a</kbd> in Botmop, then <kbd>Tab</kbd>, to see each worktree that waits and the reason. A file change, a chat or a program starts the three days again. Press <kbd>Space</kbd> to keep a worktree until you let it go, or use <a href="../worktree-cleanup/">manual cleanup</a> to remove one today.</p>
 
-      <h2 id="idle">Why is a week-old build still there?</h2>
-      <p>Automatic cleanup waits for at least 72 quiet hours. A file change, a new session or a program using the worktree starts the wait again. Time asleep counts, but Botmop checks twice after your computer wakes before it cleans anything. Codex and Claude Code can stay open once every recorded session in the worktree has ended. Use <a href="../worktree-cleanup/">manual cleanup</a> to review a folder directly.</p>
+      <h2 id="schedule">Do I need to schedule it?</h2>
+      <p>No. Botmop sets up its own hourly job, with launchd on macOS or systemd on Linux. On a Linux system without systemd, it shows one line to add with <code>crontab -e</code>. If the job stops, the screen says so and <kbd>r</kbd> repairs it.</p>
+      <p>To see results in Discord or Fluxer, run <code>botmop config reports</code> and paste a channel’s webhook address. <a href="https://github.com/czekaj/botmop/blob/main/docs/automation.md#get-reports-in-discord-or-fluxer">See what a report contains</a>.</p>
 
-      <h2 id="merged-prs">Can Botmop remove worktrees after a merge?</h2>
-      <p>Yes. A <a href="https://github.com/czekaj/botmop/blob/main/docs/automation.md#merged-pull-requests">separate rule</a> uses the GitHub CLI to verify that exactly one merged pull request matches the repository, target branch, source branch and commit. Build and package folders that pass Botmop’s checks go with the worktree. In an ordinary worktree, any other ignored file, such as <code>.env</code>, blocks removal. A rule can <a href="https://github.com/czekaj/botmop/blob/main/docs/automation.md#copy-other-ignored-files">copy files that your own scripts made</a> and then remove them too.</p>
-      <p><strong>Codex and Claude Code worktrees need a rule approved for them.</strong> Run <code>botmop init</code>, choose the agent’s worktree directory and pick the merge option. Set up the session hooks first. Every recorded session in the worktree must have ended, and it must be quiet for at least three days. Codex and Claude Code can stay open for other work. A <code>.claude/settings.local.json</code> or <code>node_modules</code> link goes with the worktree when it matches the main checkout exactly. Any other ignored file blocks removal here too, unless the rule copies it first. <a href="https://github.com/czekaj/botmop/blob/main/docs/automation.md#finished-codex-and-claude-code-worktrees">See what Botmop removes and keeps</a>.</p>
-      <p><strong>You can merge without pull requests.</strong> Choose that in <code>botmop init</code>, and Botmop looks at the target branch on your computer. The worktree’s last commit has to stay there for three days. It doesn’t matter whether you push the branch afterwards. <a href="https://github.com/czekaj/botmop/blob/main/docs/automation.md#merges-on-this-computer">See when Botmop keeps the worktree</a>.</p>
-      <p>After the quiet period, which is 24 hours for other worktrees, Botmop checks again and moves the checkout into private storage. The original path becomes vacant. You have at least an hour to <a href="https://github.com/czekaj/botmop/blob/main/docs/safety.md#recovery">restore it</a> before a later run can remove it through Git. The branch stays in place.</p>
+      <h2 id="off">Turn it off</h2>
+      <p>Press <kbd>a</kbd>, then <kbd>x</kbd> and <kbd>y</kbd>, or run <code>botmop off</code>. Botmop puts back the worktrees that are still aside and removes its hourly job, unless <a href="https://github.com/czekaj/botmop/blob/main/docs/rules.md">a rule or a queued folder</a> still needs it. Do this <a href="https://github.com/czekaj/botmop/blob/main/docs/automation.md#remove-botmop">before you uninstall Botmop</a>.</p>
+
+      <h2 id="rules">Clean other folders and worktrees</h2>
+      <p>To clear build folders every hour and keep the worktrees, or to remove worktrees you made yourself, <a href="https://github.com/czekaj/botmop/blob/main/docs/rules.md">set a rule</a> with <code>botmop init</code>. If you already have rules and session hooks, turning on automatic cleanup <a href="https://github.com/czekaj/botmop/blob/main/docs/automation.md#move-over-from-rules-and-session-hooks">moves over the ones it replaces</a>.</p>
     </article>
     <a class="text-link" href="../worktree-cleanup/">Review existing worktrees <span aria-hidden="true">→</span></a>
   </main>

@@ -11,21 +11,21 @@
   </script>
   <meta name="theme-color" content="#030b1b">
   <title>Botmop – Git worktree cleanup for Codex and Claude Code</title>
-  <meta name="description" content="Free disk space on macOS and Linux. Preview build output, caches and npm installs in idle Codex and Claude Code worktrees, then choose what to remove.">
+  <meta name="description" content="Free disk space on macOS and Linux. Remove finished Codex and Claude Code worktrees, once or every hour, or clear just their builds and caches. Branches stay.">
   <meta name="robots" content="max-image-preview:large">
   <link rel="canonical" href="https://botmop.dev/">
   <meta property="og:site_name" content="Botmop">
   <meta property="og:type" content="website">
   <meta property="og:url" content="https://botmop.dev/">
   <meta property="og:title" content="Botmop – Git worktree cleanup for Codex and Claude Code">
-  <meta property="og:description" content="Free disk space on macOS and Linux. Preview build output, caches and npm installs in idle Codex and Claude Code worktrees, then choose what to remove.">
+  <meta property="og:description" content="Free disk space on macOS and Linux. Remove finished Codex and Claude Code worktrees, once or every hour, or clear just their builds and caches. Branches stay.">
   <meta property="og:image" content="https://botmop.dev/assets/botmop-social.jpg">
   <meta property="og:image:type" content="image/jpeg">
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="630">
   <meta property="og:image:alt" content="Botmop, a pixel robot cleaning up after Codex and Claude Code">
   <meta name="twitter:title" content="Botmop – Git worktree cleanup for Codex and Claude Code">
-  <meta name="twitter:description" content="Free disk space on macOS and Linux. Preview build output, caches and npm installs in idle Codex and Claude Code worktrees, then choose what to remove.">
+  <meta name="twitter:description" content="Free disk space on macOS and Linux. Remove finished Codex and Claude Code worktrees, once or every hour, or clear just their builds and caches. Branches stay.">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:image" content="https://botmop.dev/assets/botmop-social.jpg">
   <meta name="twitter:image:alt" content="Botmop, a pixel robot cleaning up after Codex and Claude Code">
@@ -45,7 +45,7 @@
         "@id": "https://botmop.dev/#page",
         "url": "https://botmop.dev/",
         "name": "Botmop – Git worktree cleanup for Codex and Claude Code",
-        "description": "Free disk space on macOS and Linux. Preview build output, caches and npm installs in idle Codex and Claude Code worktrees, then choose what to remove.",
+        "description": "Free disk space on macOS and Linux. Remove finished Codex and Claude Code worktrees, once or every hour, or clear just their builds and caches. Branches stay.",
         "isPartOf": {
           "@id": "https://botmop.dev/#website"
         },
@@ -59,7 +59,7 @@
         "@id": "https://botmop.dev/#botmop",
         "name": "Botmop",
         "url": "https://botmop.dev/",
-        "description": "Open-source command-line tool for macOS and Linux that clears generated files from idle Codex and Claude Code Git worktrees.",
+        "description": "Open-source command-line tool for macOS and Linux that removes finished Codex and Claude Code Git worktrees and clears generated files from idle ones.",
         "programmingLanguage": "Rust",
         "runtimePlatform": ["macOS", "Linux"],
         "codeRepository": "https://github.com/czekaj/botmop",
@@ -107,7 +107,7 @@
       </div>
       <div class="wrap">
         <h1 id="headline">Clean up after <br><span>your agents.</span></h1>
-        <p>Botmop is a free, open-source CLI for macOS and Linux. Compare disk space across Codex and Claude Code projects. Remove finished worktrees in one batch or clear just the build files and caches.</p>
+        <p>Botmop is a free, open-source CLI for macOS and Linux. Compare disk space across Codex and Claude Code projects. Remove finished worktrees in one batch, clear just the build files and caches, or <a href="guides/automation/">let Botmop clean up every hour</a>.</p>
         <div class="actions">
           <a class="button primary" href="#install">
             <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4"/></svg>
@@ -126,7 +126,7 @@
       <div>
         <p><strong>We like our deletions deterministic.</strong></p>
         <p>A skill can explain a scan. Botmop runs the same checks every time, without a model call. If a build changes one file in <code>dist</code> after you approve cleanup, Botmop skips the whole folder.</p>
-        <p>The agent running the skill can also keep the worktree busy. <a href="guides/automation/">Schedule Botmop</a> to check again after the agent quits.</p>
+        <p>The agent running the skill can also keep the worktree busy. <a href="guides/automation/">Turn on automatic cleanup</a>, and Botmop checks every hour.</p>
       </div>
     </section>
 
@@ -222,11 +222,11 @@ botmop</code></pre>
         </details>
         <details id="supported-files">
           <summary>Which files can Botmop remove?</summary>
-          <p>Botmop checks Vite and VitePress builds, Swift package builds, Vite caches and Vitest caches against the project and folder contents. Use <code>botmop clean --preview --downloads</code> to check <a href="guides/worktree-cleanup/#node-modules">npm installations</a> and Playwright browsers. Only approve folders you can rebuild. A hand edit can look like generated code.</p>
+          <p>Botmop checks Vite and VitePress builds, Swift package builds, Vite caches and Vitest caches against the project and folder contents. Use <code>botmop clean --preview --downloads</code> to check <a href="guides/worktree-cleanup/#node-modules">npm and pnpm installations</a> and Playwright browsers. Only approve folders you can rebuild. A hand edit can look like generated code.</p>
         </details>
         <details>
           <summary>How does Botmop decide a worktree is idle?</summary>
-          <p>By default, a one-time cleanup looks for three days without changes and checks for local edits, open files and running agents. For automatic cleanup in Codex or Claude Code worktrees, Botmop also needs <a href="guides/automation/#sessions">matching session events</a>. It can’t see remote jobs.</p>
+          <p>By default, Botmop looks for three days without changes. It checks for local edits, open files and running agents, and reads <a href="guides/automation/#sessions">which chats are open</a> from the records Codex and Claude Code keep. It can’t see remote jobs.</p>
         </details>
         <details>
           <summary>Can I undo a cleanup?</summary>
@@ -234,11 +234,11 @@ botmop</code></pre>
         </details>
         <details>
           <summary>Can Botmop delete a worktree or branch?</summary>
-          <p>Folder cleanup keeps both. Press <kbd>w</kbd> to review finished worktrees together, including squash merges. Open one with <kbd>Enter</kbd> first to limit the review to that worktree. Press <kbd>y</kbd> to remove the listed checkouts. Branches stay, and Botmop keeps a copy of local files such as <code>.env</code> for 30 days, or <a href="https://github.com/czekaj/botmop/blob/main/docs/safety.md#local-files">the time you choose</a>. Builds, packages and caches marked with <code>CACHEDIR.TAG</code> are gone. A separate <a href="guides/automation/#merged-prs">merged PR rule</a> can remove worktrees on a schedule, including those from Codex and Claude Code. It keeps the branch and gives you at least an hour to undo the move.</p>
+          <p>Folder cleanup keeps both. Press <kbd>w</kbd> to review finished worktrees together, including squash merges. Open one with <kbd>Enter</kbd> first to limit the review to that worktree. Press <kbd>y</kbd> to remove the listed checkouts. Branches stay, and Botmop keeps a copy of local files such as <code>.env</code> for 30 days, or <a href="https://github.com/czekaj/botmop/blob/main/docs/safety.md#local-files">the time you choose</a>. Builds, packages and caches marked with <code>CACHEDIR.TAG</code> are gone. <a href="guides/automation/#merged-prs">Automatic cleanup</a> removes merged Codex and Claude Code worktrees every hour. It keeps the branch too, and you have an hour to undo each removal.</p>
         </details>
         <details>
           <summary>How do I automate cleanup?</summary>
-          <p>Run <code>botmop init</code> in the repository. Choose folders and an idle period, then <a href="guides/automation/">schedule hourly checks</a> with <code>botmop run</code>. Setup leaves your files in place.</p>
+          <p>Run <code>botmop</code> and press <kbd>a</kbd>. Choose your projects, look over the list and press <kbd>y</kbd>. From then on, Botmop checks every hour and removes Codex and Claude Code worktrees that are merged, unused and quiet for three days. <a href="guides/automation/">See how it works</a>.</p>
         </details>
       </div>
     </section>
