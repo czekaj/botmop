@@ -293,10 +293,13 @@ impl Automatic {
     /// What that list set aside and is still there.
     fn aside(&self, ended: &Ended) -> Vec<&Receipt> {
         let items = ended.progress.items();
-        let went = items.iter().filter(|i| matches!(i.state, State::Aside));
+        let went = |s: &State| matches!(s, State::Aside | State::Held);
+        let went = items.iter().filter(|i| went(&i.state));
         let went: BTreeSet<_> = went.map(|i| i.tree.id()).collect();
+        // A later run may have set aside the same worktree again.
+        let at = ended.progress.at();
         let mut all = self.facts.aside();
-        all.retain(|r| went.contains(&r.tree.id()));
+        all.retain(|r| Some(r.created) == at && went.contains(&r.tree.id()));
         all
     }
     fn cron(&self) -> Vec<String> {
@@ -448,7 +451,7 @@ impl Automatic {
         self.work = None;
         self.changed |= kind != Doing::Aside;
         let items = progress.items();
-        let went = |s: &State| matches!(s, State::Aside | State::Removed);
+        let went = |s: &State| matches!(s, State::Aside | State::Held | State::Removed);
         let went = items.iter().filter(|i| went(&i.state));
         self.gone.extend(went.map(|i| i.tree.id()));
         self.facts = Facts::read(&self.world)?;
@@ -504,7 +507,8 @@ impl Automatic {
             {
                 self.looked = Instant::now();
                 let old = self.facts.read.elapsed() > Duration::from_secs(30);
-                if old || stamp(&self.world.dir) != self.facts.stamp {
+                // Undo comes back as soon as the other command ends.
+                if old || self.facts.running || stamp(&self.world.dir) != self.facts.stamp {
                     self.facts = Facts::read(&self.world)?;
                 }
             }
@@ -1324,12 +1328,12 @@ impl Work {
 impl Automatic {
     fn draw_ended(&mut self, f: &mut Frame, area: Rect, t: Theme) {
         let Some(ended) = &self.ended else { return };
-        let undo = !self.aside(ended).is_empty();
+        let aside = self.aside(ended);
         let mut over = self.fate(ended).join(" ");
-        if undo {
-            over += automatic::undo(&self.facts);
+        if !aside.is_empty() {
+            over += &automatic::undo(&self.facts, &aside);
         }
-        let undo = undo && !self.facts.running;
+        let undo = !aside.is_empty() && !self.facts.running;
         let asks = ended.failed.iter().chain(&ended.note);
         let mut notes: Vec<_> = asks.map(|text| (safe(text), t.wait)).collect();
         notes.extend(self.cron().into_iter().map(|text| (text, t.wait)));
@@ -1379,10 +1383,10 @@ impl On {
             say(f, &mut y, safe(text), t.accent);
         } else if !aside.is_empty() {
             let undo = match removed.is_empty() {
-                true => automatic::undo(facts),
-                false => "",
+                true => automatic::undo(facts, &aside),
+                false => String::new(),
             };
-            let text = set_aside(facts, &aside) + undo;
+            let text = set_aside(facts, &aside) + &undo;
             say(f, &mut y, text, t.title);
         } else if facts
             .last

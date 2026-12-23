@@ -17,7 +17,7 @@ Botmop can remove finished Codex and Claude Code worktrees by itself. Your branc
 - **Leave the screen** with Esc. The work goes on, and `a` brings the list back.
 - **Stop early** with `q` or by closing the window. Botmop finishes the worktree it is moving. The rest stays in place, and the next hourly run goes on with it.
 
-Botmop deletes what it set aside an hour or two later. Press `u` until then to bring it back. While an hourly run is at work, undo waits until it ends.
+Botmop deletes what it set aside an hour or two later. Press `u` until then to bring it back. While an hourly run or another Botmop command is at work, undo waits until it ends.
 
 **After that, it checks every hour.** A worktree goes when its work is merged, no chat or program uses it and it was quiet for three days. Press `+` in step 3 for more days.
 

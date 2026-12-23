@@ -8,7 +8,8 @@
 - Wait less after the `y`. Botmop reads every file in full twice for each worktree, once before the move and once after. It used to read them three times. It also asks GitHub while it reads, and looks at the next worktrees while one is moved. Every check is still there.
 - See the same list when you remove finished worktrees, clean folders, undo, or turn automatic cleanup off. A scan names the worktree it is on.
 - Follow a command that takes a while, such as `botmop on`, `clean`, `restore` or `run`. The current step shows below your prompt, or as one line for each worktree with `--plain` or `--no-motion`. Scripts and `--json` get the same output as before.
-- Read that undo has to wait while an hourly run is at work, instead of an error after pressing `u`.
+- Read that undo has to wait while another Botmop command is at work, instead of an error after pressing `u`.
+- Stop `botmop run` with Ctrl-C without losing anything. It finishes what it is moving, keeps the queued folders it didn’t reach, and leaves the rest to the next run.
 
 ## 0.3.15
 

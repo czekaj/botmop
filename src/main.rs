@@ -1273,6 +1273,7 @@ fn run(structured: bool, still: bool) -> Result<()> {
         run
     });
     let error = result.as_ref().err().filter(|e| !report::busy(e));
+    let stopped = result.as_ref().is_ok_and(|run| run.stopped);
     let mut failure = error.map(report::failure);
     if result.is_ok() || error.is_some() {
         let turn = Check::turn(&dir);
@@ -1285,7 +1286,8 @@ fn run(structured: bool, still: bool) -> Result<()> {
         {
             eprintln!("botmop · log not written: {}", safe(&format!("{e:#}")));
         }
-        if let Err(e) = check.save(&dir) {
+        // One that stopped early doesn't know what every worktree waits for.
+        if !stopped && let Err(e) = check.save(&dir) {
             eprintln!("botmop · result not saved: {}", safe(&format!("{e:#}")));
         }
         drop(turn);
@@ -1303,6 +1305,7 @@ fn run(structured: bool, still: bool) -> Result<()> {
     {
         job::Scheduler::here()?.remove(&j.dir)?;
     }
+    ensure!(!stopped, maintenance::CUT_SHORT);
     Ok(())
 }
 /// Where the job finds Botmop, also after an upgrade if there is such a path.

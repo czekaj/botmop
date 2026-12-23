@@ -5,12 +5,16 @@
 //! changes what the work does.
 use crate::{disk::Usage, git::Tree, policy, signals};
 use anyhow::{Result, ensure};
+use rustix::process::{Pid, Signal, kill_process_group};
 use std::{
     cell::RefCell,
+    io::Read,
     path::{Path, PathBuf},
+    process::{Command, Output, Stdio},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
+        mpsc::{self, RecvTimeoutError},
     },
     time::{Duration, Instant},
 };
@@ -81,6 +85,19 @@ pub struct Work {
     stop: Arc<AtomicBool>,
 }
 impl Work {
+    fn new(size: Size, all: &Progress) -> Self {
+        Self {
+            began: Instant::now(),
+            now: Mutex::new((Step::Changes, Instant::now())),
+            done: AtomicU64::new(0),
+            total: AtomicU64::new(0),
+            known: AtomicBool::new(false),
+            counts: AtomicBool::new(false),
+            size,
+            moving: AtomicBool::new(false),
+            stop: all.stop.clone(),
+        }
+    }
     pub fn step(&self) -> Step {
         held(&self.now).0
     }
@@ -144,6 +161,8 @@ pub enum State {
     Back,
     /// It stays where it is, with the reason.
     Stays(Why),
+    /// It moved, a check failed after that, and it couldn't go back.
+    Held,
 }
 impl State {
     /// It stays because of this.
@@ -387,6 +406,14 @@ impl Share {
     pub fn show(&self) -> Shown {
         set(self.0.clone())
     }
+    /// The same for work that isn't on the list. It ends too when a person asks
+    /// to stop.
+    pub(crate) fn unlisted(&self) -> Shown {
+        set(self.0.clone().map(|here| Here {
+            work: Some(Arc::new(Work::new(Size::default(), &here.all))),
+            ..here
+        }))
+    }
 }
 
 /// A worktree's turn. It goes back to waiting for one when nobody says how it
@@ -410,17 +437,7 @@ pub fn turn(tree: &Tree, rel: Option<&Path>) -> Turn {
         match &item.state {
             State::Works(work) => work.clone(),
             _ => {
-                let work = Arc::new(Work {
-                    began: Instant::now(),
-                    now: Mutex::new((Step::Changes, Instant::now())),
-                    done: AtomicU64::new(0),
-                    total: AtomicU64::new(0),
-                    known: AtomicBool::new(false),
-                    counts: AtomicBool::new(false),
-                    size: item.size,
-                    moving: AtomicBool::new(false),
-                    stop: all.stop.clone(),
-                });
+                let work = Arc::new(Work::new(item.size, &all));
                 item.state = State::Works(work.clone());
                 work
             }
@@ -523,6 +540,41 @@ pub fn go_on() -> Result<()> {
     Ok(())
 }
 pub const STOPPED: &str = "stopped";
+/// Run a program that only looks at something, and wait for its answer. It ends
+/// at once when a person asks to stop and `go_on` allows that.
+pub(crate) fn answer(c: &mut Command) -> Result<Output> {
+    fn all(from: Option<impl Read>, _open: mpsc::Sender<()>) -> std::io::Result<Vec<u8>> {
+        let mut all = vec![];
+        from.map_or(Ok(0), |mut from| from.read_to_end(&mut all))?;
+        Ok(all)
+    }
+    let c = signals::apart(c).stdin(Stdio::null());
+    let mut child = c.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    let (out, err) = (child.stdout.take(), child.stderr.take());
+    // Closes once the program has said everything.
+    let (tx, open) = mpsc::channel();
+    let also = tx.clone();
+    std::thread::scope(|scope| {
+        let out = scope.spawn(move || all(out, tx));
+        let err = scope.spawn(move || all(err, also));
+        let mut stopped = Ok(());
+        while open.recv_timeout(Duration::from_millis(100)) == Err(RecvTimeoutError::Timeout) {
+            stopped = go_on();
+            if stopped.is_err() {
+                kill_process_group(Pid::from_child(&child), Signal::KILL).ok();
+                break;
+            }
+        }
+        let [stdout, stderr] = [out, err].map(|part| part.join().expect("a reader panicked"));
+        let status = child.wait()?;
+        stopped?;
+        Ok(Output {
+            status,
+            stdout: stdout?,
+            stderr: stderr?,
+        })
+    })
+}
 /// From here on it has to arrive.
 pub fn moving() {
     if let Some(work) = work() {
@@ -532,4 +584,32 @@ pub fn moving() {
 /// Whether a person asked this thread's work to stop.
 pub fn asked() -> bool {
     HERE.with(|here| here.borrow().as_ref().is_some_and(|h| h.all.stopping()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stopping_ends_a_program_that_only_looks_but_never_a_move() {
+        let sh = |text: &str| answer(Command::new("sh").args(["-c", text]));
+        let said = sh("echo out; echo err >&2; exit 3").unwrap();
+        assert_eq!(
+            (&*said.stdout, &*said.stderr),
+            (&b"out\n"[..], &b"err\n"[..])
+        );
+        assert_eq!(said.status.code(), Some(3));
+
+        let all: Arc<Progress> = Arc::default();
+        let _all = show(&all);
+        let _work = share().unlisted();
+        all.stop.store(true, Relaxed);
+        // Its own child has the output open for as long.
+        let from = Instant::now();
+        let error = sh("sleep 60 & sleep 60").unwrap_err();
+        assert_eq!(error.to_string(), STOPPED);
+        assert!(from.elapsed() < Duration::from_secs(30));
+        moving();
+        assert!(sh("sleep 0.3").unwrap().status.success());
+    }
 }

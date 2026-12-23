@@ -603,7 +603,18 @@ fn show(
     let mut overview = false;
     let mut selected_project: Option<PathBuf> = None;
     let mut scan = Some(scan);
+    let mut again = false;
     loop {
+        if std::mem::take(&mut again) {
+            scan = Some(look()?);
+            if let Some(auto) = &mut auto {
+                auto.gone.clear();
+            }
+            listed = false;
+            view.rows.clear();
+            b.index = 0;
+            b.anchor = None;
+        }
         if let Some(live) = &mut scan {
             let checked = live.poll()?;
             let tally = &mut live.tally;
@@ -660,7 +671,7 @@ fn show(
                     flow = auto.key(key, &report.rows, live)?;
                 }
             }
-            let again = match flow {
+            again = match flow {
                 Flow::Quit => break,
                 Flow::Stay => false,
                 Flow::Scan => true,
@@ -669,14 +680,6 @@ fn show(
                     std::mem::take(&mut auto.changed)
                 }
             };
-            if again {
-                scan = Some(look()?);
-                auto.gone.clear();
-                listed = false;
-                view.rows.clear();
-                b.index = 0;
-                b.anchor = None;
-            }
             continue;
         }
         if let Some(auto) = &mut auto {
@@ -684,8 +687,12 @@ fn show(
                 break;
             }
             quit = false;
-            auto.poll()?;
-            if auto.active() {
+            if auto.poll()? == Flow::Quit {
+                break;
+            }
+            // Worktrees that went back meanwhile belong in the list again.
+            again = std::mem::take(&mut auto.changed);
+            if again || auto.active() {
                 continue;
             }
             b.notice = auto.notice.take().or(b.notice);

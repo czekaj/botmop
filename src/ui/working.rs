@@ -181,7 +181,7 @@ impl Columns {
         let (tone, style) = match &item.state {
             State::Works(_) if works.is_some() => (t.accent, t.title),
             State::Left | State::Works(_) => (t.muted, t.muted),
-            State::Stays(_) => (t.wait, Style::default()),
+            State::Stays(_) | State::Held => (t.wait, Style::default()),
             _ => (t.accent, Style::default()),
         };
         let mark = works.unwrap_or(match &item.state {

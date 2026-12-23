@@ -1011,7 +1011,7 @@ fn quitting_partway_keeps_the_reason_of_one_that_stays() {
 }
 
 #[test]
-fn undo_is_not_offered_while_the_hourly_run_is_at_work() {
+fn undo_is_not_offered_while_another_command_is_at_work() {
     let mut s = Sample::new();
     s.turn_on();
     s.shows(&["Press u to undo.", "u undo"]);
@@ -1019,13 +1019,26 @@ fn undo_is_not_offered_while_the_hourly_run_is_at_work() {
     s.now
         .store(clock::next(job.minute, s.now.load(Relaxed)) + 300, Relaxed);
     let run = open(&s.ui.world).unwrap();
-    s.reopen();
-    s.ui.open();
-    let screen = s.screen(80, 24);
-    let words: Vec<_> = screen.split_whitespace().collect();
-    let says = "The hourly run is at work. Undo once it ends.";
-    assert!(words.join(" ").contains(says), "{screen}");
-    s.hides(&["u undo"]);
+    let says = |s: &mut Sample, text: &str| {
+        s.reopen();
+        s.ui.open();
+        let screen = s.screen(80, 24);
+        let words: Vec<_> = screen.split_whitespace().collect();
+        assert!(words.join(" ").contains(text), "{screen}");
+        s.hides(&["u undo"]);
+    };
+    let text = "Another Botmop command is at work. Undo once it ends.";
+    says(&mut s, text);
+    // It may be the run that deletes this one.
+    let before = s.now.load(Relaxed);
+    let due = automatic::deleted(&job, s.state().receipts[0].changed);
+    s.now.store(due + 60, Relaxed);
+    says(
+        &mut s,
+        "Another Botmop command is at work and may delete it now.",
+    );
+    s.hides(&["Undo once"]);
+    s.now.store(before, Relaxed);
     drop(run);
     // A program that another test starts right now has the lock too, until it
     // runs.
@@ -1037,6 +1050,66 @@ fn undo_is_not_offered_while_the_hourly_run_is_at_work() {
     s.reopen();
     s.ui.open();
     s.shows(&["Press u to undo.", "u undo"]);
+}
+
+#[test]
+fn the_result_offers_to_undo_only_what_it_shows() {
+    let mut s = partway();
+    s.gate.open();
+    s.settle();
+    s.shows(&["Set aside 3 worktrees", "They're deleted at", "u undo"]);
+    // A later run took one of them again after someone brought it back.
+    s.ui.facts.state.receipts[0].created += 1;
+    s.press("u");
+    let state = s.state();
+    let phases: Vec<_> = state.receipts.iter().map(|r| r.phase.clone()).collect();
+    assert_eq!(phases, [Phase::Staged, Phase::Restored, Phase::Restored]);
+}
+
+#[test]
+fn one_that_cannot_go_back_does_not_look_as_if_it_stayed() {
+    let mut s = partway();
+    // Something uses it after the move, and its place isn't free any more.
+    let place = s.path("atlas", "navigation");
+    fs::create_dir(&place).unwrap();
+    fs::write(place.join("notes.txt"), "mine").unwrap();
+    let id = s.state().receipts.last().unwrap().id.clone();
+    s.busy.lock().unwrap().insert(s.dir().join(id));
+    s.gate.open();
+    s.settle();
+    s.shows(&[
+        "Set aside 2 of 3 worktrees",
+        "1 couldn't go back",
+        "! atlas / claude/navigation",
+        "Kept aside",
+    ]);
+    let said = s.ui.farewell().unwrap();
+    let text = "1 couldn't go back yet. The next run tries again.";
+    assert!(said.contains(text), "{said}");
+    assert!(s.ui.gone.len() == 3, "it isn't in its place");
+    s.busy.lock().unwrap().clear();
+    fs::remove_file(place.join("notes.txt")).unwrap();
+    fs::remove_dir(&place).unwrap();
+    s.press("u");
+    s.shows(&["Brought back 3 worktrees."]);
+    assert!(place.join("page.txt").is_file());
+}
+
+#[test]
+fn a_repair_that_stops_early_is_not_a_finished_check() {
+    let mut s = Sample::new();
+    s.turn_on();
+    let saved = || fs::read(s.dir().join("last-check.json")).unwrap();
+    let before = saved();
+    let progress: Arc<Progress> = Arc::default();
+    progress.stop.store(true, Relaxed);
+    let shown = work::show(&progress);
+    let error = automatic::repair(&s.ui.world).unwrap_err();
+    drop(shown);
+    assert!(error.to_string().starts_with("Stopped before"), "{error}");
+    assert!(saved() == before);
+    automatic::repair(&s.ui.world).unwrap();
+    assert!(saved() != before);
 }
 
 #[test]

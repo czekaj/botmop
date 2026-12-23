@@ -88,7 +88,7 @@ worktree() {
   git -C "$repo" worktree add -q -b "claude/$2" "$tree"
   cd "$tree"
   printf '// %s\n' "$2" >> src/page.ts
-  if [ "$3" -gt 0 ]; then
+  if [ "$n" -gt 0 ]; then
     mkdir node_modules
     perl -e '
       my $n = shift;

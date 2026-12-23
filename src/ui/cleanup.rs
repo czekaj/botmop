@@ -420,8 +420,10 @@ fn check(ui: &mut Ui, installs: &[Offer], motion: bool) -> Result<Vec<Option<Res
             let tx = tx.clone();
             scope.spawn(move || {
                 let _shown = work::show(progress);
+                // The others can take one as soon as this has.
+                let next = || queue.lock().unwrap().next();
                 while !progress.stopping()
-                    && let Some((i, offer)) = queue.lock().unwrap().next()
+                    && let Some((i, offer)) = next()
                 {
                     let turn = work::turn(&offer.tree, Some(&offer.path));
                     work::step(Step::Compare);

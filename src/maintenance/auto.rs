@@ -145,6 +145,20 @@ fn unmerged(t: &Tree, base: &str, e: anyhow::Error) -> anyhow::Error {
 /// Check one worktree in full. The quick checks come first, because most
 /// worktrees wait for the same reason hour after hour.
 fn look(j: &State, rule: &Rule, t: &Tree, main_chat: bool, seen: &Seen<'_>) -> Result<Ready> {
+    look_through(j, rule, t, main_chat, seen).or_else(|e| {
+        // Stopping also cuts off what this waits for, which says nothing about
+        // the worktree.
+        progress::go_on()?;
+        Err(e)
+    })
+}
+fn look_through(
+    j: &State,
+    rule: &Rule,
+    t: &Tree,
+    main_chat: bool,
+    seen: &Seen<'_>,
+) -> Result<Ready> {
     let Seen { a, provider, now } = *seen;
     let Action::Merged {
         base,
@@ -366,9 +380,8 @@ pub fn first(
     end(j, now, &mut out)?;
     Ok(out)
 }
-/// Note that a check ran. Someone may have turned the setting off meanwhile.
+/// Save what a check found. Someone may have turned the setting off meanwhile.
 pub(super) fn end(j: &mut Journal, now: u64, out: &mut Run) -> Result<()> {
-    j.data.last_run = Some(now);
     j.save()?;
     if j.off_asked() {
         out.log.extend(turn_off(j, now)?);
@@ -498,7 +511,11 @@ fn take(
     let (t, taken) = (&due.tree, j.data.receipts.len());
     let staged = ready.and_then(|ready| {
         turn.weighs(ready.bytes.unwrap_or(0));
-        stage_checkout(j, t, &due.rule, ready, ctx)
+        // Until it moves, stopping may be all that is behind a failure.
+        stage_checkout(j, t, &due.rule, ready, ctx).or_else(|e| {
+            progress::go_on()?;
+            Err(e)
+        })
     });
     let e = match staged {
         Ok(id) => {
@@ -518,7 +535,10 @@ fn take(
         return false;
     }
     let waiting = Waiting::new(t, &e);
-    turn.end(waiting.fate());
+    turn.end(match j.data.receipts.get(taken) {
+        Some(r) => landed(r, &e),
+        None => waiting.fate(),
+    });
     out.waiting.push(waiting);
     true
 }
@@ -544,9 +564,16 @@ fn chosen(j: &mut Journal, ctx: &Contexts<'_>, looked: &Looked, all: Vec<Due>, o
         // Nobody saw one that is new. One that a person kept says so.
         let known = looked.waits.get(&due.tree.id()).cloned();
         out.waiting.push(known.unwrap_or_else(|| {
+            if progress::asked() {
+                return Waiting::later(&due.tree);
+            }
+            let _look = progress::share().unlisted();
             let ready = look(&j.data, &due.rule, &due.tree, due.main_chat, &ctx.seen());
             let e = ready.err().unwrap_or(anyhow::anyhow!("not_listed"));
-            Waiting::new(&due.tree, &e)
+            match e.to_string() == progress::STOPPED {
+                true => Waiting::later(&due.tree),
+                false => Waiting::new(&due.tree, &e),
+            }
         }));
     }
     let rest = |from: usize| list[from..].iter().map(|due| Waiting::later(&due.tree));
@@ -558,6 +585,7 @@ fn chosen(j: &mut Journal, ctx: &Contexts<'_>, looked: &Looked, all: Vec<Due>, o
             log: out.log.clone(),
             problems: out.problems.clone(),
             waiting,
+            ..Run::default()
         };
         if let Ok(_turn) = Check::turn(&j.dir) {
             job::check(&j.dir, ctx.now, &Ok(run)).save(&j.dir).ok();

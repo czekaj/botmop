@@ -646,7 +646,18 @@ pub struct Event {
 /// Whether another Botmop command changes the journal now.
 pub fn busy(dir: &Path) -> bool {
     let lock = File::open(dir.join("lock"));
-    lock.is_ok_and(|lock| lock.try_lock_shared().is_err())
+    lock.is_ok_and(|lock| soon(|| lock.try_lock_shared()).is_err())
+}
+/// Try to get the lock a few times. Asking whether it's free takes it for a
+/// moment, and so does starting a program.
+fn soon<E>(get: impl Fn() -> std::result::Result<(), E>) -> std::result::Result<(), E> {
+    for _ in 0..5 {
+        if get().is_ok() {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    get()
 }
 /// The lock is held only while reading or writing events.
 fn events(dir: &Path) -> Result<File> {
@@ -744,8 +755,7 @@ impl Journal {
     pub fn open(dir: PathBuf) -> Result<Self> {
         prepare(&dir)?;
         let lock = private(&dir.join("lock"))?;
-        lock.try_lock()
-            .context("another Botmop command is writing state")?;
+        soon(|| lock.try_lock()).context("another Botmop command is writing state")?;
         let data = read(&dir)?;
         let mut journal = Self {
             dir,

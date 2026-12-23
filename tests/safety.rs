@@ -14,6 +14,7 @@ use botmop::{
     journal::{self, Action, Agents, Auto, Event, Journal, Phase, Project, Rule, Target},
     maintenance::{self, Host},
     policy::{DAY, HOUR},
+    progress::{self, Progress},
     provider::{self, Merge, Provider, Remote},
     removal::Method,
     report,
@@ -27,7 +28,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
-        Mutex,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering::Relaxed},
     },
     time::{Duration, SystemTime},
@@ -3630,6 +3631,54 @@ fn an_approved_cleanup_looks_past_an_agent_app_that_is_only_open() {
     assert_eq!(f.j.data.queue.len(), 1);
     let log = maintenance::run(&mut f.j, &Idle, &provider, f.now + 2).unwrap();
     assert!(!f.tree.path.join("dist").exists(), "{log:?}");
+}
+#[test]
+fn stopping_a_run_keeps_what_was_approved() {
+    /// Asks for a stop at the given look at what runs.
+    struct Stops(Arc<Progress>, Cell<usize>);
+    impl Host for Stops {
+        fn snapshot(&self) -> Activity {
+            self.1.set(self.1.get().saturating_sub(1));
+            if self.1.get() == 0 {
+                self.0.stop.store(true, Relaxed);
+            }
+            Activity::default()
+        }
+    }
+    let provider = Local {
+        merged: 0,
+        failed: AtomicBool::new(true),
+    };
+    let mut partway = 0;
+    for look in 1.. {
+        let mut f = Fixture::new();
+        f.site();
+        f.caches();
+        let targets: Vec<_> = f.inspect().outputs.into_iter().collect();
+        let targets: Vec<_> = targets.into_iter().filter_map(|o| o.target).collect();
+        assert!(targets.len() > 1);
+        maintenance::queue(&mut f.j, targets.clone(), Method::Permanent, 3, f.now).unwrap();
+        let progress: Arc<Progress> = Arc::default();
+        let shown = progress::show(&progress);
+        let host = Stops(progress.clone(), Cell::new(look));
+        let run = maintenance::check(&mut f.j, &host, &provider, f.now + 1).unwrap();
+        drop(shown);
+        let there = |t: &&Target| t.path().exists();
+        let left: Vec<_> = targets.iter().filter(there).cloned().collect();
+        let queue = journal::load(&f.j.dir).unwrap().queue;
+        let queue: Vec<_> = queue.into_iter().map(|item| item.target).collect();
+        assert_eq!(queue, left, "stopped at look {look}: {run:?}");
+        // Only a whole check counts as one.
+        assert_eq!(run.stopped, f.j.data.last_run.is_none());
+        partway += usize::from(!left.is_empty() && left.len() < targets.len());
+        maintenance::run(&mut f.j, &Idle, &provider, f.now + 2).unwrap();
+        assert!(!targets.iter().any(|t| t.path().exists()));
+        assert!(f.j.data.queue.is_empty() && f.j.data.last_run == Some(f.now + 2));
+        if !run.stopped {
+            break;
+        }
+    }
+    assert!(partway > 0);
 }
 #[test]
 fn unreadable_processes_only_delay_cleanup() {

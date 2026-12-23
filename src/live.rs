@@ -68,6 +68,7 @@ pub fn fate(state: &State) -> String {
         State::Trashed => "In Trash".into(),
         State::Back => "Back in its place".into(),
         State::Stays(why) => format!("Stays · {}", brief(&why.code, &why.text).0),
+        State::Held => "Kept aside".into(),
     }
 }
 /// The sign in front of it, with one that stands for work.
@@ -77,6 +78,7 @@ pub fn mark(state: &State) -> &'static str {
         State::Works(work) if work.step() == Step::Next => "◌",
         State::Works(_) => "▸",
         State::Stays(_) => "−",
+        State::Held => "!",
         _ => "✓",
     }
 }
@@ -112,13 +114,18 @@ pub fn result(items: &[Item]) -> String {
     let some = |test: fn(&State) -> bool| items.iter().filter(move |i| test(&i.state));
     let aside = some(|s| matches!(s, State::Aside));
     let size = aside.clone().map(|i| i.bytes).sum();
-    match (aside.count(), items.len()) {
+    let held = match some(|s| matches!(s, State::Held)).count() {
+        0 => String::new(),
+        n => format!(" · {n} couldn't go back"),
+    };
+    let went = match (aside.count(), items.len()) {
         (0, _) => "Nothing was set aside".into(),
         (n, all) if n < all => {
             format!("Set aside {n} of {} · {}", worktrees(all), bytes(size))
         }
         (n, _) => format!("Set aside {} · {}", worktrees(n), bytes(size)),
-    }
+    };
+    went + &held
 }
 
 /// How a command shows its progress. Only a person at a terminal needs it, and

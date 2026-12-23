@@ -58,7 +58,7 @@ Everything that takes a while reports to one record, [`Progress`](../src/progres
 
 The code that does the work reports where it is without knowing who watches, and does the same when nobody does. Three things read the record: the [working screen](../src/ui/working.rs), the list of worktrees during a scan and the line below a command. They take their words from [live](../src/live.rs), so a step is called the same everywhere.
 
-The record also carries the wish to stop. The work looks for it before each item, and between files until the item starts to move. From then on it finishes that item.
+The record also carries the wish to stop. The work looks for it before each item, and between files until the item starts to move. It also ends a question to GitHub or a look at open programs that is still waiting. From the move on, it finishes that item. A check that stopped early doesn’t count as the last one, and folders it didn’t reach stay in the queue.
 
 ## From preview to removal
 

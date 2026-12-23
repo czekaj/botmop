@@ -69,7 +69,8 @@ pub struct Facts {
     /// Until when Botmop keeps the local files of a removed worktree.
     pub until: BTreeMap<String, u64>,
     pub now: u64,
-    /// The background job is at work, so nothing can come back until it ends.
+    /// Another Botmop command is at work, so nothing can come back until it
+    /// ends.
     pub running: bool,
     pub stamp: Stamp,
     pub read: Instant,
@@ -101,18 +102,12 @@ impl Facts {
             });
         }
         let job = Job::load(&w.dir);
-        let running = job.as_ref().is_some_and(|job| {
-            // Only well after its start, so this look can't get in its way.
-            let start = clock::next(job.minute, now.saturating_sub(policy::HOUR));
-            let since = last.as_ref().is_none_or(|c| c.at < start);
-            since && now > start + 2 * job::SPARE && journal::busy(&w.dir)
-        });
         Ok(Self {
             trouble: w.system.health(&state, &w.dir, now),
+            running: state.auto.is_some() && journal::busy(&w.dir),
             state,
             last,
             job,
-            running,
             until: kept.map(|(id, c)| (id, c.at + days * DAY)).collect(),
             now,
             stamp,
@@ -511,6 +506,10 @@ pub fn repair(w: &World) -> Result<&'static str> {
     job::turn_on(&mut j, auto, &BTreeSet::new(), program, &w.system)?;
     let now = (w.now)();
     let result = maintenance::check(&mut j, &*w.host, &*w.provider, now);
+    ensure!(
+        !result.as_ref().is_ok_and(|run| run.stopped),
+        maintenance::CUT_SHORT
+    );
     record(w, now, &result)?;
     result?;
     Ok(match w.system.kind {
@@ -643,18 +642,47 @@ pub fn set_aside(facts: &Facts, aside: &[&Receipt]) -> String {
 }
 /// Until when these can come back.
 pub fn deletion(facts: &Facts, aside: &[&Receipt]) -> String {
-    let they = if aside.len() == 1 { "It's" } else { "They're" };
-    let at = aside.iter().filter_map(|r| facts.deletion(r)).max();
-    match at {
-        Some(at) => format!("{they} deleted at {}.", clock::local(at).time()),
-        None => format!("{they} deleted at the next run."),
+    let (staged, held): (Vec<&Receipt>, Vec<_>) =
+        aside.iter().partition(|r| r.phase == Phase::Staged);
+    let they = if staged.len() == 1 { "It's" } else { "They're" };
+    let times: BTreeSet<_> = staged.iter().map(|r| facts.deletion(r)).collect();
+    let mut lines = vec![];
+    match (times.first(), times.last()) {
+        _ if going(facts, aside) => {
+            let it = if staged.len() == 1 { "it" } else { "them" };
+            lines.push(format!("{BUSY} and may delete {it} now."));
+        }
+        (Some(None), Some(None)) => lines.push(format!("{they} deleted at the next run.")),
+        (Some(None), _) => lines.push(format!("{they} deleted from the next run on.")),
+        (Some(Some(first)), Some(last)) => {
+            let time = clock::local(*first).time();
+            lines.push(match *last == Some(*first) {
+                true => format!("{they} deleted at {time}."),
+                false => format!("{they} deleted from {time} on."),
+            });
+        }
+        _ => {}
     }
+    match held.len() {
+        0 => {}
+        n => lines.push(format!(
+            "{n} couldn't go back yet. The next run tries again."
+        )),
+    }
+    lines.join(" ")
+}
+const BUSY: &str = "Another Botmop command is at work";
+/// Whether the run that is at work now deletes some of these.
+fn going(facts: &Facts, aside: &[&Receipt]) -> bool {
+    let due = |r: &&Receipt| r.phase == Phase::Staged && facts.deletion(r).is_none();
+    facts.running && aside.iter().any(due)
 }
 /// How to bring them back, for a screen that takes `u` for that.
-pub fn undo(facts: &Facts) -> &'static str {
+pub fn undo(facts: &Facts, aside: &[&Receipt]) -> String {
     match facts.running {
-        true => " The hourly run is at work. Undo once it ends.",
-        false => " Press u to undo.",
+        true if going(facts, aside) => String::new(),
+        true => format!(" {BUSY}. Undo once it ends."),
+        false => " Press u to undo.".into(),
     }
 }
 /// When `left` worktrees have their turn that a person stopped before that.

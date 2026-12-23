@@ -90,6 +90,8 @@ impl Host for WithoutApps<'_> {
 fn check_idle(j: &mut Journal, p: &dyn Host, t: &Tree, additional: &Path) -> Result<Activity> {
     j.receive()?;
     let a = p.snapshot();
+    // It sees nothing when a person stops it.
+    progress::go_on()?;
     // Also catch sessions that ran during the process snapshot.
     j.receive()?;
     ensure!(
@@ -390,8 +392,9 @@ pub fn queue(
     }
     j.save()
 }
-fn queued(j: &mut Journal, p: &dyn Host, now: u64, log: &mut Vec<String>) -> Result<()> {
-    let mut ready: BTreeMap<(u64, Method), Vec<Target>> = BTreeMap::new();
+fn queued(j: &mut Journal, p: &dyn Host, now: u64, out: &mut Run) -> Result<()> {
+    let log = &mut out.log;
+    let mut ready: BTreeMap<(u64, Method), Vec<Pending>> = BTreeMap::new();
     let mut again = vec![];
     for item in std::mem::take(&mut j.data.queue) {
         let t = &item.target;
@@ -419,7 +422,7 @@ fn queued(j: &mut Journal, p: &dyn Host, now: u64, log: &mut Vec<String>) -> Res
             Ok(reason) if reason == "ready" => ready
                 .entry((item.days, item.method))
                 .or_default()
-                .push(item.target),
+                .push(item),
             other => {
                 let reason = match &other {
                     Ok(code) => policy::describe(code).into(),
@@ -431,8 +434,19 @@ fn queued(j: &mut Journal, p: &dyn Host, now: u64, log: &mut Vec<String>) -> Res
     }
     j.data.queue = again;
     j.save()?;
-    for ((days, method), targets) in ready {
+    for ((days, method), items) in ready {
+        let before = j.data.receipts.len();
+        let targets: Vec<_> = items.iter().map(|item| item.target.clone()).collect();
         log.extend(clean(j, &targets, method, days, p, now)?);
+        if progress::asked() {
+            // The ones that had no turn are still approved.
+            let went: Vec<_> = j.data.receipts[before..].iter().collect();
+            let left =
+                |item: &Pending| !went.iter().any(|r| r.output.as_ref() == Some(&item.target));
+            let left: Vec<_> = items.into_iter().filter(left).collect();
+            j.data.queue.extend(left);
+            j.save()?;
+        }
     }
     Ok(())
 }
@@ -701,8 +715,12 @@ fn stage_checkout(
     );
     // Reading the files takes a while, and so does asking GitHub. Neither
     // changes what the other finds, and nothing goes on before both are done.
+    let shown = progress::share();
     let (files, merged) = std::thread::scope(|scope| {
-        let merged = scope.spawn(|| merge_proof(t, rule, ctx.provider, now, known));
+        let merged = scope.spawn(|| {
+            let _shown = shown.unlisted();
+            merge_proof(t, rule, ctx.provider, now, known)
+        });
         let files = read_files(t, t.owner, &generated, rule, Reading::Full);
         if !merged.is_finished() {
             progress::step(Doing::GitHub);
@@ -712,6 +730,7 @@ fn stage_checkout(
             merged.join().expect("the look at the merge panicked"),
         )
     });
+    progress::go_on()?;
     ensure!(merged? == proof, "merge or files changed");
     let files = files?;
     ensure!(files.matches(&seen), "merge or files changed");
@@ -828,14 +847,24 @@ pub fn remove_checkout(
     now: u64,
 ) -> Result<String> {
     let turn = progress::turn(&plan.tree, None);
+    let before = j.data.receipts.len();
     let result = remove_reviewed(j, plan, host, now);
-    match &result {
-        Ok(_) => turn.end(Fate::Removed),
+    match (&result, j.data.receipts.get(before)) {
+        (Ok(_), _) => turn.end(Fate::Removed),
+        (Err(e), Some(r)) => turn.end(landed(r, e)),
         // It goes back to waiting for its turn.
-        Err(e) if e.to_string() == progress::STOPPED => {}
-        Err(e) => turn.end(Fate::stays(e)),
+        (Err(e), None) if e.to_string() == progress::STOPPED => {}
+        (Err(e), None) => turn.end(Fate::stays(e)),
     }
     result
+}
+/// What became of one that moved before a check failed.
+fn landed(r: &Receipt, e: &anyhow::Error) -> Fate {
+    match r.phase {
+        Phase::Staged => Fate::Aside,
+        _ if r.pending() => Fate::Held,
+        _ => Fate::stays(e),
+    }
 }
 fn remove_reviewed(j: &mut Journal, plan: Checkout, host: &dyn Host, now: u64) -> Result<String> {
     let t = &plan.tree;
@@ -856,11 +885,13 @@ fn remove_reviewed(j: &mut Journal, plan: Checkout, host: &dyn Host, now: u64) -
         ..Default::default()
     };
     progress::step(Doing::Count);
+    let seen = host.snapshot();
+    progress::go_on()?;
     let (reasons, _, stamp, _) = inventory::worktree(
         t,
         &options,
         &j.data,
-        &host.snapshot(),
+        &seen,
         &AtomicBool::new(false),
         |_, _, _, _| {},
     )?;
@@ -929,15 +960,6 @@ fn remove_reviewed(j: &mut Journal, plan: Checkout, host: &dyn Host, now: u64) -
     };
     finish_checkout(j, i, &current, &checks, (before, ended), now)?;
     Ok(id)
-}
-/// Says how a turn ended, wherever the code after it leaves.
-struct Ending(Option<(progress::Turn, Fate)>);
-impl Drop for Ending {
-    fn drop(&mut self) {
-        if let Some((turn, fate)) = self.0.take() {
-            turn.end(fate);
-        }
-    }
 }
 /// Whether a worktree that was moved aside is as unused as it was then.
 ///
@@ -1480,7 +1502,12 @@ pub struct Run {
     pub waiting: Vec<Waiting>,
     /// What keeps the setting from checking everything it covers.
     pub problems: Vec<String>,
+    /// A person or the system asked it to stop, so some had no turn.
+    pub stopped: bool,
 }
+/// Why a check ended early.
+pub const CUT_SHORT: &str =
+    "Stopped before everything had its turn. The next run goes on with the rest";
 impl Run {
     fn problem(&mut self, code: &str) {
         let text = policy::describe(code).to_string();
@@ -1566,7 +1593,10 @@ pub fn check(j: &mut Journal, p: &dyn Host, provider: &dyn Provider, now: u64) -
             run.log.push(auto::undo(j, i, None, now));
             continue;
         }
-        if r.phase == Phase::Staged && now >= r.due() && !progress::asked() {
+        if r.phase == Phase::Staged && now >= r.due() {
+            if progress::asked() {
+                continue;
+            }
             let id = r.id.clone();
             if r.auto() && !steady {
                 // Its undo hour may have passed while the computer slept.
@@ -1589,26 +1619,24 @@ pub fn check(j: &mut Journal, p: &dyn Host, provider: &dyn Provider, now: u64) -
             let turn = progress::turn(&r.tree, None);
             turn.weighs(r.bytes.unwrap_or(0));
             progress::moving();
-            let purged = purge(j, i, &past_apps);
-            let fate = purged.as_ref().map_or_else(Fate::stays, |()| Fate::Removed);
-            if let Err(e) = purged {
-                let _end = Ending(Some((turn, fate)));
+            if let Err(e) = purge(j, i, &past_apps) {
                 if j.data.receipts[i].auto() {
                     auto::failed(j, i, &e, now, &mut run)?;
-                    continue;
+                } else {
+                    if j.data.receipts[i].phase == Phase::Staged {
+                        j.mark(i, Phase::Held, now)?
+                    }
+                    run.log.push(format!("{id}  Held · {}", policy::reason(&e)));
                 }
-                if j.data.receipts[i].phase == Phase::Staged {
-                    j.mark(i, Phase::Held, now)?
-                }
-                run.log.push(format!("{id}  Held · {}", policy::reason(&e)));
+                turn.end(landed(&j.data.receipts[i], &e));
             } else {
-                turn.end(fate);
+                turn.end(Fate::Removed);
                 run.log
                     .push(format!("{id}  Removed checkout · branch kept"))
             }
         }
     }
-    queued(j, p, now, &mut run.log)?;
+    queued(j, p, now, &mut run)?;
     auto::run(j, &past_apps, &mut run)?;
     let log = &mut run.log;
     for rule in j.data.rules.clone() {
@@ -1644,7 +1672,13 @@ pub fn check(j: &mut Journal, p: &dyn Host, provider: &dyn Provider, now: u64) -
             if progress::asked() {
                 continue;
             }
+            let before = j.data.receipts.len();
             if let Err(e) = run_rule(j, &rule, &t, ctx, log) {
+                if progress::asked() && j.data.receipts.len() == before {
+                    // Stopping may be all that is behind this, so the time it
+                    // was quiet still counts.
+                    continue;
+                }
                 j.data.watches.retain(|k, _| !k.starts_with(&key));
                 log.push(format!("{}  Skipped · {}", t.id(), policy::reason(&e)));
             }
@@ -1652,6 +1686,11 @@ pub fn check(j: &mut Journal, p: &dyn Host, provider: &dyn Provider, now: u64) -
         j.data
             .watches
             .retain(|k, _| !k.starts_with(&rule.id) || live.iter().any(|a| k.starts_with(a)));
+    }
+    // The next check can't go on from one that didn't see everything.
+    run.stopped = progress::asked();
+    if !run.stopped {
+        j.data.last_run = Some(now);
     }
     auto::end(j, now, &mut run)?;
     Ok(run)
