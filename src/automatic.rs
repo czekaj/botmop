@@ -627,7 +627,9 @@ pub fn did(c: &Check) -> String {
     let text = some
         .map(|(n, what)| format!("{n} {what}"))
         .collect::<Vec<_>>();
-    if text.is_empty() {
+    if text.is_empty() && c.events.iter().any(|e| e == maintenance::CUT_SHORT) {
+        "Stopped early".into()
+    } else if text.is_empty() {
         "Nothing to remove".into()
     } else {
         text.join(", ")
@@ -688,7 +690,10 @@ pub fn undo(facts: &Facts, aside: &[&Receipt]) -> String {
 /// When `left` worktrees have their turn that a person stopped before that.
 pub fn rest(facts: &Facts, left: usize) -> Option<String> {
     let when = match facts.next().filter(|_| facts.cron().is_none()) {
-        Some(at) => format!("at {}", clock::local(at).time()),
+        Some(at) => {
+            let at = maintenance::goes_on(&facts.state, at);
+            format!("at {}", clock::local(at).time())
+        }
         None => "at the next run".into(),
     };
     match left {

@@ -14,7 +14,7 @@ use botmop::{
     git::Owner,
     inventory::Row,
     job::{Job, Kind},
-    journal::{Auto, Project, Receipt, Waiting},
+    journal::{self, Auto, Project, Receipt, Waiting},
     maintenance::{self, Goes, Looked, Step},
     policy::{self, DAY},
     progress::{self as work, Progress, Size, State},
@@ -507,8 +507,10 @@ impl Automatic {
             {
                 self.looked = Instant::now();
                 let old = self.facts.read.elapsed() > Duration::from_secs(30);
-                // Undo comes back as soon as the other command ends.
-                if old || self.facts.running || stamp(&self.world.dir) != self.facts.stamp {
+                // Undo goes and comes back with another command.
+                let busy = self.on() && journal::busy(&self.world.dir);
+                let other = busy != self.facts.running;
+                if old || other || stamp(&self.world.dir) != self.facts.stamp {
                     self.facts = Facts::read(&self.world)?;
                 }
             }
@@ -982,7 +984,7 @@ impl Automatic {
             View::Review(r) => r.draw(f, area, t, world),
             View::Work(place) => {
                 if let Some(work) = &self.work {
-                    work.draw(f, area, t, place, motion)
+                    work.draw(f, area, t, place, &self.facts.state, motion)
                 }
             }
             View::Ended(_) => self.draw_ended(f, area, t),
@@ -1279,10 +1281,20 @@ impl Review {
     }
 }
 impl Work {
-    fn draw(&self, f: &mut Frame, area: Rect, t: Theme, place: &mut Place, motion: bool) {
+    /// `before` is what Botmop had written down when this began.
+    fn draw(
+        &self,
+        f: &mut Frame,
+        area: Rect,
+        t: Theme,
+        place: &mut Place,
+        before: &journal::State,
+        motion: bool,
+    ) {
         // Without the line for cron, nothing starts the job.
         let job = self.job.as_ref().filter(|j| j.kind != Kind::Cron);
-        let next = job.map(|j| clock::local(clock::next(j.minute, botmop::now())).time());
+        let next = job.map(|j| clock::next(j.minute, botmop::now()));
+        let next = next.map(|at| clock::local(maintenance::goes_on(before, at)).time());
         let next = match next {
             Some(at) => format!("The rest goes on at {at}."),
             None => "The rest goes on at the next run.".into(),

@@ -20,7 +20,7 @@ use crate::{
     provider::Provider,
 };
 use anyhow::{Context, Result, bail, ensure};
-pub use auto::{Goes, Looked, Step, first, hand_over, preview, put_back, turn_off};
+pub use auto::{Goes, Looked, Step, first, goes_on, hand_over, preview, put_back, turn_off};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
@@ -417,7 +417,13 @@ fn queued(j: &mut Journal, p: &dyn Host, now: u64, out: &mut Run) -> Result<()> 
                 .context("folder changed since approval")?;
             Ok(output.reason.clone())
         };
-        match check() {
+        let found = check();
+        if progress::asked() {
+            // Stopping may be all that is behind this, so it's still approved.
+            again.push(item);
+            continue;
+        }
+        match found {
             Ok(reason) if reason == "app_open" => again.push(item),
             Ok(reason) if reason == "ready" => ready
                 .entry((item.days, item.method))
@@ -1673,6 +1679,8 @@ pub fn check(j: &mut Journal, p: &dyn Host, provider: &dyn Provider, now: u64) -
                 continue;
             }
             let before = j.data.receipts.len();
+            // It isn't on the list, but once it moves, stopping has to wait.
+            let _work = progress::share().unlisted();
             if let Err(e) = run_rule(j, &rule, &t, ctx, log) {
                 if progress::asked() && j.data.receipts.len() == before {
                     // Stopping may be all that is behind this, so the time it

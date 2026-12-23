@@ -3632,19 +3632,70 @@ fn an_approved_cleanup_looks_past_an_agent_app_that_is_only_open() {
     let log = maintenance::run(&mut f.j, &Idle, &provider, f.now + 2).unwrap();
     assert!(!f.tree.path.join("dist").exists(), "{log:?}");
 }
+/// Asks for a stop at the given look at what runs.
+struct Stops(Arc<Progress>, Cell<usize>);
+impl Host for Stops {
+    fn snapshot(&self) -> Activity {
+        self.1.set(self.1.get().saturating_sub(1));
+        if self.1.get() == 0 {
+            self.0.stop.store(true, Relaxed);
+        }
+        let mut a = Activity::default();
+        // The programs that would tell are cut off then.
+        a.unavailable = progress::look_on().is_err();
+        a
+    }
+}
 #[test]
-fn stopping_a_run_keeps_what_was_approved() {
-    /// Asks for a stop at the given look at what runs.
-    struct Stops(Arc<Progress>, Cell<usize>);
-    impl Host for Stops {
-        fn snapshot(&self) -> Activity {
-            self.1.set(self.1.get().saturating_sub(1));
-            if self.1.get() == 0 {
-                self.0.stop.store(true, Relaxed);
-            }
-            Activity::default()
+fn stopping_a_run_lets_a_rule_finish_what_it_moves() {
+    let mut partway = [0; 2];
+    for look in 1.. {
+        let mut f = Fixture::new();
+        f.enroll(Action::Merged {
+            remote: Remote {
+                name: "test/app".into(),
+                id: 1,
+            },
+            base: "main".into(),
+            prefix: "agent/".into(),
+            existing: true,
+            generated: true,
+            agents: None,
+            local: false,
+            ignored: false,
+        });
+        let provider = Local {
+            merged: f.now,
+            failed: AtomicBool::new(false),
+        };
+        for hour in 0..24 {
+            maintenance::run(&mut f.j, &Idle, &provider, f.now + hour * HOUR).unwrap();
+        }
+        let progress: Arc<Progress> = Arc::default();
+        let shown = progress::show(&progress);
+        let host = Stops(progress.clone(), Cell::new(look));
+        let now = f.now + 24 * HOUR;
+        let run = maintenance::check(&mut f.j, &host, &provider, now).unwrap();
+        drop(shown);
+        // It's either still in its place or safely aside.
+        let staged = !f.tree.path.exists();
+        partway[usize::from(staged)] += usize::from(run.stopped);
+        assert_eq!(
+            staged,
+            !f.j.data.receipts.is_empty(),
+            "look {look}: {run:?}"
+        );
+        // The days it was quiet still count.
+        maintenance::run(&mut f.j, &Idle, &provider, now + 60).unwrap();
+        assert_eq!(f.j.data.receipts[0].phase, Phase::Staged, "look {look}");
+        if !run.stopped {
+            break;
         }
     }
+    assert!(partway.iter().all(|n| *n > 0), "{partway:?}");
+}
+#[test]
+fn stopping_a_run_keeps_what_was_approved() {
     let provider = Local {
         merged: 0,
         failed: AtomicBool::new(true),
@@ -3664,17 +3715,25 @@ fn stopping_a_run_keeps_what_was_approved() {
         let run = maintenance::check(&mut f.j, &host, &provider, f.now + 1).unwrap();
         drop(shown);
         let there = |t: &&Target| t.path().exists();
-        let left: Vec<_> = targets.iter().filter(there).cloned().collect();
+        let mut left: Vec<_> = targets.iter().filter(there).cloned().collect();
+        left.sort_by_key(|t| t.path());
         let queue = journal::load(&f.j.dir).unwrap().queue;
-        let queue: Vec<_> = queue.into_iter().map(|item| item.target).collect();
+        let mut queue: Vec<_> = queue.into_iter().map(|item| item.target).collect();
+        queue.sort_by_key(|t| t.path());
         assert_eq!(queue, left, "stopped at look {look}: {run:?}");
         // Only a whole check counts as one.
         assert_eq!(run.stopped, f.j.data.last_run.is_none());
+        let stopped = run.stopped;
+        let mut check = job::check(&f.j.dir, f.now + 1, &Ok(run));
+        job::finish(&f.j.dir, &mut check, |_| false).unwrap();
+        let log = fs::read_to_string(f.j.dir.join("log.txt")).unwrap();
+        assert_eq!(log.contains("Stopped before everything"), stopped);
+        assert!(!log.contains("Nothing to remove"), "{log}");
         partway += usize::from(!left.is_empty() && left.len() < targets.len());
         maintenance::run(&mut f.j, &Idle, &provider, f.now + 2).unwrap();
         assert!(!targets.iter().any(|t| t.path().exists()));
         assert!(f.j.data.queue.is_empty() && f.j.data.last_run == Some(f.now + 2));
-        if !run.stopped {
+        if !stopped {
             break;
         }
     }
