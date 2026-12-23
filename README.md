@@ -40,6 +40,8 @@ Run `botmop` to start. The list updates as each worktree is checked.
 
 ![Three finished worktrees go now. After that, Botmop checks every hour for worktrees that are merged, unused and quiet for three days.](docs/media/automatic-review.png)
 
+You see each worktree go, with what Botmop is doing to it. Quit any time, and the next hourly run goes on with the rest.
+
 **From then on, Botmop checks every hour.** It removes Codex and Claude Code worktrees that are merged, unused and quiet for three days. Worktrees with local changes, a `.env` file, a key or a database wait for you. Your branches stay.
 
 - **Undo:** press `a`, then `u`, in the hour before a worktree is deleted.
