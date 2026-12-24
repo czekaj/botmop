@@ -111,11 +111,11 @@ On first use, press Space to clear **Save as my default** if you want to choose 
 
 ## Confirm the paths
 
-Read the full paths, then type `TRASH` or `CLEAN` as shown. The review expires after 15 minutes. Botmop rechecks each folder before moving it. The screen names the folder it is on and counts them.
+Read the full paths, then type `TRASH` or `CLEAN` as shown. The review expires after 15 minutes. Botmop rechecks each folder before moving it.
 
 The review flags unmerged commits and any Git checks still running. The cleanup removes only the listed folders.
 
-Press `q` or Ctrl-C to stop a cleanup. Botmop finishes a folder it has already moved and leaves the others as they were.
+The list shows how far each folder is and what became of it. Press `q` or Ctrl-C to stop a cleanup. Botmop finishes a folder it has already moved and leaves the others as they were.
 
 ![Sample permanent cleanup receipt showing the two folder paths, receipt IDs and 1.26 GB freed](media/cleanup.png)
 
@@ -127,7 +127,7 @@ Use the receipt ID from `botmop history` to [restore a folder from Trash](safety
 botmop clean --repo . --yes --delete --when-quiet
 ```
 
-Scripted cleanup holds worktrees owned by an open agent app. On Linux, an agent app can hide its open files, and Botmop then holds every worktree until the app quits. With `--when-quiet`, Botmop cleans eligible folders without prompting and queues the held ones for up to 24 hours. It cancels an entry if the checkout or files change, a check fails or approval expires.
+Scripted cleanup holds worktrees owned by an open agent app. On Linux, an agent app can hide its open files, and Botmop then holds every worktree until the app quits. With `--when-quiet`, Botmop cleans eligible folders without prompting and queues the held ones for up to 24 hours. It cancels an entry if the checkout or files change, a check fails or approval expires. If a run has to stop partway through a queued folder, the queued ones after it stay queued. If Botmop is killed during a run, choose the folders it didn’t reach again.
 
 Check the queue with `botmop status`. After quitting the app, run `botmop run` or wait for your next scheduled check on [macOS](rules.md#schedule-on-macos) or [Linux](rules.md#schedule-on-linux). **This processes all queued folders and enabled rules.** The queue doesn’t start a timer. Use `botmop pause` to cancel the whole queue and pause automation.
 

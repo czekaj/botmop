@@ -14,7 +14,8 @@
 use crate::{
     artifact,
     disk::{self, Entry, Manifest, Reading},
-    git::Tree,
+    git::{self, Tree},
+    progress,
 };
 use anyhow::{Result, ensure};
 use std::{
@@ -27,7 +28,6 @@ use std::{
 const FOLDERS: [&str; 2] = [".claude", ".claude/.cc-writes"];
 const SETTINGS: &str = ".claude/settings.local.json";
 const PACKAGES: &str = "node_modules";
-const REPOSITORY: [&str; 3] = ["HEAD", "objects", "refs"];
 const FINDER: &str = ".DS_Store";
 /// How Finder starts that file.
 const SIGNATURE: &[u8] = b"\0\0\0\x01Bud1";
@@ -38,8 +38,10 @@ const FINDER_LIMIT: u64 = 16 * 1024 * 1024;
 /// it is in, as in 0.3.6, so a worktree that 0.3.6 set aside still matches.
 pub fn find(t: &Tree) -> Result<Manifest> {
     let mut found = Manifest::default();
-    for rel in FOLDERS.into_iter().chain([SETTINGS, PACKAGES]) {
-        if !t.files(&t.path.join(rel))?.is_empty() {
+    let places = [FOLDERS[0], FOLDERS[1], SETTINGS, PACKAGES];
+    let tracked = t.tracked_at(&places)?;
+    for rel in places {
+        if tracked.iter().any(|file| file.starts_with(rel)) {
             continue;
         }
         found.entries.extend(entry(t, Path::new(rel)));
@@ -75,6 +77,7 @@ pub fn ignored(
         generated.contains_key(rel) || carried.entries.iter().any(|e| e.relative == rel)
     };
     let mut found = Manifest::default();
+    let (mut outline, mut files) = (blake3::Hasher::new(), vec![]);
     for top in t.ignored_files()? {
         let mut walk = walkdir::WalkDir::new(t.path.join(top))
             .follow_root_links(false)
@@ -89,9 +92,7 @@ pub fn ignored(
                 }
                 continue;
             }
-            let part = REPOSITORY.iter().any(|name| rel.ends_with(name));
-            let inside = part && e.path().parent().is_some_and(repository);
-            ensure!(!inside, "incomplete");
+            ensure!(!git::repository(e.path()), git::NESTED);
             // An empty folder holds no data, whatever its name.
             let package = !m.is_dir() && rel.iter().any(|part| part == PACKAGES);
             ensure!(!package, "unverified_packages");
@@ -105,39 +106,45 @@ pub fn ignored(
                 "unsafe_entry"
             );
             let link = m.is_symlink().then(|| disk::read_link(e.path()));
+            let link = link.transpose()?;
+            disk::trace(&mut outline, false, rel, &m, link.as_ref())?;
             found.entries.push(Entry {
                 relative: rel.into(),
                 directory: m.is_dir(),
-                link: link.transpose()?,
+                link,
                 shared: false,
                 mtime: m.mtime(),
-                digest: if m.is_file() && reading == Reading::Full {
-                    disk::digest(e.path())?
-                } else {
-                    String::new()
-                },
+                digest: String::new(),
                 identity: (&m).into(),
             });
+            files.push(m);
         }
     }
+    if reading == Reading::Full {
+        disk::read_found(&t.path, &mut found.entries, &files)?;
+    }
+    found.outline = disk::traced(&outline);
     recorded(found)
 }
 /// Add the files that Finder left to the ones that go along. Git may list one
 /// as ignored only because of someone's personal rules, and it goes too. A
-/// file with that name that doesn't start as Finder's does isn't added.
+/// file with that name that doesn't start as Finder's does isn't added. Each
+/// is read whole, so what goes later is what had the signature.
 pub fn finder(
     t: &Tree,
     generated: &BTreeMap<PathBuf, String>,
     carried: &Manifest,
     mut found: Manifest,
 ) -> Result<Manifest> {
-    let mut left = vec![];
+    let (mut left, mut outline) = (vec![], blake3::Hasher::new());
+    outline.update(found.outline.as_bytes());
     for top in t.untracked()? {
         let mut walk = walkdir::WalkDir::new(t.path.join(top))
             .follow_root_links(false)
             .sort_by_file_name()
             .into_iter();
         while let Some(e) = walk.next() {
+            progress::go_on()?;
             let e = e?;
             let rel = e.path().strip_prefix(&t.path)?;
             if e.file_type().is_dir() {
@@ -161,6 +168,9 @@ pub fn finder(
             if !text.starts_with(SIGNATURE) {
                 continue;
             }
+            progress::expect(text.len() as u64);
+            progress::read(text.len() as u64);
+            disk::trace(&mut outline, false, rel, &m, None)?;
             left.push(Entry {
                 relative: rel.into(),
                 directory: false,
@@ -177,6 +187,7 @@ pub fn finder(
         return Ok(found);
     }
     found.entries.extend(left);
+    found.outline = disk::traced(&outline);
     recorded(found)
 }
 /// Whether an ignored file or folder holds local data or credentials, going
@@ -198,11 +209,6 @@ pub fn holds(t: &Tree, top: &Path, reports: bool) -> Result<bool> {
 fn personal(rel: &Path, reports: bool) -> bool {
     rel.ancestors()
         .any(|p| artifact::suspect(p) && !built(p, rel) && !(reports && artifact::report(p)))
-}
-/// What Git itself looks for in a repository, which needs no `.git` around it.
-fn repository(dir: &Path) -> bool {
-    let [head, folders @ ..] = REPOSITORY.map(|name| dir.join(name));
-    !disk::vacant(&head) && folders.iter().all(|folder| folder.is_dir())
 }
 /// Wrangler keeps local databases in `.wrangler`, so that name means data.
 /// What it bundles in `tmp` isn't data, and neither is the file that tells it

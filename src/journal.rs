@@ -8,16 +8,18 @@ use crate::{
     git::{self, Owner, Tree},
     job,
     policy::{UNDO, Watch},
+    progress,
     provider::{Merge, Remote},
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::{self, DirBuilder, File, Metadata},
+    fs::{self, DirBuilder, File, Metadata, TryLockError},
     io::{Read, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -321,6 +323,9 @@ pub struct Retirement {
     /// Build and package folders that go with the worktree.
     #[serde(default)]
     pub generated: BTreeMap<PathBuf, String>,
+    /// Other caches go too, and the copy of the local files leaves them out.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub caches: bool,
     pub recovery_ref: String,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -359,6 +364,17 @@ pub struct Receipt {
     /// The estimated space of a whole worktree.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bytes: Option<u64>,
+    /// The worktree that a restore made again from the commit: its folder and
+    /// the one Git has for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remade: Option<(Identity, Identity)>,
+    /// How long the computer had been awake when the undo hour began.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub awake: Option<Awake>,
+    /// Someone asked to have this back. That is noted before anything moves,
+    /// so whoever finds it still pending can finish it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub wanted: bool,
 }
 impl Receipt {
     /// Whether the automatic setting took this, not a person or a rule.
@@ -366,9 +382,15 @@ impl Receipt {
         let grant = self.retirement.as_ref().and_then(|r| r.grant.as_ref());
         grant.is_some_and(|id| id.starts_with(AUTO))
     }
-    /// From when a check may delete what is set aside.
-    pub fn due(&self) -> u64 {
-        self.changed + UNDO
+    /// From when a check may delete what is set aside, as it looks at `now`.
+    /// Nobody can undo while the computer sleeps, so that doesn't count.
+    pub fn due(&self, now: u64, awake: &Awake) -> u64 {
+        let up = self.awake.as_ref().map_or(UNDO, |then| awake.since(then));
+        let hour = self.changed + UNDO;
+        match UNDO.saturating_sub(up) {
+            0 => hour,
+            left => hour.max(now + left),
+        }
     }
     pub fn source(&self) -> PathBuf {
         self.output
@@ -380,6 +402,22 @@ impl Receipt {
             self.phase,
             Phase::Removed | Phase::Trashed | Phase::Restored
         )
+    }
+    /// Whether the cleanup stopped before anything moved. `dir` is where Botmop
+    /// sets things aside.
+    pub fn untouched(&self, dir: &Path) -> bool {
+        let aside = !disk::vacant(&dir.join(&self.id));
+        self.phase == Phase::Intent && !aside && !disk::vacant(&self.source())
+    }
+    /// Whether the very folder that Botmop took is back where it was. The phase
+    /// doesn't say so yet when whoever brought it back was stopped right then.
+    pub fn in_place(&self) -> bool {
+        let is = |path: &Path, id: &Identity| disk::identity(path).is_ok_and(|at| at == *id);
+        let t = &self.tree;
+        match &self.output {
+            Some(folder) => is(&folder.path(), &folder.root_id),
+            None => is(&t.path, &t.root_id) && is(&t.admin, &t.admin_id),
+        }
     }
 }
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -500,11 +538,68 @@ impl State {
     }
 }
 
+/// The right to change what Botmop keeps. Only one command has it at a time.
+///
+/// A run can take a long time. It lets go whenever it only reads, and makes way
+/// between two files that it deletes, so that someone can bring a worktree back
+/// meanwhile. Three files carry the locks, and the system drops those when a
+/// command ends in any way:
+///
+/// - `lock` is the right to write. Every version of Botmop goes by it.
+/// - `run` is held for as long as a command goes on, also while it reads, so
+///   that only an undo can come in between.
+/// - `undo` is held by whoever brings something back, from before it waits for
+///   `lock`. The run sees that and makes way.
 pub struct Journal {
     pub dir: PathBuf,
     pub data: State,
-    _lock: File,
+    lock: Lock,
+    part: Part,
+    /// The receipt that this command works on.
+    at: Option<usize>,
+    /// The journal as this last read or wrote it.
+    seen: Option<(Identity, Stamp)>,
+    /// Why nothing may be written or deleted. That is so from the moment this
+    /// lets go of `lock` until it has it again and has read the journal again.
+    /// When either fails, it stays so.
+    broken: Option<&'static str>,
 }
+enum Part {
+    Run { _run: Lock, undo: Lock },
+    Undo { _undo: Lock },
+}
+/// An open file whose lock ends when this goes. Closing the file isn't enough:
+/// when this process is starting a program at that moment, its copy of the open
+/// file keeps the lock until that program runs. Others would read that as a
+/// Botmop command that is still at work.
+#[derive(Debug)]
+pub struct Lock(File);
+impl std::ops::Deref for Lock {
+    type Target = File;
+    fn deref(&self) -> &File {
+        &self.0
+    }
+}
+impl Drop for Lock {
+    fn drop(&mut self) {
+        // This ends the lock for every copy of the open file.
+        self.0.unlock().ok();
+    }
+}
+/// Ends the work on a worktree that someone brought back meanwhile.
+pub const BROUGHT_BACK: &str = "brought_back";
+/// Ends everything, because nobody knows what someone else wrote meanwhile.
+pub const LOST: &str =
+    "Botmop couldn't read its records again, so it stopped before changing anything else";
+/// How long an undo waits for a run to make way. The longest step of a run
+/// that can't stop halfway is Git removing a large worktree.
+const UNDO_WAITS: Duration = Duration::from_secs(if cfg!(test) { 5 } else { 60 });
+/// The same for a command that doesn't know about undo, such as an earlier
+/// Botmop.
+const OTHERS_WAIT: Duration = Duration::from_secs(3);
+const LOCK: &str = "lock";
+const RUN: &str = "run";
+const UNDO_ASKS: &str = "undo";
 pub fn location() -> Result<PathBuf> {
     let path = std::env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
@@ -536,14 +631,10 @@ fn prepare(dir: &Path) -> Result<()> {
     DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
     validate(dir)
 }
-fn private(path: &Path) -> Result<File> {
-    Ok(File::options()
-        .read(true)
-        .append(true)
-        .create(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .mode(0o600)
-        .open(path)?)
+fn private(path: &Path) -> Result<Lock> {
+    let mut options = File::options();
+    options.read(true).append(true).create(true).mode(0o600);
+    Ok(Lock(options.custom_flags(libc::O_NOFOLLOW).open(path)?))
 }
 
 /// Replace a private file in one step.
@@ -598,9 +689,9 @@ pub struct Waiting {
 impl Check {
     const FILE: &str = "last-check.json";
     /// Wait until no other run is between reading the last check and saving
-    /// its own. It's this one's turn until the file is dropped.
-    pub fn turn(dir: &Path) -> Result<File> {
-        let turn = File::open(dir)?;
+    /// its own. It's this one's turn until the lock is dropped.
+    pub fn turn(dir: &Path) -> Result<Lock> {
+        let turn = Lock(File::open(dir)?);
         turn.lock()?;
         Ok(turn)
     }
@@ -643,8 +734,45 @@ pub struct Event {
     pub start: bool,
     pub at: u64,
 }
+/// Whether another Botmop command is at work now.
+pub fn busy(dir: &Path) -> bool {
+    held(dir, RUN) || held(dir, LOCK)
+}
+fn held(dir: &Path, name: &str) -> bool {
+    let lock = File::open(dir.join(name)).map(Lock);
+    lock.is_ok_and(|lock| soon(|| lock.try_lock_shared()).is_err())
+}
+/// Try to get a lock for so long. False when someone else still has it.
+fn within(time: Duration, get: impl Fn() -> std::result::Result<(), TryLockError>) -> Result<bool> {
+    let from = Instant::now();
+    loop {
+        match get() {
+            Ok(()) => return Ok(true),
+            Err(TryLockError::Error(e)) => return Err(e.into()),
+            Err(TryLockError::WouldBlock) if from.elapsed() >= time => return Ok(false),
+            Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(10)),
+        }
+    }
+}
+/// Whether an open lock is still the one that others find in the folder. Turning
+/// Botmop off for good deletes the folder.
+fn stands(dir: &Path, name: &str, lock: &File) -> bool {
+    let (open, there) = (lock.metadata(), fs::symlink_metadata(dir.join(name)));
+    matches!((open, there), (Ok(a), Ok(b)) if Identity::from(&a) == Identity::from(&b))
+}
+/// Try to get the lock a few times. Asking whether it's free takes it for a
+/// moment, and so does starting a program.
+fn soon<E>(get: impl Fn() -> std::result::Result<(), E>) -> std::result::Result<(), E> {
+    for _ in 0..5 {
+        if get().is_ok() {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    get()
+}
 /// The lock is held only while reading or writing events.
-fn events(dir: &Path) -> Result<File> {
+fn events(dir: &Path) -> Result<Lock> {
     let log = private(&dir.join("sessions.jsonl"))?;
     log.lock()?;
     Ok(log)
@@ -653,7 +781,7 @@ pub fn record(dir: &Path, event: &Event) -> Result<()> {
     prepare(dir)?;
     let mut line = serde_json::to_vec(event)?;
     line.push(b'\n');
-    events(dir)?.write_all(&line)?;
+    (&*events(dir)?).write_all(&line)?;
     Ok(())
 }
 /// Read the state with the events that the journal doesn't have yet.
@@ -694,14 +822,25 @@ fn read(dir: &Path) -> Result<State> {
     for r in &mut state.receipts {
         ensure!(receipt_id(&r.id), "invalid receipt");
         // The folder itself goes last. If it's gone, Botmop only stopped
-        // before it could save the result.
-        if r.phase == Phase::Removing && disk::vacant(&dir.join(&r.id)) {
+        // before it could save the result. One that is back in its place didn't
+        // go. Then someone who brought it back was stopped. A new build can
+        // have the number of the old folder, because Linux uses those again.
+        // It has no pin, and one that someone brings back gets that first.
+        let pinned = r.output.is_none() || state.pins.contains(&r.tree.id());
+        let gone = || disk::vacant(&dir.join(&r.id)) && !(pinned && r.in_place());
+        if r.phase == Phase::Removing && gone() {
             r.phase = Phase::Removed;
         }
     }
     Ok(state)
 }
 const JOURNAL: &str = "journal.json";
+const WRITING: &str = "another Botmop command is writing state";
+/// Tells one version of the journal from another. Each has its own file.
+fn version(dir: &Path) -> Option<(Identity, Stamp)> {
+    let m = fs::symlink_metadata(dir.join(JOURNAL)).ok()?;
+    Some(((&m).into(), (&m).into()))
+}
 /// The other files that Botmop keeps beside it, and one that Finder leaves.
 const FILES: [&str; 13] = [
     "last-check.json",
@@ -730,6 +869,7 @@ impl Journal {
         !disk::vacant(&path) && !disk::read(&path, 16).is_ok_and(|text| text == b"false")
     }
     pub(crate) fn off_done(&self) -> Result<()> {
+        self.usable()?;
         if self.off_asked() {
             store(&self.dir, OFF, &false)?;
         }
@@ -737,21 +877,177 @@ impl Journal {
     }
     /// Every file change needs an open journal.
     pub fn open(dir: PathBuf) -> Result<Self> {
-        prepare(&dir)?;
-        let lock = private(&dir.join("lock"))?;
-        lock.try_lock()
-            .context("another Botmop command is writing state")?;
-        let data = read(&dir)?;
+        loop {
+            prepare(&dir)?;
+            let run = private(&dir.join(RUN))?;
+            soon(|| run.try_lock()).context(WRITING)?;
+            let (lock, undo) = (private(&dir.join(LOCK))?, private(&dir.join(UNDO_ASKS))?);
+            let from = Instant::now();
+            loop {
+                let asked = held(&dir, UNDO_ASKS);
+                if soon(|| lock.try_lock()).is_ok() {
+                    break;
+                }
+                // Someone who brings something back is done in a moment.
+                let wait = asked || held(&dir, UNDO_ASKS);
+                ensure!(wait && from.elapsed() < UNDO_WAITS, WRITING);
+            }
+            if stands(&dir, RUN, &run) && stands(&dir, LOCK, &lock) {
+                return Self::begin(dir, lock, Part::Run { _run: run, undo });
+            }
+        }
+    }
+    /// Open the journal to bring something back. A run makes way for this, and
+    /// goes on once it's over.
+    pub fn open_to_undo(dir: PathBuf) -> Result<Self> {
+        let from = Instant::now();
+        loop {
+            prepare(&dir)?;
+            let (lock, undo) = (private(&dir.join(LOCK))?, private(&dir.join(UNDO_ASKS))?);
+            let left = || UNDO_WAITS.saturating_sub(from.elapsed());
+            // Another undo goes first.
+            ensure!(within(left(), || undo.try_lock())?, WRITING);
+            while !within(OTHERS_WAIT.min(left()), || lock.try_lock())? {
+                ensure!(held(&dir, RUN) && !left().is_zero(), WRITING);
+            }
+            if stands(&dir, UNDO_ASKS, &undo) && stands(&dir, LOCK, &lock) {
+                return Self::begin(dir, lock, Part::Undo { _undo: undo });
+            }
+        }
+    }
+    fn begin(dir: PathBuf, lock: Lock, part: Part) -> Result<Self> {
         let mut journal = Self {
+            data: read(&dir)?,
+            seen: version(&dir),
+            at: None,
+            broken: None,
             dir,
-            data,
-            _lock: lock,
+            lock,
+            part,
         };
         journal.receive()?;
         Ok(journal)
     }
+    /// Do something that only reads. Someone may bring a worktree back
+    /// meanwhile, so everything that `work` saw can be out of date. This fails
+    /// when it was the worktree that the caller works on.
+    ///
+    /// Whatever changed in `data` has to be saved before, because this may read
+    /// it again.
+    ///
+    /// This is the only place that lets go of the lock. When it can't get that
+    /// back, or can't read the journal, this and everything after it fails.
+    pub fn apart<T>(&mut self, work: impl FnOnce(&State) -> T) -> Result<T> {
+        self.usable()?;
+        debug_assert!(self.saved(), "a change wasn't saved before letting go");
+        let Part::Run { undo, .. } = &self.part else {
+            return Ok(work(&self.data));
+        };
+        self.broken = Some(LOST);
+        self.lock.unlock().context(LOST)?;
+        let result = work(&self.data);
+        // One that waits or is at work goes first.
+        let locked = undo.lock_shared().and_then(|()| self.lock.lock());
+        // Others can go on even when this one can't.
+        let let_go = undo.unlock();
+        locked.and(let_go).context(LOST)?;
+        self.catch_up()?;
+        Ok(result)
+    }
+    /// Let someone who waits bring a worktree back now. As with `apart`,
+    /// everything has to be saved, and this fails when it was the worktree that
+    /// the caller works on.
+    pub fn make_way(&mut self) -> Result<()> {
+        self.usable()?;
+        // Between two files of one worktree, this would take too long.
+        debug_assert!(self.at.is_some() || self.saved(), "a change wasn't saved");
+        if let Part::Run { undo, .. } = &self.part {
+            match undo.try_lock_shared() {
+                Ok(()) => undo.unlock()?,
+                Err(TryLockError::WouldBlock) => return self.apart(|_| ()),
+                Err(TryLockError::Error(e)) => return Err(e.into()),
+            }
+        }
+        Ok(())
+    }
+    /// Work on one receipt at a time. `apart` and `make_way` fail inside `work`
+    /// once someone brought that one back.
+    pub fn on<T>(
+        &mut self,
+        at: Option<usize>,
+        work: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        let before = std::mem::replace(&mut self.at, at);
+        let result = work(self);
+        self.at = before;
+        result
+    }
+    /// Read what an undo wrote, now that the lock is back. Nothing else can come
+    /// in between, except for an earlier Botmop, which doesn't know that a run
+    /// goes on.
+    fn catch_up(&mut self) -> Result<()> {
+        if !stands(&self.dir, LOCK, &self.lock) {
+            self.broken = Some("Botmop's records were deleted meanwhile");
+            return self.usable();
+        }
+        let now = version(&self.dir);
+        if now == self.seen {
+            self.broken = None;
+            // The files of one that was back already don't change the journal.
+            self.say_back();
+            return Ok(());
+        }
+        let new = read(&self.dir).context(LOST)?;
+        let fixed = |s: &State| {
+            let ids: Vec<_> = s.receipts.iter().map(|r| &r.id).collect();
+            serde_json::to_vec(&(s.paused, &s.rules, &s.auto, ids))
+        };
+        if fixed(&new)? != fixed(&self.data)? {
+            self.broken = Some("The settings changed meanwhile, so the next run goes on");
+            return self.usable();
+        }
+        let old = std::mem::replace(&mut self.data, new);
+        self.seen = now;
+        self.broken = None;
+        self.say_back();
+        // Whoever brought it back may have been stopped halfway. Then the
+        // receipt or a pin says so, and so does the place itself.
+        let Some(mine) = self.at.map(|i| &self.data.receipts[i]) else {
+            return Ok(());
+        };
+        let pinned = |s: &State| s.pins.contains(&mine.tree.id());
+        let kept = mine.output.is_none() && !pinned(&old) && pinned(&self.data);
+        let wanted = mine.wanted || kept;
+        let back = mine.phase != Phase::Intent && mine.in_place();
+        ensure!(mine.pending() && !wanted && !back, BROUGHT_BACK);
+        Ok(())
+    }
+    /// Show which worktrees are back in their place, with all of their files.
+    fn say_back(&self) {
+        progress::back(|tree| {
+            let mut all = self.data.receipts.iter().rev();
+            let last = all.find(|r| r.output.is_none() && r.tree.admin_id == tree.admin_id);
+            last.is_some_and(|r| r.phase == Phase::Restored && !copies::unfinished(&self.dir, r))
+        });
+    }
+    /// Whether this may still write. Without that, nothing may move either.
+    pub fn usable(&self) -> Result<()> {
+        self.broken.map_or(Ok(()), |why| bail!(why))
+    }
+    /// Save what changed in memory, if anything did.
+    pub fn settle(&mut self) -> Result<()> {
+        self.usable()?;
+        if self.saved() { Ok(()) } else { self.save() }
+    }
+    /// Whether the journal has everything that is in memory.
+    fn saved(&self) -> bool {
+        let same =
+            |a: &State, b: &State| serde_json::to_value(a).ok() == serde_json::to_value(b).ok();
+        read(&self.dir).is_ok_and(|saved| same(&saved, &self.data))
+    }
     /// Take in sessions that started or ended since the last look.
     pub fn receive(&mut self) -> Result<()> {
+        self.usable()?;
         let log = events(&self.dir)?;
         if self.data.replay(&log)? {
             self.save()?;
@@ -770,7 +1066,8 @@ impl Journal {
         self.data.auto = auto;
         self.save()
     }
-    pub fn save(&self) -> Result<()> {
+    pub fn save(&mut self) -> Result<()> {
+        self.usable()?;
         validate(&self.dir)?;
         let mut file = tempfile::NamedTempFile::new_in(&self.dir)?;
         serde_json::to_writer(&mut file, &self.data)?;
@@ -781,11 +1078,13 @@ impl Journal {
         );
         file.as_file().sync_all()?;
         file.persist(self.dir.join(JOURNAL))?;
+        self.seen = version(&self.dir);
         File::open(&self.dir)?.sync_all()?;
         Ok(())
     }
     /// Keep a private copy of someone else's file.
     pub fn keep_text(&self, name: &str, text: &str) -> Result<()> {
+        self.usable()?;
         // Only the owner can read a temporary file, and renaming keeps that.
         let mut file = tempfile::NamedTempFile::new_in(&self.dir)?;
         file.write_all(text.as_bytes())?;
@@ -804,6 +1103,7 @@ impl Journal {
     /// Delete everything Botmop keeps, and return what it didn't put there.
     /// The journal goes last, so a failure on the way loses no history.
     pub fn erase(self) -> Result<Vec<PathBuf>> {
+        self.usable()?;
         ensure!(
             !self.data.receipts.iter().any(Receipt::pending),
             "folders are still set aside"
@@ -832,7 +1132,7 @@ impl Journal {
                 if disk::unlink_folder(&entry.path()).is_err() {
                     left.push(entry.path());
                 }
-            } else if !["lock", JOURNAL].contains(&&*name) {
+            } else if ![LOCK, RUN, UNDO_ASKS, JOURNAL].contains(&&*name) {
                 left.push(entry.path());
             }
         }
@@ -841,7 +1141,10 @@ impl Journal {
             disk::unlink(&journal)?;
         }
         if left.is_empty() {
-            disk::unlink(&self.dir.join("lock"))?;
+            // The one that every version goes by is the last.
+            for name in [UNDO_ASKS, RUN, LOCK] {
+                disk::unlink(&self.dir.join(name))?;
+            }
             disk::unlink_folder(&self.dir)?;
         }
         Ok(left)
@@ -866,12 +1169,15 @@ impl Journal {
             self.data.version = self.data.version.max(2);
         }
         self.data.receipts.push(r);
+        self.at = Some(i);
         self.save()?;
         Ok(i)
     }
     pub fn mark(&mut self, i: usize, phase: Phase, now: u64) -> Result<()> {
-        self.data.receipts[i].phase = phase;
-        self.data.receipts[i].changed = now;
+        let r = &mut self.data.receipts[i];
+        r.phase = phase;
+        r.changed = now;
+        r.wanted &= r.pending();
         self.save()
     }
 }

@@ -4,6 +4,7 @@ use crate::automatic::{
     self, Facts, Older, World, count, did, open, others, set_aside, summary, waits, worktrees,
 };
 use crate::console::{bytes, days, human_path, name, project};
+use crate::live::{self, Shown};
 use anyhow::{Context, Result, bail, ensure};
 use botmop::{
     clock, copies, git,
@@ -12,6 +13,7 @@ use botmop::{
     journal::{self, Auto, Project, Receipt, Waiting},
     maintenance::{self, Goes, Looked, Step},
     policy::{self, DAY},
+    progress::{self, Progress, State},
     safe,
 };
 use std::{
@@ -19,7 +21,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     io::Write,
     path::{Path, PathBuf},
-    sync::{Mutex, PoisonError, atomic::AtomicBool},
+    sync::{Arc, Mutex, PoisonError},
 };
 use unicode_width::UnicodeWidthStr;
 
@@ -29,6 +31,8 @@ pub struct Shell<'a> {
     pub json: bool,
     /// Whether this is a terminal that someone can answer in.
     pub terminal: bool,
+    /// How to show what goes on meanwhile.
+    pub live: Shown,
     /// Ask for this word, and say whether it came.
     pub ask: &'a dyn Fn(&str) -> Result<bool>,
     /// The repositories on this computer.
@@ -137,7 +141,8 @@ pub fn on(w: &World, shell: &mut Shell, ask: &On) -> Result<()> {
                 crate::console::days(days)
             )
         } else if facts.trouble.is_some() {
-            automatic::repair(w)?.into()
+            let what = "Checking your worktrees";
+            live::work(shell.live, what, &Arc::default(), || automatic::repair(w))?.into()
         } else {
             format!("Automatic cleanup is on for {}.", names(old))
         };
@@ -170,7 +175,10 @@ pub fn on(w: &World, shell: &mut Shell, ask: &On) -> Result<()> {
     } else {
         vec![]
     };
-    let plan = Plan::look(w, &facts, &auto, &only_new);
+    let checks = Arc::new(Progress::default());
+    let plan = live::watch(shell.live, "Checking your worktrees", &checks, || {
+        Plan::look(w, &facts, &auto, &only_new, &checks)
+    });
     if !shell.json {
         let title = match (old.is_some(), &adds[..]) {
             (true, []) => format!("Wait only {} from now on?", crate::console::days(days)),
@@ -203,20 +211,22 @@ pub fn on(w: &World, shell: &mut Shell, ask: &On) -> Result<()> {
         }
         return Ok(());
     }
-    let looked = Looked {
-        goes: plan.goes.iter().map(|g| (g.tree.id(), g.latest)).collect(),
-        waits: plan.waits.clone(),
-        ..Looked::default()
+    let looked = Looked::new(plan.goes.clone(), plan.waits.clone());
+    let what = match plan.goes.len() {
+        0 => "Turning on automatic cleanup".to_string(),
+        n => format!("Setting aside {}", worktrees(n)),
     };
-    let done = automatic::turn_on(
-        w,
-        plan.auto.clone(),
-        &facts.state.auto,
-        BTreeSet::new(),
-        &looked,
-        &plan.older,
-        person,
-    )?;
+    let done = live::work(shell.live, &what, &looked.progress, || {
+        automatic::turn_on(
+            w,
+            plan.auto.clone(),
+            &facts.state.auto,
+            BTreeSet::new(),
+            &looked,
+            &plan.older,
+            person,
+        )
+    })?;
     let facts = Facts::read(w)?;
     if shell.json {
         let mut value = plan.json(w, true, true);
@@ -229,6 +239,11 @@ pub fn on(w: &World, shell: &mut Shell, ask: &On) -> Result<()> {
         if !aside.is_empty() {
             shell.say(&set_aside(&facts, &aside))?;
             shell.say("botmop off brings them back. botmop status shows each one.")?;
+        }
+        let items = looked.progress.items();
+        let left = items.iter().filter(|i| matches!(i.state, State::Left));
+        if let Some(rest) = automatic::rest(&facts, left.count()) {
+            shell.say(&rest)?;
         }
         for note in &done.notes {
             shell.say(note)?;
@@ -250,7 +265,14 @@ fn names(auto: &Auto) -> String {
     all.into_iter().collect::<Vec<_>>().join(", ")
 }
 impl Plan {
-    fn look(w: &World, facts: &Facts, auto: &Auto, adds: &[PathBuf]) -> Self {
+    fn look(
+        w: &World,
+        facts: &Facts,
+        auto: &Auto,
+        adds: &[PathBuf],
+        shown: &Arc<Progress>,
+    ) -> Self {
+        let _shown = progress::show(shown);
         let plan = Mutex::new(Self {
             auto: auto.clone(),
             goes: vec![],
@@ -265,8 +287,8 @@ impl Plan {
             Step::Waits(w) => drop(held().waits.insert(w.tree.id(), w)),
             Step::Problem(text) => held().problems.push(text),
         };
-        let stop = AtomicBool::new(false);
-        let look = automatic::look(w, &facts.state, auto, adds, (w.now)(), &stop, &each);
+        let stop = &shown.stop;
+        let look = automatic::look(w, &facts.state, auto, adds, (w.now)(), stop, &each);
         let (auto, older) = look;
         let mut plan = plan.into_inner().unwrap_or_else(PoisonError::into_inner);
         plan.goes.sort_by_key(|g| Reverse(g.bytes));
@@ -347,7 +369,8 @@ pub fn off(w: &World, shell: &mut Shell, everything: bool) -> Result<()> {
     let open = |r: &Receipt| r.auto() && (r.pending() || copies::unfinished(&w.dir, r));
     let open = facts.state.receipts.iter().any(open) || automatic::idle_hooks(w, &facts.state);
     if facts.auto().is_some() || facts.job.is_some() || open {
-        let off = automatic::turn_off(w)?;
+        let what = "Turning off automatic cleanup";
+        let off = live::work(shell.live, what, &Arc::default(), || automatic::turn_off(w))?;
         if shell.json {
             shell.json(&serde_json::json!({
                 "schema": 1, "on": false, "put_back": off.back, "held": off.held, "cron": off.cron,

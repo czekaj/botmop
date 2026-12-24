@@ -29,6 +29,8 @@ GitHub PR or local merge ─── merged rule only ─────────�
 | [provider](../src/provider.rs) | Isolate GitHub reads and check source identity |
 | [arrival](../src/arrival.rs) | Read when a worktree’s work reached a branch on this computer, and whether it is still there |
 | [journal](../src/journal.rs) | Persist grants, session observations, pins and receipts |
+| [progress](../src/progress.rs) | Keep what happens to each worktree now, how far it is and what became of it, for whoever shows it |
+| [signals](../src/signals.rs) | Let a closed window or Ctrl-C end the work after the current item |
 | [maintenance](../src/maintenance.rs) | Revalidate, stage, restore and remove approved items |
 | [auto](../src/maintenance/auto.rs) | Check the worktrees that the automatic setting covers, and put back what fails its last check |
 | [job](../src/job.rs) | Install, repair and remove the background job, keep its log and notice when it stops |
@@ -38,6 +40,7 @@ GitHub PR or local merge ─── merged rule only ─────────�
 | [removal](../src/removal.rs) | Model the chosen method and ask macOS to move a staged folder to Trash |
 | [report](../src/report.rs) | Describe what a scheduled check changed and post it to a chat webhook |
 | [automatic](../src/automatic.rs) | Turn automatic cleanup on and off for both the screens and the commands, and read its state |
+| [live](../src/live.rs) | Put progress into words for the screens, and show it below a command |
 | [commands](../src/commands.rs) | Run `botmop on`, `off` and `status` |
 | [setup](../src/setup.rs) | Collect and confirm cleanup preferences and repository rules |
 | [console](../src/console.rs) | Format plain reports, sizes and status explanations |
@@ -49,11 +52,33 @@ The browser combines disk measurements with Git comparisons as they arrive. Each
 
 The list and [Projects chart](../src/ui/projects.rs) use the same state for each worktree. Shared blocks count once in the smallest group that contains all copies. Reviewing a batch freezes the selection while background checks continue.
 
+## Progress
+
+Everything that takes a while reports to one record, [`Progress`](../src/progress.rs). It holds a list of worktrees or folders. Each has its size and its state: waiting, at work on a step, or done with a result. A step can say how many files or bytes it has read of how many.
+
+The code that does the work reports where it is without knowing who watches, and does the same when nobody does. Three things read the record: the [working screen](../src/ui/working.rs), the list of worktrees during a scan and the line below a command. They take their words from [live](../src/live.rs), so a step is called the same everywhere.
+
+The record also carries the wish to stop. The work looks for it before each item, and between files until the item starts to move. It also ends a question to GitHub or a look at open programs that is still waiting. From the move on, it finishes that item. A check that stopped early doesn’t count as the last one, and folders it didn’t reach stay in the queue.
+
 ## From preview to removal
 
 The read-only scan uses local data. It checks several worktrees at a time and reports each one when its check ends, so the browser can list them before the scan is over. An approved folder is tied to the checkout, relative path, parent and directory identities, and an outline of the folder. The outline is a BLAKE3 hash of every entry’s name, inode, mode, size and times, including the change time that no program can set back. Building the outline uses metadata. Cleanup does, once before it moves the folder and once after, and the two readings have to agree. Rules identify the repository and worktree root by device and inode. A changed fingerprint restarts observation.
 
 Only one process can write the journal at a time. It syncs a temporary snapshot, replaces the journal atomically and syncs the directory. Recording intent before each move lets later commands detect interruptions without repeating a deletion.
+
+**An undo doesn’t wait for a cleanup to end.** Three locks in the state directory make that safe. The system frees each one when its process ends, also after a crash.
+
+| Lock | Who holds it |
+| --- | --- |
+| `lock` | Whoever may write the journal or change a worktree. Earlier versions know only this one. |
+| `run` | An ordinary command such as the hourly check, from its start to its end |
+| `undo` | Someone who brings something back, from before they wait for `lock` until they are done |
+
+An ordinary command gives `lock` back while it only reads, such as during a comparison, a question to GitHub or a look at open programs. While it copies or deletes, it asks before each file whether someone holds `undo`, and lets them in. After it has `lock` again, it reads the journal again. It drops the worktree it was on when that one came back, and goes on with the next. A move is one step that nobody interrupts. When it can’t get `lock` back or read the journal again, it writes and deletes nothing more and ends with an error. The next run goes on from there.
+
+A worktree that a person brings back is pinned before it moves, so no check takes it again. If its deletion had begun, Botmop puts back what is left, checks out missing tracked files from the saved commit and returns the local files from their copy. It names the generated folders that are no longer whole. Bringing back one folder keeps its whole worktree. A cleanup that is on another folder of that worktree goes no further then, and leaves what is left of it set aside for a person. The pin comes before the move, and so does a note on the receipt that someone wants this one back. The journal also tells a folder that is back in its place from one that was deleted. So when someone is stopped in between, the cleanup or discard that was on it, the next check or another `botmop restore` finishes it. A new build can get the file system’s number of the deleted folder, so a folder in place counts as back only with the pin.
+
+The receipt notes how long the computer had been awake when the undo hour began. A check deletes only after an hour both on the clock and awake.
 
 Queued jobs and rules keep the method approved at setup.
 
@@ -71,13 +96,15 @@ A person turns this on in [three screens](../src/ui/automatic.rs) or with [`botm
 - **What counts as merged.** A pull request that GitHub shows as merged counts at once. Work that reached the main branch another way counts after three days there.
 - **Ignored files.** Test reports, coverage and logs go like other ignored files, after a copy. A name that means local data or credentials keeps the worktree.
 - **A failed check in the undo hour.** The worktree goes back to its place, and the next check may take it again. When only GitHub’s answer or an agent’s records are missing, it stays aside for up to a day first.
-- **A gap.** After more than two hours without a check, the next one neither takes nor deletes a worktree. The check after that decides.
+- **A gap.** After more than two hours without a check, the next one neither takes nor deletes a worktree. The check after that decides. Turning the setting on counts as a check, because a person went through the list. A later change to the setting doesn’t, unless its check got through every worktree.
 
-**The first check.** The list before the `y` comes from the same checks as the hourly one and changes nothing. The `y` saves the setting, installs the job and sets aside the listed worktrees, each checked again in full. A worktree that became ready meanwhile waits for the next check, because nobody has seen it in the list. The work runs on another thread, and `q` stops it after the worktree being moved.
+**The first check.** The list before the `y` comes from the same checks as the hourly one and changes nothing. The `y` saves the setting, installs the job and sets aside the listed worktrees, each checked again in full. A worktree that became ready meanwhile waits for the next check, because nobody has seen it in the list. The work runs on another thread, and `q` or a closed window stops it after the worktree being moved. The check saves the others as `not_reached` before the work starts and after each worktree, so the next check goes on with them even if Botmop is killed. After a gap that one only looks, and the screen names the time of the check after it.
+
+**What happens to one worktree after the `y`.** The first look compares every tracked file with Git and records the names, IDs, sizes and times of all files. Up to three looks run at the same time as a move, because a look changes nothing. Then Botmop reads every file in full while GitHub answers about the merge, and the record has to match the first look. It looks for chats and programs, moves the worktree, reads every file in full again and looks for chats and programs once more. Both full readings have to agree. Only one worktree moves at a time.
 
 **An older setup.** The setting replaces a rule only when it does all that the rule did: every branch of the agents’ worktrees, in the same project and with the same main branch. Hooks go when no remaining rule needs them, and with them the open sessions they reported, because nobody would report the end of those. To edit an agent’s settings, Botmop cuts its entries out of the text and checks that the result means the same as the original without them. The new file then trades places with the old one in a single step. If the old one isn’t what Botmop had read, they trade back.
 
-**The background job.** Turning the setting on installs a job for launchd on macOS or for systemd on Linux, and turning it off removes the job unless a rule still needs it. Botmop saves what it installed in `job.json` and compares the system’s job with that. The job starts at the same random minute of each hour, and on macOS also at login. It uses a path that stays the same after an upgrade. Botmop won’t point it at a download, a temporary folder, a build or one version’s Homebrew folder, or at a link to one of the first three. If the system refuses the job, the job and the setting from before come back. Turning it off leaves a job that a Botmop with another state folder set up since, and stops with an error while systemd doesn’t answer. On Linux without systemd, a person adds one line to cron.
+**The background job.** Turning the setting on installs a job for launchd on macOS or for systemd on Linux, and turning it off removes the job unless a rule still needs it. Botmop saves what it installed in `job.json` and compares the system’s job with that. The job starts at the same random minute of each hour, and on macOS also at login. It runs with a lower processor and disk priority than other programs. Up to 0.3.16, the job on macOS asked for the `Background` class, which made the same work take at least four times as long. The first run after an update finds that description and replaces it from a separate process, because launchd ends whatever a job started once the job goes. If the system refuses the new one, the old one goes on and Botmop tries again a day later. If neither starts, that run shows a notice on the desktop, because no other run would. A description that someone changed stays as it is, and Botmop reports it. A run also leaves the job alone when it can’t lock the folder for jobs, because the job may be another Botmop’s by then. Only Botmop’s own commands go by that lock, so a change that someone makes by hand in the moment while a run replaces the job can be lost. Botmop keeps an edited file in the state folder, under a name that starts with `replaced-`. Someone who turned the job off with `launchctl` just then has to do that again, or use `botmop off`. It uses a path that stays the same after an upgrade. Botmop won’t point it at a download, a temporary folder, a build or one version’s Homebrew folder, or at a link to one of the first three. If the system refuses the job, the job and the setting from before come back. Turning it off leaves a job that a Botmop with another state folder set up since, and stops with an error while systemd doesn’t answer. On Linux without systemd, a person adds one line to cron.
 
 **When something is wrong.** Each run of the job adds to `log.txt`, which drops its older half at 256 KB. The saved check counts how long checks have failed. After a day, the desktop shows one notice. Botmop also notices when the computer was awake for two and a half hours without a check, so sleep doesn’t count.
 

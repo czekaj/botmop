@@ -32,11 +32,15 @@ The interactive browser reuses Git comparisons from the last run when both commi
 
 Press `c` as soon as the rows you want have finished. New results stay outside the review. On the folder screen, Space toggles a row. Folders marked **Check contents** start unchecked and need individual selection. Press `i` to check npm and pnpm installations and Playwright browsers. Enter reviews the paths and method before anything moves.
 
-Press `q` or Ctrl-C to quit. During folder cleanup Botmop finishes a folder it has already moved and leaves the rest in place.
+Press `q` or Ctrl-C to quit. Botmop finishes the folder or worktree it is moving and leaves the rest in place. Closing the window does the same.
+
+While Botmop cleans, a list shows each folder or worktree with its size, what happens to it now and what became of it. Use ↑ / ↓ to look through it.
 
 Use `botmop --when-quiet` to include folders that have to wait for an app to quit. `--trash` or `--delete` sets the method for folder cleanup. You still review the selection and confirm.
 
 The browser adapts to windows as small as 36 columns by 10 rows. In narrow windows a check mark identifies finished worktrees and the selected row’s status appears below the list. Wider windows show longer names and a status for each row. Use `--no-motion` for static progress, `NO_COLOR` for monochrome or `--plain` for scrollback.
+
+Commands that take a while show the current step below your prompt, such as `Setting aside 3 of 8 · atlas / checkout · Comparing files 1.2 of 2.7 GB`. With `--plain` or `--no-motion`, they print a line for each worktree that is done instead. Both go to standard error and only to a terminal, so scripts, pipes and `--json` don't get them.
 
 ## Inventory and one-time cleanup
 
@@ -89,7 +93,7 @@ With `--json`, a worktree carries a `commits` object when its project has a main
 | `unkeep <ID>` | Remove a Botmop pin |
 | `clear-sessions <ID>` | Clear [sessions that crashed](rules.md#agent-sessions) without reporting their end |
 | `history` | List receipts and the change in free space the disk reported |
-| `restore <RECEIPT>` | [Recover files or a worktree](safety.md#recovery) and pin the checkout |
+| `restore <RECEIPT>` | [Recover files or a worktree](safety.md#recovery) and pin the checkout, also while a cleanup runs |
 | `discard <RECEIPT>` | Permanently delete the folder an [interrupted cleanup](safety.md#finish-an-interrupted-cleanup) left behind, or the copy of a removed worktree’s [local files](safety.md#local-files) |
 
 `--trash` and `--delete` apply only to the requested cleanup or rule. Existing rules and queued items keep the method you approved.

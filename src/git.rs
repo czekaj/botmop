@@ -1,5 +1,5 @@
 //! Only operate on worktrees Git registers in both directions.
-use crate::disk::{self, Identity, Manifest, Reading, Walk};
+use crate::disk::{self, Identity, Manifest, Reading};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -22,7 +22,8 @@ fn command(dir: &Path) -> Command {
             c.env_remove(k);
         }
     }
-    c.current_dir(dir)
+    crate::signals::apart(&mut c)
+        .current_dir(dir)
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -54,6 +55,15 @@ fn command(dir: &Path) -> Command {
         ]);
     c
 }
+/// Why a folder that holds another repository stays.
+pub const NESTED: &str = "nested_repository";
+/// Whether this entry is where a repository starts: one named `.git`, or the
+/// `HEAD` of a bare repository, which has no `.git` around it. Git itself goes
+/// by `HEAD`, `objects` and `refs` side by side.
+pub(crate) fn repository(entry: &Path) -> bool {
+    let beside = |name| entry.with_file_name(name).is_dir();
+    entry.ends_with(".git") || (entry.ends_with("HEAD") && beside("objects") && beside("refs"))
+}
 /// Only read the effective excludes path for this checkout. A local or
 /// worktree setting takes precedence over the user's personal list.
 fn excludes_file(dir: &Path) -> Result<OsString> {
@@ -69,7 +79,7 @@ fn excludes_file(dir: &Path) -> Result<OsString> {
             c.env_remove(k);
         }
     }
-    let answer = c
+    let answer = crate::signals::apart(&mut c)
         .current_dir(dir)
         .stdin(Stdio::null())
         .args(["config", "--includes", "--type=path", "--get"])
@@ -647,6 +657,12 @@ impl Tree {
     pub fn id(&self) -> String {
         format!("W{}", crate::id(self.admin.as_os_str().as_encoded_bytes()))
     }
+    /// Whether this is the same worktree, also after a commit or on another
+    /// branch.
+    pub fn same(&self, other: &Self) -> bool {
+        let ids = |t: &Self| [&t.repo_id, &t.admin_id, &t.root_id].map(Identity::clone);
+        ids(self) == ids(other)
+    }
     pub fn refresh(&self) -> Result<Self> {
         lookup(&self.repo, &self.path)
     }
@@ -775,6 +791,11 @@ impl Tree {
         let list = run(&self.path, &["ls-files", "-z", "--", scope])?;
         Ok(list.split_terminator('\0').map(PathBuf::from).collect())
     }
+    /// Tracked files at or below any of these places in the worktree.
+    pub(crate) fn tracked_at(&self, rels: &[&str]) -> Result<Vec<PathBuf>> {
+        let list = run(&self.path, &[&["ls-files", "-z", "--"], rels].concat())?;
+        Ok(list.split_terminator('\0').map(PathBuf::from).collect())
+    }
     /// Everything here that Git doesn't have, ignored or not. A folder without
     /// a tracked file is one entry.
     pub fn untracked(&self) -> Result<Vec<PathBuf>> {
@@ -844,21 +865,23 @@ impl Tree {
         ignored: &Manifest,
         reading: Reading,
     ) -> Result<String> {
+        Ok(self
+            .files_beside(generated, carried, ignored, reading)?
+            .digest)
+    }
+    /// The same with a record of the names, sizes and dates.
+    pub(crate) fn files_beside(
+        &self,
+        generated: &BTreeMap<PathBuf, String>,
+        carried: &Manifest,
+        ignored: &Manifest,
+        reading: Reading,
+    ) -> Result<Manifest> {
         ensure!(self.branch.is_some(), "no_branch");
-        use sha1::{Digest, Sha1};
         self.check_beside(carried)?;
         let expected = run(&self.path, &["ls-tree", "-r", "-z", "HEAD"])?;
-        let mut files = BTreeSet::new();
-        let mut links = BTreeSet::new();
-        // A file with attributes that goes with the worktree. A new checkout
-        // wouldn't have what it asks for.
-        let spared = || [carried, ignored].into_iter().flat_map(|m| &m.entries);
-        let gone = |rel: &Path| {
-            let mut around = spared().filter(|e| e.relative.ends_with(".gitattributes"));
-            around.any(|e| e.relative.parent().is_some_and(|dir| rel.starts_with(dir)))
-        };
-        let mut windows = None;
-        let mut walk = Walk::new(&self.path)?;
+        // What Git records of each file: its kind and the ID of its contents.
+        let mut files = BTreeMap::new();
         for line in expected.split_terminator('\0') {
             let (meta, name) = line.split_once('\t').context("invalid Git tree")?;
             let rel = Path::new(name);
@@ -867,58 +890,90 @@ impl Tree {
                 disk::valid_path(rel) && !rel.is_absolute() && (link || meta.starts_with("100")),
                 "non_regular_tracked_file"
             );
-            let path = self.path.join(rel);
-            let content = if link {
-                links.insert(rel);
-                // Git records the path that a link says it points to.
-                let target = walk.read_link(rel).context("tracked_content_changed")?;
-                target.into_os_string().into_encoded_bytes()
-            } else {
-                let size = path.symlink_metadata().map_or(0, |m| m.len());
-                ensure!(size <= LARGE, "large_file");
-                walk.read(rel, LARGE)?
-            };
-            let recorded = |content: &[u8]| {
-                let mut h = Sha1::new();
-                h.update(format!("blob {}\0", content.len()));
-                h.update(content);
-                meta.ends_with(&format!("{:x}", h.finalize()))
-            };
-            if !recorded(&content) {
-                let same = !link && unix_lines(&content).is_some_and(|text| recorded(&text));
-                ensure!(same && !gone(rel), "tracked_content_changed");
-                if windows.is_none() {
-                    windows = Some(self.windows_files()?);
-                }
-                let written = windows.as_ref().is_some_and(|files| files.contains(rel));
-                ensure!(written, "tracked_content_changed");
-            }
-            files.insert(rel);
+            let id = meta.rsplit(' ').next().context("invalid Git tree")?;
+            files.insert(rel, (link, id));
         }
-        let read = generated.iter().filter(|_| reading == Reading::Full);
-        for (rel, digest) in read {
-            ensure!(
-                disk::manifest(&self.path.join(rel))?.matches(digest),
-                "generated_files_changed"
-            );
-        }
+        let spared = || [carried, ignored].into_iter().flat_map(|m| &m.entries);
         // Only files and links are left out. A folder in either list may hold
         // something else, so the walk looks inside it.
         let spare: BTreeSet<&Path> = spared()
             .filter(|e| !e.directory)
             .map(|e| e.relative.as_path())
             .collect();
-        let manifest = disk::checkout(
+        let walked = disk::checkout(
             &self.path,
             &|rel| generated.contains_key(rel) || spare.contains(rel),
-            &|rel| links.contains(rel),
-            reading,
+            &|rel| files.get(rel).is_some_and(|(link, _)| *link),
         )?;
-        for e in manifest.entries.iter().filter(|e| !e.directory) {
-            ensure!(files.remove(e.relative.as_path()), "extra_files");
+        let mut seen = 0;
+        for e in walked.entries.iter().filter(|e| !e.directory) {
+            let Some((link, id)) = files.get(e.relative.as_path()) else {
+                anyhow::bail!("extra_files")
+            };
+            ensure!(*link == e.link.is_some(), CHANGED);
+            if let Some(target) = &e.link {
+                // Git records the path that a link says it points to.
+                let mut own = Blob::new(target.as_os_str().len() as u64);
+                own.add(target.as_os_str().as_bytes());
+                ensure!(own.id() == *id, CHANGED);
+            }
+            seen += 1;
         }
-        ensure!(files.is_empty(), "missing_files");
-        Ok(manifest.digest)
+        ensure!(seen == files.len(), "missing_files");
+        // A file with attributes that goes with the worktree. A new checkout
+        // wouldn't have what it asks for.
+        let gone = |rel: &Path| {
+            let mut around = spared().filter(|e| e.relative.ends_with(".gitattributes"));
+            around.any(|e| e.relative.parent().is_some_and(|dir| rel.starts_with(dir)))
+        };
+        let windows = OnceLock::new();
+        // One pass over each file compares it with Git and records it.
+        let manifest = walked.read(&|rel, file, m| {
+            ensure!(m.len() <= LARGE, "large_file");
+            let id = files.get(rel).map_or("", |(_, id)| id);
+            let (mut own, mut hash) = (Blob::new(m.len()), blake3::Hasher::new());
+            disk::read_through(file, m, &mut |part| {
+                own.add(part);
+                hash.update(part);
+            })?;
+            let digest = hash.finalize();
+            if own.id() != id {
+                let content = disk::read(&self.path.join(rel), LARGE)?;
+                let text = unix_lines(&content).filter(|_| blake3::hash(&content) == digest);
+                let same = text.is_some_and(|text| {
+                    let mut own = Blob::new(text.len() as u64);
+                    own.add(&text);
+                    own.id() == id
+                });
+                ensure!(same && !gone(rel), CHANGED);
+                let written = windows.get_or_init(|| self.windows_files().ok());
+                let written = written.as_ref().is_some_and(|files| files.contains(rel));
+                ensure!(written, CHANGED);
+            }
+            Ok(digest.to_hex().to_string())
+        })?;
+        for (rel, digest) in generated.iter().filter(|_| reading == Reading::Full) {
+            ensure!(
+                disk::manifest(&self.path.join(rel))?.matches(digest),
+                "generated_files_changed"
+            );
+        }
+        Ok(manifest)
+    }
+}
+const CHANGED: &str = "tracked_content_changed";
+/// The ID that Git gives a file's contents.
+struct Blob(sha1::Sha1);
+impl Blob {
+    fn new(size: u64) -> Self {
+        use sha1::Digest;
+        Self(sha1::Sha1::new_with_prefix(format!("blob {size}\0")))
+    }
+    fn add(&mut self, part: &[u8]) {
+        sha1::Digest::update(&mut self.0, part)
+    }
+    fn id(self) -> String {
+        format!("{:x}", sha1::Digest::finalize(self.0))
     }
 }
 /// Botmop reads a whole tracked file to compare it, up to this size.

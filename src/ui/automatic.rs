@@ -6,17 +6,19 @@ use crate::automatic::{
     waits, worktrees,
 };
 use crate::console::{days as days_label, name, project};
-use anyhow::ensure;
+use crate::live;
+use anyhow::{Context, ensure};
 use botmop::{
     clock, copies,
     disk::Usage,
-    git::Owner,
+    git::{Owner, Tree},
     inventory::Row,
-    job::Kind,
-    journal::{Auto, Project, Receipt, Waiting},
-    maintenance::{self, Goes, Looked, Step},
+    job::{Job, Kind},
+    journal::{self, Auto, Journal, Project, Receipt, Waiting},
+    maintenance::{self, Back, Goes, Looked, Step},
     policy::{self, DAY},
-    projects, report,
+    progress::{self as work, Progress, Size, State},
+    projects, report, signals,
 };
 use std::{
     cmp::Reverse,
@@ -24,13 +26,14 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering::Relaxed},
+        atomic::Ordering::Relaxed,
         mpsc::{self, TryRecvError},
     },
+    thread::JoinHandle,
     time::Instant,
 };
-use throbber_widgets_tui::ThrobberState;
 use unicode_width::UnicodeWidthStr;
+use working::{Place, Screen};
 
 /// The line about automatic cleanup above the list of worktrees.
 #[derive(Default)]
@@ -42,6 +45,8 @@ pub(super) enum Banner {
     On(String),
     /// Something is wrong, with what `r` does about it.
     Trouble(String, &'static str),
+    /// Work goes on behind the list, or ended there.
+    Work(String, String),
 }
 
 /// What happens after a key or a finished piece of work.
@@ -59,8 +64,18 @@ pub(super) struct Automatic {
     world: Arc<World>,
     facts: Facts,
     view: View,
-    /// Worktrees went or came back, so the list is out of date.
+    /// What goes on, whatever screen is open.
+    work: Option<Work>,
+    /// Brings one back while that goes on.
+    undoing: Option<Undoing>,
+    /// What the last of those came to.
+    said: Option<String>,
+    /// What the last list came to, until someone goes on from it.
+    ended: Option<Ended>,
+    /// Worktrees came back or changed, so the list is out of date.
     pub(super) changed: bool,
+    /// The ones that went, which the list can leave out.
+    pub(super) gone: BTreeSet<String>,
     /// What to tell above the list after leaving.
     pub(super) notice: Option<String>,
     looked: Instant,
@@ -70,7 +85,8 @@ enum View {
     List,
     Projects(Projects),
     Review(Box<Review>),
-    Busy(Busy),
+    Work(Place),
+    Ended(Place),
     On(On),
     Off,
     Message(Vec<String>),
@@ -102,7 +118,8 @@ struct Review {
     /// The names of the projects that this adds to a setting that is on.
     adds: Vec<String>,
     steps: mpsc::Receiver<Found>,
-    stop: Arc<AtomicBool>,
+    /// Which ones are being checked now.
+    progress: Arc<Progress>,
     total: Option<usize>,
     checked: usize,
     goes: Vec<Goes>,
@@ -124,16 +141,65 @@ enum Found {
 }
 impl Drop for Review {
     fn drop(&mut self) {
-        self.stop.store(true, Relaxed)
+        self.progress.stop.store(true, Relaxed)
     }
 }
-struct Busy {
-    text: String,
+/// Something that takes a while on another thread.
+struct Work {
+    kind: Doing,
+    title: String,
+    progress: Arc<Progress>,
     after: mpsc::Receiver<Result<After>>,
-    looked: Option<Arc<Looked>>,
+    thread: Option<JoinHandle<()>>,
+    /// Botmop ends as soon as this has.
     quit: bool,
     /// The list and line that someone was on.
     from: On,
+    /// The background job, which goes on with what is left.
+    job: Option<Job>,
+    looked: Instant,
+}
+/// Someone undoes one that was just set aside, while the others have their turn.
+struct Undoing {
+    name: String,
+    after: mpsc::Receiver<String>,
+    thread: Option<JoinHandle<()>>,
+}
+impl Drop for Undoing {
+    fn drop(&mut self) {
+        if let Some(thread) = self.thread.take() {
+            thread.join().ok();
+        }
+    }
+}
+/// What someone can count on when they leave.
+#[derive(Clone, Copy, PartialEq)]
+enum Doing {
+    /// Sets worktrees aside. The rest can wait for the next run.
+    Aside,
+    /// Checks like the background job does.
+    Check,
+    /// Puts worktrees back, which ends only when all of them are.
+    Back,
+    /// Over in a moment.
+    Save,
+}
+impl Drop for Work {
+    fn drop(&mut self) {
+        // What is on its way has to arrive before Botmop can end.
+        self.progress.stop.store(true, Relaxed);
+        if let Some(thread) = self.thread.take() {
+            thread.join().ok();
+        }
+    }
+}
+/// What became of the worktrees that someone said yes to.
+struct Ended {
+    progress: Arc<Progress>,
+    /// It's on, but its first check failed.
+    failed: Option<String>,
+    /// What turning it on left for the person to do.
+    note: Option<String>,
 }
 /// Where to go when the work is done.
 enum After {
@@ -156,43 +222,18 @@ struct On {
 fn agent(row: &Row) -> bool {
     matches!(row.tree.owner, Owner::Codex | Owner::Claude)
 }
-/// A list with one line each, and a bar beside it when there are more.
-fn table(f: &mut Frame, area: Rect, t: Theme, index: Option<usize>, lines: Vec<Line>) {
-    let page = area.height as usize;
-    let start = index.unwrap_or(0).saturating_sub(page / 2);
-    let start = start.min(lines.len().saturating_sub(page));
-    if lines.len() > page && area.right() < f.area().right() {
-        let rail = Rect::new(area.right(), area.top(), 1, area.height);
-        scrollbar(f, rail, t, start, lines.len() - page);
-    }
-    for (y, (i, line)) in lines.into_iter().enumerate().skip(start).enumerate() {
-        let focus = index == Some(i);
-        f.render_widget(
-            if focus { line.style(t.focus) } else { line },
-            row(area, y as u16),
-        );
-    }
-}
-fn cursor(focus: bool, t: Theme) -> Span<'static> {
-    span(if focus { "› " } else { "  " }, t.accent)
-}
-fn wrapped(text: impl Into<String>, style: Style, width: u16) -> (Paragraph<'static>, u16) {
-    let text: String = text.into();
-    let lines = text
-        .split('\n')
-        .map(|l| Line::from(span(l.to_owned(), style)));
-    let text = Paragraph::new(lines.collect::<Vec<_>>()).wrap(Wrap { trim: true });
-    let height = text.line_count(width) as u16;
-    (text, height)
-}
-
 impl Automatic {
     pub(super) fn new(world: World) -> Result<Self> {
         Ok(Self {
             facts: Facts::read(&world)?,
             world: Arc::new(world),
             view: View::List,
+            work: None,
+            undoing: None,
+            said: None,
+            ended: None,
             changed: false,
+            gone: BTreeSet::new(),
             notice: None,
             looked: Instant::now(),
         })
@@ -206,22 +247,95 @@ impl Automatic {
     /// Go to the screen for `a`, or for the repair of `r`.
     pub(super) fn open(&mut self) {
         self.notice = None;
-        self.view = if self.on() {
+        self.view = if self.work.is_some() {
+            View::Work(Place::default())
+        } else if self.ended.is_some() {
+            View::Ended(Place::default())
+        } else if self.on() {
             View::On(On::default())
         } else {
             self.projects()
         };
     }
     pub(super) fn repair(&mut self) {
-        if self.facts.trouble.is_none() {
+        if self.facts.trouble.is_none() || self.working() {
             return;
         }
         self.notice = None;
-        self.work("Starting automatic cleanup again", None, |w| {
+        let title = "Starting automatic cleanup again";
+        self.work(Doing::Check, title, Arc::default(), |w| {
             Ok(After::Show(Some(automatic::repair(w)?.into())))
         });
     }
+    /// Whether something moves worktrees now.
+    pub(super) fn working(&self) -> bool {
+        self.work.is_some()
+    }
+    /// Whether Botmop can quit now. Otherwise it does by itself once what is
+    /// on its way has arrived, and shows that.
+    pub(super) fn quits(&mut self) -> bool {
+        let Some(work) = &mut self.work else {
+            return true;
+        };
+        work.quit = true;
+        work.progress.stop.store(true, Relaxed);
+        if !matches!(self.view, View::Work(_)) {
+            self.view = View::Work(Place::default());
+        }
+        false
+    }
+    /// What to say in the terminal after someone quit without going on from
+    /// the result.
+    pub(super) fn farewell(&self) -> Option<String> {
+        let ended = self.ended.as_ref()?;
+        let mut lines = vec![live::result(&ended.progress.items())];
+        lines.extend(self.fate(ended));
+        lines.extend(ended.failed.iter().chain(&ended.note).cloned());
+        lines.extend(self.cron());
+        if self.on() {
+            lines.push("botmop status shows each one.".into());
+        }
+        Some(lines.join("\n"))
+    }
+    /// What happens to the worktrees of that list from now on.
+    fn fate(&self, ended: &Ended) -> Vec<String> {
+        let mut lines = vec![];
+        let aside = self.aside(ended);
+        if !aside.is_empty() {
+            lines.push(automatic::deletion(&self.facts, &aside));
+        }
+        let items = ended.progress.items();
+        let left = items.iter().filter(|i| matches!(i.state, State::Left));
+        lines.extend(automatic::rest(&self.facts, left.count()));
+        lines
+    }
+    /// What that list set aside and is still there.
+    fn aside(&self, ended: &Ended) -> Vec<&Receipt> {
+        let items = ended.progress.items();
+        let went = |s: &State| matches!(s, State::Aside | State::Held);
+        let went = items.iter().filter(|i| went(&i.state));
+        let went: BTreeSet<_> = went.map(|i| i.tree.id()).collect();
+        // A later run may have set aside the same worktree again.
+        let at = ended.progress.at();
+        let mut all = self.facts.aside();
+        all.retain(|r| Some(r.created) == at && went.contains(&r.tree.id()));
+        all
+    }
+    fn cron(&self) -> Vec<String> {
+        let line = self.facts.cron().into_iter();
+        line.flat_map(|line| [CRON.to_string(), line]).collect()
+    }
     pub(super) fn banner(&self, rows: &[Row]) -> Banner {
+        if let Some(work) = &self.work {
+            let more = match work.progress.count().1 {
+                0 => String::new(),
+                _ => live::overall(&work.progress),
+            };
+            return Banner::Work(work.title.clone(), more);
+        }
+        if let Some(ended) = &self.ended {
+            return Banner::Work(live::result(&ended.progress.items()), String::new());
+        }
         if !self.on() {
             return Banner::Off;
         }
@@ -287,24 +401,21 @@ impl Automatic {
             ..Projects::default()
         })
     }
-    /// Do something that takes a while on another thread.
+    /// Do something that takes a while on another thread, and show it.
     fn work(
         &mut self,
-        text: impl Into<String>,
-        looked: Option<Arc<Looked>>,
-        work: impl FnOnce(&World) -> Result<After> + Send + 'static,
+        kind: Doing,
+        title: impl Into<String>,
+        progress: Arc<Progress>,
+        task: impl FnOnce(&World) -> Result<After> + Send + 'static,
     ) {
         let (tx, after) = mpsc::channel();
-        let world = self.world.clone();
-        std::thread::spawn(move || {
-            let result = work(&world).map_err(|e| {
-                if report::busy(&e) {
-                    anyhow::anyhow!("Another Botmop command is running. Try again when it ends.")
-                } else {
-                    e
-                }
-            });
-            tx.send(result).ok();
+        let (world, shown) = (self.world.clone(), progress.clone());
+        let hold = signals::hold();
+        let thread = std::thread::spawn(move || {
+            let _hold = hold;
+            let _shown = work::show(&shown);
+            tx.send(task(&world).map_err(plain)).ok();
         });
         let from = match &self.view {
             View::On(on) => On {
@@ -314,57 +425,123 @@ impl Automatic {
             },
             _ => On::default(),
         };
-        self.view = View::Busy(Busy {
-            text: text.into(),
+        self.ended = None;
+        self.said = None;
+        self.work = Some(Work {
+            kind,
+            title: title.into(),
+            progress,
             after,
-            looked,
+            thread: Some(thread),
             quit: false,
             from,
+            job: self.facts.job.clone(),
+            looked: Instant::now(),
         });
+        self.view = View::Work(Place::default());
     }
 
+    /// Go on once the work is over.
+    fn finish(&mut self) -> Result<Flow> {
+        let Some(work) = &mut self.work else {
+            return Ok(Flow::Stay);
+        };
+        let result = match work.after.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => {
+                if work.looked.elapsed() > Duration::from_secs(1) {
+                    work.looked = Instant::now();
+                    work.job = Job::load(&self.world.dir);
+                }
+                return Ok(Flow::Stay);
+            }
+            Err(TryRecvError::Disconnected) => Err(anyhow::anyhow!(
+                "Botmop stopped partway. Open it again to see where things stand."
+            )),
+        };
+        let (quit, from) = (work.quit, std::mem::take(&mut work.from));
+        let (kind, progress) = (work.kind, work.progress.clone());
+        self.work = None;
+        self.changed |= kind != Doing::Aside;
+        let items = progress.items();
+        let went = |s: &State| matches!(s, State::Aside | State::Held | State::Removed);
+        let went = items.iter().filter(|i| went(&i.state));
+        self.gone.extend(went.map(|i| i.tree.id()));
+        self.facts = Facts::read(&self.world)?;
+        let watched = matches!(self.view, View::Work(_));
+        let list = |notice: &mut Option<String>, text| {
+            *notice = Some(text);
+            View::List
+        };
+        self.view = match result {
+            Ok(After::Done(done)) => {
+                let note = (!done.notes.is_empty()).then(|| done.notes.join(" "));
+                if items.is_empty() {
+                    let message = done.failed;
+                    View::On(On {
+                        message,
+                        note,
+                        ..from
+                    })
+                } else {
+                    self.ended = Some(Ended {
+                        progress,
+                        failed: done.failed,
+                        note,
+                    });
+                    match watched {
+                        true => View::Ended(Place::default()),
+                        false => View::List,
+                    }
+                }
+            }
+            Ok(After::Show(Some(text))) if !watched => list(&mut self.notice, text),
+            Ok(After::Show(message)) => View::On(On { message, ..from }),
+            Ok(After::Leave(text)) => list(&mut self.notice, text),
+            Ok(After::Tell(lines)) => View::Message(lines),
+            Err(e) => View::Message(vec![format!("{e:#}")]),
+        };
+        // Someone may not have read this yet, and its screen is over.
+        if !matches!(self.view, View::Ended(_)) {
+            let said = self.said.take();
+            self.tell(said);
+        }
+        Ok(match (quit, &self.view) {
+            (true, _) => Flow::Quit,
+            (_, View::List) if watched => Flow::List,
+            _ => Flow::Stay,
+        })
+    }
     /// Take in what the other threads found or finished.
     pub(super) fn poll(&mut self) -> Result<Flow> {
+        if let Some(undoing) = &self.undoing {
+            match undoing.after.try_recv() {
+                Err(TryRecvError::Empty) => {}
+                said => {
+                    self.tell(said.ok());
+                    self.undoing = None;
+                    self.changed = true;
+                    if self.work.is_none() {
+                        self.facts = Facts::read(&self.world)?;
+                    }
+                }
+            }
+        }
+        if self.work.is_some() {
+            return self.finish();
+        }
         match &mut self.view {
             View::Review(review) => review.poll(),
-            View::Busy(busy) => {
-                let result = match busy.after.try_recv() {
-                    Ok(result) => result,
-                    Err(TryRecvError::Empty) => return Ok(Flow::Stay),
-                    Err(TryRecvError::Disconnected) => Err(anyhow::anyhow!(
-                        "Botmop stopped partway. Open it again to see where things stand."
-                    )),
-                };
-                let quit = busy.quit;
-                let from = std::mem::take(&mut busy.from);
-                self.changed = true;
-                self.facts = Facts::read(&self.world)?;
-                self.view = match result {
-                    Ok(After::Show(message)) => View::On(On { message, ..from }),
-                    Ok(After::Done(done)) => View::On(On {
-                        message: done.failed,
-                        note: (!done.notes.is_empty()).then(|| done.notes.join(" ")),
-                        ..from
-                    }),
-                    Ok(After::Leave(notice)) => {
-                        self.notice = Some(notice);
-                        View::List
-                    }
-                    Ok(After::Tell(lines)) => View::Message(lines),
-                    Err(e) => View::Message(vec![format!("{e:#}")]),
-                };
-                let left = matches!(self.view, View::List);
-                return Ok(match (quit, left) {
-                    (true, _) => Flow::Quit,
-                    (_, true) => Flow::List,
-                    _ => Flow::Stay,
-                });
-            }
             // The background job may have run meanwhile, or stopped working.
-            View::On(_) | View::List if self.looked.elapsed() > Duration::from_secs(3) => {
+            View::On(_) | View::Ended(_) | View::List
+                if self.looked.elapsed() > Duration::from_secs(3) =>
+            {
                 self.looked = Instant::now();
                 let old = self.facts.read.elapsed() > Duration::from_secs(30);
-                if old || stamp(&self.world.dir) != self.facts.stamp {
+                // What can be deleted now depends on another command.
+                let busy = self.on() && journal::busy(&self.world.dir);
+                let other = busy != self.facts.running;
+                if old || other || stamp(&self.world.dir) != self.facts.stamp {
                     self.facts = Facts::read(&self.world)?;
                 }
             }
@@ -372,12 +549,24 @@ impl Automatic {
         }
         Ok(Flow::Stay)
     }
+    /// Say what bringing one back came to, on whatever is on the screen now.
+    fn tell(&mut self, said: Option<String>) {
+        let place = match &mut self.view {
+            View::Work(_) | View::Ended(_) => return self.said = said,
+            View::Message(lines) => return lines.extend(said),
+            View::On(on) => &mut on.message,
+            // The list, or something that ends there.
+            _ => &mut self.notice,
+        };
+        let all: Vec<_> = said.into_iter().chain(place.take()).collect();
+        *place = (!all.is_empty()).then(|| all.join(" "));
+    }
     /// How long to wait for a key before looking again.
     pub(super) fn wait(&self, motion: bool) -> Option<Duration> {
         match &self.view {
-            View::Busy(_) => Some(progress::tick(motion)),
+            _ if self.work.is_some() || self.undoing.is_some() => Some(progress::tick(motion)),
             View::Review(r) if !r.done => Some(progress::tick(motion)),
-            View::On(_) => Some(Duration::from_secs(4)),
+            View::On(_) | View::Ended(_) => Some(Duration::from_secs(4)),
             // The line above the list says when something is wrong.
             View::List if self.on() => Some(Duration::from_secs(30)),
             _ => None,
@@ -389,13 +578,16 @@ impl Automatic {
         let items = self.items(rows);
         match &mut self.view {
             View::List => {}
-            View::Busy(busy) => {
+            View::Work(place) => {
                 if quit {
-                    // What is being moved now has to arrive first.
-                    busy.quit = true;
-                    if let Some(looked) = &busy.looked {
-                        looked.stop.store(true, Relaxed);
-                    }
+                    self.quits();
+                } else if key == Key::Esc {
+                    // It goes on behind the list.
+                    return Ok(self.leave());
+                } else if key == Key::Char('u') {
+                    self.undo_one();
+                } else if let Some(work) = &self.work {
+                    place.key(key, &work.progress);
                 }
             }
             View::Projects(p) if p.typing.is_some() => {
@@ -441,6 +633,27 @@ impl Automatic {
                 }
                 _ => review.key(key),
             },
+            View::Ended(place) => match key {
+                Key::Esc => {
+                    self.ended = None;
+                    return Ok(self.leave());
+                }
+                Key::Enter => {
+                    let ended = self.ended.take();
+                    let (message, note) = ended.map_or((None, None), |e| (e.failed, e.note));
+                    self.view = View::On(On {
+                        message,
+                        note,
+                        ..On::default()
+                    });
+                }
+                Key::Char('u') => self.undo(),
+                _ => {
+                    if let Some(ended) = &self.ended {
+                        place.key(key, &ended.progress);
+                    }
+                }
+            },
             View::On(on) => match key {
                 Key::Esc => return Ok(self.leave()),
                 Key::Char('p') => self.view = self.projects(),
@@ -462,14 +675,17 @@ impl Automatic {
             },
             View::Off => match key {
                 Key::Esc | Key::Char('n') => self.view = View::On(On::default()),
-                Key::Char('y') => self.work("Turning off automatic cleanup", None, |w| {
-                    let mut lines = automatic::turn_off(w)?.lines();
-                    // What is left for the person to do stays on the screen.
-                    Ok(match lines.len() {
-                        1 => After::Leave(lines.remove(0)),
-                        _ => After::Tell(lines),
+                Key::Char('y') => {
+                    let title = "Turning off automatic cleanup";
+                    self.work(Doing::Back, title, Arc::default(), |w| {
+                        let mut lines = automatic::turn_off(w)?.lines();
+                        // What is left for the person to do stays on the screen.
+                        Ok(match lines.len() {
+                            1 => After::Leave(lines.remove(0)),
+                            _ => After::Tell(lines),
+                        })
                     })
-                }),
+                }
                 _ => {}
             },
             View::Message(_) => match key {
@@ -538,7 +754,8 @@ impl Automatic {
             },
         };
         if auto.is_some() && adds.is_empty() {
-            self.work("Saving your projects", None, move |w| {
+            let title = "Saving your projects";
+            self.work(Doing::Save, title, Arc::default(), move |w| {
                 let mut j = open(w)?;
                 ensure!(choice(&j.data.auto) == choice(&auto), CHANGED);
                 j.set_auto(Some(new))?;
@@ -550,10 +767,11 @@ impl Automatic {
         self.view = View::Review(Box::new(self.review(new, &adds)));
     }
     fn review(&self, auto: Auto, adds: &[PathBuf]) -> Review {
-        let stop = Arc::new(AtomicBool::new(false));
+        let progress = Arc::new(Progress::default());
         let at = (self.world.now)();
         let (tx, steps) = mpsc::channel();
-        let (world, flag, state) = (self.world.clone(), stop.clone(), self.facts.state.clone());
+        let (world, state) = (self.world.clone(), self.facts.state.clone());
+        let shown = progress.clone();
         // The screen can ask for more days without another look.
         let look = Auto {
             days: 3,
@@ -561,8 +779,10 @@ impl Automatic {
         };
         let new = adds.to_vec();
         std::thread::spawn(move || {
+            let _shown = work::show(&shown);
             let each = |step| drop(tx.send(Found::Step(step)));
-            let look = automatic::look(&world, &state, &look, &new, at, &flag, &each);
+            let stop = &shown.stop;
+            let look = automatic::look(&world, &state, &look, &new, at, stop, &each);
             let (seen, older) = look;
             tx.send(Found::End(seen, older)).ok();
         });
@@ -572,7 +792,7 @@ impl Automatic {
             at,
             adds: adds.iter().map(|p| project(p)).collect(),
             steps,
-            stop,
+            progress,
             total: None,
             checked: 0,
             goes: vec![],
@@ -589,51 +809,90 @@ impl Automatic {
         let View::Review(review) = &mut self.view else {
             return;
         };
-        let shown = review.shown().into_iter().map(|g| (g.tree.id(), g.latest));
-        let goes: BTreeMap<_, _> = shown.filter(|(id, _)| !review.kept.contains(id)).collect();
+        let mut goes: Vec<Goes> = review.shown().into_iter().cloned().collect();
+        goes.retain(|g| !review.kept.contains(&g.tree.id()));
         // One that got hidden by more days stays kept as well.
         let kept = std::mem::take(&mut review.kept);
-        let text = match goes.len() {
+        let title = match goes.len() {
             0 => "Turning on automatic cleanup".to_string(),
-            n => format!("Checking {} once more and setting aside", worktrees(n)),
+            n => format!("Setting aside {}", worktrees(n)),
         };
-        let looked = Arc::new(Looked {
-            goes,
-            waits: std::mem::take(&mut review.waits),
-            ..Looked::default()
-        });
+        let looked = Looked::new(goes, std::mem::take(&mut review.waits));
         let (auto, before) = (review.auto.clone(), review.before.take());
         let older = review.older.clone();
-        let list = looked.clone();
-        self.work(text, Some(looked), move |w| {
+        // The list doesn't say yet that Botmop keeps these.
+        self.changed |= !kept.is_empty();
+        self.work(Doing::Aside, title, looked.progress.clone(), move |w| {
             let person = w.agent.is_none();
-            let done = automatic::turn_on(w, auto, &before, kept, &list, &older, person)?;
+            let done = automatic::turn_on(w, auto, &before, kept, &looked, &older, person)?;
             Ok(After::Done(done))
         });
     }
     /// Bring back the selected worktree, or all that were just set aside.
     fn undo(&mut self) {
-        let View::On(on) = &self.view else { return };
-        let aside = self.facts.aside();
-        let removed = self.facts.removed();
-        let chosen: Vec<_> = if removed.is_empty() {
+        let (aside, removed) = (self.facts.aside(), self.facts.removed());
+        let on = match &self.view {
+            View::On(on) => Some(on),
+            _ => None,
+        };
+        let chosen: Vec<_> = if let Some(ended) = &self.ended {
+            self.aside(ended)
+        } else if removed.is_empty() {
             aside
-        } else if self.facts.history(on.waiting) {
+        } else if let Some(on) = on.filter(|on| self.facts.history(on.waiting)) {
             let all = aside.into_iter().chain(removed);
             all.skip(on.index).take(1).collect()
         } else {
             vec![]
         };
+        let size = |r: &Receipt| r.bytes.unwrap_or(0);
+        let items = chosen.iter();
+        let items = items.map(|r| work::Item::new(&r.tree, size(r), Size::default()));
+        let progress = Arc::new(Progress::new(items.collect()));
         let chosen: Vec<_> = chosen
             .iter()
-            .map(|r| (r.id.clone(), name(&r.tree)))
+            .map(|r| Asked {
+                id: r.id.clone(),
+                name: name(&r.tree),
+                aside: r.pending(),
+            })
             .collect();
         let text = match &chosen[..] {
             [] => return,
-            [(_, one)] => format!("Bringing back {one}"),
+            [one] => format!("Bringing back {}", one.name),
             many => format!("Bringing back {}", worktrees(many.len())),
         };
-        self.work(text, None, move |w| bring_back(w, &chosen));
+        self.work(Doing::Back, text, progress, move |w| bring_back(w, &chosen));
+    }
+    /// Bring back the chosen one of those that were just set aside, while the
+    /// others still have their turn.
+    fn undo_one(&mut self) {
+        let (View::Work(place), Some(work)) = (&self.view, &self.work) else {
+            return;
+        };
+        let Some(item) = work.undoes(place).filter(|_| self.undoing.is_none()) else {
+            return;
+        };
+        let (tx, after) = mpsc::channel();
+        let (world, name) = (self.world.clone(), name(&item.tree));
+        let (hold, one) = (signals::hold(), name.clone());
+        let progress = work.progress.clone();
+        let thread = std::thread::spawn(move || {
+            let _hold = hold;
+            let said = bring_one_back(&world, &item.tree, &one);
+            // Its line says so at once. The work finds out a little later.
+            if said.is_ok() {
+                progress.came_back(&item.tree);
+            }
+            let said = said.unwrap_or_else(|e| format!("{one}: {:#}", plain(e)));
+            tx.send(said).ok();
+        });
+        self.said = None;
+        self.undoing = Some(Undoing {
+            name,
+            after,
+            thread: Some(thread),
+        });
     }
     /// Keep the selected worktree that waits, or let it go again.
     fn toggle(&mut self) {
@@ -645,7 +904,8 @@ impl Automatic {
         let Some(tree) = waiting.map(|w| w.tree.clone()).nth(on.index) else {
             return;
         };
-        self.work("Saving your choice", None, move |w| {
+        let title = "Saving your choice";
+        self.work(Doing::Save, title, Arc::default(), move |w| {
             let mut j = open(w)?;
             let id = tree.id();
             let name = name(&tree);
@@ -667,24 +927,68 @@ impl Facts {
     }
 }
 
-fn bring_back(w: &World, chosen: &[(String, String)]) -> Result<After> {
-    let mut j = open(w)?;
-    let mut failed = vec![];
-    for (id, name) in chosen {
-        if let Err(e) = maintenance::restore(&mut j, id, (w.now)()) {
-            failed.push(format!("{name}: {e:#}"));
+/// Say it in the words of the screen when another command is in the way.
+fn plain(e: anyhow::Error) -> anyhow::Error {
+    if report::busy(&e) {
+        anyhow::anyhow!("Another Botmop command is running. Try again when it ends.")
+    } else {
+        e
+    }
+}
+/// Bring back one that a cleanup in this window has set aside.
+fn bring_one_back(w: &World, tree: &Tree, name: &str) -> Result<String> {
+    let mut j = Journal::open_to_undo(w.dir.clone())?;
+    let mut all = j.data.receipts.iter().rev();
+    let id = all.find(|r| r.auto() && r.tree.admin_id == tree.admin_id);
+    let id = id.context("It isn't set aside")?.id.clone();
+    let back = maintenance::restore(&mut j, &id, (w.now)())?;
+    Ok(automatic::came_back(name, &back, true))
+}
+/// A worktree that someone wants back.
+struct Asked {
+    id: String,
+    name: String,
+    /// It was still set aside then.
+    aside: bool,
+}
+fn bring_back(w: &World, chosen: &[Asked]) -> Result<After> {
+    let mut j = Journal::open_to_undo(w.dir.clone())?;
+    let (mut lines, mut failed) = (vec![], false);
+    let mut whole = 0;
+    for one in chosen {
+        match maintenance::restore(&mut j, &one.id, (w.now)()) {
+            Ok(back)
+                if back
+                    == (Back {
+                        files: back.files,
+                        ..Back::default()
+                    }) =>
+            {
+                whole += 1
+            }
+            Ok(back) => lines.push(automatic::came_back(&one.name, &back, one.aside)),
+            Err(e) => {
+                failed = true;
+                lines.push(format!("{}: {e:#}", one.name));
+            }
         }
     }
-    if !failed.is_empty() {
-        return Ok(After::Tell(failed));
-    }
-    Ok(After::Show(Some(match chosen {
-        [(_, name)] => format!("Brought back {name}. Botmop keeps it from now on."),
-        all => format!(
+    let all = match (whole, chosen) {
+        (0, _) => None,
+        (1, [one]) => Some(format!(
+            "Brought back {}. Botmop keeps it from now on.",
+            one.name
+        )),
+        (n, _) => Some(format!(
             "Brought back {}. Botmop keeps them from now on.",
-            worktrees(all.len())
-        ),
-    })))
+            worktrees(n)
+        )),
+    };
+    lines.splice(0..0, all);
+    Ok(match lines.len() {
+        1 if !failed => After::Show(lines.pop()),
+        _ => After::Tell(lines),
+    })
 }
 
 impl Projects {
@@ -793,7 +1097,7 @@ impl Automatic {
         t: Theme,
         rows: &[Row],
         scanning: bool,
-        spin: &mut ThrobberState,
+        motion: bool,
     ) {
         let items = self.items(rows);
         let (facts, world) = (&self.facts, &self.world);
@@ -801,7 +1105,16 @@ impl Automatic {
             View::List => {}
             View::Projects(p) => p.draw(f, area, t, facts, &items, scanning),
             View::Review(r) => r.draw(f, area, t, world),
-            View::Busy(busy) => busy.draw(f, area, t, spin),
+            View::Work(place) => {
+                if let Some(work) = &self.work {
+                    let undo = match (&self.undoing, &self.said) {
+                        (Some(undoing), _) => Some(format!("Bringing back {}", undoing.name)),
+                        (_, said) => said.clone(),
+                    };
+                    work.draw(f, area, t, place, (&self.facts.state, undo), motion)
+                }
+            }
+            View::Ended(_) => self.draw_ended(f, area, t),
             View::On(on) => on.draw(f, area, t, facts),
             View::Off => off(f, area, t, facts),
             View::Message(lines) => {
@@ -818,11 +1131,6 @@ impl Automatic {
     }
 }
 const TITLE: &str = "Automatic cleanup";
-/// The rows between the first `top` and the last `bottom` ones.
-fn inside(area: Rect, top: u16, bottom: u16) -> Rect {
-    let [_, body, _] = Layout::vertical([Length(top), Min(0), Length(bottom)]).areas(area);
-    body
-}
 impl Projects {
     fn draw(
         &mut self,
@@ -1014,7 +1322,11 @@ impl Review {
         let later = self.checked - shown.len().min(self.checked);
         let summary = match (self.done, self.total) {
             (false, None) => "Looking at your worktrees…".into(),
-            (false, Some(all)) => format!("Checking {} of {all}…", self.checked),
+            (false, Some(all)) => {
+                let now = live::now(&self.progress).map(|now| format!("  ·  {now}"));
+                let text = format!("Checking {} of {all}", self.checked);
+                fit(&(text + &now.unwrap_or_default()), width)
+            }
             (true, _) if goes.is_empty() && later > 0 => {
                 format!("Goes now: nothing  ·  {} waiting", worktrees(later))
             }
@@ -1095,33 +1407,110 @@ impl Review {
         );
     }
 }
-impl Busy {
-    fn draw(&self, f: &mut Frame, area: Rect, t: Theme, spin: &mut ThrobberState) {
-        header(f, area, t, TITLE, Line::default());
-        let mark = throbber_widgets_tui::Throbber::default()
-            .throbber_style(t.accent)
-            .throbber_set(throbber_widgets_tui::BRAILLE_EIGHT)
-            .use_type(throbber_widgets_tui::WhichUse::Spin);
-        let line = row(area, 2);
-        f.render_stateful_widget(mark, Rect { width: 1, ..line }, spin);
-        let [_, text] = Layout::horizontal([Length(2), Min(0)]).areas(line);
-        f.render_widget(span(format!("{}…", self.text), t.title), text);
-        if self.quit {
-            let text = "Stopping after the worktree that is being moved.";
-            f.render_widget(span(text, t.muted), row(area, 4));
-            return;
+impl Work {
+    /// The chosen one, when this has set it aside and `u` brings it back.
+    fn undoes(&self, place: &Place) -> Option<work::Item> {
+        let runs = matches!(self.kind, Doing::Aside | Doing::Check);
+        let item = place.chosen(&self.progress).filter(|_| runs)?;
+        matches!(item.state, State::Aside | State::Held).then_some(item)
+    }
+    /// `before` is what Botmop had written down when this began, and `undo` says
+    /// how bringing one back goes.
+    fn draw(
+        &self,
+        f: &mut Frame,
+        area: Rect,
+        t: Theme,
+        place: &mut Place,
+        (before, undo): (&journal::State, Option<String>),
+        motion: bool,
+    ) {
+        // Without the line for cron, nothing starts the job.
+        let job = self.job.as_ref().filter(|j| j.kind != Kind::Cron);
+        let next = job.map(|j| clock::next(j.minute, botmop::now()));
+        let next = next.map(|at| clock::local(maintenance::goes_on(before, at)).time());
+        let next = match next {
+            Some(at) => format!("The rest goes on at {at}."),
+            None => "The rest goes on at the next run.".into(),
+        };
+        let any = self.progress.count().1 > 0;
+        let undoes = self.undoes(place).is_some();
+        let undo = undo.map(|text| (safe(&text), t.accent));
+        let mut notes: Vec<_> = undo.into_iter().collect();
+        if self.kind == Doing::Aside && any {
+            let until = job.zip(self.progress.at());
+            let until = until.map(|(job, at)| clock::local(automatic::deleted(job, at)).time());
+            let until = match until {
+                Some(at) => format!("until {at}"),
+                None => "for at least an hour".into(),
+            };
+            let mut safe = format!("Nothing is deleted yet. Everything can come back {until}.");
+            let items = self.progress.items();
+            if !undoes && items.iter().any(|i| matches!(i.state, State::Aside)) {
+                safe += " Choose one with ↑ ↓ to undo it.";
+            }
+            notes.push((safe, t.accent));
         }
-        if let Some(looked) = self.looked.as_ref().filter(|l| !l.goes.is_empty()) {
-            let text = format!(
-                "{} of {} done",
-                looked.done.load(Relaxed),
-                looked.goes.len()
-            );
-            f.render_widget(span(text, t.muted), row(area, 4));
+        let leave = match (self.kind, self.quit) {
+            (Doing::Save, _) => String::new(),
+            (Doing::Back, false) => "Quit any time. Everything goes back first.".into(),
+            (Doing::Back, true) => "Quitting once everything is back.".into(),
+            (_, false) => format!("Quit any time. {next}"),
+            (_, true) => format!("Stopping after this one. {next}"),
+        };
+        if !leave.is_empty() {
+            notes.push((leave, if self.quit { t.wait } else { t.muted }));
         }
-        keys(f, area, t, &[("q", "stop and quit")]);
+        let screen = Screen {
+            head: TITLE,
+            title: self.title.clone(),
+            progress: &self.progress,
+            over: None,
+            notes,
+            keys: match self.quit {
+                true => &[],
+                false => &[
+                    ("u", if undoes { "undo" } else { "" }),
+                    ("esc", "back"),
+                    ("q", "stop and quit"),
+                ],
+            },
+            motion,
+        };
+        screen.draw(f, area, t, place);
     }
 }
+impl Automatic {
+    fn draw_ended(&mut self, f: &mut Frame, area: Rect, t: Theme) {
+        let Some(ended) = &self.ended else { return };
+        let aside = self.aside(ended);
+        let mut over = self.fate(ended).join(" ");
+        if !aside.is_empty() {
+            over += automatic::UNDO;
+        }
+        let undo = !aside.is_empty();
+        let asks = ended.failed.iter().chain(&ended.note).chain(&self.said);
+        let mut notes: Vec<_> = asks.map(|text| (safe(text), t.wait)).collect();
+        notes.extend(self.cron().into_iter().map(|text| (text, t.wait)));
+        let screen = Screen {
+            head: TITLE,
+            title: live::result(&ended.progress.items()),
+            progress: &ended.progress,
+            over: Some(over),
+            notes,
+            keys: &[
+                ("↵", "done"),
+                ("u", if undo { "undo" } else { "" }),
+                ("q", "quit"),
+            ],
+            motion: false,
+        };
+        if let View::Ended(place) = &mut self.view {
+            screen.draw(f, area, t, place);
+        }
+    }
+}
+const CRON: &str = "Add this line with crontab -e, because this system starts jobs with cron:";
 impl On {
     fn draw(&mut self, f: &mut Frame, area: Rect, t: Theme, facts: &Facts) {
         let state = match (&facts.trouble, facts.state.paused) {
@@ -1148,10 +1537,9 @@ impl On {
         if let Some(text) = &self.message {
             say(f, &mut y, safe(text), t.accent);
         } else if !aside.is_empty() {
-            let undo = if removed.is_empty() {
-                " Press u to undo."
-            } else {
-                ""
+            let undo = match removed.is_empty() {
+                true => automatic::UNDO,
+                false => "",
             };
             let text = set_aside(facts, &aside) + undo;
             say(f, &mut y, text, t.title);
@@ -1180,8 +1568,7 @@ impl On {
         }
         y += gap;
         if let Some(line) = facts.cron() {
-            let text = "Add this line with crontab -e, because this system starts jobs with cron:";
-            say(f, &mut y, text.into(), t.wait);
+            say(f, &mut y, CRON.into(), t.wait);
             say(f, &mut y, line, Style::default());
         }
 

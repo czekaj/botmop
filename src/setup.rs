@@ -140,7 +140,7 @@ pub fn offer_folders(dir: &Path) -> Result<()> {
     );
     let folders = loop {
         print!("Include them in every scan? [Y/n]  ");
-        io::stdout().flush()?;
+        crate::print::Out.flush()?;
         let mut answer = String::new();
         if io::stdin().read_line(&mut answer)? == 0 {
             return Ok(());
@@ -216,7 +216,7 @@ fn selection(answer: &str, saved: Option<Method>) -> Option<(Method, bool)> {
 
 fn ask(label: &str) -> Result<Option<String>> {
     print!("{label}  ");
-    io::stdout().flush()?;
+    crate::print::Out.flush()?;
     let mut answer = String::new();
     let n = io::stdin().read_line(&mut answer)?;
     let answer = answer.trim();

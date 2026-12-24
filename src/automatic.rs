@@ -4,12 +4,14 @@ use crate::commands::{ALLOW, scripts_allowed};
 use crate::console::{bytes, days, human_path, project};
 use anyhow::{Context, Result, ensure};
 use botmop::{
-    caller, clock, copies,
+    caller,
+    clock::{self, Awake},
+    copies,
     hooks::{self, Hooks, Settings},
     job::{self, Job, Kind, Scheduler},
     journal::{self, Auto, Check, Journal, Phase, Receipt, Rule, State, Waiting},
-    maintenance::{self, Host, Looked, Step, System},
-    policy::DAY,
+    maintenance::{self, Back, Host, Looked, Step, System},
+    policy::{self, DAY},
     provider::{Github, Provider},
     report,
 };
@@ -69,6 +71,9 @@ pub struct Facts {
     /// Until when Botmop keeps the local files of a removed worktree.
     pub until: BTreeMap<String, u64>,
     pub now: u64,
+    pub awake: Awake,
+    /// Another Botmop command is at work.
+    pub running: bool,
     pub stamp: Stamp,
     pub read: Instant,
 }
@@ -98,13 +103,16 @@ impl Facts {
                 (at.unwrap_or(ORDER.len()), Reverse(w.text.clone()))
             });
         }
+        let job = Job::load(&w.dir);
         Ok(Self {
             trouble: w.system.health(&state, &w.dir, now),
+            running: state.auto.is_some() && journal::busy(&w.dir),
             state,
             last,
-            job: Job::load(&w.dir),
+            job,
             until: kept.map(|(id, c)| (id, c.at + days * DAY)).collect(),
             now,
+            awake: w.host.awake(now),
             stamp,
             read: Instant::now(),
         })
@@ -125,7 +133,8 @@ impl Facts {
     }
     /// When a worktree that was set aside is deleted.
     pub fn deletion(&self, r: &Receipt) -> Option<u64> {
-        let at = clock::next(self.job.as_ref()?.minute, r.due() - job::SPARE - 1);
+        let due = r.due(self.now, &self.awake);
+        let at = deleted(self.job.as_ref()?, due - policy::UNDO);
         (r.phase == Phase::Staged && at > self.now && !self.stopped()).then_some(at)
     }
     /// Whether the background job doesn't start Botmop. Without a run, the job
@@ -165,6 +174,11 @@ impl Facts {
     }
 }
 
+/// When the background job deletes what was set aside at `at`.
+pub fn deleted(job: &Job, at: u64) -> u64 {
+    clock::next(job.minute, at + policy::UNDO - job::SPARE - 1)
+}
+
 pub fn count(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
 }
@@ -185,8 +199,12 @@ const ORDER: [&str; 6] = [
 /// Why a worktree waits, in a few words for its line and in one or two for a
 /// count of all that wait.
 pub fn waits(w: &Waiting) -> (String, &'static str) {
-    let said = || w.text.clone();
-    match w.code.as_str() {
+    brief(&w.code, &w.text)
+}
+/// The same for a reason with this code and these words.
+pub fn brief(code: &str, text: &str) -> (String, &'static str) {
+    let said = || text.to_string();
+    match code {
         "recent" => (said(), "Recently used"),
         "local_changes" => ("Local changes".into(), "Local changes"),
         "chat_open" | "session_open" => ("A chat is open".into(), "In use"),
@@ -200,6 +218,8 @@ pub fn waits(w: &Waiting) -> (String, &'static str) {
         "claude_chats" | "codex_chats" => (said(), "Not checked"),
         "activity_unavailable" => (said(), "Not checked"),
         "next_check" | "not_listed" | "put_back" => ("The next check decides".into(), "Next check"),
+        "not_reached" => ("Its turn comes at the next run".into(), "Next check"),
+        "changed_since" => ("Changed or in use again".into(), "In use"),
         "kept" => ("Kept by you".into(), "Kept"),
         "locked" => (said(), "Kept"),
         "sensitive_file" => ("Has a .env file, a key or a database".into(), "Local data"),
@@ -454,9 +474,11 @@ pub fn turn_on(
     );
     ensure!(choice(&j.data.auto) == choice(before), CHANGED);
     j.data.pins.extend(kept);
+    // Someone can bring a worktree back from here on, which reads this again.
+    j.settle()?;
     let now = (w.now)();
     let rules = older.rules.iter().map(|r| r.id.clone()).collect();
-    let mut notes = maintenance::hand_over(&mut j, &rules, now);
+    let mut notes = maintenance::hand_over(&mut j, &rules, now)?;
     job::turn_on(&mut j, auto, &rules, program, &w.system)?;
     notes.extend(older.remove_hooks(&mut j));
     let result = maintenance::first(&mut j, &*w.host, &*w.provider, now, looked);
@@ -490,6 +512,10 @@ pub fn repair(w: &World) -> Result<&'static str> {
     job::turn_on(&mut j, auto, &BTreeSet::new(), program, &w.system)?;
     let now = (w.now)();
     let result = maintenance::check(&mut j, &*w.host, &*w.provider, now);
+    ensure!(
+        !result.as_ref().is_ok_and(|run| run.stopped),
+        maintenance::CUT_SHORT
+    );
     record(w, now, &result)?;
     result?;
     Ok(match w.system.kind {
@@ -607,7 +633,9 @@ pub fn did(c: &Check) -> String {
     let text = some
         .map(|(n, what)| format!("{n} {what}"))
         .collect::<Vec<_>>();
-    if text.is_empty() {
+    if text.is_empty() && c.events.iter().any(|e| e == maintenance::CUT_SHORT) {
+        "Stopped early".into()
+    } else if text.is_empty() {
         "Nothing to remove".into()
     } else {
         text.join(", ")
@@ -617,15 +645,99 @@ pub fn did(c: &Check) -> String {
 /// What is in its undo hour, and until when.
 pub fn set_aside(facts: &Facts, aside: &[&Receipt]) -> String {
     let size: u64 = aside.iter().filter_map(|r| r.bytes).sum();
-    let they = if aside.len() == 1 { "It's" } else { "They're" };
-    let at = aside.iter().filter_map(|r| facts.deletion(r)).max();
-    let when = match at {
-        Some(at) => format!("at {}", clock::local(at).time()),
+    let (all, when) = (worktrees(aside.len()), deletion(facts, aside));
+    format!("Set aside {all} · {}. {when}", bytes(size))
+}
+/// Until when these can come back.
+pub fn deletion(facts: &Facts, aside: &[&Receipt]) -> String {
+    let (staged, held): (Vec<&Receipt>, Vec<_>) =
+        aside.iter().partition(|r| r.phase == Phase::Staged);
+    let they = if staged.len() == 1 { "It's" } else { "They're" };
+    let times: BTreeSet<_> = staged.iter().map(|r| facts.deletion(r)).collect();
+    let mut lines = vec![];
+    match (times.first(), times.last()) {
+        _ if going(facts, aside) => {
+            let it = if staged.len() == 1 { "it" } else { "them" };
+            lines.push(format!(
+                "Another Botmop command is at work and may delete {it} now."
+            ));
+        }
+        (Some(None), Some(None)) => lines.push(format!("{they} deleted at the next run.")),
+        (Some(None), _) => lines.push(format!("{they} deleted from the next run on.")),
+        (Some(Some(first)), Some(last)) => {
+            let time = clock::local(*first).time();
+            lines.push(match *last == Some(*first) {
+                true => format!("{they} deleted at {time}."),
+                false => format!("{they} deleted from {time} on."),
+            });
+        }
+        _ => {}
+    }
+    match held.len() {
+        0 => {}
+        n => lines.push(format!(
+            "{n} couldn't go back yet. The next run tries again."
+        )),
+    }
+    lines.join(" ")
+}
+/// Whether the run that is at work now deletes some of these.
+fn going(facts: &Facts, aside: &[&Receipt]) -> bool {
+    let due = |r: &&Receipt| r.phase == Phase::Staged && facts.deletion(r).is_none();
+    facts.running && aside.iter().any(due)
+}
+/// How to bring them back, for a screen that takes `u` for that.
+pub const UNDO: &str = " Press u to undo.";
+/// Say what someone got back. `late` is about one that was still set aside when
+/// they asked for it.
+pub fn came_back(name: &str, back: &Back, late: bool) -> String {
+    let files = match back.files {
+        0 => String::new(),
+        n => format!(" with {}", count(n, "local file", "local files")),
+    };
+    if back.before {
+        return format!("{name} is already back. Botmop keeps it from now on.");
+    }
+    if let Some(branch) = &back.branch {
+        let again = "Install and build again.";
+        return match late {
+            true => format!(
+                "Too late for {name} as it was, because the cleanup had just deleted it. Botmop made it again from its last commit{files}, on branch {branch}. {again}"
+            ),
+            false => format!(
+                "Brought back {name} from its last commit{files}, on branch {branch}. {again} Botmop keeps it from now on."
+            ),
+        };
+    }
+    let mut lost: Vec<_> = back.lost.iter().map(|p| p.display().to_string()).collect();
+    if lost.len() > 3 {
+        let more = lost.len() - 2;
+        lost.truncate(2);
+        lost.push(format!("{more} more folders"));
+    }
+    if back.caches {
+        lost.push("its caches".into());
+    }
+    if !lost.is_empty() {
+        let lost = list(&lost);
+        return format!(
+            "Brought back {name}{files}, but the cleanup had begun to delete {lost}. Install and build again. Botmop keeps it from now on."
+        );
+    }
+    format!("Brought back {name}{files}. Botmop keeps it from now on.")
+}
+/// When `left` worktrees have their turn that a person stopped before that.
+pub fn rest(facts: &Facts, left: usize) -> Option<String> {
+    let when = match facts.next().filter(|_| facts.cron().is_none()) {
+        Some(at) => {
+            let at = maintenance::goes_on(&facts.state, at);
+            format!("at {}", clock::local(at).time())
+        }
         None => "at the next run".into(),
     };
-    format!(
-        "Set aside {} · {}. {they} deleted {when}.",
-        worktrees(aside.len()),
-        bytes(size)
-    )
+    match left {
+        0 => None,
+        1 => Some(format!("1 is left. It goes on {when}.")),
+        n => Some(format!("{n} are left. They go on {when}.")),
+    }
 }

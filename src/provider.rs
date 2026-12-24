@@ -1,12 +1,12 @@
 //! GitHub access is confined to a separately approved merged-PR rule.
-use crate::git::{self, Tree};
+use crate::{
+    git::{self, Tree},
+    progress,
+};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{
-    path::Path,
-    process::{Command, Stdio},
-};
+use std::{path::Path, process::Command};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 /// Empty in a rule that looks for merges on this computer.
@@ -21,7 +21,8 @@ pub struct Merge {
     pub merged: u64,
 }
 
-pub trait Provider {
+/// Several worktrees can be checked at the same time.
+pub trait Provider: Sync {
     fn identify(&self, repo: &Path) -> Result<Remote>;
     fn check(&self, tree: &Tree, remote: &Remote, base: &str) -> Result<Merge>;
 }
@@ -31,13 +32,16 @@ pub const UNREAD: &str = "GitHub read failed. Check gh auth status and rate limi
 
 pub struct Github;
 fn api(path: &str) -> Result<Value> {
-    let out = Command::new("gh")
-        .current_dir("/")
-        .env("GH_PROMPT_DISABLED", "1")
-        .stdin(Stdio::null())
-        .args(["api", "--hostname", "github.com", "--method", "GET", path])
-        .output()
-        .context(UNREAD)?;
+    let mut gh = Command::new("gh");
+    gh.current_dir("/").env("GH_PROMPT_DISABLED", "1").args([
+        "api",
+        "--hostname",
+        "github.com",
+        "--method",
+        "GET",
+        path,
+    ]);
+    let out = progress::answer(&mut gh).context(UNREAD)?;
     ensure!(out.status.success(), UNREAD);
     serde_json::from_slice(&out.stdout).context(UNREAD)
 }

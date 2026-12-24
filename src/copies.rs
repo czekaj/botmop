@@ -84,6 +84,17 @@ impl Saved {
     pub fn handed(&self) -> bool {
         self.restored.is_some()
     }
+    /// Whether this worktree has everything that is in the copy, unchanged.
+    pub fn all_in(&self, root: &Path) -> bool {
+        self.items.iter().all(|item| {
+            let place = root.join(&item.path);
+            match &item.content {
+                Content::Folder => disk::identity(&place).is_ok(),
+                Content::File { digest, .. } => disk::digest(&place).is_ok_and(|d| d == *digest),
+                Content::Link(to) => disk::read_link(&place).is_ok_and(|now| now == *to),
+            }
+        })
+    }
     /// Files and links. The folders only hold them.
     pub fn files(&self) -> usize {
         let held = |i: &&Item| !matches!(i.content, Content::Folder);
@@ -254,13 +265,30 @@ pub fn complete(saved: Option<&Saved>, found: &Manifest, caches: &BTreeSet<PathB
 }
 
 /// Copy what Git doesn't have and nothing can rebuild. Nothing may be removed
-/// before this succeeds. Returns None when there is nothing to keep.
+/// before this succeeds. Returns None when there is nothing to keep. `way` comes
+/// before each file and can end this. Then nothing was removed, so what was
+/// copied until then goes.
 pub fn save(
     dir: &Path,
     id: &str,
     t: &Tree,
     rebuilt: &dyn Fn(&Path) -> bool,
     now: u64,
+    way: &mut dyn FnMut() -> Result<()>,
+) -> Result<Option<Saved>> {
+    let result = copy(dir, id, t, rebuilt, now, way);
+    if matches!(&result, Err(e) if e.to_string() == journal::BROUGHT_BACK) {
+        remove(dir, id)?;
+    }
+    result
+}
+fn copy(
+    dir: &Path,
+    id: &str,
+    t: &Tree,
+    rebuilt: &dyn Fn(&Path) -> bool,
+    now: u64,
+    way: &mut dyn FnMut() -> Result<()>,
 ) -> Result<Option<Saved>> {
     let worktree = owner(t)?;
     let to = folder(dir, id);
@@ -336,6 +364,7 @@ pub fn save(
         return Ok(None);
     }
     for item in &mut saved.items {
+        way()?;
         let place = to.join(FILES).join(&item.path);
         match &mut item.content {
             Content::Folder => disk::private_folder(&place)?,
@@ -377,6 +406,7 @@ pub fn save(
     }
     folders.extend([to.clone(), all(dir), dir.to_path_buf()]);
     for folder in folders {
+        way()?;
         ensure!(
             disk::sync_folder(&folder)?,
             "Cannot sync {}",
@@ -696,39 +726,48 @@ pub fn remove(dir: &Path, id: &str) -> Result<()> {
     if disk::vacant(&folder) {
         return Ok(());
     }
-    disk::discard(&folder, &disk::manifest(&folder)?)
+    disk::discard(&folder, &disk::manifest(&folder)?, &mut || Ok(()))
 }
 /// Delete the copies that are past the limit. One for a cleanup that hasn't
 /// finished stays until a person decides what to do about it.
 pub fn expire(dir: &Path, receipts: &[Receipt], now: u64) -> Result<Vec<String>> {
-    let (days, mut log) = (limit(dir)?, vec![]);
-    for id in ids(dir)? {
-        let old = match load(dir, &id) {
-            Ok(Some(saved)) => now.saturating_sub(saved.at) >= days * DAY,
-            // It was never finished, so its worktree was never removed.
-            Ok(None) => true,
-            Err(e) => {
-                log.push(format!(
-                    "{id}  Cannot read the copy of its local files. {e}"
-                ));
-                continue;
-            }
-        };
-        // A cleanup that hasn't finished keeps its own copy, but not one
-        // that another worktree left under the same number.
-        let own = |r: &Receipt| match load(dir, &id) {
-            Ok(Some(saved)) => owner(&r.tree).map_or(true, |o| o == saved.worktree),
-            _ => true,
-        };
-        if !old || receipts.iter().any(|r| r.id == id && r.pending() && own(r)) {
-            continue;
+    let days = limit(dir)?;
+    let ids = ids(dir)?.into_iter();
+    Ok(ids
+        .filter_map(|id| expire_one(dir, &id, days, receipts, now))
+        .collect())
+}
+/// Delete one copy if it's past the limit, and say so.
+pub(crate) fn expire_one(
+    dir: &Path,
+    id: &str,
+    days: u64,
+    receipts: &[Receipt],
+    now: u64,
+) -> Option<String> {
+    let old = match load(dir, id) {
+        Ok(Some(saved)) => now.saturating_sub(saved.at) >= days * DAY,
+        // It was never finished, so its worktree was never removed.
+        Ok(None) => true,
+        Err(e) => {
+            return Some(format!(
+                "{id}  Cannot read the copy of its local files. {e}"
+            ));
         }
-        log.push(match remove(dir, &id) {
-            Ok(()) => format!("{id}  Deleted the copy of its local files after {days} days"),
-            Err(e) => format!("{id}  Cannot delete the copy of its local files. {e}"),
-        });
+    };
+    // A cleanup that hasn't finished keeps its own copy, but not one that
+    // another worktree left under the same number.
+    let own = |r: &Receipt| match load(dir, id) {
+        Ok(Some(saved)) => owner(&r.tree).map_or(true, |o| o == saved.worktree),
+        _ => true,
+    };
+    if !old || receipts.iter().any(|r| r.id == id && r.pending() && own(r)) {
+        return None;
     }
-    Ok(log)
+    Some(match remove(dir, id) {
+        Ok(()) => format!("{id}  Deleted the copy of its local files after {days} days"),
+        Err(e) => format!("{id}  Cannot delete the copy of its local files. {e}"),
+    })
 }
 
 #[cfg(test)]

@@ -21,7 +21,11 @@ jobs:
       matrix:
         # GitHub is short of Apple silicon Macs, so macos-latest jobs are often
         # cancelled before they start. Return to it once they start promptly.
-        os: [macos-15-intel, ubuntu-latest]
+        # After a merge, the Release run does the Mac tests of the same commit.
+        # A second Mac job here only turned main red when no Mac was free.
+        os: >-
+          ${{ fromJSON(github.workflow == 'Checks' && github.event_name == 'push'
+          && '["ubuntu-latest"]' || '["macos-15-intel", "ubuntu-latest"]') }}
     runs-on: ${{ matrix.os }}
     # The tests alone take 5 to 15 minutes on these Macs.
     timeout-minutes: 30
@@ -64,3 +68,4 @@ jobs:
         run: |
           target/release/botmop launchd | plutil -lint -
           cargo +stable test --locked --lib real_system -- --ignored
+          cargo +stable test --locked --test safety real_system -- --ignored

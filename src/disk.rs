@@ -1,5 +1,6 @@
 //! Disk accounting and the only primitives that can discard output files.
 //! Keep directory descriptors pinned across a rename or unlink.
+use crate::progress;
 use anyhow::{Context, Result, ensure};
 use rustix::fs::{self as at, AtFlags, Mode, OFlags, RenameFlags};
 use serde::{Deserialize, Serialize};
@@ -119,15 +120,6 @@ impl Walk {
         }
         let name = rel.file_name().context("missing file name")?;
         Ok((&self.last.1, name))
-    }
-    /// Like the functions of the same name.
-    pub(crate) fn read(&mut self, rel: &Path, limit: u64) -> Result<Vec<u8>> {
-        let (dir, name) = self.parent(rel)?;
-        whole(regular(dir, name)?, limit)
-    }
-    pub(crate) fn read_link(&mut self, rel: &Path) -> Result<PathBuf> {
-        let (dir, name) = self.parent(rel)?;
-        link(dir, name)
     }
 }
 
@@ -304,6 +296,9 @@ pub struct Usage {
     pub latest: u64,
     #[serde(skip)]
     pub copies: Copies,
+    /// What the files hold. Reading all of them takes as long as that.
+    #[serde(skip)]
+    pub length: u64,
 }
 impl Usage {
     pub fn add(&mut self, m: &Metadata, space: Option<Space>, changed: u64) {
@@ -312,6 +307,7 @@ impl Usage {
             return;
         }
         self.files += 1;
+        self.length += m.len();
         let blocks = m.blocks() * 512;
         self.allocated += blocks;
         if m.nlink() > 1 {
@@ -339,6 +335,7 @@ impl Usage {
         self.exclusive += other.exclusive;
         self.unknown += other.unknown;
         self.files += other.files;
+        self.length += other.length;
         self.shared_links += other.shared_links;
         self.shared_copies += other.shared_copies;
         self.latest = self.latest.max(other.latest);
@@ -448,6 +445,8 @@ pub struct Manifest {
     /// The same record with the contents of every file. Empty until they are
     /// read, which happens before anything is deleted.
     pub digest: String,
+    /// What its files hold.
+    pub length: u64,
 }
 impl Manifest {
     /// Whether this is the folder that a scan recorded. Versions up to 0.2.0
@@ -459,7 +458,19 @@ impl Manifest {
 /// Starts every outline, so it can't be mistaken for a record of contents.
 const OUTLINE: &str = "outline-";
 
-fn file_digest(mut file: File, expected: &Metadata) -> Result<String> {
+fn file_digest(file: File, expected: &Metadata) -> Result<String> {
+    let mut hash = blake3::Hasher::new();
+    read_through(file, expected, &mut |part| {
+        hash.update(part);
+    })?;
+    Ok(hash.finalize().to_hex().to_string())
+}
+/// Give `each` the contents of a file that has to stay as `expected` says.
+pub(crate) fn read_through(
+    mut file: File,
+    expected: &Metadata,
+    each: &mut dyn FnMut(&[u8]),
+) -> Result<()> {
     let same = |m: &Metadata| {
         m.ino() == expected.ino()
             && m.dev() == expected.dev()
@@ -470,10 +481,22 @@ fn file_digest(mut file: File, expected: &Metadata) -> Result<String> {
             && m.uid() == uid()
     };
     ensure!(same(&file.metadata()?), "file replaced before hashing");
-    let mut hash = blake3::Hasher::new();
-    std::io::copy(&mut file, &mut hash)?;
+    let size = (expected.len() as usize + 1).min(256 * 1024);
+    let mut part = vec![0; size];
+    loop {
+        progress::go_on()?;
+        match file.read(&mut part) {
+            Ok(0) => break,
+            Ok(n) => {
+                each(&part[..n]);
+                progress::read(n as u64);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
     ensure!(same(&file.metadata()?), "file changed while hashing");
-    Ok(hash.finalize().to_hex().to_string())
+    Ok(())
 }
 
 /// Detect edits across review and staging without opening ignored files.
@@ -526,32 +549,36 @@ pub(crate) fn checkout_stamp(root: &Path) -> Result<String> {
 
 /// Record a folder without reading its files.
 pub fn outline(root: &Path) -> Result<Manifest> {
-    record(root, &|_| false, None, false)
+    let walked = walk(root, &|_| false, None)?;
+    // Cleanup reads every file once the folder has moved, so refuse one it
+    // couldn't read while everything is still in place.
+    let open = |m: &Metadata| !m.is_file() || m.mode() & 0o400 != 0;
+    ensure!(walked.found.iter().all(open), "a file cannot be read");
+    Ok(walked.manifest(String::new()))
 }
 /// Record a folder and the contents of every file in it.
 pub fn manifest(root: &Path) -> Result<Manifest> {
-    record(root, &|_| false, None, true)
+    walk(root, &|_| false, None)?.read(&|_, file, m| file_digest(file, m))
 }
 /// How far a check of a worktree's files goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reading {
     /// What Git tracks, and only names, sizes and dates of installs, builds
-    /// and ignored files. That's enough for a list. It gives no digest, so no
-    /// worktree can move after it.
+    /// and ignored files. That's enough to choose a worktree. None can move
+    /// after it alone.
     Quick,
     /// What every file holds, as before a worktree moves or goes.
     Full,
 }
-/// Record a worktree without its `.git` file and the folders to skip. It may
-/// hold only the links that the caller knows. They can point anywhere, because
-/// Botmop never follows them and Git removes the worktree.
-pub fn checkout(
+/// Walk through a worktree without its `.git` file and the folders to skip. It
+/// may hold only the links that the caller knows. They can point anywhere,
+/// because Botmop never follows them and Git removes the worktree.
+pub(crate) fn checkout(
     root: &Path,
     skip: &dyn Fn(&Path) -> bool,
     known: &dyn Fn(&Path) -> bool,
-    reading: Reading,
-) -> Result<Manifest> {
-    record(root, skip, Some(known), reading == Reading::Full)
+) -> Result<Walked> {
+    walk(root, skip, Some(known))
 }
 /// The contents of one recorded file, read now.
 pub fn contents(root: &Path, e: &Entry) -> Result<String> {
@@ -568,22 +595,89 @@ pub fn contents(root: &Path, e: &Entry) -> Result<String> {
     );
     file_digest(file, &m)
 }
-fn record(
+/// A folder that was walked through. Its files haven't been read yet.
+pub(crate) struct Walked {
+    root: PathBuf,
+    checkout: bool,
+    pub(crate) entries: Vec<Entry>,
+    found: Vec<Metadata>,
+    outline: String,
+}
+/// Reads one file and gives the digest of its contents.
+pub(crate) type Reader<'a> = &'a (dyn Fn(&Path, File, &Metadata) -> Result<String> + Sync);
+impl Walked {
+    fn manifest(self, digest: String) -> Manifest {
+        let files = self.found.iter().filter(|m| m.is_file());
+        Manifest {
+            length: files.map(Metadata::len).sum(),
+            entries: self.entries,
+            outline: self.outline,
+            digest,
+        }
+    }
+    /// Read every file.
+    pub(crate) fn read(mut self, reader: Reader) -> Result<Manifest> {
+        read_all(&self.root, &mut self.entries, &self.found, reader)?;
+        let mut hash = blake3::Hasher::new();
+        for (e, m) in self.entries.iter().zip(&self.found) {
+            let (rel, time) = (&e.relative, listed(self.checkout, &e.relative, m));
+            let entry = (rel, m.ino(), m.dev(), m.mode(), time, &e.digest);
+            hash.update(&serde_json::to_vec(&entry)?);
+        }
+        let digest = hash.finalize().to_hex().to_string();
+        Ok(self.manifest(digest))
+    }
+}
+/// When a file or folder last changed. A Git worktree move may rewrite .git and
+/// touch the checkout root.
+fn listed(checkout: bool, rel: &Path, m: &Metadata) -> (i64, i64) {
+    if checkout && rel.as_os_str().is_empty() {
+        (0, 0)
+    } else {
+        (m.mtime(), m.mtime_nsec())
+    }
+}
+/// Everything about an entry that can be told without reading it.
+///
+/// Writing to a file moves its change time, and no program can set that time
+/// back. A folder's own change time moves when it is renamed, which staging
+/// does, so only its listing time counts.
+pub(crate) fn trace(
+    hash: &mut blake3::Hasher,
+    checkout: bool,
+    rel: &Path,
+    m: &Metadata,
+    target: Option<&PathBuf>,
+) -> Result<()> {
+    let (size, changed) = if m.is_dir() {
+        (0, (0, 0))
+    } else {
+        (m.len(), (m.ctime(), m.ctime_nsec()))
+    };
+    let time = listed(checkout, rel, m);
+    hash.update(&serde_json::to_vec(&(
+        rel,
+        m.ino(),
+        m.dev(),
+        m.mode(),
+        time,
+        size,
+        changed,
+        target,
+    ))?);
+    Ok(())
+}
+/// The outline of everything that `trace` saw.
+pub(crate) fn traced(hash: &blake3::Hasher) -> String {
+    format!("{OUTLINE}{}", hash.finalize().to_hex())
+}
+fn walk(
     root: &Path,
     skip: &dyn Fn(&Path) -> bool,
     known: Option<&dyn Fn(&Path) -> bool>,
-    contents: bool,
-) -> Result<Manifest> {
+) -> Result<Walked> {
     let checkout = known.is_some();
     let volume = identity(root)?.dev;
-    // A Git worktree move may rewrite .git and touch the checkout root.
-    let timestamp = |rel: &Path, m: &Metadata| {
-        if checkout && rel.as_os_str().is_empty() {
-            (0, 0)
-        } else {
-            (m.mtime(), m.mtime_nsec())
-        }
-    };
     let mut walk = Walk::new(root)?;
     let mut outline = blake3::Hasher::new();
     let (mut entries, mut found) = (Vec::new(), Vec::new());
@@ -597,6 +691,7 @@ fn record(
             !skip(rel)
         })
     {
+        progress::go_on()?;
         let e = e?;
         let rel = e.path().strip_prefix(root)?;
         if checkout && rel == Path::new(".git") {
@@ -612,47 +707,19 @@ fn record(
                     || (m.is_symlink() && m.nlink() == 1 && known.is_none_or(|known| known(rel)))),
             "unsafe entry in manifest"
         );
-        // Cleanup reads every file once the folder has moved, so refuse one it
-        // couldn't read while everything is still in place.
-        ensure!(
-            contents || !m.is_file() || m.mode() & 0o400 != 0,
-            "a file cannot be read"
-        );
         let mut target = None;
-        let digest = if m.is_dir() {
-            String::new()
-        } else if m.is_file() {
-            if m.nlink() > 1 {
-                *shared.entry(m.ino()).or_insert(m.nlink()) -= 1;
-            }
-            // Opening each file costs more than the rest, so it comes last.
-            String::new()
-        } else {
+        let mut digest = String::new();
+        if m.is_symlink() {
             let (dir, name) = walk.parent(rel)?;
             let to = link(dir, name)?;
             ensure!(checkout || relative(&to), "unsafe entry in manifest");
-            let digest = format!("link to {}", to.display());
+            digest = format!("link to {}", to.display());
             target = Some(to);
-            digest
-        };
-        // Writing to a file moves its change time, and no program can set
-        // that time back. A folder's own change time moves when it is renamed,
-        // which staging does, so only its listing time counts.
-        let (size, changed) = if m.is_dir() {
-            (0, (0, 0))
-        } else {
-            (m.len(), (m.ctime(), m.ctime_nsec()))
-        };
-        outline.update(&serde_json::to_vec(&(
-            rel,
-            m.ino(),
-            m.dev(),
-            m.mode(),
-            timestamp(rel, &m),
-            size,
-            changed,
-            &target,
-        ))?);
+        } else if m.is_file() && m.nlink() > 1 {
+            *shared.entry(m.ino()).or_insert(m.nlink()) -= 1;
+        }
+        trace(&mut outline, checkout, rel, &m, target.as_ref())?;
+        // Opening each file costs more than the rest, so it comes last.
         entries.push(Entry {
             relative: rel.into(),
             directory: m.is_dir(),
@@ -669,32 +736,26 @@ fn record(
         shared.values().all(|missing| *missing == 0),
         "unsafe entry in manifest"
     );
-    let mut digest = String::new();
-    if contents {
-        read_all(root, &mut entries, &found)?;
-        let mut hash = blake3::Hasher::new();
-        for (e, m) in entries.iter().zip(&found) {
-            let (rel, time) = (&e.relative, timestamp(&e.relative, m));
-            let entry = (rel, m.ino(), m.dev(), m.mode(), time, &e.digest);
-            hash.update(&serde_json::to_vec(&entry)?);
-        }
-        digest = hash.finalize().to_hex().to_string();
-    }
-    Ok(Manifest {
+    Ok(Walked {
+        root: root.into(),
+        checkout,
         entries,
-        outline: format!("{OUTLINE}{}", outline.finalize().to_hex()),
-        digest,
+        found,
+        outline: traced(&outline),
     })
 }
 /// Read the files that a walk found, several at a time. One after another
 /// takes several times as long in a large install. A file that changed since
 /// the walk is an error.
-fn read_all(root: &Path, entries: &mut [Entry], found: &[Metadata]) -> Result<()> {
+fn read_all(root: &Path, entries: &mut [Entry], found: &[Metadata], reader: Reader) -> Result<()> {
     const PART: usize = 64;
+    let files = found.iter().filter(|m| m.is_file());
+    progress::expect(files.map(Metadata::len).sum());
     let readers = std::thread::available_parallelism().map_or(4, |n| n.get());
     let readers = readers.min(8).min(entries.len().div_ceil(PART));
     let parts = Mutex::new(entries.chunks_mut(PART).zip(found.chunks(PART)));
     let failed = AtomicBool::new(false);
+    let shown = progress::share();
     let read = || -> Result<()> {
         let mut walk = Walk::new(root)?;
         while !failed.load(Relaxed) {
@@ -705,7 +766,7 @@ fn read_all(root: &Path, entries: &mut [Entry], found: &[Metadata]) -> Result<()
             for (e, m) in entries.iter_mut().zip(found) {
                 if m.is_file() {
                     let (dir, name) = walk.parent(&e.relative)?;
-                    e.digest = file_digest(regular(dir, name)?, m)?;
+                    e.digest = reader(&e.relative, regular(dir, name)?, m)?;
                 }
             }
         }
@@ -716,12 +777,22 @@ fn read_all(root: &Path, entries: &mut [Entry], found: &[Metadata]) -> Result<()
         return read();
     }
     std::thread::scope(|scope| {
-        let all: Vec<_> = (0..readers).map(|_| scope.spawn(read)).collect();
+        let start = |_| {
+            scope.spawn(|| {
+                let _shown = shown.show();
+                read()
+            })
+        };
+        let all: Vec<_> = (0..readers).map(start).collect();
         let done = all
             .into_iter()
             .map(|t| t.join().expect("a reader panicked"));
         done.collect::<Vec<_>>().into_iter().collect()
     })
+}
+/// Read files that a caller found by itself, each as it was then.
+pub(crate) fn read_found(root: &Path, entries: &mut [Entry], found: &[Metadata]) -> Result<()> {
+    read_all(root, entries, found, &|_, file, m| file_digest(file, m))
 }
 
 /// Make a folder that only this user can open, with the ones above it.
@@ -974,15 +1045,23 @@ pub(crate) fn unlink_folder(path: &Path) -> Result<()> {
 
 /// Only the entries in the verified manifest can be unlinked. A newly added
 /// child causes rmdir to fail instead of being swept up by a recursive delete.
-pub(crate) fn discard(root: &Path, manifest: &Manifest) -> Result<()> {
+/// `way` comes before each of them and can end this.
+pub(crate) fn discard(
+    root: &Path,
+    manifest: &Manifest,
+    way: &mut dyn FnMut() -> Result<()>,
+) -> Result<()> {
     ensure!(!manifest.digest.is_empty(), "contents were not recorded");
+    let mut walk = Walk::new(root)?;
+    let (above, itself) = parent(root)?;
     for e in manifest.entries.iter().rev() {
-        let path = if e.relative.as_os_str().is_empty() {
-            root.into()
+        way()?;
+        let (path, (dir, name)) = if e.relative.as_os_str().is_empty() {
+            (root.into(), (&above, itself))
         } else {
-            root.join(&e.relative)
+            (root.join(&e.relative), walk.parent(&e.relative)?)
         };
-        let (dir, name) = parent(&path)?;
+        // By its whole path, which also shows when a folder above it moved.
         let m = path.symlink_metadata()?;
         ensure!(
             Identity::from(&m) == e.identity
@@ -991,10 +1070,10 @@ pub(crate) fn discard(root: &Path, manifest: &Manifest) -> Result<()> {
             "staged entry replaced"
         );
         if let Some(target) = &e.link {
-            ensure!(link(&dir, name)? == *target, "staged link changed");
+            ensure!(link(dir, name)? == *target, "staged link changed");
         } else if !e.directory {
             ensure!(
-                file_digest(regular(&dir, name)?, &m)? == e.digest,
+                file_digest(regular(dir, name)?, &m)? == e.digest,
                 "staged file edited"
             );
         }
@@ -1112,10 +1191,10 @@ mod tests {
         // Someone writes to the last file after the walk found it.
         let found = |e: &Entry| fs::symlink_metadata(root.join(&e.relative)).unwrap();
         let found: Vec<_> = one.entries.iter().map(found).collect();
-        read_all(&root, &mut one.entries, &found).unwrap();
+        read_found(&root, &mut one.entries, &found).unwrap();
         let last = one.entries.iter().rfind(|e| !e.directory).unwrap();
         fs::write(root.join(&last.relative), "something longer").unwrap();
-        let e = read_all(&root, &mut one.entries, &found).unwrap_err();
+        let e = read_found(&root, &mut one.entries, &found).unwrap_err();
         assert_eq!(e.to_string(), "file replaced before hashing");
     }
     #[test]

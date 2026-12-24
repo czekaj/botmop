@@ -7,19 +7,21 @@ use crate::{
     artifact::Kind,
     carried,
     chats::Chats,
+    clock::Awake,
     copies,
     disk::{self, Manifest, Reading},
     git::{self, Owner, Tree},
     inventory::{self, Options},
     journal::{
-        Action, Agents, Evidence, Journal, Left, Pending, Phase, Receipt, Retirement, Rule, State,
-        Target, Waiting,
+        Action, Agents, BROUGHT_BACK, Evidence, Journal, Left, Pending, Phase, Receipt, Retirement,
+        Rule, State, Target, Waiting,
     },
     policy::{self, DAY, LOCAL_WAIT, MERGE_WAIT, OUTPUT_WAIT, Watch},
+    progress::{self, Size, State as Fate, Step as Doing},
     provider::Provider,
 };
 use anyhow::{Context, Result, bail, ensure};
-pub use auto::{Goes, Looked, Step, first, hand_over, preview, put_back, turn_off};
+pub use auto::{Goes, Looked, Step, first, goes_on, hand_over, preview, put_back, turn_off};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
@@ -48,6 +50,14 @@ pub trait Host {
     fn now(&self, began: u64) -> u64 {
         began
     }
+    /// How long the computer has been awake at `now`. In a test it never
+    /// sleeps, unless the test says so.
+    fn awake(&self, now: u64) -> Awake {
+        Awake {
+            seconds: now,
+            ..Awake::default()
+        }
+    }
 }
 pub struct System;
 impl Host for System {
@@ -62,6 +72,9 @@ impl Host for System {
     }
     fn now(&self, began: u64) -> u64 {
         crate::now().max(began)
+    }
+    fn awake(&self, _: u64) -> Awake {
+        Awake::now()
     }
 }
 
@@ -83,12 +96,17 @@ impl Host for WithoutApps<'_> {
     fn now(&self, began: u64) -> u64 {
         self.0.now(began)
     }
+    fn awake(&self, now: u64) -> Awake {
+        self.0.awake(now)
+    }
 }
 
 /// Sessions can start while Botmop works, so look for new ones each time.
 fn check_idle(j: &mut Journal, p: &dyn Host, t: &Tree, additional: &Path) -> Result<Activity> {
     j.receive()?;
-    let a = p.snapshot();
+    let a = j.apart(|_| p.snapshot())?;
+    // It sees nothing when a person stops it.
+    progress::go_on()?;
     // Also catch sessions that ran during the process snapshot.
     j.receive()?;
     ensure!(
@@ -124,10 +142,8 @@ fn check_target(j: &mut Journal, target: &Target, p: &dyn Host, now: u64) -> Res
         "overlapping state"
     );
     t.check()?;
-    ensure!(
-        inventory::assess(t, &target.rel, target.kind, target.bytes)?.0 == *target,
-        "target changed"
-    );
+    let found = j.apart(|_| inventory::assess(t, &target.rel, target.kind, target.bytes))?;
+    ensure!(found?.0 == *target, "target changed");
     let a = check_idle(j, p, t, &target.path())?;
     no_chat_since(&a.chats, &t.path, &t.path, now)
 }
@@ -137,19 +153,24 @@ fn clean_one(
     method: Method,
     p: &dyn Host,
     now: u64,
-    stop: &AtomicBool,
+    stopping: &dyn Fn() -> bool,
 ) -> Result<Option<String>> {
     check_target(j, target, p, now)?;
     let t = &target.tree;
     let original = target.path();
     // Read every file while the folder is still in place. One that can't be
     // read stops the cleanup here, before anything moves.
-    let reviewed = disk::manifest(&original)?;
+    progress::step(Doing::Compare);
+    let reviewed = j.apart(|_| disk::manifest(&original))??;
     ensure!(reviewed.matches(&target.digest), "target changed");
+    // Someone may have brought back another folder of this worktree meanwhile.
+    ensure!(j.data.held(t).is_none(), "paused or protected");
     // The last moment to stop. Nothing has moved, so the folder is as it was.
-    if stop.load(Relaxed) {
+    if stopping() {
         return Ok(None);
     }
+    progress::moving();
+    progress::step(Doing::Move);
     let parent = original.parent().unwrap();
     let id = j.new_id();
     let staged = j.stage(&id);
@@ -168,6 +189,9 @@ fn clean_one(
         changed: now,
         observed_delta: None,
         trash_path: None,
+        remade: None,
+        awake: None,
+        wanted: false,
         left: None,
         bytes: None,
     })?;
@@ -185,7 +209,8 @@ fn clean_one(
     // Until every post-move check succeeds the only permitted next action
     // on an interrupted output is a manual restore.
     j.mark(i, Phase::Held, now)?;
-    let frozen = disk::manifest(&staged)?;
+    progress::step(Doing::Again);
+    let frozen = j.apart(|_| disk::manifest(&staged))??;
     ensure!(
         frozen.matches(&target.digest) && frozen.digest == reviewed.digest && t.refresh()? == *t,
         "contents or Git registration changed"
@@ -199,6 +224,14 @@ fn clean_one(
     let a = check_idle(j, p, t, &staged)?;
     no_chat_since(&a.chats, &t.path, &t.path, now)?;
     no_chat_since(&a.chats, &original, &staged, now)?;
+    // Whoever brings back another folder of this worktree keeps all of it, so
+    // this one goes no further either. A person decides about what is left.
+    let tree = t.id();
+    let wanted = |j: &Journal| -> Result<()> {
+        ensure!(!j.data.pins.contains(&tree), "kept");
+        Ok(())
+    };
+    wanted(j)?;
     ensure!(
         disk::identity(parent)? == target.parent_id && disk::vacant(&original),
         "output recreated"
@@ -214,7 +247,12 @@ fn clean_one(
         return Ok(Some(id));
     }
     j.mark(i, Phase::Removing, now)?;
-    disk::discard(&staged, &frozen)?;
+    progress::step(Doing::Delete);
+    progress::expect(frozen.length);
+    disk::discard(&staged, &frozen, &mut || {
+        j.make_way()?;
+        wanted(j)
+    })?;
     commit_delta(j, i, before, now)?;
     Ok(Some(id))
 }
@@ -247,7 +285,28 @@ pub fn clean_with(
     now: u64,
     control: Control,
 ) -> Result<Vec<String>> {
+    let (mut messages, left) = clean_all(j, targets, method, days, p, now, control)?;
+    match left {
+        0 => {}
+        1 => messages.push("Stopped · 1 folder left as it was. Run botmop to clean it.".into()),
+        left => messages.push(format!(
+            "Stopped · {left} folders left as they were. Run botmop to clean them."
+        )),
+    }
+    Ok(messages)
+}
+/// Also returns how many had no turn.
+fn clean_all(
+    j: &mut Journal,
+    targets: &[Target],
+    method: Method,
+    days: u64,
+    p: &dyn Host,
+    now: u64,
+    control: Control,
+) -> Result<(Vec<String>, usize)> {
     ensure!(!j.data.paused, "cleanup paused");
+    j.settle()?;
     let mut messages = Vec::new();
     let mut groups = BTreeMap::new();
     for target in targets {
@@ -256,6 +315,9 @@ pub fn clean_with(
             .or_insert_with(Vec::new)
             .push(target);
     }
+    let folders = groups.values().flatten();
+    progress::list(folders.map(|t| progress::Item::folder(&t.tree, &t.rel, t.bytes)));
+    let stopping = || control.stop.load(Relaxed) || progress::asked();
     // How many folders have had their turn.
     let mut reached = 0;
     'all: for (_, mut batch) in groups {
@@ -272,13 +334,16 @@ pub fn clean_with(
         }
         let mut checked = None;
         for t in batch.iter().copied() {
-            if control.stop.load(Relaxed) {
+            if stopping() {
                 break 'all;
             }
             (control.each)(reached, t);
             reached += 1;
+            let turn = progress::turn(&t.tree, Some(&t.rel));
+            turn.weighs(t.bytes);
+            progress::step(Doing::Count);
             // One fresh look at the worktree covers all of its folders.
-            let checked = checked.get_or_insert_with(|| {
+            if checked.is_none() {
                 let options = Options {
                     at: now,
                     days,
@@ -286,36 +351,72 @@ pub fn clean_with(
                     paths: batch.iter().map(|t| t.rel.clone()).collect(),
                     ..Default::default()
                 };
-                inventory::inspect(&t.tree, &options, &j.data, &p.snapshot())
-            });
-            if !checked.as_ref().is_ok_and(|row| {
+                let look =
+                    |state: &State| inventory::inspect(&t.tree, &options, state, &p.snapshot());
+                match j.apart(look) {
+                    Ok(row) => checked = Some(row),
+                    // What went before this still counts.
+                    Err(e) => {
+                        messages.push(e.to_string());
+                        reached -= 1;
+                        break 'all;
+                    }
+                }
+            }
+            if !checked.as_ref().is_some_and(|row| {
+                let Ok(row) = row else { return false };
                 row.outputs.iter().any(|o| {
                     (o.reason == "ready" && o.target.as_ref() == Some(t))
                         || o.review.as_ref() == Some(t)
                 })
             }) {
+                if progress::asked() {
+                    // The look may have ended early for that.
+                    reached -= 1;
+                    break 'all;
+                }
                 messages.push(format!(
                     "Skipped {} · activity or inventory changed",
                     t.path().display()
                 ));
+                turn.end(Fate::stays(&anyhow::anyhow!("changed_since")));
                 continue;
             }
-            match clean_one(j, t, method, p, now, control.stop) {
-                Ok(Some(id)) => messages.push(format!(
-                    "{id}  {} {}",
-                    if method == Method::Trash {
-                        "Moved to Trash"
+            let mut result = j.on(None, |j| clean_one(j, t, method, p, now, &stopping));
+            // Whoever brought it back may have been stopped before that was
+            // noted, so this finishes it.
+            let i = j.data.receipts.len().saturating_sub(1);
+            if matches!(&result, Err(e) if e.to_string() == BROUGHT_BACK)
+                && j.data.receipts[i].pending()
+                && let Err(e) = put_in_place(j, i, now)
+            {
+                result = Err(e);
+            }
+            match result {
+                Ok(Some(id)) => {
+                    let (what, fate) = if method == Method::Trash {
+                        ("Moved to Trash", Fate::Trashed)
                     } else {
-                        "Removed"
-                    },
-                    t.path().display()
-                )),
+                        ("Removed", Fate::Removed)
+                    };
+                    messages.push(format!("{id}  {what} {}", t.path().display()));
+                    turn.end(fate);
+                }
                 // Stopped before this folder moved, so it counts as left.
                 Ok(None) => {
                     reached -= 1;
                     break 'all;
                 }
+                Err(e) if e.to_string() == progress::STOPPED => {
+                    reached -= 1;
+                    break 'all;
+                }
+                Err(e) if e.to_string() == BROUGHT_BACK => {
+                    messages.push(format!("Brought back {}", t.path().display()));
+                    turn.end(Fate::Back);
+                }
                 Err(e) => {
+                    turn.end(Fate::stays(&e));
                     let reason = policy::reason(&e);
                     messages.push(format!("Held {} · {reason}", t.path().display()));
                     if j.data
@@ -324,20 +425,16 @@ pub fn clean_with(
                         .is_some_and(|r| r.pending() && r.source() == t.path())
                     {
                         messages.push("Check botmop history before continuing.".into());
-                        return Ok(messages);
+                        break 'all;
+                    }
+                    if j.usable().is_err() {
+                        break 'all;
                     }
                 }
             }
         }
     }
-    match targets.len() - reached {
-        0 => {}
-        1 => messages.push("Stopped · 1 folder left as it was. Run botmop to clean it.".into()),
-        left => messages.push(format!(
-            "Stopped · {left} folders left as they were. Run botmop to clean them."
-        )),
-    }
-    Ok(messages)
+    Ok((messages, targets.len() - reached))
 }
 
 pub fn queue(
@@ -366,15 +463,20 @@ pub fn queue(
     }
     j.save()
 }
-fn queued(j: &mut Journal, p: &dyn Host, now: u64, log: &mut Vec<String>) -> Result<()> {
-    let mut ready: BTreeMap<(u64, Method), Vec<Target>> = BTreeMap::new();
+fn queued(j: &mut Journal, p: &dyn Host, now: u64, out: &mut Run) -> Result<()> {
+    let log = &mut out.log;
+    let mut ready: BTreeMap<(u64, Method), Vec<Pending>> = BTreeMap::new();
     let mut again = vec![];
-    for item in std::mem::take(&mut j.data.queue) {
+    for item in j.data.queue.clone() {
         let t = &item.target;
         let path = t.path();
-        let check = || -> Result<String> {
+        let check = |state: &State| -> Result<String> {
             ensure!(now >= item.created && now - item.created < DAY, "expired");
             ensure!(t.tree.refresh()? == t.tree, "worktree changed");
+            // Another folder of this worktree waits for someone to look at it.
+            if let Some(code @ "staged") = state.held(&t.tree) {
+                return Ok(code.into());
+            }
             let opts = Options {
                 days: item.days,
                 at: now,
@@ -382,7 +484,7 @@ fn queued(j: &mut Journal, p: &dyn Host, now: u64, log: &mut Vec<String>) -> Res
                 paths: vec![t.rel.clone()],
                 ..Default::default()
             };
-            let row = inventory::inspect(&t.tree, &opts, &j.data, &p.snapshot())?;
+            let row = inventory::inspect(&t.tree, &opts, state, &p.snapshot())?;
             let output = row
                 .outputs
                 .iter()
@@ -390,12 +492,18 @@ fn queued(j: &mut Journal, p: &dyn Host, now: u64, log: &mut Vec<String>) -> Res
                 .context("folder changed since approval")?;
             Ok(output.reason.clone())
         };
-        match check() {
-            Ok(reason) if reason == "app_open" => again.push(item),
+        let found = j.apart(check)?;
+        if progress::asked() {
+            // Stopping may be all that is behind this, so it's still approved.
+            again.push(item);
+            continue;
+        }
+        match found {
+            Ok(reason) if ["app_open", "staged"].contains(&reason.as_str()) => again.push(item),
             Ok(reason) if reason == "ready" => ready
                 .entry((item.days, item.method))
                 .or_default()
-                .push(item.target),
+                .push(item),
             other => {
                 let reason = match &other {
                     Ok(code) => policy::describe(code).into(),
@@ -405,10 +513,36 @@ fn queued(j: &mut Journal, p: &dyn Host, now: u64, log: &mut Vec<String>) -> Res
             }
         }
     }
+    // A session that started meanwhile may have dropped some.
+    let queue = std::mem::take(&mut j.data.queue);
+    again.retain(|item| queue.iter().any(|p| p.target == item.target));
     j.data.queue = again;
     j.save()?;
-    for ((days, method), targets) in ready {
-        log.extend(clean(j, &targets, method, days, p, now)?);
+    for ((days, method), items) in ready {
+        let before = j.data.receipts.len();
+        let targets: Vec<_> = items.iter().map(|item| item.target.clone()).collect();
+        let mut turns = vec![];
+        let control = Control {
+            stop: &AtomicBool::new(false),
+            each: &mut |_, target| turns.push(target.path()),
+        };
+        log.extend(clean_all(j, &targets, method, days, p, now, control)?.0);
+        // The ones that had no turn are still approved. After a stop, that is
+        // also one that hadn't moved yet.
+        let went = &j.data.receipts[before..];
+        let moved = |t: &Target| went.iter().any(|r| r.output.as_ref() == Some(t));
+        let left = |item: &Pending| {
+            let turn = turns.contains(&item.target.path());
+            !turn || (progress::asked() && !moved(&item.target))
+        };
+        let left: Vec<_> = items.into_iter().filter(left).collect();
+        match left.len() {
+            0 => continue,
+            1 => log.push("1 folder stays queued for a later run.".into()),
+            n => log.push(format!("{n} folders stay queued for a later run.")),
+        }
+        j.data.queue.extend(left);
+        j.save()?;
     }
     Ok(())
 }
@@ -465,6 +599,7 @@ fn merge_proof(
         "outside rule"
     );
     let here = || -> Result<Proof> {
+        progress::step(Doing::Merge);
         let arrival = Arrival::find(t, base)?;
         Ok(Proof {
             merged: arrival.at,
@@ -477,6 +612,7 @@ fn merge_proof(
         })
     };
     let pulled = || -> Result<Proof> {
+        progress::step(Doing::GitHub);
         let merge = provider.check(t, remote, base)?;
         Ok(Proof {
             merged: merge.merged,
@@ -552,6 +688,29 @@ struct Extras {
     /// ignored files.
     ignored: Manifest,
 }
+/// What a check of every file in such a checkout found.
+struct Files {
+    /// Every name, identity, size and time.
+    outline: String,
+    /// What the files hold. Empty after a quick reading.
+    digest: String,
+    extras: Extras,
+}
+impl Files {
+    /// Whether these are the files that an earlier check saw. A quick one
+    /// recorded only the outline.
+    fn matches(&self, seen: &str) -> bool {
+        !seen.is_empty() && (seen == self.outline || seen == self.digest)
+    }
+    /// What the next check compares with.
+    fn seen(self) -> String {
+        if self.digest.is_empty() {
+            self.outline
+        } else {
+            self.digest
+        }
+    }
+}
 /// Read every file of a checkout that a rule removes whole.
 fn read_files(
     t: &Tree,
@@ -559,7 +718,7 @@ fn read_files(
     generated: &BTreeMap<PathBuf, String>,
     rule: &Rule,
     reading: Reading,
-) -> Result<(String, Extras)> {
+) -> Result<Files> {
     let mut extras = Extras::default();
     if owner != Owner::Git {
         extras.carried = carried::find(t)?;
@@ -577,17 +736,26 @@ fn read_files(
     ) {
         extras.ignored = carried::finder(t, generated, &extras.carried, extras.ignored)?;
     }
-    let mut digest = t.pristine_beside(generated, &extras.carried, &extras.ignored, reading)?;
-    if reading == Reading::Quick {
-        return Ok((String::new(), extras));
-    }
-    for part in [&extras.carried.digest, &extras.ignored.digest] {
-        if !part.is_empty() {
-            digest.push('-');
-            digest.push_str(part);
+    let files = t.files_beside(generated, &extras.carried, &extras.ignored, reading)?;
+    let (mut outline, mut digest) = (files.outline, files.digest);
+    let (carried, ignored) = (&extras.carried, &extras.ignored);
+    for (all, parts) in [
+        (&mut outline, [&carried.digest, &ignored.outline]),
+        (&mut digest, [&carried.digest, &ignored.digest]),
+    ] {
+        for part in parts.into_iter().filter(|part| !part.is_empty()) {
+            all.push('-');
+            all.push_str(part);
         }
     }
-    Ok((digest, extras))
+    if reading == Reading::Quick {
+        digest.clear();
+    }
+    Ok(Files {
+        outline,
+        digest,
+        extras,
+    })
 }
 struct Contexts<'a> {
     initial: Activity,
@@ -619,9 +787,11 @@ fn still_quiet(j: &mut Journal, rule: &Rule, t: &Tree, at: &Tree, ctx: &Contexts
 /// A worktree that passed every check and can be set aside.
 struct Ready {
     proof: Proof,
-    digest: String,
+    /// What the check saw of its files, to compare with the next look.
+    seen: String,
     generated: BTreeMap<PathBuf, String>,
     bytes: Option<u64>,
+    size: Size,
     /// When something last used it.
     latest: u64,
 }
@@ -632,28 +802,68 @@ fn stage_checkout(
     ready: Ready,
     ctx: &Contexts<'_>,
 ) -> Result<String> {
+    j.on(None, |j| stage_this(j, t, rule, ready, ctx))
+}
+/// Read every file in full and look for the merge. Both take a while, and
+/// neither changes what the other finds. Nothing may go on before both are done.
+fn read_and_ask(
+    t: &Tree,
+    owner: Owner,
+    generated: &BTreeMap<PathBuf, String>,
+    rule: &Rule,
+    ctx: &Contexts<'_>,
+    known: Option<&Evidence>,
+) -> (Result<Files>, Result<Proof>) {
+    let shown = progress::share();
+    let (provider, now) = (ctx.provider, ctx.now);
+    std::thread::scope(|scope| {
+        let merged = scope.spawn(|| {
+            let _shown = shown.unlisted();
+            merge_proof(t, rule, provider, now, known)
+        });
+        let files = read_files(t, owner, generated, rule, Reading::Full);
+        if !merged.is_finished() {
+            progress::step(Doing::GitHub);
+        }
+        let merged = merged.join().expect("the look at the merge panicked");
+        (files, merged)
+    })
+}
+fn stage_this(
+    j: &mut Journal,
+    t: &Tree,
+    rule: &Rule,
+    ready: Ready,
+    ctx: &Contexts<'_>,
+) -> Result<String> {
     let now = ctx.now;
     let Ready {
         proof,
-        digest,
+        seen,
         generated,
         bytes,
         ..
     } = ready;
+    progress::step(Doing::Compare);
     let known = Some(&proof.evidence);
+    let free = |j: &Journal| j.data.held(t).is_none();
     ensure!(
-        j.data.held(t).is_none() && rule.covers(t) && t.refresh()? == *t,
+        free(j) && rule.covers(t) && t.refresh()? == *t,
         "worktree changed"
     );
     ensure!(
         disk::identity(&j.dir)?.dev == t.root_id.dev && !j.dir.starts_with(&t.path),
         "cannot stage on this volume"
     );
-    ensure!(
-        merge_proof(t, rule, ctx.provider, now, known)? == proof
-            && read_files(t, t.owner, &generated, rule, Reading::Full)?.0 == digest,
-        "merge or files changed"
-    );
+    let (files, merged) = j.apart(|_| read_and_ask(t, t.owner, &generated, rule, ctx, known))?;
+    progress::go_on()?;
+    ensure!(merged? == proof, "merge or files changed");
+    let files = files?;
+    ensure!(files.matches(&seen), "merge or files changed");
+    let Files {
+        outline, digest, ..
+    } = files;
+    progress::step(Doing::Unused);
     still_quiet(j, rule, t, t, ctx)?;
     // A merge on this computer can be undone while that looks.
     if proof.tip.is_some() {
@@ -662,6 +872,12 @@ fn stage_checkout(
             "merge changed"
         );
     }
+    // The last moment to stop. Nothing has moved yet. All of this took a while,
+    // and someone may have brought back something in this worktree meanwhile.
+    progress::go_on()?;
+    ensure!(free(j), "worktree changed");
+    progress::moving();
+    progress::step(Doing::Move);
     let i = move_checkout(
         j,
         t,
@@ -670,19 +886,24 @@ fn stage_checkout(
             evidence: proof.evidence.clone(),
             digest: digest.clone(),
             generated: generated.clone(),
+            caches: false,
             recovery_ref: String::new(),
         },
         now,
     )?;
     j.data.receipts[i].bytes = bytes;
+    j.save()?;
     let id = j.data.receipts[i].id.clone();
     let current = git::lookup(&t.repo, &j.stage(&id))?;
+    progress::step(Doing::Again);
+    ensure!(moved_matches(t, &current), "staged checkout changed");
+    let again = |_: &State| read_files(&current, t.owner, &generated, rule, Reading::Full);
+    let again = j.apart(again)??;
     ensure!(
-        moved_matches(t, &current)
-            && read_files(&current, t.owner, &generated, rule, Reading::Full)?.0 == digest
-            && disk::vacant(&t.path),
+        again.digest == digest && again.outline == outline && disk::vacant(&t.path),
         "staged checkout changed"
     );
+    progress::step(Doing::Unused);
     still_quiet(j, rule, t, &current, ctx)?;
     // And after this look too. If it changed, the worktree waits aside for
     // botmop restore, as after any check here.
@@ -694,7 +915,9 @@ fn stage_checkout(
         );
     }
     // The undo hour starts here. The check may have begun long before.
-    j.mark(i, Phase::Staged, ctx.processes.now(now))?;
+    let at = ctx.processes.now(now);
+    j.data.receipts[i].awake = Some(ctx.processes.awake(at));
+    j.mark(i, Phase::Staged, at)?;
     Ok(id)
 }
 
@@ -707,6 +930,8 @@ pub struct Checkout {
     tip: String,
     days: u64,
     digest: String,
+    bytes: u64,
+    size: Size,
 }
 impl Checkout {
     /// Freeze the files and base already displayed. Opening the confirmation
@@ -721,7 +946,13 @@ impl Checkout {
             tip: history.tip.clone(),
             days,
             digest: row.stamp.clone()?,
+            bytes: row.usage.estimate(),
+            size: Size::from(&row.usage),
         })
+    }
+    /// For the list that a person watches.
+    pub fn item(&self) -> progress::Item {
+        progress::Item::new(&self.tree, self.bytes, self.size)
     }
 
     pub fn path(&self) -> &Path {
@@ -748,6 +979,32 @@ pub fn remove_checkout(
     host: &dyn Host,
     now: u64,
 ) -> Result<String> {
+    j.settle()?;
+    let turn = progress::turn(&plan.tree, None);
+    let before = j.data.receipts.len();
+    let result = j.on(None, |j| remove_reviewed(j, plan, host, now));
+    match (&result, j.data.receipts.get(before)) {
+        (Ok(_), _) => turn.end(Fate::Removed),
+        (Err(e), Some(r)) => turn.end(landed(&j.dir, r, e)),
+        // It goes back to waiting for its turn.
+        (Err(e), None) if e.to_string() == progress::STOPPED => {}
+        (Err(e), None) => turn.end(Fate::stays(e)),
+    }
+    result
+}
+/// What became of one that moved before a check failed.
+fn landed(dir: &Path, r: &Receipt, e: &anyhow::Error) -> Fate {
+    let asked = e.to_string() == BROUGHT_BACK;
+    match r.phase {
+        Phase::Staged => Fate::Aside,
+        _ if r.pending() => Fate::Held,
+        // Someone wanted it back, but not all of its local files are there.
+        _ if asked && copies::unfinished(dir, r) => Fate::Held,
+        _ if asked => Fate::Back,
+        _ => Fate::stays(e),
+    }
+}
+fn remove_reviewed(j: &mut Journal, plan: Checkout, host: &dyn Host, now: u64) -> Result<String> {
     let t = &plan.tree;
     j.receive()?;
     ensure!(
@@ -765,14 +1022,14 @@ pub fn remove_checkout(
         at: now,
         ..Default::default()
     };
-    let (reasons, _, stamp, _) = inventory::worktree(
-        t,
-        &options,
-        &j.data,
-        &host.snapshot(),
-        &AtomicBool::new(false),
-        |_, _, _, _| {},
-    )?;
+    progress::step(Doing::Count);
+    let look = |state: &State| {
+        let seen = host.snapshot();
+        progress::go_on()?;
+        let stop = AtomicBool::new(false);
+        inventory::worktree(t, &options, state, &seen, &stop, |_, _, _, _| {})
+    };
+    let (reasons, _, stamp, _) = j.apart(look)??;
     if let Some(reason) = reasons.first() {
         bail!("{}", policy::describe(reason))
     }
@@ -780,18 +1037,30 @@ pub fn remove_checkout(
         stamp.as_ref() == Some(&plan.digest),
         "Files changed since review"
     );
+    progress::step(Doing::Merge);
     let history = t.history()?.context("No base branch available")?;
     ensure!(
         history.integrated() && history.base == plan.base && history.tip == plan.tip,
         "Worktree or base changed since review"
     );
+    progress::step(Doing::Unused);
     let a = check_idle(j, host, t, &t.path)?;
     no_chat_since(&a.chats, &t.path, &t.path, now)?;
     check_quiet(j, t, plan.days, now)?;
+    // The last moment to stop. Nothing has changed yet.
+    progress::go_on()?;
+    progress::moving();
+    progress::step(Doing::Copy);
     // A change after this still stops the removal, because every file has to
     // match the review once more at the end.
-    copies::save(&j.dir, &j.new_id(), t, &|rel| copies::rebuilt(t, rel), now)
+    let (dir, id) = (j.dir.clone(), j.new_id());
+    let rebuilt = |rel: &Path| copies::rebuilt(t, rel);
+    copies::save(&dir, &id, t, &rebuilt, now, &mut || j.make_way())
         .context("Nothing was removed, because Botmop couldn't copy the files Git doesn't have")?;
+    if let Some(code) = j.data.held(t) {
+        bail!("{}", policy::describe(code))
+    }
+    progress::step(Doing::Move);
     let i = move_checkout(
         j,
         t,
@@ -804,6 +1073,7 @@ pub fn remove_checkout(
             },
             digest: plan.digest,
             generated: BTreeMap::new(),
+            caches: false,
             recovery_ref: String::new(),
         },
         now,
@@ -823,6 +1093,7 @@ pub fn remove_checkout(
     reference(t, &format!("refs/botmop/recovery/{id}"))?;
     let before = disk::settled(&j.dir)?;
     let ended = j.data.session_end(t);
+    progress::step(Doing::Delete);
     j.mark(i, Phase::Removing, now)?;
     let checks = Final {
         host,
@@ -869,6 +1140,9 @@ fn move_checkout(j: &mut Journal, t: &Tree, mut retirement: Retirement, now: u64
         changed: now,
         observed_delta: None,
         trash_path: None,
+        remade: None,
+        awake: None,
+        wanted: false,
         left: None,
         bytes: None,
     })?;
@@ -887,6 +1161,9 @@ fn move_checkout(j: &mut Journal, t: &Tree, mut retirement: Retirement, now: u64
     Ok(i)
 }
 fn purge(j: &mut Journal, i: usize, ctx: &Contexts<'_>) -> Result<()> {
+    j.on(Some(i), |j| purge_this(j, i, ctx))
+}
+fn purge_this(j: &mut Journal, i: usize, ctx: &Contexts<'_>) -> Result<()> {
     let r = j.data.receipts[i].clone();
     let t = &r.tree;
     let retire = r.retirement.clone().context("missing evidence")?;
@@ -898,29 +1175,33 @@ fn purge(j: &mut Journal, i: usize, ctx: &Contexts<'_>) -> Result<()> {
         !j.data.paused
             && !j.data.pins.contains(&t.id())
             && rule.covers(t)
-            && ctx.now >= r.due()
+            && ctx.now >= r.due(ctx.now, &ctx.processes.awake(ctx.now))
             && r.phase == Phase::Staged,
         "paused, pinned or outside its rule"
     );
     let staged = j.stage(&r.id);
     let current = git::lookup(&t.repo, &staged)?;
-    ensure!(
-        moved_matches(t, &current)
-            && read_files(&current, t.owner, &retire.generated, &rule, Reading::Full)?.0
-                == retire.digest,
-        "staged checkout changed"
-    );
-    let proof = merge_proof(&current, &rule, ctx.provider, ctx.now, known)?;
-    ensure!(
-        proof.evidence == retire.evidence && proof.waiting(ctx.now).is_none(),
-        "merge changed"
-    );
-    reference(&current, &retire.recovery_ref)?;
-    let (digest, extras) = read_files(&current, t.owner, &retire.generated, &rule, Reading::Full)?;
-    ensure!(
-        current.refresh()? == current && digest == retire.digest,
-        "checkout changed"
-    );
+    let look = |_: &State| -> Result<(Proof, Extras)> {
+        progress::step(Doing::Compare);
+        ensure!(moved_matches(t, &current), "staged checkout changed");
+        let (files, proof) = read_and_ask(&current, t.owner, &retire.generated, &rule, ctx, known);
+        ensure!(files?.digest == retire.digest, "staged checkout changed");
+        let proof = proof?;
+        ensure!(
+            proof.evidence == retire.evidence && proof.waiting(ctx.now).is_none(),
+            "merge changed"
+        );
+        reference(&current, &retire.recovery_ref)?;
+        progress::step(Doing::Again);
+        let files = read_files(&current, t.owner, &retire.generated, &rule, Reading::Full)?;
+        ensure!(
+            current.refresh()? == current && files.digest == retire.digest,
+            "checkout changed"
+        );
+        Ok((proof, files.extras))
+    };
+    let (proof, extras) = j.apart(look)??;
+    progress::step(Doing::Unused);
     let ended = j.data.session_end(t);
     check_unused(j, ctx.processes, &r, &current, ended, ctx.now)?;
     // Anyone can move a branch on this computer at any moment, up to the last
@@ -945,18 +1226,25 @@ fn purge(j: &mut Journal, i: usize, ctx: &Contexts<'_>) -> Result<()> {
     // long. Nothing else has the other ignored ones.
     let caches = copies::caches(&current, &extras.ignored);
     let rebuilt = |rel: &Path| retire.generated.contains_key(rel) || caches.contains(rel);
-    let saved = copies::save(&j.dir, &r.id, &current, &rebuilt, ctx.now)?;
+    progress::step(Doing::Copy);
+    let dir = j.dir.clone();
+    let way = &mut || j.make_way();
+    let saved = copies::save(&dir, &r.id, &current, &rebuilt, ctx.now, way)?;
     copies::complete(saved.as_ref(), &extras.ignored, &caches)?;
     // Scheduled removal covers only the generated folders in the rule.
     let before = disk::settled(&j.dir)?;
+    progress::step(Doing::Delete);
+    if let Some(retire) = &mut j.data.receipts[i].retirement {
+        retire.caches = !caches.is_empty();
+    }
     j.mark(i, Phase::Removing, ctx.now)?;
     for (rel, digest) in &retire.generated {
         let folder = staged.join(rel);
-        let frozen = disk::manifest(&folder)?;
+        let frozen = j.apart(|_| disk::manifest(&folder))??;
         ensure!(frozen.matches(digest), "generated_files_changed");
         check_unused(j, ctx.processes, &r, &current, ended, ctx.now)?;
         merged()?;
-        disk::discard(&folder, &frozen)?;
+        disk::discard(&folder, &frozen, &mut || j.make_way())?;
     }
     let Extras { carried, ignored } = extras;
     if !carried.entries.is_empty() || !ignored.entries.is_empty() {
@@ -976,7 +1264,7 @@ fn purge(j: &mut Journal, i: usize, ctx: &Contexts<'_>) -> Result<()> {
         // An ignored folder can hold a carried file, so the folder goes last.
         for extra in [&carried, &ignored] {
             if !extra.entries.is_empty() {
-                disk::discard(&staged, extra)?;
+                disk::discard(&staged, extra, &mut || j.make_way())?;
             }
         }
     }
@@ -1078,14 +1366,16 @@ fn watch_key(rule: &Rule, t: &Tree) -> String {
     format!("{}-{}", rule.id, t.id())
 }
 /// A Swift build folder can hold repositories, and goes with its worktree only
-/// when it passes. Otherwise this says what is wrong with the folder.
+/// when it passes. Otherwise this says what is wrong with the folder. Any
+/// other repository keeps the worktree.
 fn removable(row: &inventory::Row) -> Result<()> {
     let mut outputs = row.outputs.iter();
     let failed = outputs.find(|o| o.kind == Kind::Swift && o.reason != "ready");
     match failed.filter(|_| row.stamp.is_none()) {
         Some(output) => bail!("{}", output.reason),
-        None => Ok(()),
+        None => ensure!(!row.reasons.iter().any(|r| r == git::NESTED), git::NESTED),
     }
+    Ok(())
 }
 /// The build and package folders here that passed their check.
 fn verified(row: inventory::Row) -> BTreeMap<PathBuf, String> {
@@ -1146,7 +1436,7 @@ fn run_rule(
                 downloads: *downloads,
                 ..opts
             };
-            let row = inventory::inspect(t, &opts, &j.data, &activity)?;
+            let row = j.apart(|state| inventory::inspect(t, &opts, state, &activity))??;
             if let Some(code) = row.reasons.first() {
                 bail!("{code}")
             }
@@ -1168,6 +1458,7 @@ fn run_rule(
                 }
             }
             if !ready.is_empty() {
+                j.settle()?;
                 log.extend(clean(j, &ready, *method, *days, host, now)?);
             }
         }
@@ -1203,6 +1494,7 @@ fn run_rule(
             };
             let mut generated = BTreeMap::new();
             let mut bytes = None;
+            let mut size = Size::default();
             let mut latest = 0;
             if *allowed {
                 let opts = Options {
@@ -1210,7 +1502,7 @@ fn run_rule(
                     carried: agents.is_some(),
                     ..opts
                 };
-                let row = inventory::inspect(t, &opts, &j.data, &activity)?;
+                let row = j.apart(|state| inventory::inspect(t, &opts, state, &activity))??;
                 removable(&row)?;
                 if agents.is_some() {
                     if let Some(code) = row.reasons.first() {
@@ -1219,10 +1511,14 @@ fn run_rule(
                     latest = row.usage.latest;
                 }
                 bytes = Some(row.usage.estimate());
+                size = Size::from(&row.usage);
                 generated = verified(row);
             }
-            let (digest, _) = read_files(t, t.owner, &generated, rule, Reading::Full)?;
-            let proof = merge_proof(t, rule, ctx.provider, now, None)?;
+            let look = |_: &State| -> Result<(String, Proof)> {
+                let digest = read_files(t, t.owner, &generated, rule, Reading::Full)?.digest;
+                Ok((digest, merge_proof(t, rule, ctx.provider, now, None)?))
+            };
+            let (digest, proof) = j.apart(look)??;
             let mut seen = serde_json::to_vec(&(t, &proof.evidence, &digest, &generated))?;
             if let Some(at) = activity.chats.used(&t.path) {
                 seen.extend(at.to_le_bytes());
@@ -1258,11 +1554,13 @@ fn run_rule(
             } else if due {
                 let ready = Ready {
                     proof,
-                    digest,
+                    seen: digest,
                     generated,
                     bytes,
+                    size,
                     latest,
                 };
+                j.settle()?;
                 let id = stage_checkout(j, t, rule, ready, ctx)?;
                 log.push(format!(
                     "{id}  Staged {} · undo with botmop restore {id}",
@@ -1362,7 +1660,12 @@ pub struct Run {
     pub waiting: Vec<Waiting>,
     /// What keeps the setting from checking everything it covers.
     pub problems: Vec<String>,
+    /// A person or the system asked it to stop, so some had no turn.
+    pub stopped: bool,
 }
+/// Why a check ended early.
+pub const CUT_SHORT: &str =
+    "Stopped before everything had its turn. The next run goes on with the rest";
 impl Run {
     fn problem(&mut self, code: &str) {
         let text = policy::describe(code).to_string();
@@ -1381,6 +1684,7 @@ pub fn run(
 }
 pub fn check(j: &mut Journal, p: &dyn Host, provider: &dyn Provider, now: u64) -> Result<Run> {
     let mut run = Run::default();
+    j.settle()?;
     if j.off_asked() {
         run.log.extend(turn_off(j, now)?);
     }
@@ -1388,7 +1692,7 @@ pub fn check(j: &mut Journal, p: &dyn Host, provider: &dyn Provider, now: u64) -
         run.log.push("Cleanup is paused.".into());
         return Ok(run);
     }
-    let initial = p.snapshot();
+    let initial = j.apart(|_| p.snapshot())?;
     if !j.data.rules.is_empty() || !j.data.queue.is_empty() {
         // Automatic cleanup says so itself, because it waits then.
         run.log.extend(initial.chats.note());
@@ -1418,8 +1722,14 @@ pub fn check(j: &mut Journal, p: &dyn Host, provider: &dyn Provider, now: u64) -
         j.save()?;
         bail!("clock moved backwards, review held receipts")
     }
-    match copies::expire(&j.dir, &j.data.receipts, now) {
-        Ok(deleted) => run.log.extend(deleted),
+    match copies::limit(&j.dir).and_then(|days| Ok((days, copies::ids(&j.dir)?))) {
+        Ok((days, ids)) => {
+            for id in ids {
+                j.make_way()?;
+                let said = copies::expire_one(&j.dir, &id, days, &j.data.receipts, now);
+                run.log.extend(said);
+            }
+        }
         Err(e) => run
             .log
             .push(format!("Cannot check the copies of local files. {e}")),
@@ -1427,6 +1737,7 @@ pub fn check(j: &mut Journal, p: &dyn Host, provider: &dyn Provider, now: u64) -
     auto::follow(j, provider)?;
     let steady = auto::steady(&j.data, now);
     for i in 0..j.data.receipts.len() {
+        j.make_way()?;
         let r = &j.data.receipts[i];
         // Restoring a copy needs the commit too.
         if disk::vacant(&copies::folder(&j.dir, &r.id))
@@ -1435,6 +1746,15 @@ pub fn check(j: &mut Journal, p: &dyn Host, provider: &dyn Provider, now: u64) -
             run.log.push(format!("{}  {e}", r.id));
         }
         if r.auto() && j.off_asked() {
+            continue;
+        }
+        if r.wanted && r.pending() {
+            // Whoever wanted it back was stopped before it was. One that can't
+            // come back now waits for botmop restore.
+            run.log.push(finish_undo(j, i, now));
+            j.usable()?;
+            j.data.receipts[i].wanted = false;
+            j.save()?;
             continue;
         }
         if r.auto() && r.pending() && r.phase != Phase::Staged {
@@ -1448,7 +1768,10 @@ pub fn check(j: &mut Journal, p: &dyn Host, provider: &dyn Provider, now: u64) -
             run.log.push(auto::undo(j, i, None, now));
             continue;
         }
-        if r.phase == Phase::Staged && now >= r.due() {
+        if r.phase == Phase::Staged && now >= r.due(now, &p.awake(now)) {
+            if progress::asked() {
+                continue;
+            }
             let id = r.id.clone();
             if r.auto() && !steady {
                 // Its undo hour may have passed while the computer slept.
@@ -1467,22 +1790,34 @@ pub fn check(j: &mut Journal, p: &dyn Host, provider: &dyn Provider, now: u64) -
                 run.log.push(format!("{id}  Waiting · {why}"));
                 continue;
             }
+            let r = &j.data.receipts[i];
+            let turn = progress::turn(&r.tree, None);
+            turn.weighs(r.bytes.unwrap_or(0));
+            progress::moving();
             if let Err(e) = purge(j, i, &past_apps) {
-                if j.data.receipts[i].auto() {
+                if e.to_string() == BROUGHT_BACK {
+                    run.log.push(finish_undo(j, i, now));
+                } else if j.usable().is_err() {
+                    // It stays as it is, and the next run goes on with it.
+                    turn.end(landed(&j.dir, &j.data.receipts[i], &e));
+                    return Err(e);
+                } else if j.data.receipts[i].auto() {
                     auto::failed(j, i, &e, now, &mut run)?;
-                    continue;
+                } else {
+                    if j.data.receipts[i].phase == Phase::Staged {
+                        j.mark(i, Phase::Held, now)?
+                    }
+                    run.log.push(format!("{id}  Held · {}", policy::reason(&e)));
                 }
-                if j.data.receipts[i].phase == Phase::Staged {
-                    j.mark(i, Phase::Held, now)?
-                }
-                run.log.push(format!("{id}  Held · {}", policy::reason(&e)));
+                turn.end(landed(&j.dir, &j.data.receipts[i], &e));
             } else {
+                turn.end(Fate::Removed);
                 run.log
                     .push(format!("{id}  Removed checkout · branch kept"))
             }
         }
     }
-    queued(j, p, now, &mut run.log)?;
+    queued(j, p, now, &mut run)?;
     auto::run(j, &past_apps, &mut run)?;
     let log = &mut run.log;
     for rule in j.data.rules.clone() {
@@ -1499,7 +1834,12 @@ pub fn check(j: &mut Journal, p: &dyn Host, provider: &dyn Provider, now: u64) -
             }
         };
         let mut live = vec![];
+        if progress::asked() {
+            break;
+        }
         for item in trees {
+            j.settle()?;
+            j.make_way()?;
             let t = match item {
                 Ok(t) => t,
                 Err(e) => {
@@ -1512,7 +1852,23 @@ pub fn check(j: &mut Journal, p: &dyn Host, provider: &dyn Provider, now: u64) -
             }
             let key = watch_key(&rule, &t);
             live.push(key.clone());
+            if progress::asked() {
+                continue;
+            }
+            let before = j.data.receipts.len();
+            // It isn't on the list, but once it moves, stopping has to wait.
+            let _work = progress::share().unlisted();
             if let Err(e) = run_rule(j, &rule, &t, ctx, log) {
+                j.usable()?;
+                if e.to_string() == BROUGHT_BACK {
+                    log.push(finish_undo(j, before, now));
+                    continue;
+                }
+                if progress::asked() && j.data.receipts.len() == before {
+                    // Stopping may be all that is behind this, so the time it
+                    // was quiet still counts.
+                    continue;
+                }
                 j.data.watches.retain(|k, _| !k.starts_with(&key));
                 log.push(format!("{}  Skipped · {}", t.id(), policy::reason(&e)));
             }
@@ -1520,6 +1876,11 @@ pub fn check(j: &mut Journal, p: &dyn Host, provider: &dyn Provider, now: u64) -
         j.data
             .watches
             .retain(|k, _| !k.starts_with(&rule.id) || live.iter().any(|a| k.starts_with(a)));
+    }
+    // The next check can't go on from one that didn't see everything.
+    run.stopped = progress::asked();
+    if !run.stopped {
+        j.data.last_run = Some(now);
     }
     auto::end(j, now, &mut run)?;
     Ok(run)
@@ -1531,10 +1892,6 @@ pub fn leftover(dir: &Path, r: &Receipt) -> Result<bool> {
     let id = &r.id;
     ensure!(r.pending(), "{id} is already finished");
     if disk::vacant(&dir.join(id)) {
-        ensure!(
-            r.phase != Phase::Intent || disk::vacant(&r.source()),
-            "nothing was moved, so run botmop restore {id}"
-        );
         return Ok(false);
     }
     ensure!(
@@ -1543,14 +1900,73 @@ pub fn leftover(dir: &Path, r: &Receipt) -> Result<bool> {
     );
     Ok(true)
 }
+/// Whether discarding this still does what the person saw when they agreed. A
+/// cleanup may have gone on while they decided. `left` is what `leftover` said.
+pub fn agreed(dir: &Path, shown: &Receipt, left: bool, now: &Receipt) -> Result<bool> {
+    let seen = |r: &Receipt| (r.phase.clone(), r.wanted, r.created);
+    let same = seen(now) == seen(shown) && now.tree == shown.tree && now.output == shown.output;
+    Ok(same && leftover(dir, now)? == left)
+}
+/// Nothing was moved, so the copy of the local files can go while the worktree
+/// still has them all. If someone deleted or changed one since, the copy stays,
+/// and restore can put back what is missing.
+fn unneeded_copy(dir: &Path, r: &Receipt, now: u64) {
+    let Ok(Some(saved)) = copies::of(dir, r) else {
+        return;
+    };
+    // One that can't go now goes when it's too old.
+    if saved.all_in(&r.tree.path) {
+        copies::remove(dir, &r.id).ok();
+    } else {
+        copies::hand_to(dir, &r.id, &r.tree, &r.tree, now).ok();
+    }
+}
 /// Finish a cleanup that stopped partway. The person agreed to lose what is
 /// left, so it doesn't have to match what they approved at first.
 pub fn discard(j: &mut Journal, id: &str, p: &dyn Host, now: u64) -> Result<()> {
     let i = position(j, id)?;
+    // This is the person's latest word, also after an undo that was stopped.
+    let asked = std::mem::take(&mut j.data.receipts[i].wanted);
     let r = &j.data.receipts[i];
     if !leftover(&j.dir, r)? {
-        return j.mark(i, Phase::Removed, now);
+        if r.phase == Phase::Intent && r.in_place() {
+            unneeded_copy(&j.dir, r, now);
+        }
+        // Another worktree in that place isn't the one that this was about.
+        let there = r.in_place() || (r.output.is_some() && r.untouched(&j.dir));
+        let phase = if there {
+            Phase::Restored
+        } else {
+            Phase::Removed
+        };
+        return j.mark(i, phase, now);
     }
+    if asked {
+        j.save()?;
+    }
+    let r = &j.data.receipts[i];
+    let turn = progress::turn(&r.tree, r.output.as_ref().map(|t| t.rel.as_path()));
+    turn.weighs(r.output.as_ref().map_or(0, |t| t.bytes));
+    // A person just confirmed this one, so it goes in one piece.
+    progress::moving();
+    let result = j.on(Some(i), |j| discard_left(j, i, p, now));
+    if matches!(&result, Err(e) if e.to_string() == BROUGHT_BACK) {
+        // Whoever brought it back may have been stopped before it was.
+        if j.data.receipts[i].pending()
+            && let Err(e) = put_in_place(j, i, now)
+        {
+            turn.end(Fate::stays(&e));
+            return Err(e);
+        }
+        turn.end(Fate::Back);
+        bail!("{id} came back, because someone ran botmop restore {id} meanwhile")
+    }
+    turn.end(result.as_ref().map_or_else(Fate::stays, |()| Fate::Removed));
+    result
+}
+fn discard_left(j: &mut Journal, i: usize, p: &dyn Host, now: u64) -> Result<()> {
+    let r = &j.data.receipts[i];
+    let id = &r.id;
     let staged = j.stage(id);
     let target = r.output.as_ref().context("missing folder record")?;
     ensure!(
@@ -1566,6 +1982,7 @@ pub fn discard(j: &mut Journal, id: &str, p: &dyn Host, now: u64) -> Result<()> 
             staged.display()
         )
     };
+    progress::step(Doing::Compare);
     let rest = disk::manifest(&staged).with_context(refused)?;
     // Only a pnpm install holds links that leave it, and its check said where
     // each one went when the folder was chosen.
@@ -1578,7 +1995,9 @@ pub fn discard(j: &mut Journal, id: &str, p: &dyn Host, now: u64) -> Result<()> 
     }
     let before = disk::settled(&j.dir)?;
     j.mark(i, Phase::Removing, now)?;
-    disk::discard(&staged, &rest)?;
+    progress::step(Doing::Delete);
+    progress::expect(rest.length);
+    disk::discard(&staged, &rest, &mut || j.make_way())?;
     commit_delta(j, i, before, now)
 }
 fn position(j: &Journal, id: &str) -> Result<usize> {
@@ -1587,15 +2006,125 @@ fn position(j: &Journal, id: &str) -> Result<usize> {
         .position(|r| r.id == id)
         .context("receipt not found")
 }
-/// Put something back where it was. A whole worktree gets the local files that
-/// Botmop copied before it removed them. Returns how many.
-pub fn restore(j: &mut Journal, id: &str, now: u64) -> Result<usize> {
+/// What came back, and what couldn't.
+#[derive(Debug, Default, PartialEq)]
+pub struct Back {
+    /// How many local files came from the copy.
+    pub files: usize,
+    /// It was back already.
+    pub before: bool,
+    /// The branch that it's on, when it had to be made again from its commit.
+    pub branch: Option<String>,
+    /// The build and package folders that had begun to go.
+    pub lost: Vec<PathBuf>,
+    /// Other caches may have begun to go too.
+    pub caches: bool,
+}
+/// Put something back where it was, because a person asks for it. Botmop keeps
+/// it from then on. A whole worktree gets the local files that Botmop copied
+/// before it removed them.
+pub fn restore(j: &mut Journal, id: &str, now: u64) -> Result<Back> {
     let i = position(j, id)?;
     let r = j.data.receipts[i].clone();
+    // Note that before anything moves. If this stops halfway, a run finishes it.
+    if r.pending() {
+        j.data.receipts[i].wanted = true;
+        if r.output.is_none() {
+            j.data.pins.insert(r.tree.id());
+        }
+        j.save()?;
+    }
+    let came = put_in_place(j, i, now);
+    if came.is_err() && j.data.receipts[i].pending() {
+        // The person hears why, so nothing tries it again by itself.
+        j.data.receipts[i].wanted = false;
+        j.save()?;
+    }
+    let files = match came? {
+        Came::Now(files) => files,
+        // A check may have put it back just now, without a pin.
+        Came::Before(there) => {
+            if j.data.pins.insert(there.id()) {
+                j.save()?;
+            }
+            return Ok(Back {
+                before: true,
+                ..Back::default()
+            });
+        }
+    };
+    let mut back = Back {
+        files,
+        ..Back::default()
+    };
+    let whole = |rel: &Path, digest: &str| {
+        disk::outline(&r.tree.path.join(rel)).is_ok_and(|found| found.matches(digest))
+    };
+    if r.phase == Phase::Removed {
+        let made = git::lookup(&r.tree.repo, &r.tree.path)?;
+        back.branch = made.branch.filter(|name| *name == recovered(id));
+    }
+    let went = matches!(r.phase, Phase::Removing | Phase::Removed);
+    if went && back.branch.is_none() {
+        let folders = match (&r.output, &r.retirement) {
+            (Some(target), _) => vec![(&target.rel, &target.digest)],
+            (None, Some(retire)) => retire.generated.iter().collect(),
+            (None, None) => vec![],
+        };
+        let lost = folders.into_iter().filter(|(rel, was)| !whole(rel, was));
+        back.lost = lost.map(|(rel, _)| rel.clone()).collect();
+        // They go only after all of these folders.
+        let retire = r.retirement.as_ref();
+        back.caches = retire.is_some_and(|r| r.caches && back.lost.len() == r.generated.len());
+    }
+    Ok(back)
+}
+/// The branch of a worktree that Botmop makes again.
+fn recovered(id: &str) -> String {
+    format!("botmop/recover-{id}")
+}
+/// Go on after someone brought back the worktree that a run was on. Usually it's
+/// back by now. If whoever did that was stopped halfway, this puts it back.
+fn finish_undo(j: &mut Journal, i: usize, now: u64) -> String {
+    let r = &j.data.receipts[i];
+    let (id, path) = (r.id.clone(), r.source().display().to_string());
+    if r.phase == Phase::Restored && !copies::unfinished(&j.dir, r) {
+        return format!("{id}  Brought back {path}");
+    }
+    match put_in_place(j, i, now) {
+        Ok(_) => format!("{id}  Brought back {path}"),
+        Err(e) => format!("{id}  Held · {e:#}"),
+    }
+}
+/// How something came to be in its place.
+enum Came {
+    /// With so many local files from the copy.
+    Now(usize),
+    /// It was there already, in this worktree.
+    Before(Tree),
+}
+fn put_in_place(j: &mut Journal, i: usize, now: u64) -> Result<Came> {
+    j.usable()?;
+    let r = j.data.receipts[i].clone();
+    let turn = progress::turn(&r.tree, r.output.as_ref().map(|t| t.rel.as_path()));
+    let bytes = r.bytes.or(r.output.as_ref().map(|t| t.bytes));
+    turn.weighs(bytes.unwrap_or(0));
+    // Whoever asks to stop now still wants this one back.
+    progress::moving();
+    progress::step(Doing::Back);
+    let result = recover(j, i, &r, now);
+    turn.end(match &result {
+        Ok(_) => Fate::Back,
+        Err(e) => Fate::stays(e),
+    });
+    result
+}
+fn recover(j: &mut Journal, i: usize, r: &Receipt, now: u64) -> Result<Came> {
+    let id = &r.id;
     // Another worktree's copy can have this number after the journal was
     // deleted and started again.
     let read = || {
-        copies::of(&j.dir, &r).with_context(|| {
+        copies::of(&j.dir, r).with_context(|| {
             format!(
                 "Cannot read the copy of its local files in {}. Nothing changed",
                 copies::folder(&j.dir, id).display()
@@ -1609,19 +2138,58 @@ pub fn restore(j: &mut Journal, id: &str, now: u64) -> Result<usize> {
     }
     if r.phase == Phase::Restored && kept {
         // The worktree came back before, but not all of its local files.
-        return local_files(j, id, &r.tree, now);
+        return local_files(j, id, &r.tree, now).map(Came::Now);
+    }
+    if r.phase == Phase::Restored {
+        return still_back(r).map(Came::Before);
     }
     bring_back(j, i, now)?;
     if !kept {
-        return Ok(0);
+        return Ok(Came::Now(0));
     }
-    if !matches!(r.phase, Phase::Removed | Phase::Removing) {
+    if r.phase == Phase::Intent {
+        // People went on using this worktree, so a file can be gone since. The
+        // copy names the worktree that gets it, which is the same one.
+        copies::hand_to(&j.dir, id, &r.tree, &r.tree, now)?;
+    } else if !matches!(r.phase, Phase::Removed | Phase::Removing) {
         // Nothing was deleted, so the worktree has the files themselves. A
         // copy that can't go now goes when it's too old.
         copies::remove(&j.dir, id).ok();
-        return Ok(0);
+        return Ok(Came::Now(0));
     }
-    local_files(j, id, &r.tree, now)
+    local_files(j, id, &r.tree, now).map(Came::Now)
+}
+/// Make sure that what came back before is still what is there. Someone may have
+/// made another worktree in its place since, or built the folder again.
+fn still_back(r: &Receipt) -> Result<Tree> {
+    let place = r.source();
+    let at = place.display();
+    ensure!(
+        !disk::vacant(&place),
+        "{at} came back before, and isn't there now"
+    );
+    let own = |t: &Tree| {
+        let is = |root: &disk::Identity, admin: &disk::Identity| {
+            t.root_id == *root && t.admin_id == *admin
+        };
+        is(&r.tree.root_id, &r.tree.admin_id)
+            || match &r.remade {
+                Some((root, admin)) => is(root, admin),
+                // Up to 0.3.16, Botmop didn't note which one it had made.
+                None => t.branch == Some(recovered(&r.id)),
+            }
+    };
+    let there = git::lookup(&r.tree.repo, &r.tree.path).ok().filter(own);
+    if let Some(folder) = &r.output {
+        ensure!(
+            disk::identity(&place).is_ok_and(|id| id == folder.root_id),
+            "It came back before, and {at} is another folder now"
+        );
+    }
+    there.with_context(|| {
+        let tree = r.tree.path.display();
+        format!("It came back before, and {tree} may be another worktree now")
+    })
 }
 /// Put the local files back into the worktree that restore made, and only that.
 fn local_files(j: &Journal, id: &str, removed: &Tree, now: u64) -> Result<usize> {
@@ -1639,6 +2207,7 @@ fn local_files(j: &Journal, id: &str, removed: &Tree, now: u64) -> Result<usize>
         copies::folder(&j.dir, id).display()
     );
     copies::hand_to(&j.dir, id, removed, &made, now)?;
+    progress::step(Doing::Copy);
     // Only into the worktree just named, also if another takes its place.
     copies::put_back_into(&j.dir, id, root, &made.root_id).with_context(|| {
         format!(
@@ -1653,12 +2222,21 @@ fn bring_back(j: &mut Journal, i: usize, now: u64) -> Result<()> {
     let original = r.source();
     let staged = j.stage(id);
     let files_gone = r.output.is_none() && matches!(r.phase, Phase::Removed | Phase::Removing);
-    if r.phase == Phase::Intent && disk::vacant(&staged) && !disk::vacant(&original) {
-        ensure!(r.tree.refresh()? == r.tree, "original checkout changed");
+    // Botmop may have stopped right after a folder moved back, too. One that was
+    // deleted for good can't be back, whatever is in its place now.
+    let moved = r.pending() || (r.phase == Phase::Trashed && r.in_place());
+    let stopped = r.phase == Phase::Intent || (r.output.is_some() && moved);
+    if stopped && disk::vacant(&staged) && !disk::vacant(&original) {
+        ensure!(
+            r.tree.refresh()?.same(&r.tree),
+            "{} is another worktree now, and Botmop has nothing to put back. Close this with botmop discard {id}",
+            r.tree.path.display()
+        );
         if let Some(ref target) = r.output {
             ensure!(
                 disk::identity(&original)? == target.root_id,
-                "original output replaced"
+                "{} is another folder now, and Botmop has nothing to put back. Close this with botmop discard {id}",
+                original.display()
             );
         }
         j.data.pins.insert(r.tree.id());
@@ -1673,10 +2251,7 @@ fn bring_back(j: &mut Journal, i: usize, now: u64) -> Result<()> {
     {
         return back(j, i, &r.tree, &t, files_gone, now);
     }
-    ensure!(
-        r.phase != Phase::Restored && disk::vacant(&original),
-        "destination occupied or already restored"
-    );
+    ensure!(disk::vacant(&original), "destination occupied");
     ensure!(
         disk::identity(&r.tree.repo.join(".git"))? == r.tree.repo_id,
         "repository changed"
@@ -1686,7 +2261,8 @@ fn bring_back(j: &mut Journal, i: usize, now: u64) -> Result<()> {
             r.phase != Phase::Removed,
             "permanently discarded output must be rebuilt"
         );
-        ensure!(r.tree.refresh()? == r.tree, "checkout changed");
+        // The folder goes back to its worktree, whatever is checked out now.
+        ensure!(r.tree.refresh()?.same(&r.tree), "checkout changed");
         // Finder may already have put the item back in Botmop staging.
         let source = if r.phase == Phase::Trashed && disk::vacant(&staged) {
             r.trash_path
@@ -1696,12 +2272,16 @@ fn bring_back(j: &mut Journal, i: usize, now: u64) -> Result<()> {
             &staged
         };
         let parent = source.parent().context("missing source parent")?;
-        let move_back = || {
+        let mut move_back = || {
             let parent_id = disk::identity(parent)?;
             ensure!(
                 disk::identity(source)? == output.root_id,
                 "folder was replaced"
             );
+            // Note that it's wanted before it moves, as for a whole worktree.
+            if j.data.pins.insert(r.tree.id()) {
+                j.save()?;
+            }
             disk::move_unique(
                 source,
                 &original,
@@ -1734,7 +2314,7 @@ fn bring_back(j: &mut Journal, i: usize, now: u64) -> Result<()> {
             );
             // Git makes the worktree where only Botmop works, so the copy
             // names it before anyone can put another one in its place.
-            let branch = format!("botmop/recover-{id}");
+            let branch = recovered(id);
             if disk::vacant(&staged) {
                 let to = staged.to_str().unwrap();
                 // Git keeps the branch when it stops before the worktree is
@@ -1763,7 +2343,9 @@ fn bring_back(j: &mut Journal, i: usize, now: u64) -> Result<()> {
                         vec!["worktree", "add", "--", to, &branch]
                     }
                 };
+                progress::step(Doing::Remake);
                 git::run(&r.tree.repo, &add)?;
+                progress::step(Doing::Back);
             }
             let made = git::lookup(&r.tree.repo, &staged)?;
             ensure!(
@@ -1782,6 +2364,10 @@ fn bring_back(j: &mut Journal, i: usize, now: u64) -> Result<()> {
             })?;
             if files_gone && copies::of(&j.dir, &j.data.receipts[i])?.is_some() {
                 copies::hand_to(&j.dir, id, &r.tree, &made, now)?;
+            }
+            // Its keep mark comes first here too, and goes with it.
+            if j.data.pins.insert(made.id()) {
+                j.save()?;
             }
             git::run(
                 &r.tree.repo,
@@ -1821,7 +2407,7 @@ fn remade(r: &Receipt, t: &Tree, staged: &Path) -> bool {
     let moved =
         t.root_id == r.tree.root_id && t.admin_id == r.tree.admin_id && disk::vacant(staged);
     // Or Git made it from the recovery branch.
-    let branch = format!("botmop/recover-{}", r.id);
+    let branch = recovered(&r.id);
     let added = r.phase == Phase::Removed
         && t.branch.as_deref() == Some(branch.as_str())
         && t.head == r.tree.head;
@@ -1863,5 +2449,7 @@ fn back(
         j.save()?;
         copies::hand_to(&j.dir, &id, removed, t, now)?;
     }
+    let same = t.root_id == removed.root_id && t.admin_id == removed.admin_id;
+    j.data.receipts[i].remade = (!same).then(|| (t.root_id.clone(), t.admin_id.clone()));
     j.mark(i, Phase::Restored, now)
 }

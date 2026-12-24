@@ -1,6 +1,10 @@
+#[macro_use]
+mod print;
+
 mod automatic;
 mod commands;
 mod console;
+mod live;
 #[cfg(test)]
 mod sample;
 mod setup;
@@ -12,22 +16,26 @@ use botmop::removal::Method;
 use botmop::{
     arrival,
     artifact::Kind,
+    clock::Awake,
     copies, disk, git,
     inventory::{Options, Scan},
     job,
     journal::{self, Action, Agents, Check, Event, Journal, Rule, Target},
     maintenance::{self, System},
-    policy::{self, DAY, UNDO},
+    policy::{self, DAY},
+    progress::{self, Progress},
     projects,
     provider::{self, Github, Provider, Remote},
     report::{self, Channel},
-    safe,
+    safe, signals,
 };
 use clap::{Args, CommandFactory, Parser, Subcommand};
+use live::Shown;
 use std::{
     collections::BTreeSet,
     io::{self, IsTerminal, Read, Write},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 #[derive(Parser, Debug)]
@@ -328,7 +336,7 @@ fn tty() -> bool {
 fn confirm(phrase: &str) -> Result<bool> {
     ensure!(tty(), "approval requires a terminal");
     print!("\nType {phrase} to confirm, or press return to cancel  ");
-    io::stdout().flush()?;
+    print::Out.flush()?;
     let mut input = String::new();
     io::stdin().read_line(&mut input)?;
     if input.trim() == phrase {
@@ -339,10 +347,10 @@ fn confirm(phrase: &str) -> Result<bool> {
     }
 }
 fn json(v: &impl serde::Serialize) -> Result<()> {
-    let mut out = io::stdout().lock();
+    let mut out = io::BufWriter::new(print::Out);
     serde_json::to_writer(&mut out, v)?;
     writeln!(out)?;
-    Ok(())
+    Ok(out.flush()?)
 }
 fn write_log(log: &[String], structured: bool) -> Result<()> {
     if structured {
@@ -439,45 +447,18 @@ fn show(cli: &Cli) -> Result<()> {
             world: Some(automatic::World::here(dir.clone())?),
         };
         match ui::browse(&scan, !cli.no_motion, start)? {
-            ui::Outcome::Quit => return Ok(()),
+            ui::Outcome::Quit(rest) => {
+                // The window may be gone.
+                for line in rest.iter().flat_map(|text| text.lines()) {
+                    writeln!(io::stdout(), "{}", safe(line)).ok();
+                }
+                return Ok(());
+            }
             ui::Outcome::Clean(approved, at) => {
                 return execute_batch(approved, at, options.days, cli);
             }
             ui::Outcome::Remove(plans, at) => {
-                let mut j = Journal::open(dir)?;
-                let host = maintenance::WithoutApps(&System);
-                let count = plans.len();
-                let mut failures = 0;
-                // Copies get old without a schedule too.
-                for line in copies::expire(&j.dir, &j.data.receipts, botmop::now())? {
-                    println!("{}", safe(&line));
-                }
-                for (i, plan) in plans.into_iter().enumerate() {
-                    let now = botmop::now();
-                    ensure!(
-                        (at..=at + 900).contains(&now),
-                        "Preview expired. Start a new scan for the remaining worktrees."
-                    );
-                    println!("[{}/{}] {}", i + 1, count, console::human_path(plan.path()));
-                    match maintenance::remove_checkout(&mut j, plan, &host, now) {
-                        Ok(id) => {
-                            println!("Removed · Recover it with botmop restore {id}");
-                            if let Some(kept) = copies::load(&j.dir, &id)? {
-                                let days = console::days(copies::limit(&j.dir)?);
-                                println!("Kept {} for {days}", console::local_files(&kept));
-                            }
-                        }
-                        Err(e) => {
-                            failures += 1;
-                            eprintln!("{}", safe(&format!("{e:#}")));
-                        }
-                    }
-                }
-                ensure!(
-                    failures == 0,
-                    "{failures} of {count} had errors. See botmop history."
-                );
-                return Ok(());
+                return remove(plans, at, !cli.no_motion);
             }
             ui::Outcome::Empty(report) => report,
         }
@@ -487,7 +468,10 @@ fn show(cli: &Cli) -> Result<()> {
             None => return Ok(()),
         }
     } else {
-        scan()?.wait()?
+        let scan = scan()?;
+        let progress = scan.progress.clone();
+        let shown = Shown::here(cli.json, cli.plain || cli.no_motion);
+        live::watch(shown, "Checking worktrees", &progress, || scan.wait())?
     };
     let plan = matches!(cli.cmd, Some(Cmd::Clean { .. } | Cmd::Plan { .. }));
     // A report names the worktrees whose commits the main branch lacks. The
@@ -599,10 +583,12 @@ fn show(cli: &Cli) -> Result<()> {
                 vec![]
             };
             for row in &report.rows {
-                if row.reasons.iter().any(|reason| reason == "incomplete") {
+                let unseen = |code: &&String| ["incomplete", git::NESTED].contains(&code.as_str());
+                if let Some(code) = row.reasons.iter().find(unseen) {
+                    let why = policy::describe(code);
                     report
                         .warnings
-                        .push(format!("{} · incomplete worktree scan", row.id));
+                        .push(format!("{} · incomplete worktree scan · {why}", row.id));
                 }
             }
             if !report.warnings.is_empty() {
@@ -647,6 +633,77 @@ fn show(cli: &Cli) -> Result<()> {
     }
     Ok(())
 }
+/// Remove the worktrees that someone reviewed.
+fn remove(plans: Vec<maintenance::Checkout>, at: u64, motion: bool) -> Result<()> {
+    let mut j = Journal::open(journal::location()?)?;
+    let host = maintenance::WithoutApps(&System);
+    let count = plans.len();
+    // Copies get old without a schedule too.
+    let mut said = copies::expire(&j.dir, &j.data.receipts, botmop::now())?;
+    let days = console::days(copies::limit(&j.dir)?);
+    let items = plans.iter().map(maintenance::Checkout::item).collect();
+    let progress = Arc::new(Progress::new(items));
+    let words = ui::progress::Words {
+        head: "Remove worktrees",
+        title: format!("Removing {}", automatic::worktrees(count)),
+        safe: format!("Branches stay. So do copies of local files, for {days}."),
+    };
+    let mut failures = 0;
+    let mut done = 0;
+    let each = || -> Result<()> {
+        for (i, plan) in plans.into_iter().enumerate() {
+            if progress.stopping() {
+                break;
+            }
+            let now = botmop::now();
+            ensure!(
+                (at..=at + 900).contains(&now),
+                "Preview expired. Start a new scan for the remaining worktrees."
+            );
+            let title = format!("[{}/{count}] {}", i + 1, console::human_path(plan.path()));
+            match maintenance::remove_checkout(&mut j, plan, &host, now) {
+                Ok(id) => {
+                    said.push(title);
+                    said.push(format!("Removed · Recover it with botmop restore {id}"));
+                    if let Some(kept) = copies::load(&j.dir, &id)? {
+                        said.push(format!("Kept {} for {days}", console::local_files(&kept)));
+                    }
+                }
+                Err(e) if e.to_string() == progress::STOPPED => break,
+                Err(e) => {
+                    failures += 1;
+                    said.push(title);
+                    said.push(format!("Stays · {e:#}"));
+                }
+            }
+            done += 1;
+            if j.usable().is_err() {
+                break;
+            }
+        }
+        Ok(())
+    };
+    let hold = signals::hold();
+    let ended = ui::progress::clean(motion, &words, &progress, || {
+        let _shown = progress::show(&progress);
+        each()
+    });
+    drop(hold);
+    if ended.is_ok() && done < count {
+        let left = count - done;
+        said.push(format!("Stopped. {left} of {count} stay as they were."));
+    }
+    // The screen is gone now, so this stays in the terminal.
+    for line in said {
+        writeln!(io::stdout(), "{}", safe(&line)).ok();
+    }
+    ended?;
+    ensure!(
+        failures == 0,
+        "{failures} of {count} had errors. See botmop history."
+    );
+    Ok(())
+}
 fn execute_batch(approved: ui::Approved, scanned_at: u64, days: u64, cli: &Cli) -> Result<()> {
     let ui::Approved {
         ready,
@@ -670,34 +727,55 @@ fn execute_batch(approved: ui::Approved, scanned_at: u64, days: u64, cli: &Cli) 
         j.save()?;
     }
     let interactive = cli.cmd.is_none() && ui::enabled(cli);
-    let mut log = ui::progress::clean(
-        interactive && io::stderr().is_terminal() && !ready.is_empty(),
-        !cli.no_motion,
-        ready.len(),
-        |stop, place| {
-            let control = maintenance::Control {
-                stop,
-                each: &mut |i, target| place(i, &target.path()),
-            };
-            let reviewed = maintenance::WithoutApps(&System);
-            let host: &dyn maintenance::Host = if interactive { &reviewed } else { &System };
-            maintenance::clean_with(&mut j, &ready, method, days, host, now, control)
-        },
-    )?;
+    let progress = Arc::new(Progress::default());
+    let folders = automatic::count(ready.len(), "folder", "folders");
+    let mut work = || {
+        let control = maintenance::Control {
+            stop: &progress.stop,
+            each: &mut |_, _| {},
+        };
+        let reviewed = maintenance::WithoutApps(&System);
+        let host: &dyn maintenance::Host = if interactive { &reviewed } else { &System };
+        maintenance::clean_with(&mut j, &ready, method, days, host, now, control)
+    };
+    let mut log = if interactive && io::stderr().is_terminal() && !ready.is_empty() {
+        let words = ui::progress::Words {
+            head: "Clean folders",
+            title: format!("Cleaning {folders}"),
+            safe: match method {
+                Method::Trash => "Everything stays in Trash until you empty it.",
+                Method::Permanent => "Only the folders on this list go.",
+            }
+            .into(),
+        };
+        let _hold = signals::hold();
+        ui::progress::clean(!cli.no_motion, &words, &progress, || {
+            let _shown = progress::show(&progress);
+            work()
+        })
+    } else {
+        let shown = Shown::here(cli.json, cli.plain || cli.no_motion);
+        live::work(shown, &format!("Cleaning {folders}"), &progress, work)
+    }?;
     let new = &j.data.receipts[start..];
+    let completed = new
+        .iter()
+        .filter(|r| matches!(r.phase, journal::Phase::Removed | journal::Phase::Trashed))
+        .filter_map(|r| r.output.as_ref());
+    let count = completed.clone().count();
+    const SOME: &str = "Some selected folders could not be cleaned";
     if interactive {
-        return ui::receipts(&log, new, method, queued, remember);
+        ui::receipts(&log, new, method, queued, remember)?;
+        // A folder that someone changed meanwhile just stays. But Botmop fails
+        // when it's the one that couldn't go on.
+        ensure!(count == ready.len() || j.usable().is_ok(), SOME);
+        return Ok(());
     }
     if queued > 0 {
         log.push(format!(
             "Queued {queued} folders. Run botmop run after quitting apps."
         ));
     }
-    let completed = new
-        .iter()
-        .filter(|r| matches!(r.phase, journal::Phase::Removed | journal::Phase::Trashed))
-        .filter_map(|r| r.output.as_ref());
-    let count = completed.clone().count();
     let bytes = Target::together(completed);
     write_log(&log, cli.json)?;
     if !cli.json {
@@ -719,10 +797,7 @@ fn execute_batch(approved: ui::Approved, scanned_at: u64, days: u64, cli: &Cli) 
             }
         }
     }
-    ensure!(
-        count == ready.len(),
-        "Some selected folders could not be cleaned"
-    );
+    ensure!(count == ready.len(), SOME);
     Ok(())
 }
 fn auto(cli: &Cli, auto: &Auto, mut form: Option<ui::Wizard>) -> Result<()> {
@@ -1095,7 +1170,7 @@ fn secret(prompt: &str) -> Result<String> {
         return Ok(input);
     }
     print!("{prompt}  ");
-    io::stdout().flush()?;
+    print::Out.flush()?;
     enable_raw_mode()?;
     let result = loop {
         let key = match read() {
@@ -1183,16 +1258,21 @@ fn reports(remove: bool) -> Result<()> {
     );
     Ok(())
 }
-fn run(structured: bool) -> Result<()> {
+fn run(structured: bool, still: bool) -> Result<()> {
     if cfg!(debug_assertions) {
         botmop::disposable::check()?;
     }
     let dir = journal::location()?;
+    let alone = match job::replaced(&dir) {
+        Ok(true) => return Ok(()),
+        Ok(false) => None,
+        Err(why) => Some(why.to_string()),
+    };
     if job::started()
         && let Ok(state) = journal::load(&dir)
     {
         // The journal is free meanwhile, so someone can still undo.
-        let wait = job::wait(&state, botmop::now());
+        let wait = job::wait(&state, botmop::now(), &Awake::now());
         std::thread::sleep(std::time::Duration::from_secs(wait));
     }
     let now = botmop::now();
@@ -1201,11 +1281,15 @@ fn run(structured: bool) -> Result<()> {
     // another Botmop command.
     let result = Journal::open(dir.clone()).and_then(|mut j| {
         let before = report::before(&j.data);
-        let run = maintenance::check(&mut j, &System, &Github, now);
+        let shown = Shown::here(structured, still);
+        let run = live::work(shown, "Checking your worktrees", &Arc::default(), || {
+            maintenance::check(&mut j, &System, &Github, now)
+        });
         changes = report::changes(&before, &j.data);
         run
     });
     let error = result.as_ref().err().filter(|e| !report::busy(e));
+    let stopped = result.as_ref().is_ok_and(|run| run.stopped);
     let mut failure = error.map(report::failure);
     if result.is_ok() || error.is_some() {
         let turn = Check::turn(&dir);
@@ -1218,10 +1302,16 @@ fn run(structured: bool) -> Result<()> {
         {
             eprintln!("botmop · log not written: {}", safe(&format!("{e:#}")));
         }
-        if let Err(e) = check.save(&dir) {
+        // One that stopped early doesn't know what every worktree waits for.
+        if !stopped && let Err(e) = check.save(&dir) {
             eprintln!("botmop · result not saved: {}", safe(&format!("{e:#}")));
         }
         drop(turn);
+    }
+    // This was the last run that starts by itself, so it can't wait for a day.
+    if let Some(why) = alone.as_deref().map(|why| why.trim_end_matches('.')) {
+        job::notice(&format!("Automatic cleanup needs a look. {why}."));
+        failure.get_or_insert_with(|| report::problem(why));
     }
     let sent = Channel::load(&dir)
         .and_then(|channel| channel.map_or(Ok(()), |mut c| c.deliver(&dir, &changes, failure)));
@@ -1236,6 +1326,7 @@ fn run(structured: bool) -> Result<()> {
     {
         job::Scheduler::here()?.remove(&j.dir)?;
     }
+    ensure!(!stopped, maintenance::CUT_SHORT);
     Ok(())
 }
 /// Where the job finds Botmop, also after an upgrade if there is such a path.
@@ -1392,6 +1483,8 @@ fn discard(cli: &Cli, id: &str) -> Result<()> {
             "Permanently delete the copy in {}, including any edits. No undo.",
             console::human_path(&dir.join(id))
         );
+    } else if receipt.untouched(&dir) {
+        println!("Nothing was moved. This only closes {id}.");
     } else if receipt.output.is_some() {
         println!("Botmop has no copy left to restore. Look for {id} in Trash if you need it.");
     } else {
@@ -1403,8 +1496,31 @@ fn discard(cli: &Cli, id: &str) -> Result<()> {
         return Ok(());
     }
     let mut j = Journal::open(dir)?;
-    maintenance::discard(&mut j, id, &System, botmop::now())?;
-    write_log(&[format!("Discarded {id}")], false)
+    // A cleanup may have moved it, or someone may have asked for it back, while
+    // the person decided. They agreed only to what they saw.
+    let now = j.data.receipts.iter().find(|r| r.id == id);
+    let agreed = now.map(|r| maintenance::agreed(&j.dir, receipt, left, r));
+    ensure!(
+        agreed.transpose()?.unwrap_or(false),
+        "{id} changed while you decided. Nothing was deleted"
+    );
+    let shown = Shown::here(false, cli.plain || cli.no_motion);
+    let (doing, done) = match left {
+        true => ("Deleting", "Discarded"),
+        false => ("Closing", "Closed"),
+    };
+    live::work(shown, &format!("{doing} {id}"), &Arc::default(), || {
+        maintenance::discard(&mut j, id, &System, botmop::now())
+    })?;
+    let mut log = vec![format!("{done} {id}")];
+    let closed = j.data.receipts.iter().find(|r| r.id == id);
+    let kept = closed.and_then(|r| copies::of(&j.dir, r).ok().flatten());
+    if !left && kept.is_some_and(|copy| copy.handed()) {
+        log.push(format!(
+            "Some local files changed or went since. Put back the missing ones with botmop restore {id}"
+        ));
+    }
+    write_log(&log, false)
 }
 /// Say when Botmop last ran and what it skipped or couldn't do.
 fn last_run(state: &journal::State, check: Option<&Check>) {
@@ -1446,9 +1562,10 @@ fn with_shell(
         Ok(found.repos)
     };
     let mut shell = commands::Shell {
-        out: &mut io::stdout(),
+        out: &mut print::Out,
         json: cli.json,
         terminal: tty(),
+        live: Shown::here(cli.json, cli.plain || cli.no_motion),
         ask: &confirm,
         find: &find,
     };
@@ -1484,7 +1601,7 @@ fn execute(cli: Cli) -> Result<()> {
     );
     match &cli.cmd {
         Some(Cmd::Completions { shell }) => {
-            clap_complete::generate(*shell, &mut Cli::command(), "botmop", &mut io::stdout());
+            clap_complete::generate(*shell, &mut Cli::command(), "botmop", &mut print::Out);
             Ok(())
         }
         Some(Cmd::Config {
@@ -1515,7 +1632,7 @@ fn execute(cli: Cli) -> Result<()> {
         Some(Cmd::Off { everything }) => {
             with_shell(&cli, |w, shell| commands::off(w, shell, *everything))
         }
-        Some(Cmd::Run) => run(cli.json),
+        Some(Cmd::Run) => run(cli.json, cli.plain || cli.no_motion),
         Some(Cmd::Discard { receipt }) => discard(&cli, receipt),
         Some(Cmd::Launchd) => {
             newer(&cli);
@@ -1686,7 +1803,8 @@ fn execute(cli: Cli) -> Result<()> {
                     console::human_path(&r.source())
                 );
                 if r.phase == journal::Phase::Staged {
-                    println!("         Undo before {}", console::date(r.changed + UNDO));
+                    let due = r.due(botmop::now(), &Awake::now());
+                    println!("         Undo before {}", console::date(due));
                 }
                 if r.phase == journal::Phase::Trashed {
                     println!("         macOS Trash  ·  botmop restore {}", r.id);
@@ -1746,7 +1864,14 @@ fn execute(cli: Cli) -> Result<()> {
                     if !disk::vacant(&left) {
                         println!("         Review {}", console::human_path(&left));
                     }
-                    if !disk::vacant(&left) || r.phase == journal::Phase::Intent {
+                    if r.untouched(&dir) {
+                        println!(
+                            "         Nothing was moved. Close it with botmop discard {}",
+                            r.id
+                        );
+                        continue;
+                    }
+                    if !disk::vacant(&left) || r.phase == journal::Phase::Intent || r.in_place() {
                         println!("         Put it back with botmop restore {}", r.id);
                     }
                     if maintenance::leftover(&dir, r).is_ok() {
@@ -1767,22 +1892,27 @@ fn execute(cli: Cli) -> Result<()> {
             ensure!(trouble.is_none(), FAILING);
             Ok(())
         }
-        Some(Cmd::Pause | Cmd::Resume | Cmd::Restore { .. }) => {
+        Some(Cmd::Restore { receipt }) => {
+            let dir = journal::location()?;
+            let find = |s: &journal::State| s.receipts.iter().find(|r| r.id == *receipt).cloned();
+            let before = find(&journal::load(&dir)?).context("receipt not found")?;
+            let name = match &before.output {
+                Some(folder) => console::human_path(&folder.path()),
+                None => console::name(&before.tree),
+            };
+            let shown = Shown::here(cli.json, cli.plain || cli.no_motion);
+            let what = format!("Bringing back {name}");
+            // A cleanup that is running makes way for this.
+            let back = live::work(shown, &what, &Arc::default(), || {
+                let mut j = Journal::open_to_undo(dir)?;
+                maintenance::restore(&mut j, receipt, botmop::now())
+            })?;
+            let said = automatic::came_back(&name, &back, before.pending());
+            write_log(&[said], cli.json)
+        }
+        Some(Cmd::Pause | Cmd::Resume) => {
             let mut j = Journal::open(journal::location()?)?;
             match &cli.cmd {
-                Some(Cmd::Restore { receipt }) => {
-                    let files = match maintenance::restore(&mut j, receipt, botmop::now())? {
-                        0 => "",
-                        1 => " with 1 local file",
-                        n => &format!(" with {n} local files"),
-                    };
-                    write_log(
-                        &[format!(
-                            "Restored {receipt}{files}. The checkout is pinned."
-                        )],
-                        cli.json,
-                    )
-                }
                 Some(Cmd::Pause) => {
                     j.data.paused = true;
                     j.data.freeze(None);
@@ -1806,13 +1936,18 @@ fn execute(cli: Cli) -> Result<()> {
     }
 }
 fn main() {
-    if let Err(e) = execute(Cli::parse()) {
+    let mut ended = execute(Cli::parse());
+    if let (Ok(()), Some(e)) = (&ended, print::failed()) {
+        ended = Err(anyhow::anyhow!("not all of the text was written: {e}"));
+    }
+    if let Err(e) = ended {
         if e.downcast_ref::<io::Error>()
             .is_some_and(|x| x.kind() == io::ErrorKind::BrokenPipe)
         {
             return;
         }
-        eprintln!("botmop · {}", safe(&format!("{e:#}")));
+        // The window may be gone.
+        writeln!(io::stderr(), "botmop · {}", safe(&format!("{e:#}"))).ok();
         std::process::exit(1)
     }
 }

@@ -1,8 +1,39 @@
 # Changelog
 
+## 0.3.19
+
+- Remove a finished worktree that Finder left a `.DS_Store` in. Finder writes one when someone opens the folder, and a rule without `--copy-ignored` used to keep the worktree because of it. Automatic cleanup and every other rule did too when only your personal Git settings ignore the file. Botmop checks that the file starts the way Finder’s does, and copies it like your other local files. It treats a link or another file with that name as before. Rules you approved in 0.1.0 still refuse every ignored file.
+
+## 0.3.18
+
+- Keep every Git repository inside a worktree. Botmop didn’t notice a bare one, which has no `.git` folder around it. A cleanup could delete it with the worktree, an install or a build folder, along with commits that were nowhere else. Botmop now keeps the worktree and its folders and says “Holds another Git repository”.
+- Cut the output of a command short, such as `botmop status | head`, without a crash.
+- Get your full hour to undo when your computer sleeps. The hour counts only the time the computer was awake.
+- Keep the rest of the queue when Botmop has to stop partway through one folder. It used to drop the folders after it, and now says how many stay queued.
+- Close a cleanup that stopped before it moved anything with `botmop discard`, also after a new commit. Such a worktree was left out of every later cleanup.
+- Bring a folder back after a new commit or a branch change in its worktree. Restore used to say “checkout changed”.
+- Bring a folder back even if `botmop restore` was stopped halfway. The cleanup that was on that folder, or the next run, finishes it. `botmop discard` stops for it too, instead of deleting the rest.
+- See the right history on Linux when Botmop was stopped just after it deleted a folder. A new build in that place could look like the old folder, and restore said that it was back.
+
+## 0.3.17
+
+- Undo at any time during the undo hour, also while the hourly run is at work. Press `u` or run `botmop restore`, and the worktree is back within a few seconds. The run goes on without it, and Botmop keeps it from then on.
+- Bring back one worktree while others are still being set aside. Choose it with `↑` `↓` and press `u`.
+- Stop a deletion that has begun. Your commits and local files come back, and Botmop names the folders that were already going, such as `node_modules`. When the worktree has just been deleted, Botmop makes it again from its last commit and says so.
+- Wait less for the hourly run on a Mac. Botmop asked macOS for its slowest kind of background work, which made the same work take at least four times as long. It now runs at normal speed and lets your other programs go first. The first run after the update changes the background job by itself.
+- Wait less for a deletion too. Botmop asks GitHub while it compares the files, and stays in a folder until all its files are gone. It used to find its way there again for each file. Every check is still there.
+- Get everything back when Botmop was stopped just as a worktree or folder moved back. Its history then said that it was deleted. The next run or `botmop restore` now finishes that, with the worktree’s local files.
+
 ## 0.3.16
 
-- Remove a finished worktree that Finder left a `.DS_Store` in. Finder writes one when someone opens the folder, and a rule without `--copy-ignored` used to keep the worktree because of it. Automatic cleanup and every other rule did too when only your personal Git settings ignore the file. Botmop checks that the file starts the way Finder’s does, and any other file with that name still keeps the worktree. Rules you approved in 0.1.0 still refuse every ignored file.
+- See what Botmop does while it sets worktrees aside. A list shows each worktree with its size, what happens to it now and how far that is, such as `Comparing files  1.2 of 2.7 GB`. One that stays has the reason beside it. The list stays as the result.
+- Leave while the work goes on. Esc takes you back to the worktree list, and `a` brings the work back. `q` or closing the window finishes the worktree that is being moved. The rest goes on at the next hourly run, and Botmop says at what time.
+- See which worktrees were left when you come back after quitting early.
+- Wait less after the `y`. Botmop reads every file in full twice for each worktree, once before the move and once after. It used to read them three times. It also asks GitHub while it reads, and looks at the next worktrees while one is moved. Every check is still there.
+- See the same list when you remove finished worktrees, clean folders, undo, or turn automatic cleanup off. A scan names the worktree it is on.
+- Follow a command that takes a while, such as `botmop on`, `clean`, `restore` or `run`. The current step shows below your prompt, or as one line for each worktree with `--plain` or `--no-motion`. Scripts and `--json` get the same output as before.
+- Read that undo has to wait while another Botmop command is at work, instead of an error after pressing `u`.
+- Stop `botmop run` with Ctrl-C without losing anything. It finishes what it is moving, keeps the queued folders it didn’t reach, and leaves the rest to the next run.
 
 ## 0.3.15
 

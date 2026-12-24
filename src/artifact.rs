@@ -43,11 +43,13 @@ impl Kind {
     fn links(self) -> bool {
         self.download() || self == Self::Swift
     }
-    /// Whether a `.git` at this path below the folder belongs to a repository
-    /// the tool keeps there. SwiftPM checks each dependency out with Git, and
-    /// [`verify`] asks Git whether such a checkout is unchanged.
+    /// Whether the tool can keep a repository with this entry, at this path
+    /// below the folder. SwiftPM checks each dependency out with Git and
+    /// copies its repository, which has no `.git` around it. [`verify`] looks
+    /// for any other one, and asks Git whether a checkout is unchanged.
     pub fn repository(self, below: &Path) -> bool {
-        self == Self::Swift && below.starts_with("checkouts") && below.components().count() > 2
+        let checkout = below.starts_with("checkouts") && below.components().count() > 2;
+        self == Self::Swift && (checkout || !below.ends_with(".git"))
     }
     pub fn at(rel: &Path) -> Option<Self> {
         let name = rel.file_name()?.to_str()?;
@@ -208,6 +210,13 @@ pub(crate) fn assess(t: &Tree, rel: &Path, kind: Kind) -> Result<(Manifest, Opti
     // Cleanup reads every file before it deletes one. A scan doesn't.
     let m = disk::outline(&root)?;
     ensure!(m.entries.iter().any(|e| !e.directory), "empty");
+    // No build or install makes a repository, so one here is somebody's own,
+    // however old it is. SwiftPM does keep some, and its check knows which.
+    let own = |e: &Entry| git::repository(&root.join(&e.relative));
+    ensure!(
+        kind == Kind::Swift || !m.entries.iter().any(own),
+        git::NESTED
+    );
     // SwiftPM gives some of its own files names that mean local data
     // elsewhere, so its check applies this rule itself. So does pnpm, for
     // the index and folders of a store it keeps in the install. Both kinds of
@@ -1024,8 +1033,6 @@ fn caches<'a>(
             continue;
         };
         let part = Manifest {
-            outline: String::new(),
-            digest: String::new(),
             entries: m
                 .entries
                 .iter()
@@ -1036,6 +1043,7 @@ fn caches<'a>(
                     })
                 })
                 .collect(),
+            ..Manifest::default()
         };
         if let Some(review) = contents(t, pkg, &path, kind, meta, &part, None)? {
             // Selecting the install must never approve the cache inside it.

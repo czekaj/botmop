@@ -6,6 +6,7 @@ use crate::{
     git::{self, History, Tree},
     journal::{State, Target},
     policy::{self, DAY},
+    progress::{self, Progress, Step},
 };
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
@@ -488,17 +489,23 @@ pub fn check(
         .map_or(4, |n| n.get())
         .min(8)
         .min(trees.len());
+    progress::list(trees.iter().map(progress::Item::tree));
+    let shown = progress::share();
     let (tx, rx) = mpsc::channel();
     std::thread::scope(|scope| {
         for _ in 0..workers {
-            let (tx, next) = (tx.clone(), &next);
+            let (tx, next, shown) = (tx.clone(), &next, &shown);
             scope.spawn(move || {
+                let _shown = shown.show();
                 loop {
                     let i = next.fetch_add(1, Relaxed);
                     if i >= trees.len() || stop.load(Relaxed) {
                         break;
                     }
+                    let turn = progress::turn(&trees[i], None);
+                    progress::step(Step::Count);
                     let row = examine(&trees[i], options, state, activity, stop);
+                    turn.end(progress::State::Checked);
                     if tx.send((i, row)).is_err() {
                         break;
                     }
@@ -588,6 +595,8 @@ pub struct Scan {
     stop: Arc<AtomicBool>,
     pub tally: Tally,
     pub options: Options,
+    /// Which worktrees are being checked now.
+    pub progress: Arc<Progress>,
 }
 impl Scan {
     pub fn start(
@@ -598,8 +607,11 @@ impl Scan {
         let (tx, events) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
         let (flag, scope) = (stop.clone(), options.clone());
+        let progress = Arc::new(Progress::default());
+        let shown = progress.clone();
         // Nothing here writes, so the program can end while this still runs.
         std::thread::spawn(move || {
+            let _shown = progress::show(&shown);
             let end = stream(find, &scope, &state, &flag, &mut |e| {
                 let _ = tx.send(e);
             });
@@ -610,6 +622,7 @@ impl Scan {
             stop,
             tally: Tally::default(),
             options,
+            progress,
         }
     }
     /// Take in what has arrived. Returns the places of the worktrees whose
@@ -689,29 +702,44 @@ pub(crate) fn worktree(
         .follow_root_links(false)
         .into_iter();
     while let Some(item) = walk.next() {
-        ensure!(!stop.load(Relaxed), "stopped");
+        ensure!(!stop.load(Relaxed), progress::STOPPED);
+        progress::go_on()?;
         let e = item?;
         let p = e.path();
         let rel = p.strip_prefix(&t.path)?;
         let m = e.metadata()?;
+        if m.is_file() {
+            progress::file();
+        }
         enter(&mut stack, rel, m.is_dir());
-        // A repository inside the worktree holds work that Botmop can't see,
-        // unless a build tool keeps it in a folder that is checked as a
-        // whole, as SwiftPM does with a dependency. Whether the folder passes
-        // that check is settled below.
-        let repository = rel.ends_with(".git") && e.depth() > 1;
-        let fetched = stack.last().filter(|(dir, kind)| {
-            let below = rel.strip_prefix(dir).ok();
-            repository && below.is_some_and(|below| kind.repository(below))
-        });
-        if m.dev() != t.root_id.dev || !disk::valid_path(rel) || (repository && fetched.is_none()) {
+        if m.dev() != t.root_id.dev || !disk::valid_path(rel) {
             reasons.push("incomplete".to_string());
             if m.is_dir() {
                 walk.skip_current_dir()
             }
             continue;
         }
-        lenders.extend(fetched.cloned());
+        // A repository inside the worktree holds work that Botmop can't see,
+        // unless a build tool keeps it in a folder that is checked as a
+        // whole, as SwiftPM does with a dependency. Whether the folder passes
+        // that check is settled below. The worktree's own `.git` comes first.
+        if rel != Path::new(".git") && git::repository(p) {
+            let kept = |(dir, kind): &&(PathBuf, Kind)| {
+                let below = rel.strip_prefix(dir);
+                below.is_ok_and(|below| kind.repository(below))
+            };
+            if let Some(folder) = stack.last().filter(kept) {
+                lenders.extend([folder.clone()]);
+            } else {
+                reasons.push(git::NESTED.into());
+                if rel.ends_with(".git") {
+                    if m.is_dir() {
+                        walk.skip_current_dir()
+                    }
+                    continue;
+                }
+            }
+        }
         let changed = if m.is_dir() {
             state.changed(&m)
         } else {
@@ -757,7 +785,7 @@ pub(crate) fn worktree(
         if checked.values().all(|found| matches!(found, Ok((_, None)))) {
             whole = owned;
         } else {
-            reasons.insert(walked, "incomplete".into());
+            reasons.insert(walked, git::NESTED.into());
         }
     }
     reasons.dedup();
@@ -1120,6 +1148,7 @@ mod tests {
             stop: Default::default(),
             tally: Tally::default(),
             options: Options::default(),
+            progress: Default::default(),
         };
         tx.send(Event::Listed(3)).unwrap();
         assert!(scan.poll().unwrap().is_empty());

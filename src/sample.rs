@@ -20,7 +20,7 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
     sync::{
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
     },
     time::{Duration, SystemTime},
@@ -31,9 +31,11 @@ pub const HOUR: u64 = policy::HOUR;
 struct Programs {
     claude: PathBuf,
     busy: Arc<Mutex<BTreeSet<PathBuf>>>,
+    gate: Arc<Gate>,
 }
 impl Host for Programs {
     fn snapshot(&self) -> Activity {
+        self.gate.pass();
         let mut a = Activity::default();
         a.paths = self.busy.lock().unwrap().clone();
         a.chats = Chats::from(Some(&self.claude), None, &a.paths);
@@ -50,6 +52,29 @@ impl Provider for Offline {
         anyhow::bail!("offline")
     }
 }
+/// Holds the check of what runs back, so a test sees the work partway.
+#[derive(Default)]
+pub struct Gate {
+    /// How many more looks may pass, when it holds any back.
+    left: Mutex<Option<usize>>,
+    news: Condvar,
+}
+impl Gate {
+    pub fn after(&self, looks: usize) {
+        *self.left.lock().unwrap() = Some(looks);
+    }
+    pub fn open(&self) {
+        *self.left.lock().unwrap() = None;
+        self.news.notify_all();
+    }
+    fn pass(&self) {
+        let left = self.left.lock().unwrap();
+        let mut left = self.news.wait_while(left, |n| *n == Some(0)).unwrap();
+        if let Some(n) = &mut *left {
+            *n -= 1;
+        }
+    }
+}
 
 pub struct Computer {
     _tmp: tempfile::TempDir,
@@ -58,6 +83,7 @@ pub struct Computer {
     /// Where Botmop is, or why its place doesn't last.
     pub program: Arc<Mutex<Result<PathBuf, String>>>,
     pub busy: Arc<Mutex<BTreeSet<PathBuf>>>,
+    pub gate: Arc<Gate>,
     /// Whether the system starts jobs.
     pub works: Arc<AtomicBool>,
     kind: Kind,
@@ -81,6 +107,7 @@ impl Computer {
             now: Arc::default(),
             program: Arc::new(Mutex::new(Ok(root.join("bin/botmop")))),
             busy: Arc::default(),
+            gate: Arc::default(),
             works: Arc::new(AtomicBool::new(true)),
             kind,
             root,
@@ -114,6 +141,7 @@ impl Computer {
             host: Box::new(Programs {
                 claude: self.root.join("claude"),
                 busy: self.busy.clone(),
+                gate: self.gate.clone(),
             }),
             provider: Box::new(Offline),
             agents: Settings {
@@ -246,7 +274,8 @@ impl Computer {
         self.later(HOUR);
         let world = self.world();
         let mut j = crate::automatic::open(&world).unwrap();
-        self.later(job::wait(&j.data, (world.now)()));
+        let now = (world.now)();
+        self.later(job::wait(&j.data, now, &world.host.awake(now)));
         let now = (world.now)();
         let result = maintenance::check(&mut j, &*world.host, &*world.provider, now);
         let mut check = job::check(&world.dir, now, &result);
