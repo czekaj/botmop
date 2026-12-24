@@ -10192,3 +10192,37 @@ fn an_undo_after_turning_off_died_ends_well() {
         assert!(state.auto.is_none() && state.pins.contains(&tree.id()));
     }
 }
+#[test]
+fn undoing_again_keeps_the_same_worktree_and_no_other() {
+    let mut f = Fixture::new();
+    f.site();
+    let t = f.target();
+    let bin = Bin(f.tree.repo.clone());
+    maintenance::clean(&mut f.j, &[t], Method::Trash, 3, &bin, f.now).unwrap();
+    let now = f.now;
+    let again = |j: &mut Journal, id: &str| {
+        j.data.pins.clear();
+        j.save().unwrap();
+        maintenance::restore(j, id, now)
+    };
+    assert!(!again(&mut f.j, "R000001").unwrap().before);
+    // Someone no longer keeps the worktree, and then undoes the folder again.
+    assert!(again(&mut f.j, "R000001").unwrap().before);
+    assert!(f.j.data.pins.contains(&f.tree.id()));
+
+    let (mut f, hub) = automatic(CLAUDE);
+    let agents = quiet_chats(&f);
+    hourly(&mut f, &agents, &hub, 0);
+    assert!(!again(&mut f.j, "R000001").unwrap().before);
+    assert!(again(&mut f.j, "R000001").unwrap().before);
+    assert!(f.j.data.pins.contains(&f.tree.id()));
+    // Another worktree that is there now isn't the one they had.
+    let place = f.tree.path.to_str().unwrap();
+    let aside = f.tree.path.with_file_name("elsewhere");
+    let aside = aside.to_str().unwrap();
+    git(&f.tree.repo, &["worktree", "move", place, aside]);
+    git(&f.tree.repo, &["worktree", "add", "-b", "other", place]);
+    let e = again(&mut f.j, "R000001").unwrap_err().to_string();
+    assert!(e.contains("may be another worktree"), "{e}");
+    assert!(f.j.data.pins.is_empty());
+}

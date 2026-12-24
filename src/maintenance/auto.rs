@@ -556,7 +556,7 @@ fn take(
     if e.to_string() == BROUGHT_BACK {
         out.log.push(finish_undo(j, taken, ctx.now));
         out.waiting.push(Waiting::new(t, &anyhow::anyhow!("kept")));
-        turn.end(Fate::Back);
+        turn.end(landed(&j.dir, &j.data.receipts[taken], &e));
         return true;
     }
     if j.data.receipts.len() > taken {
@@ -567,7 +567,7 @@ fn take(
     }
     let waiting = Waiting::new(t, &e);
     turn.end(match j.data.receipts.get(taken) {
-        Some(r) => landed(r, &e),
+        Some(r) => landed(&j.dir, r, &e),
         None => waiting.fate(),
     });
     out.waiting.push(waiting);

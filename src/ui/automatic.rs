@@ -501,6 +501,11 @@ impl Automatic {
             Ok(After::Tell(lines)) => View::Message(lines),
             Err(e) => View::Message(vec![format!("{e:#}")]),
         };
+        // Someone may not have read this yet, and its screen is over.
+        if !matches!(self.view, View::Ended(_)) {
+            let said = self.said.take();
+            self.tell(said);
+        }
         Ok(match (quit, &self.view) {
             (true, _) => Flow::Quit,
             (_, View::List) if watched => Flow::List,
@@ -513,7 +518,7 @@ impl Automatic {
             match undoing.after.try_recv() {
                 Err(TryRecvError::Empty) => {}
                 said => {
-                    self.said = said.ok();
+                    self.tell(said.ok());
                     self.undoing = None;
                     self.changed = true;
                     if self.work.is_none() {
@@ -543,6 +548,18 @@ impl Automatic {
             _ => {}
         }
         Ok(Flow::Stay)
+    }
+    /// Say what bringing one back came to, on whatever is on the screen now.
+    fn tell(&mut self, said: Option<String>) {
+        let place = match &mut self.view {
+            View::Work(_) | View::Ended(_) => return self.said = said,
+            View::Message(lines) => return lines.extend(said),
+            View::On(on) => &mut on.message,
+            // The list, or something that ends there.
+            _ => &mut self.notice,
+        };
+        let all: Vec<_> = said.into_iter().chain(place.take()).collect();
+        *place = (!all.is_empty()).then(|| all.join(" "));
     }
     /// How long to wait for a key before looking again.
     pub(super) fn wait(&self, motion: bool) -> Option<Duration> {

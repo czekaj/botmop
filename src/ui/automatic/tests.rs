@@ -121,6 +121,13 @@ impl Sample {
             assert!(view.contains(part), "lost {part:?}:\n{view}");
         }
     }
+    /// The same for text that can go on in the next line.
+    #[track_caller]
+    fn says(&mut self, text: &str) {
+        let view = self.screen(80, 24);
+        let words: Vec<_> = view.split_whitespace().collect();
+        assert!(words.join(" ").contains(text), "lost {text:?}:\n{view}");
+    }
     #[track_caller]
     fn hides(&mut self, parts: &[&str]) {
         let view = self.screen(80, 24);
@@ -933,7 +940,7 @@ fn the_working_screen_answers_what_a_person_asks() {
 #[test]
 fn one_can_come_back_while_the_others_have_their_turn() {
     let mut s = partway();
-    s.shows(&["Choose one with ↑ ↓ to undo it."]);
+    s.says("Choose one with ↑ ↓ to undo it.");
     s.hides(&["u undo"]);
     let rows = s.rows();
     let key = |s: &mut Sample, key| s.ui.key(key, &rows, false).unwrap();
@@ -969,6 +976,54 @@ fn one_can_come_back_while_the_others_have_their_turn() {
     assert!(s.ui.gone.len() == 2 && s.ui.changed);
     s.hourly();
     assert!(place.join("page.txt").is_file());
+}
+
+#[test]
+fn one_that_could_not_come_back_stays_on_offer() {
+    let mut s = partway();
+    // Someone wants back the one that has its turn, but its place is taken.
+    let place = s.path("atlas", "navigation");
+    fs::create_dir(&place).unwrap();
+    let mut j = Journal::open_to_undo(s.dir()).unwrap();
+    let id = j.data.receipts.last().unwrap().id.clone();
+    let e = maintenance::restore(&mut j, &id, s.now.load(Relaxed)).unwrap_err();
+    assert!(e.to_string().contains("occupied"), "{e:#}");
+    drop(j);
+    s.gate.open();
+    s.settle();
+    s.shows(&["Kept aside", "u undo"]);
+    s.hides(&["Back in its place", "came back"]);
+    fs::remove_dir(&place).unwrap();
+    s.press("u");
+    assert!(place.join("page.txt").is_file());
+}
+
+#[test]
+fn an_undo_that_outlasts_the_work_still_says_how_it_went() {
+    let mut s = Sample::new();
+    s.turn_on();
+    let ends = |s: &mut Sample| {
+        let (tx, after) = mpsc::channel();
+        tx.send("Brought back atlas / claude/checkout.".into())
+            .unwrap();
+        s.ui.undoing = Some(Undoing {
+            name: "atlas / claude/checkout".into(),
+            after,
+            thread: None,
+        });
+        s.ui.poll().unwrap();
+        assert!(s.ui.undoing.is_none());
+    };
+    s.ui.view = View::On(On {
+        message: Some("Checked 2 worktrees.".into()),
+        ..On::default()
+    });
+    ends(&mut s);
+    s.says("Brought back atlas / claude/checkout. Checked 2 worktrees.");
+    s.ui.view = View::List;
+    ends(&mut s);
+    let said = s.ui.notice.as_deref();
+    assert_eq!(said, Some("Brought back atlas / claude/checkout."));
 }
 
 #[test]
@@ -1060,9 +1115,11 @@ fn undo_stays_on_offer_while_a_run_goes_on() {
     let mut s = Sample::new();
     s.turn_on();
     s.shows(&["Press u to undo.", "u undo"]);
+    // Its undo hour isn't over yet, whatever the minute of the job is.
     let job = Job::load(&s.dir()).unwrap();
-    s.now
-        .store(clock::next(job.minute, s.now.load(Relaxed)) + 300, Relaxed);
+    let from = s.now.load(Relaxed);
+    let run = clock::next(job.minute, from) + 300;
+    s.now.store(run.min(from + HOUR - 300), Relaxed);
     s.ui.open();
     let run = open(&s.ui.world).unwrap();
     // An open screen notices by itself.
@@ -1076,9 +1133,7 @@ fn undo_stays_on_offer_while_a_run_goes_on() {
     let says = |s: &mut Sample, text: &str| {
         s.reopen();
         s.ui.open();
-        let screen = s.screen(80, 24);
-        let words: Vec<_> = screen.split_whitespace().collect();
-        assert!(words.join(" ").contains(text), "{screen}");
+        s.says(text);
         s.shows(&["Press u to undo.", "u undo"]);
     };
     says(&mut s, "It's deleted at");
@@ -1086,7 +1141,10 @@ fn undo_stays_on_offer_while_a_run_goes_on() {
     let before = s.now.load(Relaxed);
     let due = automatic::deleted(&job, s.state().receipts[0].changed);
     s.now.store(due + 60, Relaxed);
-    says(&mut s, "A cleanup is running and may delete it now.");
+    says(
+        &mut s,
+        "Another Botmop command is at work and may delete it now.",
+    );
     s.now.store(before, Relaxed);
     drop(run);
     // A program that another test starts right now has the lock too, until it

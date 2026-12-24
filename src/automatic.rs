@@ -469,6 +469,8 @@ pub fn turn_on(
     );
     ensure!(choice(&j.data.auto) == choice(before), CHANGED);
     j.data.pins.extend(kept);
+    // Someone can bring a worktree back from here on, which reads this again.
+    j.settle()?;
     let now = (w.now)();
     let rules = older.rules.iter().map(|r| r.id.clone()).collect();
     let mut notes = maintenance::hand_over(&mut j, &rules, now);
@@ -651,7 +653,9 @@ pub fn deletion(facts: &Facts, aside: &[&Receipt]) -> String {
     match (times.first(), times.last()) {
         _ if going(facts, aside) => {
             let it = if staged.len() == 1 { "it" } else { "them" };
-            lines.push(format!("A cleanup is running and may delete {it} now."));
+            lines.push(format!(
+                "Another Botmop command is at work and may delete {it} now."
+            ));
         }
         (Some(None), Some(None)) => lines.push(format!("{they} deleted at the next run.")),
         (Some(None), _) => lines.push(format!("{they} deleted from the next run on.")),

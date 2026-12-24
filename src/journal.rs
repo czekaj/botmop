@@ -895,6 +895,8 @@ impl Journal {
     /// the caller works on.
     pub fn make_way(&mut self) -> Result<()> {
         self.usable()?;
+        // Between two files of one worktree, this would take too long.
+        debug_assert!(self.at.is_some() || self.saved(), "a change wasn't saved");
         if let Part::Run { undo, .. } = &self.part {
             match undo.try_lock_shared() {
                 Ok(()) => undo.unlock()?,
@@ -940,7 +942,8 @@ impl Journal {
         let old = std::mem::replace(&mut self.data, new);
         self.seen = now;
         for (was, is) in old.receipts.iter().zip(&self.data.receipts) {
-            if was.pending() && is.phase == Phase::Restored {
+            let whole = is.phase == Phase::Restored && !copies::unfinished(&self.dir, is);
+            if was.pending() && whole {
                 progress::back(&is.tree);
             }
         }

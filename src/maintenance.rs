@@ -894,7 +894,7 @@ pub fn remove_checkout(
     let result = j.on(None, |j| remove_reviewed(j, plan, host, now));
     match (&result, j.data.receipts.get(before)) {
         (Ok(_), _) => turn.end(Fate::Removed),
-        (Err(e), Some(r)) => turn.end(landed(r, e)),
+        (Err(e), Some(r)) => turn.end(landed(&j.dir, r, e)),
         // It goes back to waiting for its turn.
         (Err(e), None) if e.to_string() == progress::STOPPED => {}
         (Err(e), None) => turn.end(Fate::stays(e)),
@@ -902,11 +902,14 @@ pub fn remove_checkout(
     result
 }
 /// What became of one that moved before a check failed.
-fn landed(r: &Receipt, e: &anyhow::Error) -> Fate {
+fn landed(dir: &Path, r: &Receipt, e: &anyhow::Error) -> Fate {
+    let asked = e.to_string() == BROUGHT_BACK;
     match r.phase {
-        _ if e.to_string() == BROUGHT_BACK => Fate::Back,
         Phase::Staged => Fate::Aside,
         _ if r.pending() => Fate::Held,
+        // Someone wanted it back, but not all of its local files are there.
+        _ if asked && copies::unfinished(dir, r) => Fate::Held,
+        _ if asked => Fate::Back,
         _ => Fate::stays(e),
     }
 }
@@ -1697,7 +1700,7 @@ pub fn check(j: &mut Journal, p: &dyn Host, provider: &dyn Provider, now: u64) -
                     }
                     run.log.push(format!("{id}  Held · {}", policy::reason(&e)));
                 }
-                turn.end(landed(&j.data.receipts[i], &e));
+                turn.end(landed(&j.dir, &j.data.receipts[i], &e));
             } else {
                 turn.end(Fate::Removed);
                 run.log
@@ -1875,11 +1878,18 @@ pub fn restore(j: &mut Journal, id: &str, now: u64) -> Result<Back> {
         j.save()?;
     }
     let Some(files) = put_in_place(j, i, now)? else {
-        // A check may have put it back just now, without a pin.
-        if r.output.is_none()
-            && let Ok(t) = git::lookup(&r.tree.repo, &r.tree.path)
-            && j.data.pins.insert(t.id())
-        {
+        // A check may have put it back just now, without a pin. Someone may
+        // also have made another worktree there since it came back.
+        let own = |t: &Tree| {
+            (t.root_id == r.tree.root_id && t.admin_id == r.tree.admin_id)
+                || t.branch == Some(recovered(id))
+        };
+        let there = git::lookup(&r.tree.repo, &r.tree.path).ok().filter(own);
+        let there = there.with_context(|| {
+            let place = r.tree.path.display();
+            format!("It came back before, and {place} may be another worktree now")
+        })?;
+        if j.data.pins.insert(there.id()) {
             j.save()?;
         }
         return Ok(Back {
