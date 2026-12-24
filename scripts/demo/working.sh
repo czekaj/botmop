@@ -196,6 +196,8 @@ elif [ -n "${UNDO:-}" ]; then
   shows "$UNDO.*Set aside" 6000
   # The list goes from the top down, so this is one above the next.
   press '\033[A'; shows 'u undo'; sleep 1
+  # Once the work is over, the same key brings back all of them.
+  shows 'Setting aside' 1
   asked=$(date +%s.%N)
   press u; shows "Brought back .*$UNDO"
   echo "The undo took $(echo "$(date +%s.%N) $asked" | awk '{ print $1 - $2 }') seconds"
