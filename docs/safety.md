@@ -149,7 +149,7 @@ botmop history
 | Receipt | What you can do |
 | --- | --- |
 | `Intent` | Check the original and staging paths. Restore can recognize an unchanged original if the move never happened. |
-| `Staged` | Restore a worktree staged by a scheduled merge rule. You have at least an hour. |
+| `Staged` | Restore a worktree staged by automatic cleanup or a scheduled merge rule. You have at least an hour. |
 | `Held` | Inspect the staging path in history, then restore the folder or [finish the cleanup](#finish-an-interrupted-cleanup). |
 | `Trashed` | Restore the folder while it remains in Trash. |
 | `Removing` | Restore what remains, which may be only part of the folder, or [finish the cleanup](#finish-an-interrupted-cleanup). |
@@ -161,6 +161,8 @@ Replace `R000001` with the receipt ID from your history.
 ```sh
 botmop restore R000001
 ```
+
+Restore also works while Botmop cleans up something else. The other command waits a moment, then goes on without that worktree. If it was cleaning another folder of the same worktree, that folder stays set aside, and `botmop history` says how to put it back or finish the cleanup.
 
 Restore won’t overwrite a new folder. If a build recreated the path, inspect both copies before moving the new one aside. If the parent or Git registration changed, preserve both paths and recover manually.
 

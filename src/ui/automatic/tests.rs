@@ -121,6 +121,13 @@ impl Sample {
             assert!(view.contains(part), "lost {part:?}:\n{view}");
         }
     }
+    /// The same for text that can go on in the next line.
+    #[track_caller]
+    fn says(&mut self, text: &str) {
+        let view = self.screen(80, 24);
+        let words: Vec<_> = view.split_whitespace().collect();
+        assert!(words.join(" ").contains(text), "lost {text:?}:\n{view}");
+    }
     #[track_caller]
     fn hides(&mut self, parts: &[&str]) {
         let view = self.screen(80, 24);
@@ -365,7 +372,11 @@ fn later_it_lists_what_went_and_brings_one_back() {
     s.press("⇥");
     s.shows(&["1 commit isn't merged", "tab removed", "space keep"]);
     s.press("⇥u");
-    s.shows(&["Brought back atlas / claude/checkout."]);
+    s.shows(&[
+        "Brought back atlas / claude/checkout from its last commit with 1 local",
+        "file, on branch botmop/recover-R000001. Install and build again. Botmop",
+        "keeps it from now on.",
+    ]);
     assert_eq!(
         fs::read_to_string(checkout.join("test.log")).unwrap(),
         "passed"
@@ -567,7 +578,7 @@ fn turning_off_names_local_files_that_did_not_come_back() {
     let r = j.data.receipts[0].clone();
     let staged = j.stage(&r.id);
     let tree = git::lookup(&r.tree.repo, &staged).unwrap();
-    let saved = copies::save(&j.dir, &r.id, &tree, &|_| false, r.changed).unwrap();
+    let saved = copies::save(&j.dir, &r.id, &tree, &|_| false, r.changed, &mut || Ok(())).unwrap();
     assert!(saved.is_some());
     j.data.receipts[0].phase = Phase::Removing;
     j.save().unwrap();
@@ -910,7 +921,7 @@ fn the_working_screen_answers_what_a_person_asks() {
         "▸ atlas / claude/navigation",
         "Making sure nothing uses it",
         "atlas / claude/checkout",
-        &format!("Nothing is deleted yet. After this, everything can come back until {until}."),
+        &format!("Nothing is deleted yet. Everything can come back until {until}."),
         &format!("Quit any time. The rest goes on at {rest}."),
         "esc back   q stop and quit",
     ]);
@@ -924,6 +935,95 @@ fn the_working_screen_answers_what_a_person_asks() {
     s.gate.open();
     s.settle();
     s.shows(&["Set aside 3 worktrees"]);
+}
+
+#[test]
+fn one_can_come_back_while_the_others_have_their_turn() {
+    let mut s = partway();
+    s.says("Choose one with ↑ ↓ to undo it.");
+    s.hides(&["u undo"]);
+    let rows = s.rows();
+    let key = |s: &mut Sample, key| s.ui.key(key, &rows, false).unwrap();
+    // Nothing is chosen, so this does nothing.
+    key(&mut s, Key::Char('u'));
+    assert!(s.ui.undoing.is_none());
+    key(&mut s, Key::Up);
+    s.shows(&["u undo   esc back   q stop and quit"]);
+    key(&mut s, Key::Char('u'));
+    s.shows(&["Bringing back studio / claude/brand-colors"]);
+    let from = Instant::now();
+    while s.ui.undoing.is_some() {
+        assert!(from.elapsed() < Duration::from_secs(30), "it never came");
+        s.ui.poll().unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    s.shows(&[
+        "Brought back studio / claude/brand-colors. Botmop keeps it from now on.",
+        "Back in its place",
+    ]);
+    s.hides(&["u undo", "Set aside"]);
+    let place = s.path("studio", "brand-colors");
+    assert!(place.join("page.txt").is_file() && s.ui.working());
+    s.gate.open();
+    s.settle();
+    s.shows(&[
+        "Set aside 2 of 3 worktrees",
+        "1 came back",
+        "Back in its place",
+        "u undo",
+    ]);
+    // The list shows it again.
+    assert!(s.ui.gone.len() == 2 && s.ui.changed);
+    s.hourly();
+    assert!(place.join("page.txt").is_file());
+}
+
+#[test]
+fn one_that_could_not_come_back_stays_on_offer() {
+    let mut s = partway();
+    // Someone wants back the one that has its turn, but its place is taken.
+    let place = s.path("atlas", "navigation");
+    fs::create_dir(&place).unwrap();
+    let mut j = Journal::open_to_undo(s.dir()).unwrap();
+    let id = j.data.receipts.last().unwrap().id.clone();
+    let e = maintenance::restore(&mut j, &id, s.now.load(Relaxed)).unwrap_err();
+    assert!(e.to_string().contains("occupied"), "{e:#}");
+    drop(j);
+    s.gate.open();
+    s.settle();
+    s.shows(&["Kept aside", "u undo"]);
+    s.hides(&["Back in its place", "came back"]);
+    fs::remove_dir(&place).unwrap();
+    s.press("u");
+    assert!(place.join("page.txt").is_file());
+}
+
+#[test]
+fn an_undo_that_outlasts_the_work_still_says_how_it_went() {
+    let mut s = Sample::new();
+    s.turn_on();
+    let ends = |s: &mut Sample| {
+        let (tx, after) = mpsc::channel();
+        tx.send("Brought back atlas / claude/checkout.".into())
+            .unwrap();
+        s.ui.undoing = Some(Undoing {
+            name: "atlas / claude/checkout".into(),
+            after,
+            thread: None,
+        });
+        s.ui.poll().unwrap();
+        assert!(s.ui.undoing.is_none());
+    };
+    s.ui.view = View::On(On {
+        message: Some("Checked 2 worktrees.".into()),
+        ..On::default()
+    });
+    ends(&mut s);
+    s.says("Brought back atlas / claude/checkout. Checked 2 worktrees.");
+    s.ui.view = View::List;
+    ends(&mut s);
+    let said = s.ui.notice.as_deref();
+    assert_eq!(said, Some("Brought back atlas / claude/checkout."));
 }
 
 #[test]
@@ -1011,13 +1111,15 @@ fn quitting_partway_keeps_the_reason_of_one_that_stays() {
 }
 
 #[test]
-fn undo_is_not_offered_while_another_command_is_at_work() {
+fn undo_stays_on_offer_while_a_run_goes_on() {
     let mut s = Sample::new();
     s.turn_on();
     s.shows(&["Press u to undo.", "u undo"]);
+    // Its undo hour isn't over yet, whatever the minute of the job is.
     let job = Job::load(&s.dir()).unwrap();
-    s.now
-        .store(clock::next(job.minute, s.now.load(Relaxed)) + 300, Relaxed);
+    let from = s.now.load(Relaxed);
+    let run = clock::next(job.minute, from) + 300;
+    s.now.store(run.min(from + HOUR - 300), Relaxed);
     s.ui.open();
     let run = open(&s.ui.world).unwrap();
     // An open screen notices by itself.
@@ -1026,17 +1128,15 @@ fn undo_is_not_offered_while_another_command_is_at_work() {
         s.ui.poll().unwrap();
     };
     look(&mut s);
-    s.hides(&["u undo", "Press u"]);
+    assert!(s.ui.facts.running);
+    s.shows(&["Press u to undo.", "u undo"]);
     let says = |s: &mut Sample, text: &str| {
         s.reopen();
         s.ui.open();
-        let screen = s.screen(80, 24);
-        let words: Vec<_> = screen.split_whitespace().collect();
-        assert!(words.join(" ").contains(text), "{screen}");
-        s.hides(&["u undo"]);
+        s.says(text);
+        s.shows(&["Press u to undo.", "u undo"]);
     };
-    let text = "Another Botmop command is at work. Undo once it ends.";
-    says(&mut s, text);
+    says(&mut s, "It's deleted at");
     // It may be the run that deletes this one.
     let before = s.now.load(Relaxed);
     let due = automatic::deleted(&job, s.state().receipts[0].changed);
@@ -1045,7 +1145,6 @@ fn undo_is_not_offered_while_another_command_is_at_work() {
         &mut s,
         "Another Botmop command is at work and may delete it now.",
     );
-    s.hides(&["Undo once"]);
     s.now.store(before, Relaxed);
     drop(run);
     // A program that another test starts right now has the lock too, until it

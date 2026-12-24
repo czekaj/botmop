@@ -22,6 +22,11 @@ impl Place {
         }
         moved
     }
+    /// The one that someone moved to, while its line stays chosen.
+    pub fn chosen(&self, progress: &Progress) -> Option<Item> {
+        let (at, _) = self.0.filter(|(_, since)| since.elapsed() <= CHOSEN)?;
+        progress.items().into_iter().nth(at)
+    }
 }
 /// The one that is worked on, or the next one.
 fn current(items: &[Item]) -> usize {

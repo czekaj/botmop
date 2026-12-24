@@ -7,15 +7,15 @@ use crate::automatic::{
 };
 use crate::console::{days as days_label, name, project};
 use crate::live;
-use anyhow::ensure;
+use anyhow::{Context, ensure};
 use botmop::{
     clock, copies,
     disk::Usage,
-    git::Owner,
+    git::{Owner, Tree},
     inventory::Row,
     job::{Job, Kind},
-    journal::{self, Auto, Project, Receipt, Waiting},
-    maintenance::{self, Goes, Looked, Step},
+    journal::{self, Auto, Journal, Project, Receipt, Waiting},
+    maintenance::{self, Back, Goes, Looked, Step},
     policy::{self, DAY},
     progress::{self as work, Progress, Size, State},
     projects, report, signals,
@@ -66,6 +66,10 @@ pub(super) struct Automatic {
     view: View,
     /// What goes on, whatever screen is open.
     work: Option<Work>,
+    /// Brings one back while that goes on.
+    undoing: Option<Undoing>,
+    /// What the last of those came to.
+    said: Option<String>,
     /// What the last list came to, until someone goes on from it.
     ended: Option<Ended>,
     /// Worktrees came back or changed, so the list is out of date.
@@ -155,6 +159,19 @@ struct Work {
     job: Option<Job>,
     looked: Instant,
 }
+/// Someone undoes one that was just set aside, while the others have their turn.
+struct Undoing {
+    name: String,
+    after: mpsc::Receiver<String>,
+    thread: Option<JoinHandle<()>>,
+}
+impl Drop for Undoing {
+    fn drop(&mut self) {
+        if let Some(thread) = self.thread.take() {
+            thread.join().ok();
+        }
+    }
+}
 /// What someone can count on when they leave.
 #[derive(Clone, Copy, PartialEq)]
 enum Doing {
@@ -212,6 +229,8 @@ impl Automatic {
             world: Arc::new(world),
             view: View::List,
             work: None,
+            undoing: None,
+            said: None,
             ended: None,
             changed: false,
             gone: BTreeSet::new(),
@@ -396,14 +415,7 @@ impl Automatic {
         let thread = std::thread::spawn(move || {
             let _hold = hold;
             let _shown = work::show(&shown);
-            let result = task(&world).map_err(|e| {
-                if report::busy(&e) {
-                    anyhow::anyhow!("Another Botmop command is running. Try again when it ends.")
-                } else {
-                    e
-                }
-            });
-            tx.send(result).ok();
+            tx.send(task(&world).map_err(plain)).ok();
         });
         let from = match &self.view {
             View::On(on) => On {
@@ -414,6 +426,7 @@ impl Automatic {
             _ => On::default(),
         };
         self.ended = None;
+        self.said = None;
         self.work = Some(Work {
             kind,
             title: title.into(),
@@ -488,6 +501,11 @@ impl Automatic {
             Ok(After::Tell(lines)) => View::Message(lines),
             Err(e) => View::Message(vec![format!("{e:#}")]),
         };
+        // Someone may not have read this yet, and its screen is over.
+        if !matches!(self.view, View::Ended(_)) {
+            let said = self.said.take();
+            self.tell(said);
+        }
         Ok(match (quit, &self.view) {
             (true, _) => Flow::Quit,
             (_, View::List) if watched => Flow::List,
@@ -496,6 +514,19 @@ impl Automatic {
     }
     /// Take in what the other threads found or finished.
     pub(super) fn poll(&mut self) -> Result<Flow> {
+        if let Some(undoing) = &self.undoing {
+            match undoing.after.try_recv() {
+                Err(TryRecvError::Empty) => {}
+                said => {
+                    self.tell(said.ok());
+                    self.undoing = None;
+                    self.changed = true;
+                    if self.work.is_none() {
+                        self.facts = Facts::read(&self.world)?;
+                    }
+                }
+            }
+        }
         if self.work.is_some() {
             return self.finish();
         }
@@ -507,7 +538,7 @@ impl Automatic {
             {
                 self.looked = Instant::now();
                 let old = self.facts.read.elapsed() > Duration::from_secs(30);
-                // Undo goes and comes back with another command.
+                // What can be deleted now depends on another command.
                 let busy = self.on() && journal::busy(&self.world.dir);
                 let other = busy != self.facts.running;
                 if old || other || stamp(&self.world.dir) != self.facts.stamp {
@@ -518,10 +549,22 @@ impl Automatic {
         }
         Ok(Flow::Stay)
     }
+    /// Say what bringing one back came to, on whatever is on the screen now.
+    fn tell(&mut self, said: Option<String>) {
+        let place = match &mut self.view {
+            View::Work(_) | View::Ended(_) => return self.said = said,
+            View::Message(lines) => return lines.extend(said),
+            View::On(on) => &mut on.message,
+            // The list, or something that ends there.
+            _ => &mut self.notice,
+        };
+        let all: Vec<_> = said.into_iter().chain(place.take()).collect();
+        *place = (!all.is_empty()).then(|| all.join(" "));
+    }
     /// How long to wait for a key before looking again.
     pub(super) fn wait(&self, motion: bool) -> Option<Duration> {
         match &self.view {
-            _ if self.work.is_some() => Some(progress::tick(motion)),
+            _ if self.work.is_some() || self.undoing.is_some() => Some(progress::tick(motion)),
             View::Review(r) if !r.done => Some(progress::tick(motion)),
             View::On(_) | View::Ended(_) => Some(Duration::from_secs(4)),
             // The line above the list says when something is wrong.
@@ -541,6 +584,8 @@ impl Automatic {
                 } else if key == Key::Esc {
                     // It goes on behind the list.
                     return Ok(self.leave());
+                } else if key == Key::Char('u') {
+                    self.undo_one();
                 } else if let Some(work) = &self.work {
                     place.key(key, &work.progress);
                 }
@@ -806,14 +851,48 @@ impl Automatic {
         let progress = Arc::new(Progress::new(items.collect()));
         let chosen: Vec<_> = chosen
             .iter()
-            .map(|r| (r.id.clone(), name(&r.tree)))
+            .map(|r| Asked {
+                id: r.id.clone(),
+                name: name(&r.tree),
+                aside: r.pending(),
+            })
             .collect();
         let text = match &chosen[..] {
             [] => return,
-            [(_, one)] => format!("Bringing back {one}"),
+            [one] => format!("Bringing back {}", one.name),
             many => format!("Bringing back {}", worktrees(many.len())),
         };
         self.work(Doing::Back, text, progress, move |w| bring_back(w, &chosen));
+    }
+    /// Bring back the chosen one of those that were just set aside, while the
+    /// others still have their turn.
+    fn undo_one(&mut self) {
+        let (View::Work(place), Some(work)) = (&self.view, &self.work) else {
+            return;
+        };
+        let Some(item) = work.undoes(place).filter(|_| self.undoing.is_none()) else {
+            return;
+        };
+        let (tx, after) = mpsc::channel();
+        let (world, name) = (self.world.clone(), name(&item.tree));
+        let (hold, one) = (signals::hold(), name.clone());
+        let progress = work.progress.clone();
+        let thread = std::thread::spawn(move || {
+            let _hold = hold;
+            let said = bring_one_back(&world, &item.tree, &one);
+            // Its line says so at once. The work finds out a little later.
+            if said.is_ok() {
+                progress.came_back(&item.tree);
+            }
+            let said = said.unwrap_or_else(|e| format!("{one}: {:#}", plain(e)));
+            tx.send(said).ok();
+        });
+        self.said = None;
+        self.undoing = Some(Undoing {
+            name,
+            after,
+            thread: Some(thread),
+        });
     }
     /// Keep the selected worktree that waits, or let it go again.
     fn toggle(&mut self) {
@@ -848,24 +927,68 @@ impl Facts {
     }
 }
 
-fn bring_back(w: &World, chosen: &[(String, String)]) -> Result<After> {
-    let mut j = open(w)?;
-    let mut failed = vec![];
-    for (id, name) in chosen {
-        if let Err(e) = maintenance::restore(&mut j, id, (w.now)()) {
-            failed.push(format!("{name}: {e:#}"));
+/// Say it in the words of the screen when another command is in the way.
+fn plain(e: anyhow::Error) -> anyhow::Error {
+    if report::busy(&e) {
+        anyhow::anyhow!("Another Botmop command is running. Try again when it ends.")
+    } else {
+        e
+    }
+}
+/// Bring back one that a cleanup in this window has set aside.
+fn bring_one_back(w: &World, tree: &Tree, name: &str) -> Result<String> {
+    let mut j = Journal::open_to_undo(w.dir.clone())?;
+    let mut all = j.data.receipts.iter().rev();
+    let id = all.find(|r| r.auto() && r.tree.admin_id == tree.admin_id);
+    let id = id.context("It isn't set aside")?.id.clone();
+    let back = maintenance::restore(&mut j, &id, (w.now)())?;
+    Ok(automatic::came_back(name, &back, true))
+}
+/// A worktree that someone wants back.
+struct Asked {
+    id: String,
+    name: String,
+    /// It was still set aside then.
+    aside: bool,
+}
+fn bring_back(w: &World, chosen: &[Asked]) -> Result<After> {
+    let mut j = Journal::open_to_undo(w.dir.clone())?;
+    let (mut lines, mut failed) = (vec![], false);
+    let mut whole = 0;
+    for one in chosen {
+        match maintenance::restore(&mut j, &one.id, (w.now)()) {
+            Ok(back)
+                if back
+                    == (Back {
+                        files: back.files,
+                        ..Back::default()
+                    }) =>
+            {
+                whole += 1
+            }
+            Ok(back) => lines.push(automatic::came_back(&one.name, &back, one.aside)),
+            Err(e) => {
+                failed = true;
+                lines.push(format!("{}: {e:#}", one.name));
+            }
         }
     }
-    if !failed.is_empty() {
-        return Ok(After::Tell(failed));
-    }
-    Ok(After::Show(Some(match chosen {
-        [(_, name)] => format!("Brought back {name}. Botmop keeps it from now on."),
-        all => format!(
+    let all = match (whole, chosen) {
+        (0, _) => None,
+        (1, [one]) => Some(format!(
+            "Brought back {}. Botmop keeps it from now on.",
+            one.name
+        )),
+        (n, _) => Some(format!(
             "Brought back {}. Botmop keeps them from now on.",
-            worktrees(all.len())
-        ),
-    })))
+            worktrees(n)
+        )),
+    };
+    lines.splice(0..0, all);
+    Ok(match lines.len() {
+        1 if !failed => After::Show(lines.pop()),
+        _ => After::Tell(lines),
+    })
 }
 
 impl Projects {
@@ -984,7 +1107,11 @@ impl Automatic {
             View::Review(r) => r.draw(f, area, t, world),
             View::Work(place) => {
                 if let Some(work) = &self.work {
-                    work.draw(f, area, t, place, &self.facts.state, motion)
+                    let undo = match (&self.undoing, &self.said) {
+                        (Some(undoing), _) => Some(format!("Bringing back {}", undoing.name)),
+                        (_, said) => said.clone(),
+                    };
+                    work.draw(f, area, t, place, (&self.facts.state, undo), motion)
                 }
             }
             View::Ended(_) => self.draw_ended(f, area, t),
@@ -1281,14 +1408,21 @@ impl Review {
     }
 }
 impl Work {
-    /// `before` is what Botmop had written down when this began.
+    /// The chosen one, when this has set it aside and `u` brings it back.
+    fn undoes(&self, place: &Place) -> Option<work::Item> {
+        let runs = matches!(self.kind, Doing::Aside | Doing::Check);
+        let item = place.chosen(&self.progress).filter(|_| runs)?;
+        matches!(item.state, State::Aside | State::Held).then_some(item)
+    }
+    /// `before` is what Botmop had written down when this began, and `undo` says
+    /// how bringing one back goes.
     fn draw(
         &self,
         f: &mut Frame,
         area: Rect,
         t: Theme,
         place: &mut Place,
-        before: &journal::State,
+        (before, undo): (&journal::State, Option<String>),
         motion: bool,
     ) {
         // Without the line for cron, nothing starts the job.
@@ -1300,7 +1434,9 @@ impl Work {
             None => "The rest goes on at the next run.".into(),
         };
         let any = self.progress.count().1 > 0;
-        let mut notes = vec![];
+        let undoes = self.undoes(place).is_some();
+        let undo = undo.map(|text| (safe(&text), t.accent));
+        let mut notes: Vec<_> = undo.into_iter().collect();
         if self.kind == Doing::Aside && any {
             let until = job.zip(self.progress.at());
             let until = until.map(|(job, at)| clock::local(automatic::deleted(job, at)).time());
@@ -1308,8 +1444,11 @@ impl Work {
                 Some(at) => format!("until {at}"),
                 None => "for at least an hour".into(),
             };
-            let safe =
-                format!("Nothing is deleted yet. After this, everything can come back {until}.");
+            let mut safe = format!("Nothing is deleted yet. Everything can come back {until}.");
+            let items = self.progress.items();
+            if !undoes && items.iter().any(|i| matches!(i.state, State::Aside)) {
+                safe += " Choose one with ↑ ↓ to undo it.";
+            }
             notes.push((safe, t.accent));
         }
         let leave = match (self.kind, self.quit) {
@@ -1330,7 +1469,11 @@ impl Work {
             notes,
             keys: match self.quit {
                 true => &[],
-                false => &[("esc", "back"), ("q", "stop and quit")],
+                false => &[
+                    ("u", if undoes { "undo" } else { "" }),
+                    ("esc", "back"),
+                    ("q", "stop and quit"),
+                ],
             },
             motion,
         };
@@ -1343,10 +1486,10 @@ impl Automatic {
         let aside = self.aside(ended);
         let mut over = self.fate(ended).join(" ");
         if !aside.is_empty() {
-            over += &automatic::undo(&self.facts, &aside);
+            over += automatic::UNDO;
         }
-        let undo = !aside.is_empty() && !self.facts.running;
-        let asks = ended.failed.iter().chain(&ended.note);
+        let undo = !aside.is_empty();
+        let asks = ended.failed.iter().chain(&ended.note).chain(&self.said);
         let mut notes: Vec<_> = asks.map(|text| (safe(text), t.wait)).collect();
         notes.extend(self.cron().into_iter().map(|text| (text, t.wait)));
         let screen = Screen {
@@ -1395,10 +1538,10 @@ impl On {
             say(f, &mut y, safe(text), t.accent);
         } else if !aside.is_empty() {
             let undo = match removed.is_empty() {
-                true => automatic::undo(facts, &aside),
-                false => String::new(),
+                true => automatic::UNDO,
+                false => "",
             };
-            let text = set_aside(facts, &aside) + &undo;
+            let text = set_aside(facts, &aside) + undo;
             say(f, &mut y, text, t.title);
         } else if facts
             .last
@@ -1465,7 +1608,6 @@ impl On {
             .get(self.index)
             .map(|w| facts.state.pins.contains(&w.tree.id()));
         let undo = match (history, removed.is_empty() && !aside.is_empty()) {
-            _ if facts.running => "",
             (true, _) => "bring back",
             (_, true) => "undo",
             _ => "",

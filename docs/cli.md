@@ -93,7 +93,7 @@ With `--json`, a worktree carries a `commits` object when its project has a main
 | `unkeep <ID>` | Remove a Botmop pin |
 | `clear-sessions <ID>` | Clear [sessions that crashed](rules.md#agent-sessions) without reporting their end |
 | `history` | List receipts and the change in free space the disk reported |
-| `restore <RECEIPT>` | [Recover files or a worktree](safety.md#recovery) and pin the checkout |
+| `restore <RECEIPT>` | [Recover files or a worktree](safety.md#recovery) and pin the checkout, also while a cleanup runs |
 | `discard <RECEIPT>` | Permanently delete the folder an [interrupted cleanup](safety.md#finish-an-interrupted-cleanup) left behind, or the copy of a removed worktree’s [local files](safety.md#local-files) |
 
 `--trash` and `--delete` apply only to the requested cleanup or rule. Existing rules and queued items keep the method you approved.

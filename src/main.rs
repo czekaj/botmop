@@ -671,6 +671,9 @@ fn remove(plans: Vec<maintenance::Checkout>, at: u64, motion: bool) -> Result<()
                 }
             }
             done += 1;
+            if j.usable().is_err() {
+                break;
+            }
         }
         Ok(())
     };
@@ -749,19 +752,24 @@ fn execute_batch(approved: ui::Approved, scanned_at: u64, days: u64, cli: &Cli) 
         live::work(shown, &format!("Cleaning {folders}"), &progress, work)
     }?;
     let new = &j.data.receipts[start..];
+    let completed = new
+        .iter()
+        .filter(|r| matches!(r.phase, journal::Phase::Removed | journal::Phase::Trashed))
+        .filter_map(|r| r.output.as_ref());
+    let count = completed.clone().count();
+    const SOME: &str = "Some selected folders could not be cleaned";
     if interactive {
-        return ui::receipts(&log, new, method, queued, remember);
+        ui::receipts(&log, new, method, queued, remember)?;
+        // A folder that someone changed meanwhile just stays. But Botmop fails
+        // when it's the one that couldn't go on.
+        ensure!(count == ready.len() || j.usable().is_ok(), SOME);
+        return Ok(());
     }
     if queued > 0 {
         log.push(format!(
             "Queued {queued} folders. Run botmop run after quitting apps."
         ));
     }
-    let completed = new
-        .iter()
-        .filter(|r| matches!(r.phase, journal::Phase::Removed | journal::Phase::Trashed))
-        .filter_map(|r| r.output.as_ref());
-    let count = completed.clone().count();
     let bytes = Target::together(completed);
     write_log(&log, cli.json)?;
     if !cli.json {
@@ -783,10 +791,7 @@ fn execute_batch(approved: ui::Approved, scanned_at: u64, days: u64, cli: &Cli) 
             }
         }
     }
-    ensure!(
-        count == ready.len(),
-        "Some selected folders could not be cleaned"
-    );
+    ensure!(count == ready.len(), SOME);
     Ok(())
 }
 fn auto(cli: &Cli, auto: &Auto, mut form: Option<ui::Wizard>) -> Result<()> {
@@ -1252,6 +1257,11 @@ fn run(structured: bool, still: bool) -> Result<()> {
         botmop::disposable::check()?;
     }
     let dir = journal::location()?;
+    let alone = match job::replaced(&dir) {
+        Ok(true) => return Ok(()),
+        Ok(false) => None,
+        Err(why) => Some(why.to_string()),
+    };
     if job::started()
         && let Ok(state) = journal::load(&dir)
     {
@@ -1291,6 +1301,11 @@ fn run(structured: bool, still: bool) -> Result<()> {
             eprintln!("botmop · result not saved: {}", safe(&format!("{e:#}")));
         }
         drop(turn);
+    }
+    // This was the last run that starts by itself, so it can't wait for a day.
+    if let Some(why) = alone.as_deref().map(|why| why.trim_end_matches('.')) {
+        job::notice(&format!("Automatic cleanup needs a look. {why}."));
+        failure.get_or_insert_with(|| report::problem(why));
     }
     let sent = Channel::load(&dir)
         .and_then(|channel| channel.map_or(Ok(()), |mut c| c.deliver(&dir, &changes, failure)));
@@ -1820,7 +1835,7 @@ fn execute(cli: Cli) -> Result<()> {
                     if !disk::vacant(&left) {
                         println!("         Review {}", console::human_path(&left));
                     }
-                    if !disk::vacant(&left) || r.phase == journal::Phase::Intent {
+                    if !disk::vacant(&left) || r.phase == journal::Phase::Intent || r.in_place() {
                         println!("         Put it back with botmop restore {}", r.id);
                     }
                     if maintenance::leftover(&dir, r).is_ok() {
@@ -1841,27 +1856,27 @@ fn execute(cli: Cli) -> Result<()> {
             ensure!(trouble.is_none(), FAILING);
             Ok(())
         }
-        Some(Cmd::Pause | Cmd::Resume | Cmd::Restore { .. }) => {
+        Some(Cmd::Restore { receipt }) => {
+            let dir = journal::location()?;
+            let find = |s: &journal::State| s.receipts.iter().find(|r| r.id == *receipt).cloned();
+            let before = find(&journal::load(&dir)?).context("receipt not found")?;
+            let name = match &before.output {
+                Some(folder) => console::human_path(&folder.path()),
+                None => console::name(&before.tree),
+            };
+            let shown = Shown::here(cli.json, cli.plain || cli.no_motion);
+            let what = format!("Bringing back {name}");
+            // A cleanup that is running makes way for this.
+            let back = live::work(shown, &what, &Arc::default(), || {
+                let mut j = Journal::open_to_undo(dir)?;
+                maintenance::restore(&mut j, receipt, botmop::now())
+            })?;
+            let said = automatic::came_back(&name, &back, before.pending());
+            write_log(&[said], cli.json)
+        }
+        Some(Cmd::Pause | Cmd::Resume) => {
             let mut j = Journal::open(journal::location()?)?;
             match &cli.cmd {
-                Some(Cmd::Restore { receipt }) => {
-                    let shown = Shown::here(cli.json, cli.plain || cli.no_motion);
-                    let what = format!("Putting back {receipt}");
-                    let files = live::work(shown, &what, &Arc::default(), || {
-                        maintenance::restore(&mut j, receipt, botmop::now())
-                    })?;
-                    let files = match files {
-                        0 => "",
-                        1 => " with 1 local file",
-                        n => &format!(" with {n} local files"),
-                    };
-                    write_log(
-                        &[format!(
-                            "Restored {receipt}{files}. The checkout is pinned."
-                        )],
-                        cli.json,
-                    )
-                }
                 Some(Cmd::Pause) => {
                     j.data.paused = true;
                     j.data.freeze(None);

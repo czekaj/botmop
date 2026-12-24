@@ -78,6 +78,7 @@ fn explain(code: &str) -> Option<&'static str> {
         "not_reached" => "Botmop ended before its turn. The next check decides",
         "changed_since" => "It changed or is in use again",
         "put_back" => "It was just put back. The next check decides",
+        "brought_back" => "Someone brought it back",
         "github_failed" => "GitHub didn't say whether its pull request was merged",
         "disk_full" => "The disk is too full to copy local files first",
         "not_merged" => "Its commits aren't merged",
