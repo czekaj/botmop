@@ -18,10 +18,12 @@ pub mod job;
 pub mod journal;
 pub mod maintenance;
 pub mod policy;
+pub mod progress;
 pub mod projects;
 pub mod provider;
 pub mod removal;
 pub mod report;
+pub mod signals;
 
 pub fn now() -> u64 {
     std::time::UNIX_EPOCH

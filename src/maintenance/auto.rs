@@ -7,16 +7,16 @@
 use super::*;
 use crate::{
     chats::Records,
-    journal::{Auto, Project},
+    job,
+    journal::{Auto, Check, Project},
+    progress::{Item, Progress, Why},
     provider,
 };
-use std::sync::atomic::AtomicUsize;
+use std::sync::{Arc, Condvar, Mutex, PoisonError, atomic::AtomicUsize, mpsc};
 
 /// After a longer gap someone may have just come back, so the next check
 /// decides.
 const GAP: u64 = 2 * policy::HOUR;
-/// Someone who turns the setting on has just looked at the list.
-const JUST_ON: u64 = policy::HOUR / 4;
 
 /// Leaves a worktree for now, with words that say more than the code.
 #[derive(Debug)]
@@ -45,6 +45,17 @@ impl Waiting {
             code: code.unwrap_or_else(|| policy::code(e)),
             text: policy::reason(e),
         }
+    }
+    /// One that a person said yes to, before its turn came.
+    fn later(t: &Tree) -> Self {
+        Self::new(t, &anyhow::anyhow!("not_reached"))
+    }
+    /// For the list that a person watches.
+    fn fate(&self) -> Fate {
+        Fate::Stays(Why {
+            code: self.code.clone(),
+            text: self.text.clone(),
+        })
     }
 }
 
@@ -132,12 +143,21 @@ fn unmerged(t: &Tree, base: &str, e: anyhow::Error) -> anyhow::Error {
 /// Check one worktree in full. The quick checks come first, because most
 /// worktrees wait for the same reason hour after hour.
 fn look(j: &State, rule: &Rule, t: &Tree, main_chat: bool, seen: &Seen<'_>) -> Result<Ready> {
-    let Seen {
-        a,
-        provider,
-        now,
-        reading,
-    } = *seen;
+    look_through(j, rule, t, main_chat, seen).or_else(|e| {
+        // Stopping also cuts off what this waits for, which says nothing about
+        // the worktree.
+        progress::go_on()?;
+        Err(e)
+    })
+}
+fn look_through(
+    j: &State,
+    rule: &Rule,
+    t: &Tree,
+    main_chat: bool,
+    seen: &Seen<'_>,
+) -> Result<Ready> {
+    let Seen { a, provider, now } = *seen;
     let Action::Merged {
         base,
         agents: Some(Agents { days, .. }),
@@ -147,6 +167,7 @@ fn look(j: &State, rule: &Rule, t: &Tree, main_chat: bool, seen: &Seen<'_>) -> R
         bail!("wrong grant")
     };
     ensure!((3..=3650).contains(days), "invalid observation period");
+    progress::step(Doing::Changes);
     if let Some(code) = j.held(t) {
         bail!("{code}")
     }
@@ -188,6 +209,7 @@ fn look(j: &State, rule: &Rule, t: &Tree, main_chat: bool, seen: &Seen<'_>) -> R
         carried: true,
         ..Default::default()
     };
+    progress::step(Doing::Count);
     let row = inventory::inspect(t, &options, j, a)?;
     match row.reasons.first() {
         Some(code) if code == "recent" => return Err(quiet(row.usage.latest, now, *days)),
@@ -202,13 +224,17 @@ fn look(j: &State, rule: &Rule, t: &Tree, main_chat: bool, seen: &Seen<'_>) -> R
     let bytes = Some(row.usage.estimate());
     let latest = chat.max(j.session_end(t)).unwrap_or(0);
     let latest = latest.max(row.usage.latest);
+    let size = Size::from(&row.usage);
     let generated = verified(row);
-    let (digest, _) = read_files(t, t.owner, &generated, rule, reading)?;
+    progress::step(Doing::Tracked);
+    // Moving it reads every file, and compares with what this saw.
+    let seen = read_files(t, t.owner, &generated, rule, Reading::Quick)?.seen();
     Ok(Ready {
         proof,
-        digest,
+        seen,
         generated,
         bytes,
+        size,
         latest,
     })
 }
@@ -217,7 +243,6 @@ struct Seen<'a> {
     a: &'a Activity,
     provider: &'a dyn Provider,
     now: u64,
-    reading: Reading,
 }
 
 /// A worktree that the setting would take now.
@@ -225,6 +250,7 @@ struct Seen<'a> {
 pub struct Goes {
     pub tree: Tree,
     pub bytes: u64,
+    pub size: Size,
     /// When something last used it.
     pub latest: u64,
 }
@@ -267,25 +293,26 @@ pub fn preview(
         }
     }
     each(Step::Total(all.len()));
+    progress::list(all.iter().map(|(_, t, _)| Item::tree(t)));
+    let shown = progress::share();
     let next = AtomicUsize::new(0);
     let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
     std::thread::scope(|scope| {
         for _ in 0..workers.min(8).min(all.len()) {
             scope.spawn(|| {
-                let seen = Seen {
-                    a,
-                    provider,
-                    now,
-                    // After the yes, each one is read in full.
-                    reading: Reading::Quick,
-                };
+                let _shown = shown.show();
+                let seen = Seen { a, provider, now };
                 while let Some((rule, t, main_chat)) = all.get(next.fetch_add(1, Relaxed))
                     && !stop.load(Relaxed)
                 {
-                    each(match look(state, rule, t, *main_chat, &seen) {
+                    let turn = progress::turn(t, None);
+                    let ready = look(state, rule, t, *main_chat, &seen);
+                    turn.end(Fate::Checked);
+                    each(match ready {
                         Ok(ready) => Step::Goes(Goes {
                             tree: t.clone(),
                             bytes: ready.bytes.unwrap_or(0),
+                            size: ready.size,
                             latest: ready.latest,
                         }),
                         Err(e) => Step::Waits(Waiting::new(t, &e)),
@@ -301,14 +328,23 @@ fn unlisted(project: &Project, e: &anyhow::Error) -> String {
 /// The list that a person said yes to.
 #[derive(Default)]
 pub struct Looked {
-    /// The worktrees that go, each with its last use as the list had it.
-    pub goes: BTreeMap<String, u64>,
+    /// The worktrees that go, in the order of the list, each with its last use
+    /// as the list had it.
+    goes: Vec<Goes>,
     /// What the preview said about the others, by the worktree's ID.
-    pub waits: BTreeMap<String, Waiting>,
-    /// Set it to end after the worktree that is being moved.
-    pub stop: AtomicBool,
-    /// How many of those that go were set aside or stayed after all.
-    pub done: AtomicUsize,
+    waits: BTreeMap<String, Waiting>,
+    /// Shows how far each one is, and can stop the rest.
+    pub progress: Arc<Progress>,
+}
+impl Looked {
+    pub fn new(goes: Vec<Goes>, waits: BTreeMap<String, Waiting>) -> Self {
+        let items = goes.iter().map(|g| Item::new(&g.tree, g.bytes, g.size));
+        Self {
+            progress: Arc::new(Progress::new(items.collect())),
+            goes,
+            waits,
+        }
+    }
 }
 /// The first check, right after a person said yes. It sets aside only what
 /// they saw, and checks each of those again.
@@ -324,6 +360,8 @@ pub fn first(
         j.data.last_run.is_none_or(|last| last <= now),
         "clock moved backwards, review held receipts"
     );
+    let _shown = progress::show(&looked.progress);
+    looked.progress.counts_from(now);
     let host = WithoutApps(host);
     let ctx = Contexts {
         initial: host.snapshot(),
@@ -335,12 +373,17 @@ pub fn first(
     let mut out = Run::default();
     follow(j, provider)?;
     run(j, &ctx, &mut out)?;
+    // One that stopped early can't stand in for the look that a check owes
+    // after a break.
+    out.stopped = progress::asked();
+    if !out.stopped {
+        j.data.last_run = Some(now);
+    }
     end(j, now, &mut out)?;
     Ok(out)
 }
-/// Note that a check ran. Someone may have turned the setting off meanwhile.
+/// Save what a check found. Someone may have turned the setting off meanwhile.
 pub(super) fn end(j: &mut Journal, now: u64, out: &mut Run) -> Result<()> {
-    j.data.last_run = Some(now);
     j.save()?;
     if j.off_asked() {
         out.log.extend(turn_off(j, now)?);
@@ -374,28 +417,36 @@ fn follow_one(project: &mut Project, provider: &dyn Provider) {
     }
 }
 
-/// Whether the last check was recent enough to go on from. Without the setting
-/// there is nothing to wait for.
+/// Whether the last check was recent enough to go on from. Someone who turned
+/// the setting on went through the list, so the next check goes on with what
+/// that yes left. A later change to the setting doesn't count as that. Without
+/// the setting there is nothing to wait for.
 pub(super) fn steady(j: &State, now: u64) -> bool {
-    let last = j.last_run.and_then(|last| now.checked_sub(last));
-    let recent = last.is_some_and(|gap| gap <= GAP);
+    let recent = |at| now.checked_sub(at).is_some_and(|gap| gap <= GAP);
     let auto = j.auto.as_ref();
-    auto.is_none_or(|a| recent || now.saturating_sub(a.since) <= JUST_ON)
+    auto.is_none_or(|a| j.last_run.is_some_and(recent) || recent(a.since))
+}
+/// When worktrees go next, for a check that starts at `at` and every hour after
+/// that. After a break, the first one only looks.
+pub fn goes_on(j: &State, at: u64) -> u64 {
+    match steady(j, at) {
+        true => at,
+        false => at + policy::HOUR,
+    }
+}
+/// A worktree that a check has to look at.
+struct Due {
+    rule: Rule,
+    tree: Tree,
+    main_chat: bool,
 }
 /// Check every agent worktree of the chosen projects, and set aside the ones
 /// that pass.
 pub(super) fn run(j: &mut Journal, ctx: &Contexts<'_>, out: &mut Run) -> Result<()> {
-    let now = ctx.now;
     let Some(auto) = j.data.auto.clone() else {
         return Ok(());
     };
-    let steady = steady(&j.data, now);
-    let seen = Seen {
-        a: &ctx.initial,
-        provider: ctx.provider,
-        now,
-        reading: Reading::Full,
-    };
+    let mut all = vec![];
     for project in &auto.projects {
         let rule = auto.rule(project);
         let listed = rule.valid().and_then(|_| git::list(&rule.repo));
@@ -406,55 +457,39 @@ pub(super) fn run(j: &mut Journal, ctx: &Contexts<'_>, out: &mut Run) -> Result<
                 continue;
             }
         };
-        let main_chat = in_main(&ctx.initial.chats, &project.repo, &trees, now);
-        for t in trees {
-            let t = match t {
-                Ok(t) => t,
-                Err(e) => {
-                    out.log.push(e.to_string());
-                    continue;
+        let main_chat = in_main(&ctx.initial.chats, &project.repo, &trees, ctx.now);
+        for tree in trees {
+            match tree {
+                Ok(tree) if rule.covers(&tree) && !tree.path.starts_with(&j.dir) => all.push(Due {
+                    rule: rule.clone(),
+                    tree,
+                    main_chat,
+                }),
+                Ok(_) => {}
+                Err(e) => out.log.push(e.to_string()),
+            }
+        }
+    }
+    match ctx.looked {
+        Some(looked) => chosen(j, ctx, looked, all, out),
+        None => {
+            let steady = steady(&j.data, ctx.now);
+            progress::list(all.iter().map(|due| Item::tree(&due.tree)));
+            for (i, due) in all.iter().enumerate() {
+                if j.off_asked() {
+                    return Ok(());
                 }
-            };
-            if !rule.covers(&t) || t.path.starts_with(&j.dir) {
-                continue;
-            }
-            if j.off_asked() || ctx.looked.is_some_and(|l| l.stop.load(Relaxed)) {
-                return Ok(());
-            }
-            if let Some(known) = ctx.looked.and_then(|l| l.waits.get(&t.id())) {
-                out.waiting.push(known.clone());
-                continue;
-            }
-            let ready = look(&j.data, &rule, &t, main_chat, &seen).and_then(|ready| {
-                match ctx.looked {
-                    // Someone may have used it since, even days ago when the
-                    // list was open for that long.
-                    Some(looked) => ensure!(
-                        looked.goes.get(&t.id()) == Some(&ready.latest),
-                        "not_listed"
-                    ),
-                    None => ensure!(steady, "next_check"),
+                let turn = progress::turn(&due.tree, None);
+                let ready = look(&j.data, &due.rule, &due.tree, due.main_chat, &ctx.seen());
+                let ready = ready.and_then(|ready| {
+                    ensure!(steady, "next_check");
+                    Ok(ready)
+                });
+                if !take(j, ctx, due, turn, ready, out) {
+                    let rest = all[i..].iter().map(|due| Waiting::later(&due.tree));
+                    out.waiting.extend(rest);
+                    break;
                 }
-                Ok(ready)
-            });
-            let taken = j.data.receipts.len();
-            match ready.and_then(|ready| stage_checkout(j, &t, &rule, ready, ctx)) {
-                Ok(id) => out.log.push(format!(
-                    "{id}  Staged {} · undo with botmop restore {id}",
-                    t.path.display()
-                )),
-                Err(e) => {
-                    if j.data.receipts.len() > taken {
-                        // It was already on its way.
-                        out.log.push(undo(j, taken, Some(&e), now));
-                    }
-                    out.waiting.push(Waiting::new(&t, &e));
-                }
-            }
-            if let Some(looked) = ctx.looked
-                && looked.goes.contains_key(&t.id())
-            {
-                looked.done.fetch_add(1, Relaxed);
             }
         }
     }
@@ -464,6 +499,234 @@ pub(super) fn run(j: &mut Journal, ctx: &Contexts<'_>, out: &mut Run) -> Result<
         }
     }
     Ok(())
+}
+impl Contexts<'_> {
+    fn seen(&self) -> Seen<'_> {
+        Seen {
+            a: &self.initial,
+            provider: self.provider,
+            now: self.now,
+        }
+    }
+}
+/// Set one aside when it passed, and say what became of it. False when it is
+/// still in its place because a person asked to stop.
+fn take(
+    j: &mut Journal,
+    ctx: &Contexts<'_>,
+    due: &Due,
+    turn: progress::Turn,
+    ready: Result<Ready>,
+    out: &mut Run,
+) -> bool {
+    let (t, taken) = (&due.tree, j.data.receipts.len());
+    let staged = ready.and_then(|ready| {
+        turn.weighs(ready.bytes.unwrap_or(0));
+        // Until it moves, stopping may be all that is behind a failure.
+        stage_checkout(j, t, &due.rule, ready, ctx).or_else(|e| {
+            progress::go_on()?;
+            Err(e)
+        })
+    });
+    let e = match staged {
+        Ok(id) => {
+            out.log.push(format!(
+                "{id}  Staged {} · undo with botmop restore {id}",
+                t.path.display()
+            ));
+            turn.end(Fate::Aside);
+            return true;
+        }
+        Err(e) => e,
+    };
+    if j.data.receipts.len() > taken {
+        // It was already on its way.
+        out.log.push(undo(j, taken, Some(&e), ctx.now));
+    } else if e.to_string() == progress::STOPPED {
+        return false;
+    }
+    let waiting = Waiting::new(t, &e);
+    turn.end(match j.data.receipts.get(taken) {
+        Some(r) => landed(r, &e),
+        None => waiting.fate(),
+    });
+    out.waiting.push(waiting);
+    true
+}
+/// How many worktrees are looked at while the ones before them move, and by
+/// how many threads.
+const AHEAD: usize = 4;
+const LOOKERS: usize = 3;
+/// Set aside what a person said yes to, in the order of their list. A look
+/// takes a while and changes nothing, so some of them go on at the same time.
+/// Only one worktree moves at a time.
+fn chosen(j: &mut Journal, ctx: &Contexts<'_>, looked: &Looked, all: Vec<Due>, out: &mut Run) {
+    let place = |due: &Due| {
+        let id = due.tree.id();
+        looked.goes.iter().position(|g| g.tree.id() == id)
+    };
+    let (mut list, others): (Vec<_>, Vec<_>) = all
+        .into_iter()
+        .map(|due| (place(&due), due))
+        .partition(|(place, _)| place.is_some());
+    list.sort_by_key(|(place, _)| *place);
+    let list: Vec<Due> = list.into_iter().map(|(_, due)| due).collect();
+    for (_, due) in others {
+        // Nobody saw one that is new. One that a person kept says so.
+        let known = looked.waits.get(&due.tree.id()).cloned();
+        out.waiting.push(known.unwrap_or_else(|| {
+            if progress::asked() {
+                return Waiting::later(&due.tree);
+            }
+            let _look = progress::share().unlisted();
+            let ready = look(&j.data, &due.rule, &due.tree, due.main_chat, &ctx.seen());
+            let e = ready.err().unwrap_or(anyhow::anyhow!("not_listed"));
+            match e.to_string() == progress::STOPPED {
+                true => Waiting::later(&due.tree),
+                false => Waiting::new(&due.tree, &e),
+            }
+        }));
+    }
+    let rest = |from: usize| list[from..].iter().map(|due| Waiting::later(&due.tree));
+    let note = |j: &Journal, out: &Run, from: usize| {
+        // The end of the check saves this again and says when it can't.
+        let mut waiting = out.waiting.clone();
+        waiting.extend(rest(from));
+        let run = Run {
+            log: out.log.clone(),
+            problems: out.problems.clone(),
+            waiting,
+            ..Run::default()
+        };
+        if let Ok(_turn) = Check::turn(&j.dir) {
+            job::check(&j.dir, ctx.now, &Ok(run)).save(&j.dir).ok();
+        }
+    };
+    note(j, out, 0);
+
+    // A later session or a worktree that someone put back can't slip through.
+    // Moving a worktree looks for those in the journal as it is then.
+    let state = j.data.clone();
+    let line = Line::default();
+    let next = AtomicUsize::new(0);
+    let (shown, seen) = (progress::share(), ctx.seen());
+    let (tx, looks) = mpsc::channel();
+    let mut done = 0;
+    let mut early = BTreeMap::new();
+    std::thread::scope(|scope| {
+        // Also ends the other threads when this one panics.
+        let over = Over(&line);
+        for _ in 0..LOOKERS.min(list.len()) {
+            let tx = tx.clone();
+            let (list, line, next, state) = (&list, &line, &next, &state);
+            let (shown, seen) = (&shown, &seen);
+            scope.spawn(move || {
+                let _shown = shown.show();
+                loop {
+                    let i = next.fetch_add(1, Relaxed);
+                    let Some(due) = list.get(i).filter(|_| line.reaches(i)) else {
+                        break;
+                    };
+                    let turn = progress::turn(&due.tree, None);
+                    let ready = look(state, &due.rule, &due.tree, due.main_chat, seen);
+                    // Someone may have used it since, even days ago when the
+                    // list was open for that long.
+                    let latest = looked.goes.iter().find(|g| g.tree.id() == due.tree.id());
+                    let latest = latest.map(|g| g.latest);
+                    let ready = ready.and_then(|ready| {
+                        ensure!(latest == Some(ready.latest), "not_listed");
+                        Ok(ready)
+                    });
+                    match &ready {
+                        Ok(_) => {
+                            progress::step(Doing::Next);
+                            turn.pass();
+                        }
+                        Err(e) if e.to_string() == progress::STOPPED => drop(turn),
+                        Err(e) => turn.end(Waiting::new(&due.tree, e).fate()),
+                    }
+                    if tx.send((i, ready)).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        drop(tx);
+        for (i, due) in list.iter().enumerate() {
+            if j.off_asked() {
+                looked.progress.stop.store(true, Relaxed);
+            }
+            if progress::asked() {
+                break;
+            }
+            let ready = loop {
+                if let Some(ready) = early.remove(&i) {
+                    break Some(ready);
+                }
+                match looks.recv() {
+                    Ok((at, ready)) => drop(early.insert(at, ready)),
+                    Err(_) => break None,
+                }
+            };
+            let Some(ready) = ready else { break };
+            if !take(j, ctx, due, progress::turn(&due.tree, None), ready, out) {
+                break;
+            }
+            done = i + 1;
+            line.moved(done);
+            note(j, out, done);
+        }
+        drop(over);
+        early.extend(looks);
+    });
+    for (i, due) in list.iter().enumerate().skip(done) {
+        match early.remove(&i) {
+            // Its look found why it stays.
+            Some(Err(e)) if e.to_string() != progress::STOPPED => {
+                out.waiting.push(Waiting::new(&due.tree, &e));
+            }
+            // One that passed its look still waits for its turn.
+            _ => {
+                drop(progress::turn(&due.tree, None));
+                out.waiting.push(Waiting::later(&due.tree));
+            }
+        }
+    }
+}
+/// Holds back the looks that are too far ahead of the worktree that moves.
+struct Line {
+    /// How many have moved or stay, or none when the work is over.
+    moved: Mutex<Option<usize>>,
+    news: Condvar,
+}
+impl Default for Line {
+    fn default() -> Self {
+        Self {
+            moved: Mutex::new(Some(0)),
+            news: Condvar::new(),
+        }
+    }
+}
+impl Line {
+    fn reaches(&self, i: usize) -> bool {
+        let moved = self.moved.lock().unwrap_or_else(PoisonError::into_inner);
+        let far = |moved: &mut Option<usize>| moved.is_some_and(|n| i >= n + AHEAD);
+        let moved = self.news.wait_while(moved, far);
+        moved.unwrap_or_else(PoisonError::into_inner).is_some()
+    }
+    fn moved(&self, n: usize) {
+        self.set(Some(n))
+    }
+    fn set(&self, to: Option<usize>) {
+        *self.moved.lock().unwrap_or_else(PoisonError::into_inner) = to;
+        self.news.notify_all();
+    }
+}
+struct Over<'a>(&'a Line);
+impl Drop for Over<'_> {
+    fn drop(&mut self) {
+        self.0.set(None)
+    }
 }
 /// Whether something failed because the disk or the person's share of it is
 /// full.
@@ -568,6 +831,9 @@ pub fn hand_over(j: &mut Journal, rules: &BTreeSet<String>, now: u64) -> Vec<Str
 /// Turn the setting off and put back whatever is in its undo hour.
 pub fn turn_off(j: &mut Journal, now: u64) -> Result<Vec<String>> {
     let mut log = vec![];
+    let back = |r: &Receipt| r.auto() && (r.pending() || copies::unfinished(&j.dir, r));
+    let all = j.data.receipts.iter().filter(|r| back(r));
+    progress::list(all.map(|r| Item::new(&r.tree, r.bytes.unwrap_or(0), Size::default())));
     for i in 0..j.data.receipts.len() {
         let r = &j.data.receipts[i];
         if r.auto() && (r.pending() || copies::unfinished(&j.dir, r)) {

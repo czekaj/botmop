@@ -1,5 +1,6 @@
 //! Ask ps and lsof. Any warning or failure means the picture is incomplete.
 use super::Seen;
+use crate::progress;
 use anyhow::{Result, ensure};
 use std::{
     collections::BTreeSet, ffi::OsStr, os::unix::ffi::OsStrExt, path::PathBuf, process::Command,
@@ -45,14 +46,12 @@ fn unescape(name: &[u8]) -> Vec<u8> {
 
 pub(super) fn processes(uid: u32) -> Result<Seen> {
     let uid = uid.to_string();
-    let ps = Command::new("/bin/ps")
-        .args(["-U", &uid, "-o", "comm="])
-        .output()?;
+    let ps = progress::answer(Command::new("/bin/ps").args(["-U", &uid, "-o", "comm="]))?;
     ensure!(
         ps.status.success() && !ps.stdout.is_empty() && ps.stderr.is_empty(),
         "cannot read processes"
     );
-    let out = lsof().args(["-u", &uid]).output()?;
+    let out = progress::answer(lsof().args(["-u", &uid]))?;
     ensure!(
         out.status.success() && !out.stdout.is_empty() && out.stderr.is_empty(),
         "incomplete lsof"

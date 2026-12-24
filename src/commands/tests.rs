@@ -67,6 +67,7 @@ fn give(c: &Computer, who: Who, command: impl FnOnce(&World, &mut Shell) -> Resu
         out: &mut out,
         json: who.json,
         terminal: who.terminal,
+        live: Shown::Not,
         ask: &ask,
         find: &find,
     };
@@ -597,6 +598,7 @@ fn a_yes_to_an_old_list_changes_nothing() {
             out,
             json,
             terminal,
+            live: Shown::Not,
             ask: &ask,
             find,
         };

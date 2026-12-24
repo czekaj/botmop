@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.3.16
+
+- See what Botmop does while it sets worktrees aside. A list shows each worktree with its size, what happens to it now and how far that is, such as `Comparing files  1.2 of 2.7 GB`. One that stays has the reason beside it. The list stays as the result.
+- Leave while the work goes on. Esc takes you back to the worktree list, and `a` brings the work back. `q` or closing the window finishes the worktree that is being moved. The rest goes on at the next hourly run, and Botmop says at what time.
+- See which worktrees were left when you come back after quitting early.
+- Wait less after the `y`. Botmop reads every file in full twice for each worktree, once before the move and once after. It used to read them three times. It also asks GitHub while it reads, and looks at the next worktrees while one is moved. Every check is still there.
+- See the same list when you remove finished worktrees, clean folders, undo, or turn automatic cleanup off. A scan names the worktree it is on.
+- Follow a command that takes a while, such as `botmop on`, `clean`, `restore` or `run`. The current step shows below your prompt, or as one line for each worktree with `--plain` or `--no-motion`. Scripts and `--json` get the same output as before.
+- Read that undo has to wait while another Botmop command is at work, instead of an error after pressing `u`.
+- Stop `botmop run` with Ctrl-C without losing anything. It finishes what it is moving, keeps the queued folders it didn’t reach, and leaves the rest to the next run.
+
 ## 0.3.15
 
 - Remove a finished worktree in one step when it holds a Swift build folder. Before, you had to clean `.build` first and then remove the worktree. Automatic cleanup and rules take such a worktree too. They used to keep it until you cleaned `.build` yourself.

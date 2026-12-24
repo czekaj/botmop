@@ -111,11 +111,11 @@ On first use, press Space to clear **Save as my default** if you want to choose 
 
 ## Confirm the paths
 
-Read the full paths, then type `TRASH` or `CLEAN` as shown. The review expires after 15 minutes. Botmop rechecks each folder before moving it. The screen names the folder it is on and counts them.
+Read the full paths, then type `TRASH` or `CLEAN` as shown. The review expires after 15 minutes. Botmop rechecks each folder before moving it.
 
 The review flags unmerged commits and any Git checks still running. The cleanup removes only the listed folders.
 
-Press `q` or Ctrl-C to stop a cleanup. Botmop finishes a folder it has already moved and leaves the others as they were.
+The list shows how far each folder is and what became of it. Press `q` or Ctrl-C to stop a cleanup. Botmop finishes a folder it has already moved and leaves the others as they were.
 
 ![Sample permanent cleanup receipt showing the two folder paths, receipt IDs and 1.26 GB freed](media/cleanup.png)
 

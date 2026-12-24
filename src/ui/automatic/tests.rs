@@ -25,6 +25,12 @@ impl Deref for Sample {
         &self.computer
     }
 }
+impl Drop for Sample {
+    fn drop(&mut self) {
+        // A test that fails partway can't leave the work waiting.
+        self.computer.gate.open();
+    }
+}
 impl Sample {
     fn new() -> Self {
         Self::with(Kind::Systemd)
@@ -83,9 +89,8 @@ impl Sample {
         loop {
             let flow = self.ui.poll().unwrap();
             let working = match &self.ui.view {
-                View::Busy(_) => true,
                 View::Review(review) => !review.done,
-                _ => false,
+                _ => self.ui.working(),
             };
             if flow != Flow::Stay || !working {
                 return flow;
@@ -99,8 +104,7 @@ impl Sample {
         term.draw(|f| {
             let theme = Theme::palette(true, true, false);
             let area = viewport(f.area()).unwrap();
-            let mut spin = ThrobberState::default();
-            self.ui.draw(f, area, theme, &rows, false, &mut spin);
+            self.ui.draw(f, area, theme, &rows, false, false);
         })
         .unwrap();
         let cells = term.backend().buffer().content.chunks(w.into());
@@ -134,12 +138,16 @@ impl Sample {
             Banner::Off => "off".into(),
             Banner::On(more) => format!("on {more}"),
             Banner::Trouble(text, fix) => format!("{text} {fix}"),
+            Banner::Work(text, more) => format!("{text} {more}"),
         }
     }
     fn turn_on(&mut self) {
         self.ui.open();
         self.press("⏎y");
         assert!(self.ui.on(), "{}", self.screen(80, 24));
+        if matches!(self.ui.view, View::Ended(_)) {
+            self.press("⏎");
+        }
     }
 }
 fn agent_made(tree: &git::Tree) -> bool {
@@ -178,6 +186,18 @@ fn three_keys_turn_it_on_and_one_brings_everything_back() {
     assert!(!s.root.join("state/journal.json").exists());
     assert!(!s.root.join("jobs").exists() && checkout.exists());
     s.press("y");
+    // The list stays, with what became of each one.
+    s.shows(&[
+        "Set aside 2 worktrees · ",
+        "They're deleted at ",
+        "Press u to undo.",
+        "✓ studio / claude/brand-colors",
+        "✓ atlas / claude/checkout",
+        "Set aside\n",
+        "↵ done   u undo   q quit",
+    ]);
+    assert!(s.banner().starts_with("Set aside 2 worktrees"));
+    s.press("⏎");
     s.shows(&[
         "● On",
         "Set aside 2 worktrees",
@@ -261,6 +281,12 @@ fn kept_and_changed_worktrees_stay_after_the_yes() {
     fs::write(checkout.join("page.txt"), "new words").unwrap();
     s.press("y");
     assert!(long.exists() && checkout.exists() && !small.exists());
+    s.shows(&[
+        "Set aside 1 of 2 worktrees",
+        "− atlas / claude/checkout",
+        "Stays · Local changes",
+    ]);
+    s.press("⏎");
     s.shows(&["Set aside 1 worktree", "Kept by you", "Local changes"]);
     // The kept one can go later after all.
     let waiting = s.ui.facts.last.as_ref().unwrap().waiting.clone();
@@ -286,6 +312,7 @@ fn the_list_leaves_out_what_the_full_check_would_hold() {
     s.hides(&["claude/checkout"]);
     s.press("y");
     assert!(packages.exists() && !nav.exists());
+    s.press("⏎");
     s.shows(&["Has packages that Botmop can't verify"]);
 }
 
@@ -669,6 +696,7 @@ fn a_new_project_waits_until_someone_adds_it() {
     s.hides(&["quick-search", "for 2 projects"]);
     s.press("y");
     assert!(!brand.exists() && s.path("notes", "quick-search").exists());
+    s.press("⏎");
     s.shows(&["Projects     atlas, studio"]);
     assert!(!s.banner().contains("yet"), "{}", s.banner());
     // Taking one out needs no other yes.
@@ -748,6 +776,8 @@ fn without_a_job_system_it_shows_the_line_for_cron_until_it_runs() {
     s.press("⏎");
     s.shows(&["starts jobs with cron"]);
     s.press("y");
+    s.shows(&["Set aside 1", "Add this line with crontab -e", "* * * *"]);
+    s.press("⏎");
     s.shows(&["Add this line with crontab -e", "* * * *"]);
     s.hourly();
     s.hides(&["crontab"]);
@@ -810,15 +840,9 @@ fn every_screen_fits_small_and_large_windows() {
     }
     s.screen(80, 24);
     s.ui.key(Key::Char('y'), &rows, false).unwrap();
-    let View::Busy(busy) = &s.ui.view else {
-        panic!("the yes did nothing")
-    };
-    let looked = busy.looked.clone().unwrap();
-    while looked.done.load(Relaxed) < 8 && Arc::strong_count(&looked) > 2 {
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    check(&mut s, &["Checking 8 worktrees", "8 of 8 done", "q stop"]);
     s.settle();
+    check(&mut s, &["Set aside 8 worktrees", "deleted at", "u undo"]);
+    s.press("⏎");
     check(
         &mut s,
         &["On", "Last run", "Next run", "u undo", "Set aside 8"],
@@ -829,6 +853,325 @@ fn every_screen_fits_small_and_large_windows() {
     s.hourly();
     s.hourly();
     check(&mut s, &["Last run", "Removed", "u bring back"]);
+}
+
+/// Say yes to three worktrees, and hold the work back while it moves the
+/// second one.
+fn partway() -> Sample {
+    partway_after(|_| {})
+}
+/// The same, with something that happens after the list was made.
+fn partway_after(happens: impl FnOnce(&Sample)) -> Sample {
+    let mut s = Sample::new();
+    s.tree("atlas", "navigation", true);
+    s.tree("studio", "brand-colors", true);
+    s.at(4 * DAY + HOUR);
+    s.ui.open();
+    s.press("⏎");
+    s.shows(&["Goes now: 3 worktrees"]);
+    // One look at what runs for all, then two for each that moves.
+    s.gate.after(4);
+    happens(&s);
+    let rows = s.rows();
+    s.ui.key(Key::Char('y'), &rows, false).unwrap();
+    let from = Instant::now();
+    let moving = |s: &Sample| {
+        let work = s.ui.work.as_ref().expect("the work ended early");
+        let items = work.progress.items();
+        matches!(items[0].state, work::State::Aside)
+            && matches!(&items[1].state, work::State::Works(w) if w.step() == work::Step::Unused)
+            && !s.path("atlas", "navigation").exists()
+    };
+    while !moving(&s) {
+        assert!(
+            from.elapsed() < Duration::from_secs(60),
+            "it never got there"
+        );
+        assert_eq!(s.ui.poll().unwrap(), Flow::Stay);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    s
+}
+
+#[test]
+fn the_working_screen_answers_what_a_person_asks() {
+    let mut s = partway();
+    let at = s.ui.work.as_ref().unwrap().progress.at().unwrap();
+    let job = Job::load(&s.dir()).unwrap();
+    s.ui.work.as_mut().unwrap().job = Some(job.clone());
+    let until = clock::local(automatic::deleted(&job, at)).time();
+    let rest = clock::local(clock::next(job.minute, botmop::now())).time();
+    s.shows(&[
+        "Setting aside 3 worktrees",
+        "1 of 3 done",
+        "━━",
+        "✓ studio / claude/brand-colors",
+        "Set aside\n",
+        "▸ atlas / claude/navigation",
+        "Making sure nothing uses it",
+        "atlas / claude/checkout",
+        &format!("Nothing is deleted yet. After this, everything can come back until {until}."),
+        &format!("Quit any time. The rest goes on at {rest}."),
+        "esc back   q stop and quit",
+    ]);
+    for (w, h) in [(36, 10), (44, 14), (60, 16), (80, 24), (120, 40)] {
+        let view = s.screen(w, h);
+        for part in ["Setting aside 3", "1 of 3", "✓ studio", "▸ atlas", "q "] {
+            assert!(view.contains(part), "{w}×{h} lost {part:?}:\n{view}");
+        }
+        assert!(view.contains("Making sure nothing"), "{w}×{h}:\n{view}");
+    }
+    s.gate.open();
+    s.settle();
+    s.shows(&["Set aside 3 worktrees"]);
+}
+
+#[test]
+fn the_work_goes_on_behind_the_list() {
+    let mut s = partway();
+    let rows = s.rows();
+    assert_eq!(s.ui.key(Key::Esc, &rows, false).unwrap(), Flow::List);
+    assert!(!s.ui.active() && s.ui.working());
+    let banner = s.banner();
+    assert!(
+        banner.starts_with("Setting aside 3 worktrees 1 of 3 done"),
+        "{banner}"
+    );
+    s.ui.open();
+    s.shows(&["Setting aside 3 worktrees", "1 of 3 done"]);
+    s.ui.key(Key::Esc, &rows, false).unwrap();
+    s.gate.open();
+    assert_eq!(s.settle(), Flow::Stay);
+    assert!(!s.ui.active());
+    let banner = s.banner();
+    assert!(banner.starts_with("Set aside 3 worktrees"), "{banner}");
+    // The list behind it leaves them out and needs no other scan.
+    assert!(s.ui.gone.len() == 3 && !s.ui.changed);
+    s.ui.open();
+    s.shows(&["Set aside 3 worktrees", "u undo"]);
+    s.press("u");
+    s.shows(&["Brought back 3 worktrees."]);
+    assert!(s.ui.changed && s.path("atlas", "checkout").exists());
+}
+
+#[test]
+fn quitting_partway_finishes_one_and_leaves_the_rest_for_the_next_run() {
+    let mut s = partway();
+    let checkout = s.path("atlas", "checkout");
+    let rows = s.rows();
+    assert_eq!(s.ui.key(Key::Char('q'), &rows, false).unwrap(), Flow::Stay);
+    s.shows(&["Stopping after this one. The rest goes on at "]);
+    s.hides(&["q stop"]);
+    s.gate.open();
+    assert_eq!(s.settle(), Flow::Quit);
+    assert!(!s.path("atlas", "navigation").exists());
+    assert!(checkout.join("page.txt").is_file());
+    let state = s.state();
+    let aside = |r: &Receipt| r.phase == Phase::Staged;
+    assert!(state.receipts.len() == 2 && state.receipts.iter().all(aside));
+    let said = s.ui.farewell().unwrap();
+    for part in [
+        "Set aside 2 of 3 worktrees",
+        "They're deleted at ",
+        "1 is left. It goes on at ",
+        "botmop status",
+    ] {
+        assert!(said.contains(part), "lost {part:?}:\n{said}");
+    }
+    // Whoever comes back sees which one was left.
+    s.reopen();
+    s.ui.open();
+    s.shows(&["atlas / claude/checkout", "Its turn comes at the next run"]);
+    s.hourly();
+    assert!(!checkout.exists());
+}
+
+#[test]
+fn quitting_partway_keeps_the_reason_of_one_that_stays() {
+    let mut s = partway_after(|s| {
+        let page = s.path("atlas", "checkout").join("page.txt");
+        fs::write(page, "one more idea").unwrap();
+    });
+    let from = Instant::now();
+    while !s.screen(80, 24).contains("Stays · Local changes") {
+        assert!(from.elapsed() < Duration::from_secs(60), "it never stayed");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let rows = s.rows();
+    s.ui.key(Key::Char('q'), &rows, false).unwrap();
+    s.gate.open();
+    assert_eq!(s.settle(), Flow::Quit);
+    let said = s.ui.farewell().unwrap();
+    assert!(said.contains("Set aside 2 of 3 worktrees"), "{said}");
+    // It had its turn, so nothing is left for the next run.
+    assert!(!said.contains(" left"), "{said}");
+    s.reopen();
+    s.ui.open();
+    s.shows(&["atlas / claude/checkout", "Local changes"]);
+}
+
+#[test]
+fn undo_is_not_offered_while_another_command_is_at_work() {
+    let mut s = Sample::new();
+    s.turn_on();
+    s.shows(&["Press u to undo.", "u undo"]);
+    let job = Job::load(&s.dir()).unwrap();
+    s.now
+        .store(clock::next(job.minute, s.now.load(Relaxed)) + 300, Relaxed);
+    s.ui.open();
+    let run = open(&s.ui.world).unwrap();
+    // An open screen notices by itself.
+    let look = |s: &mut Sample| {
+        s.ui.looked = Instant::now() - Duration::from_secs(4);
+        s.ui.poll().unwrap();
+    };
+    look(&mut s);
+    s.hides(&["u undo", "Press u"]);
+    let says = |s: &mut Sample, text: &str| {
+        s.reopen();
+        s.ui.open();
+        let screen = s.screen(80, 24);
+        let words: Vec<_> = screen.split_whitespace().collect();
+        assert!(words.join(" ").contains(text), "{screen}");
+        s.hides(&["u undo"]);
+    };
+    let text = "Another Botmop command is at work. Undo once it ends.";
+    says(&mut s, text);
+    // It may be the run that deletes this one.
+    let before = s.now.load(Relaxed);
+    let due = automatic::deleted(&job, s.state().receipts[0].changed);
+    s.now.store(due + 60, Relaxed);
+    says(
+        &mut s,
+        "Another Botmop command is at work and may delete it now.",
+    );
+    s.hides(&["Undo once"]);
+    s.now.store(before, Relaxed);
+    drop(run);
+    // A program that another test starts right now has the lock too, until it
+    // runs.
+    let from = Instant::now();
+    while botmop::journal::busy(&s.dir()) {
+        assert!(from.elapsed() < Duration::from_secs(60), "still locked");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    look(&mut s);
+    s.shows(&["Press u to undo.", "u undo"]);
+}
+
+#[test]
+fn quitting_early_after_a_break_does_not_stand_in_for_a_check() {
+    let mut s = Sample::new();
+    s.turn_on();
+    let brand = s.tree("studio", "brand-colors", true);
+    // Nothing checks for days, and then someone adds a project.
+    s.at(8 * DAY);
+    s.reopen();
+    s.ui.open();
+    s.press("p⏎");
+    s.shows(&["Add studio to automatic cleanup?"]);
+    let before = s.state().last_run;
+    s.gate.after(0);
+    let rows = s.rows();
+    s.ui.key(Key::Char('y'), &rows, false).unwrap();
+    s.ui.key(Key::Char('q'), &rows, false).unwrap();
+    s.gate.open();
+    assert_eq!(s.settle(), Flow::Quit);
+    assert!(before.is_some() && s.state().last_run == before);
+    assert_eq!(s.state().auto.unwrap().projects.len(), 2);
+    // The first check after the break only looks, and the screen knows that.
+    let job = Job::load(&s.dir()).unwrap();
+    let next = clock::next(job.minute, s.now.load(Relaxed));
+    let said = s.ui.farewell().unwrap();
+    let text = format!(
+        "1 is left. It goes on at {}.",
+        clock::local(next + HOUR).time()
+    );
+    assert!(said.contains(&text), "{said}");
+    s.hourly();
+    assert!(brand.exists() && s.state().receipts[0].phase == Phase::Staged);
+    s.hourly();
+    assert!(!brand.exists() && s.state().receipts[0].phase == Phase::Removed);
+}
+
+#[test]
+fn the_result_offers_to_undo_only_what_it_shows() {
+    let mut s = partway();
+    s.gate.open();
+    s.settle();
+    s.shows(&["Set aside 3 worktrees", "They're deleted at", "u undo"]);
+    // A later run took one of them again after someone brought it back.
+    s.ui.facts.state.receipts[0].created += 1;
+    s.press("u");
+    let state = s.state();
+    let phases: Vec<_> = state.receipts.iter().map(|r| r.phase.clone()).collect();
+    assert_eq!(phases, [Phase::Staged, Phase::Restored, Phase::Restored]);
+}
+
+#[test]
+fn one_that_cannot_go_back_does_not_look_as_if_it_stayed() {
+    let mut s = partway();
+    // Something uses it after the move, and its place isn't free any more.
+    let place = s.path("atlas", "navigation");
+    fs::create_dir(&place).unwrap();
+    fs::write(place.join("notes.txt"), "mine").unwrap();
+    let id = s.state().receipts.last().unwrap().id.clone();
+    s.busy.lock().unwrap().insert(s.dir().join(id));
+    s.gate.open();
+    s.settle();
+    s.shows(&[
+        "Set aside 2 of 3 worktrees",
+        "1 couldn't go back",
+        "! atlas / claude/navigation",
+        "Kept aside",
+    ]);
+    let said = s.ui.farewell().unwrap();
+    let text = "1 couldn't go back yet. The next run tries again.";
+    assert!(said.contains(text), "{said}");
+    assert!(s.ui.gone.len() == 3, "it isn't in its place");
+    s.busy.lock().unwrap().clear();
+    fs::remove_file(place.join("notes.txt")).unwrap();
+    fs::remove_dir(&place).unwrap();
+    s.press("u");
+    s.shows(&["Brought back 3 worktrees."]);
+    assert!(place.join("page.txt").is_file());
+}
+
+#[test]
+fn a_repair_that_stops_early_is_not_a_finished_check() {
+    let mut s = Sample::new();
+    s.turn_on();
+    let saved = || fs::read(s.dir().join("last-check.json")).unwrap();
+    let before = saved();
+    let progress: Arc<Progress> = Arc::default();
+    progress.stop.store(true, Relaxed);
+    let shown = work::show(&progress);
+    let error = automatic::repair(&s.ui.world).unwrap_err();
+    drop(shown);
+    assert!(error.to_string().starts_with("Stopped before"), "{error}");
+    assert!(saved() == before);
+    automatic::repair(&s.ui.world).unwrap();
+    assert!(saved() != before);
+}
+
+#[test]
+fn a_window_that_closes_ends_the_same_way() {
+    let mut s = partway();
+    let checkout = s.path("atlas", "checkout");
+    let gate = s.gate.clone();
+    let open = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(200));
+        gate.open();
+    });
+    // The screen goes, and this waits for what is on its way.
+    s.reopen();
+    open.join().unwrap();
+    let state = s.state();
+    let aside = |r: &Receipt| r.phase == Phase::Staged;
+    assert!(state.receipts.len() == 2 && state.receipts.iter().all(aside));
+    assert!(checkout.exists());
+    s.hourly();
+    assert!(!checkout.exists());
 }
 
 /// What someone would notice on this computer.
@@ -872,6 +1215,7 @@ fn give(
         out: &mut out,
         json: false,
         terminal: true,
+        live: crate::live::Shown::Not,
         ask: &|_| Ok(true),
         find: &|| Ok([c.root.join("dev/atlas"), c.root.join("dev/studio")].into()),
     };
@@ -942,12 +1286,14 @@ fn the_yes_names_the_older_setup_that_it_takes_over() {
     let text = format!("\n{}", fs::read_to_string(&files[0]).unwrap());
     fs::write(&files[0], &text).unwrap();
     s.press("y");
-    s.shows(&["● On", "Set aside 1 worktree"]);
+    s.shows(&["Set aside 1 worktree"]);
     // The path is longer on some systems, so the lines break elsewhere.
     let view = s.screen(80, 24);
     let words = view.split_whitespace().collect::<Vec<_>>().join(" ");
     let note = "because it changed meanwhile. Delete the entries in lines 5 and 6 yourself.";
     assert!(words.contains(note), "{view}");
+    s.press("⏎");
+    s.shows(&["● On", "Set aside 1 worktree", "yourself."]);
     assert_eq!(fs::read_to_string(&files[0]).unwrap(), text);
     assert!(!fs::read_to_string(&files[1]).unwrap().contains("botmop"));
     assert!(s.state().rules.is_empty());

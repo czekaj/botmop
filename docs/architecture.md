@@ -29,6 +29,8 @@ GitHub PR or local merge ─── merged rule only ─────────�
 | [provider](../src/provider.rs) | Isolate GitHub reads and check source identity |
 | [arrival](../src/arrival.rs) | Read when a worktree’s work reached a branch on this computer, and whether it is still there |
 | [journal](../src/journal.rs) | Persist grants, session observations, pins and receipts |
+| [progress](../src/progress.rs) | Keep what happens to each worktree now, how far it is and what became of it, for whoever shows it |
+| [signals](../src/signals.rs) | Let a closed window or Ctrl-C end the work after the current item |
 | [maintenance](../src/maintenance.rs) | Revalidate, stage, restore and remove approved items |
 | [auto](../src/maintenance/auto.rs) | Check the worktrees that the automatic setting covers, and put back what fails its last check |
 | [job](../src/job.rs) | Install, repair and remove the background job, keep its log and notice when it stops |
@@ -38,6 +40,7 @@ GitHub PR or local merge ─── merged rule only ─────────�
 | [removal](../src/removal.rs) | Model the chosen method and ask macOS to move a staged folder to Trash |
 | [report](../src/report.rs) | Describe what a scheduled check changed and post it to a chat webhook |
 | [automatic](../src/automatic.rs) | Turn automatic cleanup on and off for both the screens and the commands, and read its state |
+| [live](../src/live.rs) | Put progress into words for the screens, and show it below a command |
 | [commands](../src/commands.rs) | Run `botmop on`, `off` and `status` |
 | [setup](../src/setup.rs) | Collect and confirm cleanup preferences and repository rules |
 | [console](../src/console.rs) | Format plain reports, sizes and status explanations |
@@ -48,6 +51,14 @@ GitHub PR or local merge ─── merged rule only ─────────�
 The browser combines disk measurements with Git comparisons as they arrive. Each repository gets one snapshot of its branch tips per scan. The browser can reuse comparisons from `comparisons.json` when the version, repository and both commits match. The file stores counts and merge results. It cannot authorize a deletion.
 
 The list and [Projects chart](../src/ui/projects.rs) use the same state for each worktree. Shared blocks count once in the smallest group that contains all copies. Reviewing a batch freezes the selection while background checks continue.
+
+## Progress
+
+Everything that takes a while reports to one record, [`Progress`](../src/progress.rs). It holds a list of worktrees or folders. Each has its size and its state: waiting, at work on a step, or done with a result. A step can say how many files or bytes it has read of how many.
+
+The code that does the work reports where it is without knowing who watches, and does the same when nobody does. Three things read the record: the [working screen](../src/ui/working.rs), the list of worktrees during a scan and the line below a command. They take their words from [live](../src/live.rs), so a step is called the same everywhere.
+
+The record also carries the wish to stop. The work looks for it before each item, and between files until the item starts to move. It also ends a question to GitHub or a look at open programs that is still waiting. From the move on, it finishes that item. A check that stopped early doesn’t count as the last one, and folders it didn’t reach stay in the queue.
 
 ## From preview to removal
 
@@ -71,9 +82,11 @@ A person turns this on in [three screens](../src/ui/automatic.rs) or with [`botm
 - **What counts as merged.** A pull request that GitHub shows as merged counts at once. Work that reached the main branch another way counts after three days there.
 - **Ignored files.** Test reports, coverage and logs go like other ignored files, after a copy. A name that means local data or credentials keeps the worktree.
 - **A failed check in the undo hour.** The worktree goes back to its place, and the next check may take it again. When only GitHub’s answer or an agent’s records are missing, it stays aside for up to a day first.
-- **A gap.** After more than two hours without a check, the next one neither takes nor deletes a worktree. The check after that decides.
+- **A gap.** After more than two hours without a check, the next one neither takes nor deletes a worktree. The check after that decides. Turning the setting on counts as a check, because a person went through the list. A later change to the setting doesn’t, unless its check got through every worktree.
 
-**The first check.** The list before the `y` comes from the same checks as the hourly one and changes nothing. The `y` saves the setting, installs the job and sets aside the listed worktrees, each checked again in full. A worktree that became ready meanwhile waits for the next check, because nobody has seen it in the list. The work runs on another thread, and `q` stops it after the worktree being moved.
+**The first check.** The list before the `y` comes from the same checks as the hourly one and changes nothing. The `y` saves the setting, installs the job and sets aside the listed worktrees, each checked again in full. A worktree that became ready meanwhile waits for the next check, because nobody has seen it in the list. The work runs on another thread, and `q` or a closed window stops it after the worktree being moved. The check saves the others as `not_reached` before the work starts and after each worktree, so the next check goes on with them even if Botmop is killed. After a gap that one only looks, and the screen names the time of the check after it.
+
+**What happens to one worktree after the `y`.** The first look compares every tracked file with Git and records the names, IDs, sizes and times of all files. Up to three looks run at the same time as a move, because a look changes nothing. Then Botmop reads every file in full while GitHub answers about the merge, and the record has to match the first look. It looks for chats and programs, moves the worktree, reads every file in full again and looks for chats and programs once more. Both full readings have to agree. Only one worktree moves at a time.
 
 **An older setup.** The setting replaces a rule only when it does all that the rule did: every branch of the agents’ worktrees, in the same project and with the same main branch. Hooks go when no remaining rule needs them, and with them the open sessions they reported, because nobody would report the end of those. To edit an agent’s settings, Botmop cuts its entries out of the text and checks that the result means the same as the original without them. The new file then trades places with the old one in a single step. If the old one isn’t what Botmop had read, they trade back.
 

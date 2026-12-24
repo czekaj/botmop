@@ -2,15 +2,16 @@ use super::{
     form::{Decision::*, MethodPrompt, review},
     *,
 };
+use crate::automatic::count;
 use botmop::{
     inventory::{Offer, outermost},
     journal::Target,
+    progress::{self as work, Progress, State, Step},
 };
 use std::{
     collections::BTreeMap,
-    sync::{Mutex, mpsc},
+    sync::{Arc, Mutex, atomic::Ordering::Relaxed, mpsc},
 };
-use throbber_widgets_tui::ThrobberState;
 
 pub struct Approved {
     pub ready: Vec<Target>,
@@ -408,67 +409,53 @@ impl Folders {
 /// Check the installs someone asked for, a few at a time, and show how far
 /// the check is. One it didn't reach has no answer and stays on offer.
 fn check(ui: &mut Ui, installs: &[Offer], motion: bool) -> Result<Vec<Option<Result<Target>>>> {
-    // The next install to check, or nothing once the person stopped. Taking
-    // one and stopping go through the same lock, so no check starts after
-    // the screen says it is stopping.
-    let next = Mutex::new(Some(0));
-    let take = || {
-        let mut next = next.lock().unwrap();
-        let i = (*next)?;
-        *next = Some(i + 1);
-        Some((i, installs.get(i)?))
-    };
-    let stop = || *next.lock().unwrap() = None;
+    let items = installs.iter();
+    let items = items.map(|o| work::Item::folder(&o.tree, &o.path, o.usage.estimate()));
+    let progress = &Arc::new(Progress::new(items.collect()));
+    let queue = &Mutex::new(installs.iter().enumerate());
     let mut answers: Vec<Option<Result<Target>>> = installs.iter().map(|_| None).collect();
     let (tx, rx) = mpsc::channel();
     std::thread::scope(|scope| {
         for _ in 0..installs.len().min(4) {
-            let (tx, take) = (tx.clone(), &take);
+            let tx = tx.clone();
             scope.spawn(move || {
-                while let Some((i, offer)) = take() {
-                    let _ = tx.send((i, offer.accept()));
+                let _shown = work::show(progress);
+                // The others can take one as soon as this has.
+                let next = || queue.lock().unwrap().next();
+                while !progress.stopping()
+                    && let Some((i, offer)) = next()
+                {
+                    let turn = work::turn(&offer.tree, Some(&offer.path));
+                    work::step(Step::Compare);
+                    let answer = offer.accept();
+                    match &answer {
+                        Ok(_) => turn.end(State::Checked),
+                        Err(e) if e.to_string() == work::STOPPED => break,
+                        Err(e) => turn.end(State::stays(e)),
+                    }
+                    tx.send((i, answer)).ok();
                 }
             });
         }
         drop(tx);
-        let mut spin = ThrobberState::default();
-        let (mut frame, mut done) = (0, 0);
-        let mut stopping = false;
-        let mut latest = String::new();
-        let mut watch = || -> Result<()> {
+        let words = progress::Words {
+            head: "Clean folders",
+            title: format!("Checking {}", count(installs.len(), "install", "installs")),
+            safe: String::new(),
+        };
+        let works = || {
             loop {
-                loop {
-                    match rx.try_recv() {
-                        Ok((i, answer)) => {
-                            let offer: &Offer = &installs[i];
-                            latest = human_path(&offer.tree.path.join(&offer.path));
-                            answers[i] = Some(answer);
-                            done += 1;
-                        }
-                        Err(mpsc::TryRecvError::Empty) => break,
-                        Err(mpsc::TryRecvError::Disconnected) => return Ok(()),
+                match rx.try_recv() {
+                    Ok((i, answer)) => {
+                        answers[i] = Some(answer);
                     }
-                }
-                let status = progress::Status {
-                    title: "Checking installs".into(),
-                    count: Some(format!("{done} of {}", installs.len())),
-                    gauge: Some((done as f64 / installs.len() as f64, latest.clone())),
-                    key: (!stopping).then_some("stop"),
-                    note: stopping.then_some("Stopping after these"),
-                };
-                ui.terminal
-                    .draw(|f| progress::draw(f, ui.theme, &status, &mut spin, frame, motion))?;
-                spin.calc_next();
-                frame += 1;
-                if progress::stopped(progress::tick(motion))? {
-                    stop();
-                    stopping = true;
+                    Err(e) => break e == mpsc::TryRecvError::Empty,
                 }
             }
         };
-        let end = watch();
+        let end = progress::list(ui, motion, &words, progress, works);
         // Whatever ended the screen, the checks end with it.
-        stop();
+        progress.stop.store(true, Relaxed);
         end
     })?;
     Ok(answers)
