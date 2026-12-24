@@ -11,7 +11,7 @@
 use crate::{
     artifact,
     disk::{self, Entry, Manifest, Reading},
-    git::Tree,
+    git::{self, Tree},
 };
 use anyhow::{Result, ensure};
 use std::{
@@ -24,7 +24,6 @@ use std::{
 const FOLDERS: [&str; 2] = [".claude", ".claude/.cc-writes"];
 const SETTINGS: &str = ".claude/settings.local.json";
 const PACKAGES: &str = "node_modules";
-const REPOSITORY: [&str; 3] = ["HEAD", "objects", "refs"];
 
 /// Record what matches the main checkout. The digest also covers the folders
 /// it is in, as in 0.3.6, so a worktree that 0.3.6 set aside still matches.
@@ -84,9 +83,7 @@ pub fn ignored(
                 }
                 continue;
             }
-            let part = REPOSITORY.iter().any(|name| rel.ends_with(name));
-            let inside = part && e.path().parent().is_some_and(repository);
-            ensure!(!inside, "incomplete");
+            ensure!(!git::repository(e.path()), git::NESTED);
             // An empty folder holds no data, whatever its name.
             let package = !m.is_dir() && rel.iter().any(|part| part == PACKAGES);
             ensure!(!package, "unverified_packages");
@@ -139,11 +136,6 @@ pub fn holds(t: &Tree, top: &Path, reports: bool) -> Result<bool> {
 fn personal(rel: &Path, reports: bool) -> bool {
     rel.ancestors()
         .any(|p| artifact::suspect(p) && !built(p, rel) && !(reports && artifact::report(p)))
-}
-/// What Git itself looks for in a repository, which needs no `.git` around it.
-fn repository(dir: &Path) -> bool {
-    let [head, folders @ ..] = REPOSITORY.map(|name| dir.join(name));
-    !disk::vacant(&head) && folders.iter().all(|folder| folder.is_dir())
 }
 /// Wrangler keeps local databases in `.wrangler`, so that name means data.
 /// What it bundles in `tmp` isn't data, and neither is the file that tells it

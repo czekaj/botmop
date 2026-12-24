@@ -406,9 +406,10 @@ fn a_worktree_goes_when_the_screen_said() {
         // waits until the hour is over.
         s.now.store(said + 40 - early - HOUR, Relaxed);
         let mut j = open(&s.ui.world).unwrap();
-        let due = j.data.receipts[0].due();
-        assert_eq!(due, said + 30);
         let world = s.ui.world.clone();
+        let now = s.now.load(Relaxed);
+        let due = j.data.receipts[0].due(now, &world.host.awake(now));
+        assert_eq!(due, said + 30);
         maintenance::check(&mut j, &*world.host, &*world.provider, due - 1).unwrap();
         assert_eq!(j.data.receipts[0].phase, Phase::Staged);
         drop(j);

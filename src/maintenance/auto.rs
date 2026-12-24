@@ -214,7 +214,7 @@ fn look_through(
     match row.reasons.first() {
         Some(code) if code == "recent" => return Err(quiet(row.usage.latest, now, *days)),
         Some(code) => {
-            if code == "incomplete" {
+            if code == git::NESTED {
                 removable(&row)?;
             }
             bail!("{code}")

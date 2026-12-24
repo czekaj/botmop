@@ -4,7 +4,9 @@ use crate::commands::{ALLOW, scripts_allowed};
 use crate::console::{bytes, days, human_path, project};
 use anyhow::{Context, Result, ensure};
 use botmop::{
-    caller, clock, copies,
+    caller,
+    clock::{self, Awake},
+    copies,
     hooks::{self, Hooks, Settings},
     job::{self, Job, Kind, Scheduler},
     journal::{self, Auto, Check, Journal, Phase, Receipt, Rule, State, Waiting},
@@ -69,6 +71,7 @@ pub struct Facts {
     /// Until when Botmop keeps the local files of a removed worktree.
     pub until: BTreeMap<String, u64>,
     pub now: u64,
+    pub awake: Awake,
     /// Another Botmop command is at work.
     pub running: bool,
     pub stamp: Stamp,
@@ -109,6 +112,7 @@ impl Facts {
             job,
             until: kept.map(|(id, c)| (id, c.at + days * DAY)).collect(),
             now,
+            awake: w.host.awake(now),
             stamp,
             read: Instant::now(),
         })
@@ -129,7 +133,8 @@ impl Facts {
     }
     /// When a worktree that was set aside is deleted.
     pub fn deletion(&self, r: &Receipt) -> Option<u64> {
-        let at = deleted(self.job.as_ref()?, r.changed);
+        let due = r.due(self.now, &self.awake);
+        let at = deleted(self.job.as_ref()?, due - policy::UNDO);
         (r.phase == Phase::Staged && at > self.now && !self.stopped()).then_some(at)
     }
     /// Whether the background job doesn't start Botmop. Without a run, the job

@@ -55,6 +55,15 @@ fn command(dir: &Path) -> Command {
         ]);
     c
 }
+/// Why a folder that holds another repository stays.
+pub const NESTED: &str = "nested_repository";
+/// Whether this entry is where a repository starts: one named `.git`, or the
+/// `HEAD` of a bare repository, which has no `.git` around it. Git itself goes
+/// by `HEAD`, `objects` and `refs` side by side.
+pub(crate) fn repository(entry: &Path) -> bool {
+    let beside = |name| entry.with_file_name(name).is_dir();
+    entry.ends_with(".git") || (entry.ends_with("HEAD") && beside("objects") && beside("refs"))
+}
 /// Only read the effective excludes path for this checkout. A local or
 /// worktree setting takes precedence over the user's personal list.
 fn excludes_file(dir: &Path) -> Result<OsString> {
@@ -647,6 +656,12 @@ fn unix_lines(content: &[u8]) -> Option<Vec<u8>> {
 impl Tree {
     pub fn id(&self) -> String {
         format!("W{}", crate::id(self.admin.as_os_str().as_encoded_bytes()))
+    }
+    /// Whether this is the same worktree, also after a commit or on another
+    /// branch.
+    pub fn same(&self, other: &Self) -> bool {
+        let ids = |t: &Self| [&t.repo_id, &t.admin_id, &t.root_id].map(Identity::clone);
+        ids(self) == ids(other)
     }
     pub fn refresh(&self) -> Result<Self> {
         lookup(&self.repo, &self.path)

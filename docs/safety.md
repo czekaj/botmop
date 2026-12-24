@@ -24,8 +24,8 @@ Before Botmop removes a whole worktree, it copies the files in it that Git doesn
 
 A copy for a cleanup that didn’t finish stays past that time, because it may be the only one. `botmop status` lists it with what you can do:
 
-- If any of the worktree is still in Botmop’s staging folder, or nothing was moved yet, run `botmop restore <ID>`. If you don’t want the worktree back, remove it afterwards with `git worktree remove`.
-- If nothing is left in staging, `botmop discard <ID>` [finishes the cleanup](#finish-an-interrupted-cleanup).
+- If any of the worktree is still in Botmop’s staging folder, run `botmop restore <ID>`. If you don’t want the worktree back, remove it afterwards with `git worktree remove`.
+- If nothing is left in staging, or nothing was moved yet, `botmop discard <ID>` [finishes the cleanup](#finish-an-interrupted-cleanup).
 
 After either, the copy goes as described above. A copy that no receipt has, such as one from a removal that stopped right after copying, also shows in `botmop status`, and `botmop discard <ID>` deletes it. So does an unfinished copy from a removal that stopped while copying. Nothing was removed for it, so the files are still in the worktree.
 
@@ -48,7 +48,7 @@ A [merged PR rule](rules.md#merged-pull-requests) covers one folder of worktrees
 | Its work is merged: one merged PR matches its branch and last commit, or that commit has been in the target branch on this computer for three days, [whichever the rule asks for](rules.md#choose-how-you-merge) | It has another commit, no matching PR or local merge, a merge that was undone, or no branch |
 | Every recorded session in it ended, at least one of them since you approved the rule | A session is open, or none was recorded |
 | Nothing changed for the idle period you approved, no chat used it, and no program is using it | Something changed, a [chat](#chats) used it or is open there, or a program runs in it or has a file open there |
-| Everything in it is in Git, can be rebuilt, or exactly matches the main checkout | It has a local change, an untracked file, an ignored file that Botmop doesn’t recognize and the rule doesn’t [copy first](rules.md#copy-other-ignored-files), or a Swift `.build` folder with a dependency’s repository that doesn’t pass [its check](#supported-outputs) |
+| Everything in it is in Git, can be rebuilt, or exactly matches the main checkout | It has a local change, an untracked file, an ignored file that Botmop doesn’t recognize and the rule doesn’t [copy first](rules.md#copy-other-ignored-files), [another Git repository](#nested-repositories), or a Swift `.build` folder with a dependency’s repository that doesn’t pass [its check](#supported-outputs) |
 | It isn’t locked in Git or pinned in Botmop | It is locked or pinned |
 
 Ordinary worktrees need 24 quiet hours instead of a chosen number of days. They don’t need a recorded session, and a copy from the main checkout counts as an extra file there.
@@ -107,6 +107,7 @@ Botmop checks ignored, untracked directories in registered Git worktrees. Each p
 - **Activity** includes a recorded open session, a [chat](#chats) that is open in the worktree and a program using it, such as a running agent. Botmop also skips pinned worktrees and those it can’t inspect.
 - **A recent chat** counts like a recent change, even when no file changed.
 - **Files** include unexpected symlinks and hard links, special files, another owner or a different volume.
+- <a id="nested-repositories"></a>**Another Git repository** anywhere inside keeps the whole worktree and every folder in it, with or without a `.git` folder around it. Its commits can be nowhere else, however old they are. That includes a bare repository in a cache, an install or a build folder, and one your project keeps in Git as a test sample. The repositories SwiftPM keeps in a [`.build` folder](#supported-outputs) that passes are the exception.
 - <a id="local-data-names"></a>**Names that mean local data or credentials** include `.env` files, databases such as `notes.db`, keys and certificates, `.npmrc`, logs, backups, test results and folders called `secrets`, `coverage` or `.wrangler`. A sample of its settings that an npm or pnpm package ships, `.env.sample` or `.env.example` beside its `package.json`, can go with the install. So can a package’s own folders with such names, such as `Log`, when each file in them passes.
 - **Something changed** after review, such as the checkout, folder, parent directory, permissions, contents or PR.
 - **Staging failed.** Botmop needs private storage on the same volume. It won’t copy files across devices and delete the originals.
@@ -148,8 +149,8 @@ botmop history
 
 | Receipt | What you can do |
 | --- | --- |
-| `Intent` | Check the original and staging paths. Restore can recognize an unchanged original if the move never happened. |
-| `Staged` | Restore a worktree staged by automatic cleanup or a scheduled merge rule. You have at least an hour. |
+| `Intent` | If history says that nothing was moved, [close the receipt](#finish-an-interrupted-cleanup). Otherwise check the original and staging paths. Restoring one that never moved pins its worktree. |
+| `Staged` | Restore a worktree staged by automatic cleanup or a scheduled merge rule. You have at least an hour, not counting the time your computer sleeps. |
 | `Held` | Inspect the staging path in history, then restore the folder or [finish the cleanup](#finish-an-interrupted-cleanup). |
 | `Trashed` | Restore the folder while it remains in Trash. |
 | `Removing` | Restore what remains, which may be only part of the folder, or [finish the cleanup](#finish-an-interrupted-cleanup). |
@@ -164,6 +165,8 @@ botmop restore R000001
 
 Restore also works while Botmop cleans up something else. The other command waits a moment, then goes on without that worktree. If it was cleaning another folder of the same worktree, that folder stays set aside, and `botmop history` says how to put it back or finish the cleanup.
 
+A folder goes back to its worktree also after a new commit or on another branch. If a restore is stopped before the folder or worktree is back, the next run brings it back. When the worktree is back but some of its [local files](#local-files) aren’t, run `botmop restore` again.
+
 Restore won’t overwrite a new folder. If a build recreated the path, inspect both copies before moving the new one aside. If the parent or Git registration changed, preserve both paths and recover manually.
 
 ### Finish an interrupted cleanup
@@ -177,6 +180,8 @@ botmop discard R000001
 **This permanently deletes the copy, including any edits.** Type `DISCARD R000001` to confirm. The folder in your worktree stays as it is.
 
 Botmop refuses while a program uses the copy, or if the copy contains something Botmop doesn’t delete, such as a link to another folder. The links of a pnpm install are the exception: its check said where each one goes when you chose it, and deleting a link never touches what it leads to. It never discards a whole worktree. Restore that and remove it with `git worktree remove`.
+
+When a cleanup stopped before it moved anything, history says “Nothing was moved”. The same command then only closes the receipt, also after a new commit in the worktree. The worktree stays as it is, and later cleanups can include it again. Botmop’s copy of the [local files](#local-files) goes when the worktree still has them all. If one changed or went since, the copy stays, and `botmop restore` puts back the missing ones.
 
 ### If macOS blocks access to Trash
 

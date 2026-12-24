@@ -5,7 +5,7 @@ use crate::{
     clock::{self, Awake},
     disk::{self, valid_path},
     disposable,
-    journal::{self, Auto, Check, Journal, Phase, State},
+    journal::{self, Auto, Check, Journal, Lock, Phase, State},
     maintenance,
     policy::{DAY, HOUR},
     signals,
@@ -16,7 +16,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     env,
     ffi::OsStr,
-    fs::{self, DirBuilder, File, Permissions},
+    fs::{self, DirBuilder, Permissions},
     hash::{BuildHasher, Hasher},
     io::Write,
     os::unix::fs::{DirBuilderExt, PermissionsExt},
@@ -391,7 +391,7 @@ impl Scheduler {
     /// Wait for a Botmop with another state folder that is setting up or
     /// removing the system's one job. Some disks can't do this, and then
     /// someone who asks for the job still gets it.
-    fn turn(&self) -> Option<File> {
+    fn turn(&self) -> Option<Lock> {
         Check::turn(&self.folder()).ok()
     }
     /// Start this job in place of an earlier one. When the system refuses it,
@@ -830,12 +830,12 @@ pub fn replaced(dir: &Path) -> Result<bool> {
 pub const SPARE: u64 = 60;
 /// How many seconds a run of the job waits before it opens the journal, so
 /// that an undo hour that is almost over can end.
-pub fn wait(state: &State, now: u64) -> u64 {
+pub fn wait(state: &State, now: u64, awake: &Awake) -> u64 {
     let aside = state
         .receipts
         .iter()
         .filter(|r| r.auto() && r.phase == Phase::Staged);
-    let left = aside.map(|r| r.due().saturating_sub(now));
+    let left = aside.map(|r| r.due(now, awake).saturating_sub(now));
     left.filter(|left| *left <= SPARE).max().unwrap_or(0)
 }
 /// What a check did, going on from the one before it.

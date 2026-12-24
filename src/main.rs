@@ -1,3 +1,6 @@
+#[macro_use]
+mod print;
+
 mod automatic;
 mod commands;
 mod console;
@@ -13,12 +16,13 @@ use botmop::removal::Method;
 use botmop::{
     arrival,
     artifact::Kind,
+    clock::Awake,
     copies, disk, git,
     inventory::{Options, Scan},
     job,
     journal::{self, Action, Agents, Check, Event, Journal, Rule, Target},
     maintenance::{self, System},
-    policy::{self, DAY, UNDO},
+    policy::{self, DAY},
     progress::{self, Progress},
     projects,
     provider::{self, Github, Provider, Remote},
@@ -332,7 +336,7 @@ fn tty() -> bool {
 fn confirm(phrase: &str) -> Result<bool> {
     ensure!(tty(), "approval requires a terminal");
     print!("\nType {phrase} to confirm, or press return to cancel  ");
-    io::stdout().flush()?;
+    print::Out.flush()?;
     let mut input = String::new();
     io::stdin().read_line(&mut input)?;
     if input.trim() == phrase {
@@ -343,10 +347,10 @@ fn confirm(phrase: &str) -> Result<bool> {
     }
 }
 fn json(v: &impl serde::Serialize) -> Result<()> {
-    let mut out = io::stdout().lock();
+    let mut out = io::BufWriter::new(print::Out);
     serde_json::to_writer(&mut out, v)?;
     writeln!(out)?;
-    Ok(())
+    Ok(out.flush()?)
 }
 fn write_log(log: &[String], structured: bool) -> Result<()> {
     if structured {
@@ -579,10 +583,12 @@ fn show(cli: &Cli) -> Result<()> {
                 vec![]
             };
             for row in &report.rows {
-                if row.reasons.iter().any(|reason| reason == "incomplete") {
+                let unseen = |code: &&String| ["incomplete", git::NESTED].contains(&code.as_str());
+                if let Some(code) = row.reasons.iter().find(unseen) {
+                    let why = policy::describe(code);
                     report
                         .warnings
-                        .push(format!("{} · incomplete worktree scan", row.id));
+                        .push(format!("{} · incomplete worktree scan · {why}", row.id));
                 }
             }
             if !report.warnings.is_empty() {
@@ -1164,7 +1170,7 @@ fn secret(prompt: &str) -> Result<String> {
         return Ok(input);
     }
     print!("{prompt}  ");
-    io::stdout().flush()?;
+    print::Out.flush()?;
     enable_raw_mode()?;
     let result = loop {
         let key = match read() {
@@ -1266,7 +1272,7 @@ fn run(structured: bool, still: bool) -> Result<()> {
         && let Ok(state) = journal::load(&dir)
     {
         // The journal is free meanwhile, so someone can still undo.
-        let wait = job::wait(&state, botmop::now());
+        let wait = job::wait(&state, botmop::now(), &Awake::now());
         std::thread::sleep(std::time::Duration::from_secs(wait));
     }
     let now = botmop::now();
@@ -1477,6 +1483,8 @@ fn discard(cli: &Cli, id: &str) -> Result<()> {
             "Permanently delete the copy in {}, including any edits. No undo.",
             console::human_path(&dir.join(id))
         );
+    } else if receipt.untouched(&dir) {
+        println!("Nothing was moved. This only closes {id}.");
     } else if receipt.output.is_some() {
         println!("Botmop has no copy left to restore. Look for {id} in Trash if you need it.");
     } else {
@@ -1488,11 +1496,31 @@ fn discard(cli: &Cli, id: &str) -> Result<()> {
         return Ok(());
     }
     let mut j = Journal::open(dir)?;
+    // A cleanup may have moved it, or someone may have asked for it back, while
+    // the person decided. They agreed only to what they saw.
+    let now = j.data.receipts.iter().find(|r| r.id == id);
+    let agreed = now.map(|r| maintenance::agreed(&j.dir, receipt, left, r));
+    ensure!(
+        agreed.transpose()?.unwrap_or(false),
+        "{id} changed while you decided. Nothing was deleted"
+    );
     let shown = Shown::here(false, cli.plain || cli.no_motion);
-    live::work(shown, &format!("Deleting {id}"), &Arc::default(), || {
+    let (doing, done) = match left {
+        true => ("Deleting", "Discarded"),
+        false => ("Closing", "Closed"),
+    };
+    live::work(shown, &format!("{doing} {id}"), &Arc::default(), || {
         maintenance::discard(&mut j, id, &System, botmop::now())
     })?;
-    write_log(&[format!("Discarded {id}")], false)
+    let mut log = vec![format!("{done} {id}")];
+    let closed = j.data.receipts.iter().find(|r| r.id == id);
+    let kept = closed.and_then(|r| copies::of(&j.dir, r).ok().flatten());
+    if !left && kept.is_some_and(|copy| copy.handed()) {
+        log.push(format!(
+            "Some local files changed or went since. Put back the missing ones with botmop restore {id}"
+        ));
+    }
+    write_log(&log, false)
 }
 /// Say when Botmop last ran and what it skipped or couldn't do.
 fn last_run(state: &journal::State, check: Option<&Check>) {
@@ -1534,7 +1562,7 @@ fn with_shell(
         Ok(found.repos)
     };
     let mut shell = commands::Shell {
-        out: &mut io::stdout(),
+        out: &mut print::Out,
         json: cli.json,
         terminal: tty(),
         live: Shown::here(cli.json, cli.plain || cli.no_motion),
@@ -1573,7 +1601,7 @@ fn execute(cli: Cli) -> Result<()> {
     );
     match &cli.cmd {
         Some(Cmd::Completions { shell }) => {
-            clap_complete::generate(*shell, &mut Cli::command(), "botmop", &mut io::stdout());
+            clap_complete::generate(*shell, &mut Cli::command(), "botmop", &mut print::Out);
             Ok(())
         }
         Some(Cmd::Config {
@@ -1775,7 +1803,8 @@ fn execute(cli: Cli) -> Result<()> {
                     console::human_path(&r.source())
                 );
                 if r.phase == journal::Phase::Staged {
-                    println!("         Undo before {}", console::date(r.changed + UNDO));
+                    let due = r.due(botmop::now(), &Awake::now());
+                    println!("         Undo before {}", console::date(due));
                 }
                 if r.phase == journal::Phase::Trashed {
                     println!("         macOS Trash  ·  botmop restore {}", r.id);
@@ -1834,6 +1863,13 @@ fn execute(cli: Cli) -> Result<()> {
                     let left = dir.join(&r.id);
                     if !disk::vacant(&left) {
                         println!("         Review {}", console::human_path(&left));
+                    }
+                    if r.untouched(&dir) {
+                        println!(
+                            "         Nothing was moved. Close it with botmop discard {}",
+                            r.id
+                        );
+                        continue;
                     }
                     if !disk::vacant(&left) || r.phase == journal::Phase::Intent || r.in_place() {
                         println!("         Put it back with botmop restore {}", r.id);
@@ -1900,7 +1936,11 @@ fn execute(cli: Cli) -> Result<()> {
     }
 }
 fn main() {
-    if let Err(e) = execute(Cli::parse()) {
+    let mut ended = execute(Cli::parse());
+    if let (Ok(()), Some(e)) = (&ended, print::failed()) {
+        ended = Err(anyhow::anyhow!("not all of the text was written: {e}"));
+    }
+    if let Err(e) = ended {
         if e.downcast_ref::<io::Error>()
             .is_some_and(|x| x.kind() == io::ErrorKind::BrokenPipe)
         {

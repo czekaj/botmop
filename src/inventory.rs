@@ -712,23 +712,34 @@ pub(crate) fn worktree(
             progress::file();
         }
         enter(&mut stack, rel, m.is_dir());
-        // A repository inside the worktree holds work that Botmop can't see,
-        // unless a build tool keeps it in a folder that is checked as a
-        // whole, as SwiftPM does with a dependency. Whether the folder passes
-        // that check is settled below.
-        let repository = rel.ends_with(".git") && e.depth() > 1;
-        let fetched = stack.last().filter(|(dir, kind)| {
-            let below = rel.strip_prefix(dir).ok();
-            repository && below.is_some_and(|below| kind.repository(below))
-        });
-        if m.dev() != t.root_id.dev || !disk::valid_path(rel) || (repository && fetched.is_none()) {
+        if m.dev() != t.root_id.dev || !disk::valid_path(rel) {
             reasons.push("incomplete".to_string());
             if m.is_dir() {
                 walk.skip_current_dir()
             }
             continue;
         }
-        lenders.extend(fetched.cloned());
+        // A repository inside the worktree holds work that Botmop can't see,
+        // unless a build tool keeps it in a folder that is checked as a
+        // whole, as SwiftPM does with a dependency. Whether the folder passes
+        // that check is settled below. The worktree's own `.git` comes first.
+        if rel != Path::new(".git") && git::repository(p) {
+            let kept = |(dir, kind): &&(PathBuf, Kind)| {
+                let below = rel.strip_prefix(dir);
+                below.is_ok_and(|below| kind.repository(below))
+            };
+            if let Some(folder) = stack.last().filter(kept) {
+                lenders.extend([folder.clone()]);
+            } else {
+                reasons.push(git::NESTED.into());
+                if rel.ends_with(".git") {
+                    if m.is_dir() {
+                        walk.skip_current_dir()
+                    }
+                    continue;
+                }
+            }
+        }
         let changed = if m.is_dir() {
             state.changed(&m)
         } else {
@@ -774,7 +785,7 @@ pub(crate) fn worktree(
         if checked.values().all(|found| matches!(found, Ok((_, None)))) {
             whole = owned;
         } else {
-            reasons.insert(walked, "incomplete".into());
+            reasons.insert(walked, git::NESTED.into());
         }
     }
     reasons.dedup();
