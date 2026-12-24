@@ -14,7 +14,7 @@ use botmop::{
     git::{Owner, Tree},
     inventory::Row,
     job::{Job, Kind},
-    journal::{Auto, Journal, Project, Receipt, Waiting},
+    journal::{self, Auto, Journal, Project, Receipt, Waiting},
     maintenance::{self, Back, Goes, Looked, Step},
     policy::{self, DAY},
     progress::{self as work, Progress, Size, State},
@@ -533,8 +533,10 @@ impl Automatic {
             {
                 self.looked = Instant::now();
                 let old = self.facts.read.elapsed() > Duration::from_secs(30);
-                // A cleanup that runs changes what there is to undo.
-                if old || self.facts.running || stamp(&self.world.dir) != self.facts.stamp {
+                // What can be deleted now depends on another command.
+                let busy = self.on() && journal::busy(&self.world.dir);
+                let other = busy != self.facts.running;
+                if old || other || stamp(&self.world.dir) != self.facts.stamp {
                     self.facts = Facts::read(&self.world)?;
                 }
             }
@@ -1087,7 +1089,7 @@ impl Automatic {
                         (Some(undoing), _) => Some(format!("Bringing back {}", undoing.name)),
                         (_, said) => said.clone(),
                     };
-                    work.draw(f, area, t, place, undo, motion)
+                    work.draw(f, area, t, place, (&self.facts.state, undo), motion)
                 }
             }
             View::Ended(_) => self.draw_ended(f, area, t),
@@ -1390,19 +1392,21 @@ impl Work {
         let item = place.chosen(&self.progress).filter(|_| runs)?;
         matches!(item.state, State::Aside | State::Held).then_some(item)
     }
-    /// `undo` says how bringing one back goes.
+    /// `before` is what Botmop had written down when this began, and `undo` says
+    /// how bringing one back goes.
     fn draw(
         &self,
         f: &mut Frame,
         area: Rect,
         t: Theme,
         place: &mut Place,
-        undo: Option<String>,
+        (before, undo): (&journal::State, Option<String>),
         motion: bool,
     ) {
         // Without the line for cron, nothing starts the job.
         let job = self.job.as_ref().filter(|j| j.kind != Kind::Cron);
-        let next = job.map(|j| clock::local(clock::next(j.minute, botmop::now())).time());
+        let next = job.map(|j| clock::next(j.minute, botmop::now()));
+        let next = next.map(|at| clock::local(maintenance::goes_on(before, at)).time());
         let next = match next {
             Some(at) => format!("The rest goes on at {at}."),
             None => "The rest goes on at the next run.".into(),

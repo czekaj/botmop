@@ -828,6 +828,9 @@ pub fn check(dir: &Path, now: u64, result: &Result<maintenance::Run>) -> Check {
     };
     if let Ok(run) = result {
         check.events.clone_from(&run.log);
+        if run.stopped {
+            check.events.push(maintenance::CUT_SHORT.into());
+        }
         check.waiting.clone_from(&run.waiting);
         check.problems.clone_from(&run.problems);
     }

@@ -551,8 +551,16 @@ pub fn go_on() -> Result<()> {
     Ok(())
 }
 pub const STOPPED: &str = "stopped";
+/// The same between two worktrees, where only a look can end. Whatever moves
+/// something has to say so with `moving`, in a turn or as `unlisted` work.
+/// Its last looks are cut off otherwise.
+pub fn look_on() -> Result<()> {
+    let moving = work().is_some_and(|w| w.moving.load(Relaxed));
+    ensure!(moving || !asked(), STOPPED);
+    Ok(())
+}
 /// Run a program that only looks at something, and wait for its answer. It ends
-/// at once when a person asks to stop and `go_on` allows that.
+/// at once when a person asks to stop and `look_on` allows that.
 pub(crate) fn answer(c: &mut Command) -> Result<Output> {
     fn all(from: Option<impl Read>, _open: mpsc::Sender<()>) -> std::io::Result<Vec<u8>> {
         let mut all = vec![];
@@ -570,7 +578,7 @@ pub(crate) fn answer(c: &mut Command) -> Result<Output> {
         let err = scope.spawn(move || all(err, also));
         let mut stopped = Ok(());
         while open.recv_timeout(Duration::from_millis(100)) == Err(RecvTimeoutError::Timeout) {
-            stopped = go_on();
+            stopped = look_on();
             if stopped.is_err() {
                 kill_process_group(Pid::from_child(&child), Signal::KILL).ok();
                 break;
@@ -613,13 +621,18 @@ mod tests {
 
         let all: Arc<Progress> = Arc::default();
         let _all = show(&all);
-        let _work = share().unlisted();
         all.stop.store(true, Relaxed);
         // Its own child has the output open for as long.
-        let from = Instant::now();
-        let error = sh("sleep 60 & sleep 60").unwrap_err();
-        assert_eq!(error.to_string(), STOPPED);
-        assert!(from.elapsed() < Duration::from_secs(30));
+        let ends = || {
+            let from = Instant::now();
+            let error = sh("sleep 60 & sleep 60").unwrap_err();
+            assert_eq!(error.to_string(), STOPPED);
+            assert!(from.elapsed() < Duration::from_secs(30));
+        };
+        // Before the first worktree has its turn, and in a turn.
+        ends();
+        let _work = share().unlisted();
+        ends();
         moving();
         assert!(sh("sleep 0.3").unwrap().status.success());
     }

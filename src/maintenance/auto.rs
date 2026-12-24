@@ -17,8 +17,6 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError, atomic::AtomicUsize, mpsc};
 /// After a longer gap someone may have just come back, so the next check
 /// decides.
 const GAP: u64 = 2 * policy::HOUR;
-/// Someone who turns the setting on has just looked at the list.
-const JUST_ON: u64 = policy::HOUR / 4;
 
 /// Leaves a worktree for now, with words that say more than the code.
 #[derive(Debug)]
@@ -374,11 +372,15 @@ pub fn first(
         looked: Some(looked),
     };
     let mut out = Run::default();
-    // However this ends, the next check goes on with the rest.
-    j.data.last_run = Some(now);
     j.settle()?;
     follow(j, provider)?;
     run(j, &ctx, &mut out)?;
+    // One that stopped early can't stand in for the look that a check owes
+    // after a break.
+    out.stopped = progress::asked();
+    if !out.stopped {
+        j.data.last_run = Some(now);
+    }
     end(j, now, &mut out)?;
     Ok(out)
 }
@@ -420,13 +422,22 @@ fn follow_one(project: &mut Project, provider: &dyn Provider) {
     }
 }
 
-/// Whether the last check was recent enough to go on from. Without the setting
-/// there is nothing to wait for.
+/// Whether the last check was recent enough to go on from. Someone who turned
+/// the setting on went through the list, so the next check goes on with what
+/// that yes left. A later change to the setting doesn't count as that. Without
+/// the setting there is nothing to wait for.
 pub(super) fn steady(j: &State, now: u64) -> bool {
-    let last = j.last_run.and_then(|last| now.checked_sub(last));
-    let recent = last.is_some_and(|gap| gap <= GAP);
+    let recent = |at| now.checked_sub(at).is_some_and(|gap| gap <= GAP);
     let auto = j.auto.as_ref();
-    auto.is_none_or(|a| recent || now.saturating_sub(a.since) <= JUST_ON)
+    auto.is_none_or(|a| j.last_run.is_some_and(recent) || recent(a.since))
+}
+/// When worktrees go next, for a check that starts at `at` and every hour after
+/// that. After a break, the first one only looks.
+pub fn goes_on(j: &State, at: u64) -> u64 {
+    match steady(j, at) {
+        true => at,
+        false => at + policy::HOUR,
+    }
 }
 /// A worktree that a check has to look at.
 struct Due {

@@ -1059,7 +1059,15 @@ fn undo_stays_on_offer_while_a_run_goes_on() {
     let job = Job::load(&s.dir()).unwrap();
     s.now
         .store(clock::next(job.minute, s.now.load(Relaxed)) + 300, Relaxed);
+    s.ui.open();
     let run = open(&s.ui.world).unwrap();
+    // An open screen notices by itself.
+    let look = |s: &mut Sample| {
+        s.ui.looked = Instant::now() - Duration::from_secs(4);
+        s.ui.poll().unwrap();
+    };
+    look(&mut s);
+    s.hides(&["u undo", "Press u"]);
     let says = |s: &mut Sample, text: &str| {
         s.reopen();
         s.ui.open();
@@ -1083,9 +1091,43 @@ fn undo_stays_on_offer_while_a_run_goes_on() {
         assert!(from.elapsed() < Duration::from_secs(60), "still locked");
         std::thread::sleep(Duration::from_millis(5));
     }
+    look(&mut s);
+    s.shows(&["Press u to undo.", "u undo"]);
+}
+
+#[test]
+fn quitting_early_after_a_break_does_not_stand_in_for_a_check() {
+    let mut s = Sample::new();
+    s.turn_on();
+    let brand = s.tree("studio", "brand-colors", true);
+    // Nothing checks for days, and then someone adds a project.
+    s.at(8 * DAY);
     s.reopen();
     s.ui.open();
-    s.shows(&["Press u to undo.", "u undo"]);
+    s.press("p⏎");
+    s.shows(&["Add studio to automatic cleanup?"]);
+    let before = s.state().last_run;
+    s.gate.after(0);
+    let rows = s.rows();
+    s.ui.key(Key::Char('y'), &rows, false).unwrap();
+    s.ui.key(Key::Char('q'), &rows, false).unwrap();
+    s.gate.open();
+    assert_eq!(s.settle(), Flow::Quit);
+    assert!(before.is_some() && s.state().last_run == before);
+    assert_eq!(s.state().auto.unwrap().projects.len(), 2);
+    // The first check after the break only looks, and the screen knows that.
+    let job = Job::load(&s.dir()).unwrap();
+    let next = clock::next(job.minute, s.now.load(Relaxed));
+    let said = s.ui.farewell().unwrap();
+    let text = format!(
+        "1 is left. It goes on at {}.",
+        clock::local(next + HOUR).time()
+    );
+    assert!(said.contains(&text), "{said}");
+    s.hourly();
+    assert!(brand.exists() && s.state().receipts[0].phase == Phase::Staged);
+    s.hourly();
+    assert!(!brand.exists() && s.state().receipts[0].phase == Phase::Removed);
 }
 
 #[test]
