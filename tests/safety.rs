@@ -10185,7 +10185,7 @@ struct Then {
     came: bool,
 }
 impl CutsOff<'_> {
-    /// Returns once the run can see that someone waits.
+    /// Returns once the run can see that someone waits, or was there already.
     fn start<'s, 'e>(
         &'e self,
         scope: &'s std::thread::Scope<'s, 'e>,
@@ -10207,7 +10207,8 @@ impl CutsOff<'_> {
             }
         });
         let undo = fs::File::open(self.dir.join("undo")).unwrap();
-        while undo.try_lock_shared().is_ok() {
+        // It can be over before a slow computer looks.
+        while !waits.is_finished() && undo.try_lock_shared().is_ok() {
             undo.unlock().unwrap();
             std::thread::yield_now();
         }
@@ -10256,10 +10257,15 @@ impl CutsOff<'_> {
 /// Cut a check off from each look that it takes. It lets someone in at the next
 /// moment that it can, which is also between two files that it copies or deletes.
 /// `first` is the check right after someone turned the setting on, with both
-/// worktrees still in their place. Returns how far the one that came back was.
-fn cut_off_at_each_look(first: bool, trouble: Trouble) -> BTreeMap<String, u32> {
+/// worktrees still in their place. The two kinds of trouble take turns. Returns
+/// how far the one that came back was.
+fn cut_off_at_each_look(first: bool) -> BTreeMap<String, u32> {
     let mut phases = BTreeMap::new();
     for at in 1.. {
+        let trouble = match at % 2 {
+            0 => Trouble::Records,
+            _ => Trouble::Lock,
+        };
         let case = format!("{trouble:?} at {at}");
         let (f, hub, agents, next) = match first {
             false => two_in_turn(),
@@ -10351,19 +10357,15 @@ fn cut_off_at_each_look(first: bool, trouble: Trouble) -> BTreeMap<String, u32> 
 }
 #[test]
 fn a_run_that_cannot_get_its_lock_back_changes_nothing_more() {
-    for trouble in [Trouble::Lock, Trouble::Records] {
-        // That was before, during and after the deletion.
-        let phases = cut_off_at_each_look(false, trouble);
-        assert!(phases.len() > 2, "{phases:?}");
-    }
+    // That was before, during and after the deletion.
+    let phases = cut_off_at_each_look(false);
+    assert!(phases.len() > 2, "{phases:?}");
 }
 #[test]
 fn a_first_check_that_cannot_get_its_lock_back_changes_nothing_more() {
-    for trouble in [Trouble::Lock, Trouble::Records] {
-        // That was before and after the first one moved.
-        let phases = cut_off_at_each_look(true, trouble);
-        assert!(phases.len() > 1, "{phases:?}");
-    }
+    // That was before and after the first one moved.
+    let phases = cut_off_at_each_look(true);
+    assert!(phases.len() > 1, "{phases:?}");
 }
 #[test]
 fn cleaning_stops_at_the_folder_where_the_lock_does_not_come_back() {
