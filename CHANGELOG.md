@@ -6,6 +6,7 @@
 - Restore thousands of local folders without slowing down. Each new folder used to take longer than the one before. A folder also gets its own settings back when restore was stopped just as it made it.
 - Get a worktree back when its scheduled removal stops partway. It used to stay set aside as “Held”, and the log didn’t say how to bring it back. Botmop now puts it back in its folder and names the builds and packages that had begun to go. When something else is in that folder, the log and `botmop status` say so and give you the command, such as `botmop restore R000001`.
 - Use a removed worktree’s path again without its last session in the way. A session that started just before the removal used to hold every new worktree there until you ran `botmop clear-sessions`.
+- Let a finished worktree go when its `node_modules/.cache` holds a link to a shared folder. Projects put one there to share a browser download between checkouts, and it used to keep the worktree and its install. Botmop deletes only the link and never opens what it points to, so the shared folder stays as it is. A link that leaves the install from any other place still keeps it.
 
 ## 0.3.18
 

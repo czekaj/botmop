@@ -183,6 +183,14 @@ fn relative(to: &Path) -> bool {
         })
 }
 
+/// Whether this is right inside `.cache`, by its path from an install. A
+/// project's scripts link from there to what several checkouts share, such as
+/// a browser download, so a link in this place may lead anywhere. Botmop never
+/// opens what it points to and deletes only the link.
+pub(crate) fn shortcut(rel: &Path) -> bool {
+    rel.parent() == Some(Path::new(".cache"))
+}
+
 /// Matches the digest a manifest records for the same contents.
 pub fn digest(path: &Path) -> Result<String> {
     let (dir, name) = parent(path)?;
@@ -712,7 +720,10 @@ fn walk(
         if m.is_symlink() {
             let (dir, name) = walk.parent(rel)?;
             let to = link(dir, name)?;
-            ensure!(checkout || relative(&to), "unsafe entry in manifest");
+            ensure!(
+                checkout || relative(&to) || shortcut(rel),
+                "unsafe entry in manifest"
+            );
             digest = format!("link to {}", to.display());
             target = Some(to);
         } else if m.is_file() && m.nlink() > 1 {

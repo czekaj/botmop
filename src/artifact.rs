@@ -38,8 +38,8 @@ impl Kind {
     pub fn download(self) -> bool {
         matches!(self, Self::Npm | Self::Browsers)
     }
-    /// Whether the tool makes links of its own in the folder. Only pnpm's
-    /// leave it, and its check says where each one goes.
+    /// Whether the tool makes links of its own in the folder. Of those, only
+    /// pnpm's leave it, and its check says where each one goes.
     fn links(self) -> bool {
         self.download() || self == Self::Swift
     }
@@ -254,10 +254,12 @@ fn contents(
         "unsafe_entry"
     );
     // pnpm links a project's packages from the workspace's install, and its
-    // check says where each link may go. Every other link stays inside.
+    // check says where each link may go. Every other link stays inside, except
+    // one that a project keeps in the install's `.cache`.
     let inside = |e: &Entry| {
         let to = e.link.as_ref();
         to.is_none_or(|to| disk::resolve(&e.relative, to).is_some())
+            || kind == Kind::Npm && disk::shortcut(&e.relative)
     };
     ensure!(
         pnpm.is_some() || m.entries.iter().all(inside),
@@ -1127,7 +1129,9 @@ fn npm(t: &Tree, pkg: &Path, root: &Path, meta: &Value, m: &Manifest) -> Result<
             continue;
         }
         if let Some(target) = &e.link {
-            command(e, target, pkgs).context("unsafe_entry")?;
+            if !disk::shortcut(&e.relative) {
+                command(e, target, pkgs).context("unsafe_entry")?;
+            }
             continue;
         }
         if typescript(root, e) || leftover(t, pkg, root, meta, e)? {

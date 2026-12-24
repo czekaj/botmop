@@ -1474,6 +1474,146 @@ fn real_npm_installs_are_restored_from_trash_and_then_cleaned() {
         assert!(f.tree.path.join("package-lock.json").is_file());
     }
 }
+/// A project's script links `node_modules/.cache` to a browser that all of its
+/// checkouts share. Returns that shared folder.
+fn linked_browser(f: &Fixture, install: &str) -> PathBuf {
+    let shared = f.tree.repo.parent().unwrap().join("shared/ms-playwright");
+    let browser = shared.join("chromium-1234");
+    fs::create_dir_all(&browser).unwrap();
+    fs::write(browser.join("INSTALLATION_COMPLETE"), "").unwrap();
+    fs::write(browser.join("chrome"), "a browser").unwrap();
+    let cache = f.tree.path.join(install).join(".cache");
+    fs::create_dir_all(&cache).unwrap();
+    symlink(&shared, cache.join("shared-playwright")).unwrap();
+    shared
+}
+#[test]
+fn a_finished_worktree_goes_with_its_link_to_a_shared_browser_folder() {
+    let Some(mut f) = Fixture::real("app", &["node_modules"]) else {
+        return;
+    };
+    let shared = linked_browser(&f, "node_modules");
+    let before = everything(&shared);
+    let link = f.tree.path.join("node_modules/.cache/shared-playwright");
+    // The rule set it aside after its quiet period. Undo brings all of it back.
+    let provider = f.retire();
+    assert!(disk::vacant(&f.tree.path));
+    maintenance::restore(&mut f.j, "R000001", f.now + DAY).unwrap();
+    assert_eq!(fs::read_link(&link).unwrap(), shared);
+    assert!(link.join("chromium-1234/chrome").is_file());
+    f.j.data.pins.clear();
+    assert_eq!(f.install_reason("node_modules"), "ready");
+
+    let start = f.now + 2 * DAY;
+    for i in 0..=26 {
+        maintenance::run(&mut f.j, &Idle, &provider, start + i * HOUR).unwrap();
+    }
+    assert_eq!(f.j.data.receipts[1].phase, Phase::Removed);
+    assert!(disk::vacant(&f.tree.path) && disk::vacant(&f.j.stage("R000002")));
+    assert_eq!(everything(&shared), before);
+    maintenance::restore(&mut f.j, "R000002", f.now + 5 * DAY).unwrap();
+    assert!(f.tree.path.join("package-lock.json").is_file());
+
+    // A person's own removal of a worktree leaves the shared folder too.
+    let mut f = Fixture::real("app", &["node_modules"]).unwrap();
+    let shared = linked_browser(&f, "node_modules");
+    let base = ["update-ref", "refs/remotes/origin/main", "agent/fix"];
+    git(&f.tree.repo, &base);
+    let plan = f.review().unwrap();
+    maintenance::remove_checkout(&mut f.j, plan, &Idle, f.now).unwrap();
+    assert!(disk::vacant(&f.tree.path));
+    assert_eq!(everything(&shared).len(), before.len());
+}
+#[test]
+fn cleaning_an_install_deletes_its_link_to_a_shared_browser_folder_only() {
+    let clean = |f: &mut Fixture, install: &str, method| {
+        let outputs = f.downloads().outputs.into_iter();
+        let mut found = outputs.filter(|o| o.path == Path::new(install));
+        let target = found.next().unwrap().target.unwrap();
+        let bin = Bin(f.tree.repo.clone());
+        maintenance::clean(&mut f.j, &[target], method, 3, &bin, f.now).unwrap()
+    };
+    let install = "packages/web/node_modules";
+    for (fixture, install) in [
+        (Fixture::real("app", &["node_modules"]), "node_modules"),
+        (Fixture::pnpm(), install),
+        (Fixture::shared(), install),
+    ] {
+        let Some(mut f) = fixture else {
+            return;
+        };
+        let shared = linked_browser(&f, install);
+        let before = everything(&shared);
+        let root = f.tree.path.join(install);
+        assert_eq!(f.install_reason(install), "ready");
+        let log = clean(&mut f, install, Method::Trash);
+        assert!(disk::vacant(&root), "{log:?}");
+        maintenance::restore(&mut f.j, "R000001", f.now).unwrap();
+        let link = root.join(".cache/shared-playwright");
+        assert_eq!(fs::read_link(&link).unwrap(), shared);
+
+        f.j.data.pins.clear();
+        let log = clean(&mut f, install, Method::Permanent);
+        assert!(disk::vacant(&root), "{log:?}");
+        assert_eq!(everything(&shared), before);
+    }
+}
+#[test]
+fn a_link_that_leaves_an_install_from_any_other_place_still_keeps_it() {
+    let web = "packages/web/node_modules";
+    for (fixture, install, package) in [
+        (
+            Fixture::real("app", &["node_modules"]),
+            "node_modules",
+            "vite",
+        ),
+        (Fixture::pnpm(), "node_modules", ".pnpm"),
+        (Fixture::pnpm(), web, ".bin"),
+    ] {
+        let Some(f) = fixture else {
+            return;
+        };
+        let shared = linked_browser(&f, install);
+        let root = f.tree.path.join(install);
+        for place in [
+            "shared-playwright".into(),
+            ".bin/shared-playwright".into(),
+            ".cache/deep/shared-playwright".into(),
+            format!("{package}/.cache/shared-playwright"),
+        ] {
+            let link = root.join(&place);
+            let above = link.parent().unwrap();
+            let made = !above.exists();
+            fs::create_dir_all(above).unwrap();
+            for target in [&*shared, Path::new("../../../../../shared/ms-playwright")] {
+                symlink(target, &link).unwrap();
+                let reason = f.install_reason(install);
+                assert_ne!(reason, "ready", "{install} {place}");
+                fs::remove_file(&link).unwrap();
+            }
+            if made {
+                fs::remove_dir(above).unwrap();
+            }
+        }
+        assert_eq!(f.install_reason(install), "ready");
+        // Names that mean credentials or local data stay, as anywhere else.
+        symlink(&shared, root.join(".cache/secrets")).unwrap();
+        assert_eq!(f.install_reason(install), "sensitive_file");
+        fs::remove_file(root.join(".cache/secrets")).unwrap();
+        // The whole folder can't be such a link.
+        fs::remove_file(root.join(".cache/shared-playwright")).unwrap();
+        fs::remove_dir(root.join(".cache")).unwrap();
+        symlink(&shared, root.join(".cache")).unwrap();
+        assert_ne!(f.install_reason(install), "ready");
+    }
+    // Only an install has such a place.
+    let f = Fixture::new();
+    f.site();
+    assert_eq!(f.reason("dist"), "ready");
+    fs::create_dir(f.tree.path.join("dist/.cache")).unwrap();
+    symlink("/bin", f.tree.path.join("dist/.cache/shared")).unwrap();
+    assert_eq!(f.reason("dist"), "unsafe_entry");
+}
 /// The installs in the sample pnpm workspace, with what their checks say.
 fn pnpm_installs(f: &Fixture) -> Vec<(String, String)> {
     let row = f.downloads();
