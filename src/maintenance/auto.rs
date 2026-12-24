@@ -362,11 +362,12 @@ pub fn first(
         j.data.last_run.is_none_or(|last| last <= now),
         "clock moved backwards, review held receipts"
     );
+    j.settle()?;
     let _shown = progress::show(&looked.progress);
     looked.progress.counts_from(now);
     let host = WithoutApps(host);
     let ctx = Contexts {
-        initial: host.snapshot(),
+        initial: j.apart(|_| host.snapshot())?,
         processes: &host,
         provider,
         now,
@@ -375,6 +376,7 @@ pub fn first(
     let mut out = Run::default();
     // However this ends, the next check goes on with the rest.
     j.data.last_run = Some(now);
+    j.settle()?;
     follow(j, provider)?;
     run(j, &ctx, &mut out)?;
     end(j, now, &mut out)?;
@@ -395,11 +397,14 @@ pub(super) fn end(j: &mut Journal, now: u64, out: &mut Run) -> Result<()> {
 /// This comes first in a check, so what is in its undo hour goes by the new
 /// ones too.
 pub(super) fn follow(j: &mut Journal, provider: &dyn Provider) -> Result<()> {
-    let Some(auto) = &mut j.data.auto else {
+    let Some(auto) = &j.data.auto else {
         return Ok(());
     };
-    for project in &mut auto.projects {
-        follow_one(project, provider);
+    let mut projects = auto.projects.clone();
+    let look = |_: &State| projects.iter_mut().for_each(|p| follow_one(p, provider));
+    j.apart(look)?;
+    if let Some(auto) = &mut j.data.auto {
+        auto.projects = projects;
     }
     j.save()
 }
@@ -435,41 +440,22 @@ pub(super) fn run(j: &mut Journal, ctx: &Contexts<'_>, out: &mut Run) -> Result<
     let Some(auto) = j.data.auto.clone() else {
         return Ok(());
     };
-    let mut all = vec![];
-    for project in &auto.projects {
-        let rule = auto.rule(project);
-        let listed = rule.valid().and_then(|_| git::list(&rule.repo));
-        let trees = match listed {
-            Ok(listed) => listed.collect::<Vec<_>>(),
-            Err(e) => {
-                out.problems.push(unlisted(project, &e));
-                continue;
-            }
-        };
-        let main_chat = in_main(&ctx.initial.chats, &project.repo, &trees, ctx.now);
-        for tree in trees {
-            match tree {
-                Ok(tree) if rule.covers(&tree) && !tree.path.starts_with(&j.dir) => all.push(Due {
-                    rule: rule.clone(),
-                    tree,
-                    main_chat,
-                }),
-                Ok(_) => {}
-                Err(e) => out.log.push(e.to_string()),
-            }
-        }
-    }
+    let dir = j.dir.clone();
+    let all = j.apart(|_| covered(&auto, &dir, ctx, out))?;
     match ctx.looked {
-        Some(looked) => chosen(j, ctx, looked, all, out),
+        Some(looked) => chosen(j, ctx, looked, all, out)?,
         None => {
             let steady = steady(&j.data, ctx.now);
             progress::list(all.iter().map(|due| Item::tree(&due.tree)));
             for (i, due) in all.iter().enumerate() {
+                j.make_way()?;
                 if j.off_asked() {
                     return Ok(());
                 }
                 let turn = progress::turn(&due.tree, None);
-                let ready = look(&j.data, &due.rule, &due.tree, due.main_chat, &ctx.seen());
+                let look =
+                    |state: &State| look(state, &due.rule, &due.tree, due.main_chat, &ctx.seen());
+                let ready = j.apart(look)?;
                 let ready = ready.and_then(|ready| {
                     ensure!(steady, "next_check");
                     Ok(ready)
@@ -488,6 +474,34 @@ pub(super) fn run(j: &mut Journal, ctx: &Contexts<'_>, out: &mut Run) -> Result<
         }
     }
     Ok(())
+}
+/// Every worktree that the setting covers.
+fn covered(auto: &Auto, dir: &Path, ctx: &Contexts<'_>, out: &mut Run) -> Vec<Due> {
+    let mut all = vec![];
+    for project in &auto.projects {
+        let rule = auto.rule(project);
+        let listed = rule.valid().and_then(|_| git::list(&rule.repo));
+        let trees = match listed {
+            Ok(listed) => listed.collect::<Vec<_>>(),
+            Err(e) => {
+                out.problems.push(unlisted(project, &e));
+                continue;
+            }
+        };
+        let main_chat = in_main(&ctx.initial.chats, &project.repo, &trees, ctx.now);
+        for tree in trees {
+            match tree {
+                Ok(tree) if rule.covers(&tree) && !tree.path.starts_with(dir) => all.push(Due {
+                    rule: rule.clone(),
+                    tree,
+                    main_chat,
+                }),
+                Ok(_) => {}
+                Err(e) => out.log.push(e.to_string()),
+            }
+        }
+    }
+    all
 }
 impl Contexts<'_> {
     fn seen(&self) -> Seen<'_> {
@@ -528,6 +542,12 @@ fn take(
         }
         Err(e) => e,
     };
+    if e.to_string() == BROUGHT_BACK {
+        out.log.push(finish_undo(j, taken, ctx.now));
+        out.waiting.push(Waiting::new(t, &anyhow::anyhow!("kept")));
+        turn.end(Fate::Back);
+        return true;
+    }
     if j.data.receipts.len() > taken {
         // It was already on its way.
         out.log.push(undo(j, taken, Some(&e), ctx.now));
@@ -549,7 +569,13 @@ const LOOKERS: usize = 3;
 /// Set aside what a person said yes to, in the order of their list. A look
 /// takes a while and changes nothing, so some of them go on at the same time.
 /// Only one worktree moves at a time.
-fn chosen(j: &mut Journal, ctx: &Contexts<'_>, looked: &Looked, all: Vec<Due>, out: &mut Run) {
+fn chosen(
+    j: &mut Journal,
+    ctx: &Contexts<'_>,
+    looked: &Looked,
+    all: Vec<Due>,
+    out: &mut Run,
+) -> Result<()> {
     let place = |due: &Due| {
         let id = due.tree.id();
         looked.goes.iter().position(|g| g.tree.id() == id)
@@ -563,18 +589,22 @@ fn chosen(j: &mut Journal, ctx: &Contexts<'_>, looked: &Looked, all: Vec<Due>, o
     for (_, due) in others {
         // Nobody saw one that is new. One that a person kept says so.
         let known = looked.waits.get(&due.tree.id()).cloned();
-        out.waiting.push(known.unwrap_or_else(|| {
+        let look = |state: &State| {
             if progress::asked() {
                 return Waiting::later(&due.tree);
             }
             let _look = progress::share().unlisted();
-            let ready = look(&j.data, &due.rule, &due.tree, due.main_chat, &ctx.seen());
+            let ready = look(state, &due.rule, &due.tree, due.main_chat, &ctx.seen());
             let e = ready.err().unwrap_or(anyhow::anyhow!("not_listed"));
             match e.to_string() == progress::STOPPED {
                 true => Waiting::later(&due.tree),
                 false => Waiting::new(&due.tree, &e),
             }
-        }));
+        };
+        out.waiting.push(match known {
+            Some(known) => known,
+            None => j.apart(look)?,
+        });
     }
     let rest = |from: usize| list[from..].iter().map(|due| Waiting::later(&due.tree));
     let note = |j: &Journal, out: &Run, from: usize| {
@@ -602,6 +632,7 @@ fn chosen(j: &mut Journal, ctx: &Contexts<'_>, looked: &Looked, all: Vec<Due>, o
     let (tx, looks) = mpsc::channel();
     let mut done = 0;
     let mut early = BTreeMap::new();
+    let mut result = Ok(());
     std::thread::scope(|scope| {
         // Also ends the other threads when this one panics.
         let over = Over(&line);
@@ -652,9 +683,14 @@ fn chosen(j: &mut Journal, ctx: &Contexts<'_>, looked: &Looked, all: Vec<Due>, o
                 if let Some(ready) = early.remove(&i) {
                     break Some(ready);
                 }
-                match looks.recv() {
-                    Ok((at, ready)) => drop(early.insert(at, ready)),
-                    Err(_) => break None,
+                match j.apart(|_| looks.recv()) {
+                    Ok(Ok((at, ready))) => drop(early.insert(at, ready)),
+                    Ok(Err(_)) => break None,
+                    Err(e) => {
+                        result = Err(e);
+                        looked.progress.stop.store(true, Relaxed);
+                        break None;
+                    }
                 }
             };
             let Some(ready) = ready else { break };
@@ -681,6 +717,7 @@ fn chosen(j: &mut Journal, ctx: &Contexts<'_>, looked: &Looked, all: Vec<Due>, o
             }
         }
     }
+    result
 }
 /// Holds back the looks that are too far ahead of the worktree that moves.
 struct Line {
@@ -788,10 +825,9 @@ pub(super) fn undo(j: &mut Journal, i: usize, why: Option<&anyhow::Error>, now: 
 /// one back also keeps it from then on. This doesn't, so the setting can take
 /// it again later.
 pub fn put_back(j: &mut Journal, i: usize, now: u64) -> Result<()> {
-    let r = &j.data.receipts[i];
-    let (id, tree) = (r.id.clone(), r.tree.id());
+    let tree = j.data.receipts[i].tree.id();
     let kept = j.data.pins.contains(&tree);
-    let result = restore(j, &id, now);
+    let result = put_in_place(j, i, now);
     // It can be back without all of its local files. The next check goes on.
     let back = j.data.receipts[i].phase == Phase::Restored;
     if back && !kept && j.data.pins.remove(&tree) {
@@ -805,6 +841,8 @@ pub fn put_back(j: &mut Journal, i: usize, now: u64) -> Result<()> {
 pub fn hand_over(j: &mut Journal, rules: &BTreeSet<String>, now: u64) -> Vec<String> {
     let mut held = vec![];
     for i in 0..j.data.receipts.len() {
+        // What went wrong here shows when this saves something.
+        j.make_way().ok();
         let r = &j.data.receipts[i];
         let grant = r.retirement.as_ref().and_then(|r| r.grant.as_ref());
         if r.pending() && grant.is_some_and(|id| rules.contains(id)) {
@@ -824,6 +862,7 @@ pub fn turn_off(j: &mut Journal, now: u64) -> Result<Vec<String>> {
     let all = j.data.receipts.iter().filter(|r| back(r));
     progress::list(all.map(|r| Item::new(&r.tree, r.bytes.unwrap_or(0), Size::default())));
     for i in 0..j.data.receipts.len() {
+        j.make_way()?;
         let r = &j.data.receipts[i];
         if r.auto() && (r.pending() || copies::unfinished(&j.dir, r)) {
             // One that can't go back stays aside for `botmop restore`.

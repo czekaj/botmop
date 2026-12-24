@@ -486,6 +486,17 @@ impl Drop for Turn {
     }
 }
 
+/// Someone brought this one back, though it was set aside before.
+pub(crate) fn back(tree: &Tree) {
+    let Some(here) = here() else { return };
+    for item in held(&here.all.items).iter_mut() {
+        let same = item.tree.admin_id == tree.admin_id && item.rel.is_none();
+        if same && matches!(item.state, State::Aside | State::Held) {
+            item.state = State::Back;
+        }
+    }
+}
+
 /// Say what comes next for this thread's worktree.
 pub fn step(step: Step) {
     let Some(work) = work() else { return };

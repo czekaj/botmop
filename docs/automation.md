@@ -17,7 +17,9 @@ Botmop can remove finished Codex and Claude Code worktrees by itself. Your branc
 - **Leave the screen** with Esc. The work goes on, and `a` brings the list back.
 - **Stop early** with `q` or by closing the window. Botmop finishes the worktree it is moving. The rest stays in place, and the next hourly run goes on with it.
 
-Botmop deletes what it set aside an hour or two later. Press `u` until then to bring it back. While an hourly run or another Botmop command is at work, undo waits until it ends.
+Botmop deletes what it set aside an hour or two later. Press `u` until then to bring it back. That works at any time, also while Botmop is at work. It goes on without that worktree and keeps it from then on.
+
+**If Botmop is already deleting the worktree**, `u` stops that. Your commits and [local files](safety.md#local-files) come back, and Botmop says which folders are missing, such as packages to install again.
 
 **After that, it checks every hour.** A worktree goes when its work is merged, no chat or program uses it and it was quiet for three days. Press `+` in step 3 for more days.
 
@@ -31,7 +33,7 @@ Press `a` again.
 
 | Key | What it does |
 | --- | --- |
-| `u` | Bring back the selected worktree, or all that were just moved aside |
+| `u` | Bring back the selected worktree, or all that were just moved aside, also while Botmop is at work |
 | Tab | Switch between what was removed and what waits |
 | Space | Keep a worktree that waits, or let it go after all |
 | `p` | Change the projects |
@@ -50,7 +52,7 @@ Press `a` again.
 
 **A chat without a record can lose its folder.** This takes a chat that left no record and sat idle for three days in a worktree that meets everything else. Its work was merged, the branch stays and `u` brings the folder back.
 
-**The background job** runs through launchd on macOS or systemd on Linux. On a Linux system without systemd, the screen shows one line to add with `crontab -e`, and to delete there when you turn cleanup off.
+**The background job** runs through launchd on macOS or systemd on Linux. It lets your other programs go first. When a new version needs another job, the next run replaces it. On a Linux system without systemd, the screen shows one line to add with `crontab -e`, and to delete there when you turn cleanup off.
 
 ## Move over from rules and session hooks
 

@@ -118,14 +118,19 @@ pub fn result(items: &[Item]) -> String {
         0 => String::new(),
         n => format!(" · {n} couldn't go back"),
     };
+    let back = match some(|s| matches!(s, State::Back)).count() {
+        0 => String::new(),
+        n => format!(" · {n} came back"),
+    };
     let went = match (aside.count(), items.len()) {
+        (0, _) if !back.is_empty() => "Nothing is set aside".into(),
         (0, _) => "Nothing was set aside".into(),
         (n, all) if n < all => {
             format!("Set aside {n} of {} · {}", worktrees(all), bytes(size))
         }
         (n, _) => format!("Set aside {} · {}", worktrees(n), bytes(size)),
     };
-    went + &held
+    went + &back + &held
 }
 
 /// How a command shows its progress. Only a person at a terminal needs it, and

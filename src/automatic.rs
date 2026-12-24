@@ -8,7 +8,7 @@ use botmop::{
     hooks::{self, Hooks, Settings},
     job::{self, Job, Kind, Scheduler},
     journal::{self, Auto, Check, Journal, Phase, Receipt, Rule, State, Waiting},
-    maintenance::{self, Host, Looked, Step, System},
+    maintenance::{self, Back, Host, Looked, Step, System},
     policy::{self, DAY},
     provider::{Github, Provider},
     report,
@@ -69,8 +69,7 @@ pub struct Facts {
     /// Until when Botmop keeps the local files of a removed worktree.
     pub until: BTreeMap<String, u64>,
     pub now: u64,
-    /// Another Botmop command is at work, so nothing can come back until it
-    /// ends.
+    /// Another Botmop command is at work.
     pub running: bool,
     pub stamp: Stamp,
     pub read: Instant,
@@ -650,7 +649,7 @@ pub fn deletion(facts: &Facts, aside: &[&Receipt]) -> String {
     match (times.first(), times.last()) {
         _ if going(facts, aside) => {
             let it = if staged.len() == 1 { "it" } else { "them" };
-            lines.push(format!("{BUSY} and may delete {it} now."));
+            lines.push(format!("A cleanup is running and may delete {it} now."));
         }
         (Some(None), Some(None)) => lines.push(format!("{they} deleted at the next run.")),
         (Some(None), _) => lines.push(format!("{they} deleted from the next run on.")),
@@ -671,19 +670,50 @@ pub fn deletion(facts: &Facts, aside: &[&Receipt]) -> String {
     }
     lines.join(" ")
 }
-const BUSY: &str = "Another Botmop command is at work";
 /// Whether the run that is at work now deletes some of these.
 fn going(facts: &Facts, aside: &[&Receipt]) -> bool {
     let due = |r: &&Receipt| r.phase == Phase::Staged && facts.deletion(r).is_none();
     facts.running && aside.iter().any(due)
 }
 /// How to bring them back, for a screen that takes `u` for that.
-pub fn undo(facts: &Facts, aside: &[&Receipt]) -> String {
-    match facts.running {
-        true if going(facts, aside) => String::new(),
-        true => format!(" {BUSY}. Undo once it ends."),
-        false => " Press u to undo.".into(),
+pub const UNDO: &str = " Press u to undo.";
+/// Say what someone got back. `late` is about one that was still set aside when
+/// they asked for it.
+pub fn came_back(name: &str, back: &Back, late: bool) -> String {
+    let files = match back.files {
+        0 => String::new(),
+        n => format!(" with {}", count(n, "local file", "local files")),
+    };
+    if back.before {
+        return format!("{name} is already back. Botmop keeps it from now on.");
     }
+    if let Some(branch) = &back.branch {
+        let again = "Install and build again.";
+        return match late {
+            true => format!(
+                "Too late for {name} as it was, because the cleanup had just deleted it. Botmop made it again from its last commit{files}, on branch {branch}. {again}"
+            ),
+            false => format!(
+                "Brought back {name} from its last commit{files}, on branch {branch}. {again} Botmop keeps it from now on."
+            ),
+        };
+    }
+    let mut lost: Vec<_> = back.lost.iter().map(|p| p.display().to_string()).collect();
+    if lost.len() > 3 {
+        let more = lost.len() - 2;
+        lost.truncate(2);
+        lost.push(format!("{more} more folders"));
+    }
+    if back.caches {
+        lost.push("its caches".into());
+    }
+    if !lost.is_empty() {
+        let lost = list(&lost);
+        return format!(
+            "Brought back {name}{files}, but the cleanup had begun to delete {lost}. Install and build again. Botmop keeps it from now on."
+        );
+    }
+    format!("Brought back {name}{files}. Botmop keeps it from now on.")
 }
 /// When `left` worktrees have their turn that a person stopped before that.
 pub fn rest(facts: &Facts, left: usize) -> Option<String> {

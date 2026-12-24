@@ -8,16 +8,18 @@ use crate::{
     git::{self, Owner, Tree},
     job,
     policy::{UNDO, Watch},
+    progress,
     provider::{Merge, Remote},
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::{self, DirBuilder, File, Metadata},
+    fs::{self, DirBuilder, File, Metadata, TryLockError},
     io::{Read, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -321,6 +323,9 @@ pub struct Retirement {
     /// Build and package folders that go with the worktree.
     #[serde(default)]
     pub generated: BTreeMap<PathBuf, String>,
+    /// Other caches go too, and the copy of the local files leaves them out.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub caches: bool,
     pub recovery_ref: String,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -500,11 +505,45 @@ impl State {
     }
 }
 
+/// The right to change what Botmop keeps. Only one command has it at a time.
+///
+/// A run can take a long time. It lets go whenever it only reads, and makes way
+/// between two files that it deletes, so that someone can bring a worktree back
+/// meanwhile. Three files carry the locks, and the system drops those when a
+/// command ends in any way:
+///
+/// - `lock` is the right to write. Every version of Botmop goes by it.
+/// - `run` is held for as long as a command goes on, also while it reads, so
+///   that only an undo can come in between.
+/// - `undo` is held by whoever brings something back, from before it waits for
+///   `lock`. The run sees that and makes way.
 pub struct Journal {
     pub dir: PathBuf,
     pub data: State,
-    _lock: File,
+    lock: File,
+    part: Part,
+    /// The receipt that this command works on.
+    at: Option<usize>,
+    /// The journal as this last read or wrote it.
+    seen: Option<(Identity, Stamp)>,
+    /// Why nothing may be written any more.
+    broken: Option<&'static str>,
 }
+enum Part {
+    Run { _run: File, undo: File },
+    Undo { _undo: File },
+}
+/// Ends the work on a worktree that someone brought back meanwhile.
+pub const BROUGHT_BACK: &str = "brought_back";
+/// How long an undo waits for a run to make way. The longest step of a run
+/// that can't stop halfway is Git removing a large worktree.
+const UNDO_WAITS: Duration = Duration::from_secs(if cfg!(test) { 5 } else { 60 });
+/// The same for a command that doesn't know about undo, such as an earlier
+/// Botmop.
+const OTHERS_WAIT: Duration = Duration::from_secs(3);
+const LOCK: &str = "lock";
+const RUN: &str = "run";
+const UNDO_ASKS: &str = "undo";
 pub fn location() -> Result<PathBuf> {
     let path = std::env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
@@ -643,10 +682,31 @@ pub struct Event {
     pub start: bool,
     pub at: u64,
 }
-/// Whether another Botmop command changes the journal now.
+/// Whether another Botmop command is at work now.
 pub fn busy(dir: &Path) -> bool {
-    let lock = File::open(dir.join("lock"));
+    held(dir, RUN) || held(dir, LOCK)
+}
+fn held(dir: &Path, name: &str) -> bool {
+    let lock = File::open(dir.join(name));
     lock.is_ok_and(|lock| soon(|| lock.try_lock_shared()).is_err())
+}
+/// Try to get a lock for so long. False when someone else still has it.
+fn within(time: Duration, get: impl Fn() -> std::result::Result<(), TryLockError>) -> Result<bool> {
+    let from = Instant::now();
+    loop {
+        match get() {
+            Ok(()) => return Ok(true),
+            Err(TryLockError::Error(e)) => return Err(e.into()),
+            Err(TryLockError::WouldBlock) if from.elapsed() >= time => return Ok(false),
+            Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(10)),
+        }
+    }
+}
+/// Whether an open lock is still the one that others find in the folder. Turning
+/// Botmop off for good deletes the folder.
+fn stands(dir: &Path, name: &str, lock: &File) -> bool {
+    let (open, there) = (lock.metadata(), fs::symlink_metadata(dir.join(name)));
+    matches!((open, there), (Ok(a), Ok(b)) if Identity::from(&a) == Identity::from(&b))
 }
 /// Try to get the lock a few times. Asking whether it's free takes it for a
 /// moment, and so does starting a program.
@@ -718,6 +778,12 @@ fn read(dir: &Path) -> Result<State> {
     Ok(state)
 }
 const JOURNAL: &str = "journal.json";
+const WRITING: &str = "another Botmop command is writing state";
+/// Tells one version of the journal from another. Each has its own file.
+fn version(dir: &Path) -> Option<(Identity, Stamp)> {
+    let m = fs::symlink_metadata(dir.join(JOURNAL)).ok()?;
+    Some(((&m).into(), (&m).into()))
+}
 /// The other files that Botmop keeps beside it, and one that Finder leaves.
 const FILES: [&str; 13] = [
     "last-check.json",
@@ -753,17 +819,153 @@ impl Journal {
     }
     /// Every file change needs an open journal.
     pub fn open(dir: PathBuf) -> Result<Self> {
-        prepare(&dir)?;
-        let lock = private(&dir.join("lock"))?;
-        soon(|| lock.try_lock()).context("another Botmop command is writing state")?;
-        let data = read(&dir)?;
+        loop {
+            prepare(&dir)?;
+            let run = private(&dir.join(RUN))?;
+            soon(|| run.try_lock()).context(WRITING)?;
+            let (lock, undo) = (private(&dir.join(LOCK))?, private(&dir.join(UNDO_ASKS))?);
+            let from = Instant::now();
+            loop {
+                let asked = held(&dir, UNDO_ASKS);
+                if soon(|| lock.try_lock()).is_ok() {
+                    break;
+                }
+                // Someone who brings something back is done in a moment.
+                let wait = asked || held(&dir, UNDO_ASKS);
+                ensure!(wait && from.elapsed() < UNDO_WAITS, WRITING);
+            }
+            if stands(&dir, RUN, &run) && stands(&dir, LOCK, &lock) {
+                return Self::begin(dir, lock, Part::Run { _run: run, undo });
+            }
+        }
+    }
+    /// Open the journal to bring something back. A run makes way for this, and
+    /// goes on once it's over.
+    pub fn open_to_undo(dir: PathBuf) -> Result<Self> {
+        let from = Instant::now();
+        loop {
+            prepare(&dir)?;
+            let (lock, undo) = (private(&dir.join(LOCK))?, private(&dir.join(UNDO_ASKS))?);
+            let left = || UNDO_WAITS.saturating_sub(from.elapsed());
+            // Another undo goes first.
+            ensure!(within(left(), || undo.try_lock())?, WRITING);
+            while !within(OTHERS_WAIT.min(left()), || lock.try_lock())? {
+                ensure!(held(&dir, RUN) && !left().is_zero(), WRITING);
+            }
+            if stands(&dir, UNDO_ASKS, &undo) && stands(&dir, LOCK, &lock) {
+                return Self::begin(dir, lock, Part::Undo { _undo: undo });
+            }
+        }
+    }
+    fn begin(dir: PathBuf, lock: File, part: Part) -> Result<Self> {
         let mut journal = Self {
+            data: read(&dir)?,
+            seen: version(&dir),
+            at: None,
+            broken: None,
             dir,
-            data,
-            _lock: lock,
+            lock,
+            part,
         };
         journal.receive()?;
         Ok(journal)
+    }
+    /// Do something that only reads. Someone may bring a worktree back
+    /// meanwhile, so everything that `work` saw can be out of date. This fails
+    /// when it was the worktree that the caller works on.
+    ///
+    /// Whatever changed in `data` has to be saved before, because this may read
+    /// it again.
+    pub fn apart<T>(&mut self, work: impl FnOnce(&State) -> T) -> Result<T> {
+        debug_assert!(self.saved(), "a change wasn't saved before letting go");
+        let Part::Run { undo, .. } = &self.part else {
+            return Ok(work(&self.data));
+        };
+        self.lock.unlock()?;
+        let result = work(&self.data);
+        // One that waits or is at work goes first.
+        undo.lock_shared()?;
+        self.lock.lock()?;
+        undo.unlock()?;
+        self.catch_up()?;
+        Ok(result)
+    }
+    /// Let someone who waits bring a worktree back now. As with `apart`,
+    /// everything has to be saved, and this fails when it was the worktree that
+    /// the caller works on.
+    pub fn make_way(&mut self) -> Result<()> {
+        self.usable()?;
+        if let Part::Run { undo, .. } = &self.part {
+            match undo.try_lock_shared() {
+                Ok(()) => undo.unlock()?,
+                Err(TryLockError::WouldBlock) => return self.apart(|_| ()),
+                Err(TryLockError::Error(e)) => return Err(e.into()),
+            }
+        }
+        Ok(())
+    }
+    /// Work on one receipt at a time. `apart` and `make_way` fail inside `work`
+    /// once someone brought that one back.
+    pub fn on<T>(
+        &mut self,
+        at: Option<usize>,
+        work: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        let before = std::mem::replace(&mut self.at, at);
+        let result = work(self);
+        self.at = before;
+        result
+    }
+    /// Read what an undo wrote. Nothing else can come in between, except for an
+    /// earlier Botmop, which doesn't know that a run goes on.
+    fn catch_up(&mut self) -> Result<()> {
+        self.usable()?;
+        if !stands(&self.dir, LOCK, &self.lock) {
+            self.broken = Some("Botmop's records were deleted meanwhile");
+            return self.usable();
+        }
+        let now = version(&self.dir);
+        if now == self.seen {
+            return Ok(());
+        }
+        let new = read(&self.dir)?;
+        let fixed = |s: &State| {
+            let ids: Vec<_> = s.receipts.iter().map(|r| &r.id).collect();
+            serde_json::to_vec(&(s.paused, &s.rules, &s.auto, ids))
+        };
+        if fixed(&new)? != fixed(&self.data)? {
+            self.broken = Some("The settings changed meanwhile, so the next run goes on");
+            return self.usable();
+        }
+        let old = std::mem::replace(&mut self.data, new);
+        self.seen = now;
+        for (was, is) in old.receipts.iter().zip(&self.data.receipts) {
+            if was.pending() && is.phase == Phase::Restored {
+                progress::back(&is.tree);
+            }
+        }
+        // A pin says so too, when whoever brought it back was stopped halfway.
+        let Some(mine) = self.at.map(|i| &self.data.receipts[i]) else {
+            return Ok(());
+        };
+        let pinned = |s: &State| s.pins.contains(&mine.tree.id());
+        let wanted = mine.output.is_none() && !pinned(&old) && pinned(&self.data);
+        ensure!(mine.pending() && !wanted, BROUGHT_BACK);
+        Ok(())
+    }
+    /// Whether this may still write. Without that, nothing may move either.
+    pub fn usable(&self) -> Result<()> {
+        self.broken.map_or(Ok(()), |why| bail!(why))
+    }
+    /// Save what changed in memory, if anything did.
+    pub fn settle(&mut self) -> Result<()> {
+        if self.saved() { Ok(()) } else { self.save() }
+    }
+    /// Whether the journal has everything that is in memory.
+    fn saved(&self) -> bool {
+        let same =
+            |a: &State, b: &State| serde_json::to_value(a).ok() == serde_json::to_value(b).ok();
+        read(&self.dir).is_ok_and(|saved| same(&saved, &self.data))
     }
     /// Take in sessions that started or ended since the last look.
     pub fn receive(&mut self) -> Result<()> {
@@ -785,7 +987,8 @@ impl Journal {
         self.data.auto = auto;
         self.save()
     }
-    pub fn save(&self) -> Result<()> {
+    pub fn save(&mut self) -> Result<()> {
+        self.usable()?;
         validate(&self.dir)?;
         let mut file = tempfile::NamedTempFile::new_in(&self.dir)?;
         serde_json::to_writer(&mut file, &self.data)?;
@@ -796,6 +999,7 @@ impl Journal {
         );
         file.as_file().sync_all()?;
         file.persist(self.dir.join(JOURNAL))?;
+        self.seen = version(&self.dir);
         File::open(&self.dir)?.sync_all()?;
         Ok(())
     }
@@ -847,7 +1051,7 @@ impl Journal {
                 if disk::unlink_folder(&entry.path()).is_err() {
                     left.push(entry.path());
                 }
-            } else if !["lock", JOURNAL].contains(&&*name) {
+            } else if ![LOCK, RUN, UNDO_ASKS, JOURNAL].contains(&&*name) {
                 left.push(entry.path());
             }
         }
@@ -856,7 +1060,10 @@ impl Journal {
             disk::unlink(&journal)?;
         }
         if left.is_empty() {
-            disk::unlink(&self.dir.join("lock"))?;
+            // The one that every version goes by is the last.
+            for name in [UNDO_ASKS, RUN, LOCK] {
+                disk::unlink(&self.dir.join(name))?;
+            }
             disk::unlink_folder(&self.dir)?;
         }
         Ok(left)
@@ -881,6 +1088,7 @@ impl Journal {
             self.data.version = self.data.version.max(2);
         }
         self.data.receipts.push(r);
+        self.at = Some(i);
         self.save()?;
         Ok(i)
     }

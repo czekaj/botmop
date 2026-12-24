@@ -8,7 +8,9 @@
 # seconds from the yes to the result go to the other output.
 #
 # SIZE is the share of the packages to make, in percent. With PART, someone
-# quits as soon as the screen shows that text.
+# quits as soon as the screen shows that text. With UNDO, someone brings back
+# the worktree of that name as soon as it's set aside. With LATER, a check an
+# hour later deletes what was set aside, and prints its seconds too.
 set -eu
 root=$(cd "$(dirname "$0")/../.." && pwd)
 "$root/scripts/disposable-only.sh" true
@@ -190,6 +192,14 @@ if [ -n "${PART:-}" ]; then
   # Leave partway. What is on its way arrives first.
   shows "$PART" 6000
   press q
+elif [ -n "${UNDO:-}" ]; then
+  shows "$UNDO.*Set aside" 6000
+  # The list goes from the top down, so this is one above the next.
+  press '\033[A'; shows 'u undo'; sleep 1
+  asked=$(date +%s.%N)
+  press u; shows "Brought back .*$UNDO"
+  echo "The undo took $(echo "$(date +%s.%N) $asked" | awk '{ print $1 - $2 }') seconds"
+  shows "${END:-Set aside 6 of 8}" 6000
 else
   shows "${END:-Set aside 7 of 8}" 6000
 fi
@@ -200,5 +210,12 @@ if [ -z "${PART:-}" ]; then
 fi
 exec 4>&-
 wait "$terminal" || true
+if [ -n "${LATER:-}" ]; then
+  export DEMO_LATER=$((DEMO_LATER + 3900))
+  sync
+  began=$(date +%s.%N)
+  LD_PRELOAD=$work/clock.so "$bin/botmop" run --plain
+  echo "The next check took $(echo "$(date +%s.%N) $began" | awk '{ print $1 - $2 }') seconds"
+fi
 ls "$HOME/dev"/*/.claude/worktrees
 echo "working 80 $height $(base64 -w 0 "$files/times") $(base64 -w 0 "$files/screen")" >&3

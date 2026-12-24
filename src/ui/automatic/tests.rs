@@ -365,7 +365,11 @@ fn later_it_lists_what_went_and_brings_one_back() {
     s.press("⇥");
     s.shows(&["1 commit isn't merged", "tab removed", "space keep"]);
     s.press("⇥u");
-    s.shows(&["Brought back atlas / claude/checkout."]);
+    s.shows(&[
+        "Brought back atlas / claude/checkout from its last commit with 1 local",
+        "file, on branch botmop/recover-R000001. Install and build again. Botmop",
+        "keeps it from now on.",
+    ]);
     assert_eq!(
         fs::read_to_string(checkout.join("test.log")).unwrap(),
         "passed"
@@ -567,7 +571,7 @@ fn turning_off_names_local_files_that_did_not_come_back() {
     let r = j.data.receipts[0].clone();
     let staged = j.stage(&r.id);
     let tree = git::lookup(&r.tree.repo, &staged).unwrap();
-    let saved = copies::save(&j.dir, &r.id, &tree, &|_| false, r.changed).unwrap();
+    let saved = copies::save(&j.dir, &r.id, &tree, &|_| false, r.changed, &mut || Ok(())).unwrap();
     assert!(saved.is_some());
     j.data.receipts[0].phase = Phase::Removing;
     j.save().unwrap();
@@ -910,7 +914,7 @@ fn the_working_screen_answers_what_a_person_asks() {
         "▸ atlas / claude/navigation",
         "Making sure nothing uses it",
         "atlas / claude/checkout",
-        &format!("Nothing is deleted yet. After this, everything can come back until {until}."),
+        &format!("Nothing is deleted yet. Everything can come back until {until}."),
         &format!("Quit any time. The rest goes on at {rest}."),
         "esc back   q stop and quit",
     ]);
@@ -924,6 +928,43 @@ fn the_working_screen_answers_what_a_person_asks() {
     s.gate.open();
     s.settle();
     s.shows(&["Set aside 3 worktrees"]);
+}
+
+#[test]
+fn one_can_come_back_while_the_others_have_their_turn() {
+    let mut s = partway();
+    s.shows(&["Choose one with ↑ ↓ to undo it."]);
+    s.hides(&["u undo"]);
+    let rows = s.rows();
+    let key = |s: &mut Sample, key| s.ui.key(key, &rows, false).unwrap();
+    // Nothing is chosen, so this does nothing.
+    key(&mut s, Key::Char('u'));
+    assert!(s.ui.undoing.is_none());
+    key(&mut s, Key::Up);
+    s.shows(&["u undo   esc back   q stop and quit"]);
+    key(&mut s, Key::Char('u'));
+    s.shows(&["Bringing back studio / claude/brand-colors"]);
+    let from = Instant::now();
+    while s.ui.undoing.is_some() {
+        assert!(from.elapsed() < Duration::from_secs(30), "it never came");
+        s.ui.poll().unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    s.shows(&["Brought back studio / claude/brand-colors. Botmop keeps it from now on."]);
+    let place = s.path("studio", "brand-colors");
+    assert!(place.join("page.txt").is_file() && s.ui.working());
+    s.gate.open();
+    s.settle();
+    s.shows(&[
+        "Set aside 2 of 3 worktrees",
+        "1 came back",
+        "Back in its place",
+        "u undo",
+    ]);
+    // The list shows it again.
+    assert!(s.ui.gone.len() == 2 && s.ui.changed);
+    s.hourly();
+    assert!(place.join("page.txt").is_file());
 }
 
 #[test]
@@ -1011,7 +1052,7 @@ fn quitting_partway_keeps_the_reason_of_one_that_stays() {
 }
 
 #[test]
-fn undo_is_not_offered_while_another_command_is_at_work() {
+fn undo_stays_on_offer_while_a_run_goes_on() {
     let mut s = Sample::new();
     s.turn_on();
     s.shows(&["Press u to undo.", "u undo"]);
@@ -1025,19 +1066,14 @@ fn undo_is_not_offered_while_another_command_is_at_work() {
         let screen = s.screen(80, 24);
         let words: Vec<_> = screen.split_whitespace().collect();
         assert!(words.join(" ").contains(text), "{screen}");
-        s.hides(&["u undo"]);
+        s.shows(&["Press u to undo.", "u undo"]);
     };
-    let text = "Another Botmop command is at work. Undo once it ends.";
-    says(&mut s, text);
+    says(&mut s, "It's deleted at");
     // It may be the run that deletes this one.
     let before = s.now.load(Relaxed);
     let due = automatic::deleted(&job, s.state().receipts[0].changed);
     s.now.store(due + 60, Relaxed);
-    says(
-        &mut s,
-        "Another Botmop command is at work and may delete it now.",
-    );
-    s.hides(&["Undo once"]);
+    says(&mut s, "A cleanup is running and may delete it now.");
     s.now.store(before, Relaxed);
     drop(run);
     // A program that another test starts right now has the lock too, until it

@@ -411,7 +411,7 @@ fn off_everything_deletes_only_what_is_botmops() {
         .unwrap()
         .map(|e| e.unwrap().file_name())
         .collect();
-    left.retain(|name| name != "lock");
+    left.retain(|name| !["lock", "run", "undo"].iter().any(|own| name == own));
     left.sort();
     assert_eq!(left, ["my-notes.txt", "replaced-notes.json"]);
     fs::remove_file(&like).unwrap();
@@ -467,7 +467,7 @@ fn off_everything_waits_for_missing_local_files() {
     let r = j.data.receipts[0].clone();
     let staged = j.stage(&r.id);
     let tree = git::lookup(&r.tree.repo, &staged).unwrap();
-    let saved = copies::save(&j.dir, &r.id, &tree, &|_| false, r.changed).unwrap();
+    let saved = copies::save(&j.dir, &r.id, &tree, &|_| false, r.changed, &mut || Ok(())).unwrap();
     assert!(saved.is_some());
     j.data.receipts[0].phase = Phase::Removing;
     j.save().unwrap();

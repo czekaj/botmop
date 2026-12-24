@@ -1045,15 +1045,23 @@ pub(crate) fn unlink_folder(path: &Path) -> Result<()> {
 
 /// Only the entries in the verified manifest can be unlinked. A newly added
 /// child causes rmdir to fail instead of being swept up by a recursive delete.
-pub(crate) fn discard(root: &Path, manifest: &Manifest) -> Result<()> {
+/// `way` comes before each of them and can end this.
+pub(crate) fn discard(
+    root: &Path,
+    manifest: &Manifest,
+    way: &mut dyn FnMut() -> Result<()>,
+) -> Result<()> {
     ensure!(!manifest.digest.is_empty(), "contents were not recorded");
+    let mut walk = Walk::new(root)?;
+    let (above, itself) = parent(root)?;
     for e in manifest.entries.iter().rev() {
-        let path = if e.relative.as_os_str().is_empty() {
-            root.into()
+        way()?;
+        let (path, (dir, name)) = if e.relative.as_os_str().is_empty() {
+            (root.into(), (&above, itself))
         } else {
-            root.join(&e.relative)
+            (root.join(&e.relative), walk.parent(&e.relative)?)
         };
-        let (dir, name) = parent(&path)?;
+        // By its whole path, which also shows when a folder above it moved.
         let m = path.symlink_metadata()?;
         ensure!(
             Identity::from(&m) == e.identity
@@ -1062,10 +1070,10 @@ pub(crate) fn discard(root: &Path, manifest: &Manifest) -> Result<()> {
             "staged entry replaced"
         );
         if let Some(target) = &e.link {
-            ensure!(link(&dir, name)? == *target, "staged link changed");
+            ensure!(link(dir, name)? == *target, "staged link changed");
         } else if !e.directory {
             ensure!(
-                file_digest(regular(&dir, name)?, &m)? == e.digest,
+                file_digest(regular(dir, name)?, &m)? == e.digest,
                 "staged file edited"
             );
         }

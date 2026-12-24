@@ -1841,27 +1841,27 @@ fn execute(cli: Cli) -> Result<()> {
             ensure!(trouble.is_none(), FAILING);
             Ok(())
         }
-        Some(Cmd::Pause | Cmd::Resume | Cmd::Restore { .. }) => {
+        Some(Cmd::Restore { receipt }) => {
+            let dir = journal::location()?;
+            let find = |s: &journal::State| s.receipts.iter().find(|r| r.id == *receipt).cloned();
+            let before = find(&journal::load(&dir)?).context("receipt not found")?;
+            let name = match &before.output {
+                Some(folder) => console::human_path(&folder.path()),
+                None => console::name(&before.tree),
+            };
+            let shown = Shown::here(cli.json, cli.plain || cli.no_motion);
+            let what = format!("Bringing back {name}");
+            // A cleanup that is running makes way for this.
+            let back = live::work(shown, &what, &Arc::default(), || {
+                let mut j = Journal::open_to_undo(dir)?;
+                maintenance::restore(&mut j, receipt, botmop::now())
+            })?;
+            let said = automatic::came_back(&name, &back, before.pending());
+            write_log(&[said], cli.json)
+        }
+        Some(Cmd::Pause | Cmd::Resume) => {
             let mut j = Journal::open(journal::location()?)?;
             match &cli.cmd {
-                Some(Cmd::Restore { receipt }) => {
-                    let shown = Shown::here(cli.json, cli.plain || cli.no_motion);
-                    let what = format!("Putting back {receipt}");
-                    let files = live::work(shown, &what, &Arc::default(), || {
-                        maintenance::restore(&mut j, receipt, botmop::now())
-                    })?;
-                    let files = match files {
-                        0 => "",
-                        1 => " with 1 local file",
-                        n => &format!(" with {n} local files"),
-                    };
-                    write_log(
-                        &[format!(
-                            "Restored {receipt}{files}. The checkout is pinned."
-                        )],
-                        cli.json,
-                    )
-                }
                 Some(Cmd::Pause) => {
                     j.data.paused = true;
                     j.data.freeze(None);
