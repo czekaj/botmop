@@ -8,6 +8,7 @@ use crate::{
     journal::{self, Auto, Check, Journal, Phase, State},
     maintenance,
     policy::{DAY, HOUR},
+    signals,
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -29,6 +30,9 @@ use std::{
 pub const LABEL: &str = "dev.botmop.hourly";
 /// Tells a run that the job started it.
 pub const STARTED: &str = "BOTMOP_JOB";
+/// Tells a run to replace the job that started it, because the system ends
+/// whatever that job started when the job goes.
+const RENEWS: &str = "BOTMOP_RENEWS";
 
 /// What starts jobs on this computer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -46,8 +50,21 @@ pub struct Job {
     /// It starts whenever a clock shows this minute.
     pub minute: u8,
     pub env: BTreeMap<String, String>,
+    /// When Botmop last tried to replace the description that an earlier
+    /// version made.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tried: Option<u64>,
 }
 const FILE: &str = "job.json";
+/// What a Mac holds back while Botmop works, so that people don't notice it.
+const POLITE: &str = "  <key>LowPriorityIO</key><true/>
+  <key>Nice</key><integer>10</integer>
+";
+/// What earlier versions asked for instead. A Mac then runs Botmop only when
+/// nothing else is going on, and four to six times slower.
+const SLOW: &str = "  <key>ProcessType</key><string>Background</string>
+  <key>LowPriorityIO</key><true/>
+";
 impl Job {
     /// The job for this program, with the folders that this terminal uses.
     pub fn new(kind: Kind, program: PathBuf, minute: u8) -> Self {
@@ -56,6 +73,7 @@ impl Job {
             program,
             minute,
             env: environment(kind, |key| env::var(key).ok()),
+            tried: None,
         }
     }
     pub fn load(dir: &Path) -> Option<Self> {
@@ -91,9 +109,7 @@ impl Job {
     <key>Minute</key><integer>{}</integer>
   </dict>
   <key>RunAtLoad</key><true/>
-  <key>ProcessType</key><string>Background</string>
-  <key>LowPriorityIO</key><true/>
-  <key>EnvironmentVariables</key><dict>
+{POLITE}  <key>EnvironmentVariables</key><dict>
 {}  </dict>
 </dict>
 </plist>
@@ -143,6 +159,15 @@ WantedBy=timers.target
                 vec![("botmop.service", service), (TIMER, timer)]
             }
         })
+    }
+    /// The files that an earlier version made for the same job, where they were
+    /// different.
+    fn earlier(&self) -> Vec<(&'static str, String)> {
+        let files = self.files().unwrap_or_default().into_iter();
+        files
+            .filter(|(_, text)| text.contains(POLITE))
+            .map(|(name, text)| (name, text.replace(POLITE, SLOW)))
+            .collect()
     }
     /// The line for a person's crontab on a system without another way.
     pub fn cron(&self) -> String {
@@ -475,8 +500,11 @@ impl Scheduler {
         let Ok(old) = fs::read(path) else {
             return Ok(());
         };
-        let ours = Job::load(dir).and_then(|job| job.files().ok());
-        let ours = ours.is_some_and(|files| files.iter().any(|(_, t)| t.as_bytes() == old));
+        let ours = Job::load(dir).is_some_and(|job| {
+            let mut files = job.files().unwrap_or_default();
+            files.extend(job.earlier());
+            files.iter().any(|(_, text)| text.as_bytes() == old)
+        });
         if ours || text.is_some_and(|text| old == text.as_bytes()) {
             return Ok(());
         }
@@ -608,6 +636,38 @@ impl Scheduler {
             None => text.contains(KEY),
         }
     }
+    /// The job, if the system still has it the way an earlier version described
+    /// it. Not when someone changed it or turned it off, and only once a day in
+    /// case the system refuses the new one.
+    fn outdated(&self, dir: &Path, now: u64) -> Option<Job> {
+        let job = Job::load(dir).filter(|job| job.kind == self.kind)?;
+        let earlier = job.earlier();
+        let same = |(name, text): &(&str, String)| {
+            fs::read_to_string(self.folder.join(name)).is_ok_and(|found| found == *text)
+        };
+        let due = job.tried.is_none_or(|at| now.abs_diff(at) >= DAY);
+        (due && !earlier.is_empty() && earlier.iter().all(same) && self.stays()).then_some(job)
+    }
+    /// Give the system the description that this version makes. True when it
+    /// did, and then the system starts a run of its own right away.
+    fn renew(&self, dir: &Path, now: u64) -> Result<bool> {
+        // That run waits for this, like for someone who brings a worktree back.
+        let j = Journal::open_to_undo(dir.to_path_buf())?;
+        let Some(job) = self.outdated(dir, now).filter(|_| !idle(&j.data)) else {
+            return Ok(false);
+        };
+        let tried = Some(now);
+        journal::store(
+            dir,
+            FILE,
+            &Job {
+                tried,
+                ..job.clone()
+            },
+        )?;
+        self.start(dir, Job { tried: None, ..job })?;
+        Ok(true)
+    }
     /// Why the job doesn't start Botmop as it should, or nothing.
     pub fn trouble(&self, dir: &Path) -> Option<String> {
         self.compare(dir, |key| env::var(key).ok())
@@ -622,9 +682,12 @@ impl Scheduler {
         if job.kind != self.kind {
             return Some("This system starts jobs in another way now.".into());
         }
+        let earlier = job.earlier();
         for (name, text) in job.files().unwrap_or_default() {
             match fs::read_to_string(self.folder.join(name)) {
                 Ok(found) if found == text => {}
+                // The next run replaces this one by itself.
+                Ok(found) if earlier.contains(&(name, found.clone())) => {}
                 Ok(_) => return Some("Something changed the background job.".into()),
                 Err(_) => return Some("The background job is missing.".into()),
             }
@@ -720,6 +783,27 @@ pub fn idle(state: &State) -> bool {
 /// Whether the job started this run.
 pub fn started() -> bool {
     env::var_os(STARTED).is_some()
+}
+/// Whether this run is over because another one takes its place. After an
+/// update, the first run that the job starts replaces the job, and the system
+/// starts the new one at once.
+pub fn replaced(dir: &Path) -> bool {
+    let old = Job::load(dir).is_some_and(|job| !job.earlier().is_empty());
+    let Some(system) = Scheduler::here().ok().filter(|_| old && started()) else {
+        return false;
+    };
+    let now = crate::now();
+    if env::var_os(RENEWS).is_some() {
+        // This goes on with the check itself when the job stays as it was.
+        return system.renew(dir, now).unwrap_or(false);
+    }
+    let apart = || {
+        let mut run = Command::new(env::current_exe()?);
+        run.arg("run").env(RENEWS, "1").stdin(Stdio::null());
+        run.stdout(Stdio::null()).stderr(Stdio::null());
+        signals::apart(&mut run).spawn()
+    };
+    system.outdated(dir, now).is_some() && apart().is_ok()
 }
 /// The job starts a few seconds earlier or later each time. Without this spare
 /// minute, those seconds would choose between one hour to undo and two.
@@ -1015,6 +1099,87 @@ mod tests {
             // Nothing is left to remove, which is fine.
             system.remove(&state).unwrap();
         }
+    }
+    #[test]
+    fn a_mac_runs_the_job_like_other_work_but_lets_people_go_first() {
+        let c = Computer::new();
+        let text = |kind| {
+            let files = Job::new(kind, c.program(), 5).files().unwrap();
+            files.into_iter().map(|(_, text)| text).collect::<String>()
+        };
+        let mac = text(Kind::Launchd);
+        // With that, a run took four to six times as long.
+        assert!(!mac.contains("ProcessType"), "{mac}");
+        for line in [
+            "  <key>LowPriorityIO</key><true/>\n",
+            "  <key>Nice</key><integer>10</integer>\n",
+        ] {
+            assert_eq!(mac.matches(line).count(), 1, "{mac}");
+        }
+        let linux = text(Kind::Systemd);
+        assert!(linux.contains("\nNice=10\nIOSchedulingClass=idle\n"));
+        assert!(Job::new(Kind::Systemd, c.program(), 5).earlier().is_empty());
+    }
+    #[test]
+    fn an_update_replaces_the_job_without_a_word() {
+        let c = Computer::new();
+        let (system, state) = (c.system(Kind::Launchd), c.state());
+        let mut j = Journal::open(state.clone()).unwrap();
+        turn_on(&mut j, setting(NOW), &BTreeSet::new(), c.program(), &system).unwrap();
+        drop(j);
+        let file = c.jobs().join("dev.botmop.hourly.plist");
+        let new = fs::read_to_string(&file).unwrap();
+        let job = Job::load(&state).unwrap();
+        let old = job.earlier().remove(0).1;
+        assert!(old.contains("<key>ProcessType</key><string>Background</string>"));
+        let read = || fs::read_to_string(&file).unwrap();
+        let starts = || {
+            let asked = c.asked.lock().unwrap();
+            asked.iter().filter(|a| a.contains("bootstrap")).count()
+        };
+        // Up to date, so nothing happens.
+        assert!(!system.renew(&state, NOW).unwrap());
+        assert_eq!(starts(), 1);
+
+        fs::write(&file, &old).unwrap();
+        assert_eq!(system.trouble(&state), None);
+        assert!(system.renew(&state, NOW).unwrap());
+        assert_eq!((read(), starts()), (new.clone(), 2));
+        assert_eq!(Job::load(&state).as_ref(), Some(&job));
+        assert_eq!(system.trouble(&state), None);
+        let kept = state.join("replaced-dev.botmop.hourly.plist.json");
+        assert!(!kept.exists(), "it was Botmop's own");
+
+        // One that someone changed stays, and Botmop says so.
+        for changed in [
+            old.replace("Background", "Interactive"),
+            old.replace("<true/>", "<false/>"),
+            new.replace(">10<", ">5<"),
+        ] {
+            fs::write(&file, &changed).unwrap();
+            assert!(system.trouble(&state).unwrap().contains("changed"));
+            assert!(!system.renew(&state, NOW).unwrap());
+            assert_eq!((read(), starts()), (changed, 2));
+        }
+        // So does one that someone turned off.
+        fs::write(&file, &old).unwrap();
+        *c.stays.lock().unwrap() = false;
+        assert!(!system.renew(&state, NOW).unwrap());
+        assert!(!*c.stays.lock().unwrap() && starts() == 2);
+        *c.stays.lock().unwrap() = true;
+
+        // When the system refuses the new one, the old one goes on. The run
+        // that it starts then doesn't try again until the next day.
+        c.on.lock().unwrap().1 = true;
+        assert!(system.renew(&state, NOW).is_err());
+        assert_eq!(read(), old);
+        c.on.lock().unwrap().1 = false;
+        let before = starts();
+        assert!(!system.renew(&state, NOW + HOUR).unwrap());
+        assert_eq!((read(), starts()), (old, before));
+        assert!(system.renew(&state, NOW + DAY).unwrap());
+        assert_eq!(read(), new);
+        assert_eq!(Job::load(&state), Some(job));
     }
     #[test]
     fn a_job_that_takes_a_moment_to_end_is_waited_for() {
@@ -1425,6 +1590,7 @@ mod tests {
             program: "/opt/a b/botmop".into(),
             minute: 7,
             env,
+            tried: None,
         };
         let files = job.files().unwrap();
         assert!(

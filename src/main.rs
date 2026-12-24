@@ -1252,6 +1252,9 @@ fn run(structured: bool, still: bool) -> Result<()> {
         botmop::disposable::check()?;
     }
     let dir = journal::location()?;
+    if job::replaced(&dir) {
+        return Ok(());
+    }
     if job::started()
         && let Ok(state) = journal::load(&dir)
     {

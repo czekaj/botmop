@@ -64,3 +64,4 @@ jobs:
         run: |
           target/release/botmop launchd | plutil -lint -
           cargo +stable test --locked --lib real_system -- --ignored
+          cargo +stable test --locked --test safety real_system -- --ignored
