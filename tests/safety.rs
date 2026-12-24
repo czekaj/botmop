@@ -6103,6 +6103,71 @@ fn status_explains_the_last_check() {
     assert!(saved["last_check"]["failure"].is_null() && saved["version"] == 1);
     assert_eq!(saved["last_check"]["events"].as_array().unwrap().len(), 1);
 }
+/// Someone who reads only the first lines, as `head` does, sees no crash. The
+/// command still ends as it does otherwise.
+#[test]
+fn a_command_goes_on_quietly_when_nobody_reads_the_rest() {
+    let f = Fixture::new();
+    f.site();
+    // A command's exit status and errors, once nobody reads its output. With
+    // `both`, nobody reads the errors either, as in `2>&1 | head`.
+    let unread = |args: &[&str], both: bool| {
+        let (reader, writer) = std::io::pipe().unwrap();
+        let mut command = botmop(&f, args);
+        if both {
+            command.stderr(writer.try_clone().unwrap());
+        }
+        let child = command.stdout(writer).spawn().unwrap();
+        drop((command, reader));
+        let out = child.wait_with_output().unwrap();
+        let said = String::from_utf8(out.stderr).unwrap();
+        assert!(!said.contains("panicked"), "{args:?}: {said}");
+        (out.status.code(), said)
+    };
+    let mut j = f.command_journal();
+    for i in 0..2000 {
+        j.data
+            .pins
+            .insert(format!("a pinned worktree with number {i}"));
+    }
+    j.save().unwrap();
+    drop(j);
+    let whole = botmop(&f, &["status"]).output().unwrap().stdout;
+    assert!(whole.len() > 64 * 1024, "more than a pipe takes");
+    let repo = f.tree.repo.to_str().unwrap();
+    for args in [
+        &["status"][..],
+        &["status", "--json"],
+        &["history"],
+        &["scan", "--repo", repo],
+        &["scan", "--repo", repo, "--json"],
+        &["plan", "--repo", repo],
+        &["explain", &f.tree.id(), "--repo", repo],
+        &["clean", "--repo", repo],
+        &["completions", "bash"],
+        &["config", "copies"],
+        &["config", "scripts"],
+        &["config", "folders"],
+        &["systemd", "service"],
+        &["systemd", "timer"],
+        &["--help"],
+    ] {
+        for both in [false, true] {
+            let (code, said) = unread(args, both);
+            let read = botmop(&f, args).output().unwrap();
+            assert_eq!(code, read.status.code(), "{args:?}: {said}");
+        }
+    }
+    // `head` stops in the middle of a long answer.
+    let script = "\"$0\" status 2>&1 | head -30";
+    let mut head = Command::new("sh");
+    head.args(["-c", script, env!("CARGO_BIN_EXE_botmop")]);
+    head.env("XDG_STATE_HOME", f.tree.repo.parent().unwrap().join("xdg"));
+    let said = head.output().unwrap();
+    let first: Vec<_> = whole.split_inclusive(|b| *b == b'\n').take(30).collect();
+    assert_eq!(said.stdout, first.concat());
+    assert!(said.stderr.is_empty(), "{said:?}");
+}
 #[test]
 fn reports_name_what_changed_without_full_paths() {
     let mut f = Fixture::new();

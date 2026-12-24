@@ -1,3 +1,6 @@
+#[macro_use]
+mod print;
+
 mod automatic;
 mod commands;
 mod console;
@@ -332,7 +335,7 @@ fn tty() -> bool {
 fn confirm(phrase: &str) -> Result<bool> {
     ensure!(tty(), "approval requires a terminal");
     print!("\nType {phrase} to confirm, or press return to cancel  ");
-    io::stdout().flush()?;
+    print::Out.flush()?;
     let mut input = String::new();
     io::stdin().read_line(&mut input)?;
     if input.trim() == phrase {
@@ -343,10 +346,10 @@ fn confirm(phrase: &str) -> Result<bool> {
     }
 }
 fn json(v: &impl serde::Serialize) -> Result<()> {
-    let mut out = io::stdout().lock();
+    let mut out = io::BufWriter::new(print::Out);
     serde_json::to_writer(&mut out, v)?;
     writeln!(out)?;
-    Ok(())
+    Ok(out.flush()?)
 }
 fn write_log(log: &[String], structured: bool) -> Result<()> {
     if structured {
@@ -1166,7 +1169,7 @@ fn secret(prompt: &str) -> Result<String> {
         return Ok(input);
     }
     print!("{prompt}  ");
-    io::stdout().flush()?;
+    print::Out.flush()?;
     enable_raw_mode()?;
     let result = loop {
         let key = match read() {
@@ -1536,7 +1539,7 @@ fn with_shell(
         Ok(found.repos)
     };
     let mut shell = commands::Shell {
-        out: &mut io::stdout(),
+        out: &mut print::Out,
         json: cli.json,
         terminal: tty(),
         live: Shown::here(cli.json, cli.plain || cli.no_motion),
@@ -1575,7 +1578,7 @@ fn execute(cli: Cli) -> Result<()> {
     );
     match &cli.cmd {
         Some(Cmd::Completions { shell }) => {
-            clap_complete::generate(*shell, &mut Cli::command(), "botmop", &mut io::stdout());
+            clap_complete::generate(*shell, &mut Cli::command(), "botmop", &mut print::Out);
             Ok(())
         }
         Some(Cmd::Config {
@@ -1902,7 +1905,11 @@ fn execute(cli: Cli) -> Result<()> {
     }
 }
 fn main() {
-    if let Err(e) = execute(Cli::parse()) {
+    let mut ended = execute(Cli::parse());
+    if let (Ok(()), Some(e)) = (&ended, print::failed()) {
+        ended = Err(anyhow::anyhow!("not all of the text was written: {e}"));
+    }
+    if let Err(e) = ended {
         if e.downcast_ref::<io::Error>()
             .is_some_and(|x| x.kind() == io::ErrorKind::BrokenPipe)
         {
