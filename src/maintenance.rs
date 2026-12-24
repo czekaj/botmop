@@ -110,7 +110,7 @@ fn check_idle(j: &mut Journal, p: &dyn Host, t: &Tree, additional: &Path) -> Res
     // Also catch sessions that ran during the process snapshot.
     j.receive()?;
     ensure!(
-        !j.data.active(&t.path) && !j.data.active(additional),
+        !j.data.active(t) && !j.data.active_at(additional, t),
         "session_open"
     );
     if let Some(code) = a.reason(&t.path, t.owner) {

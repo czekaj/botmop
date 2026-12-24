@@ -4372,10 +4372,83 @@ fn a_session_inside_the_moved_folder_stops_the_removal() {
 
     // It counts for the same worktree once a person brings it back.
     maintenance::restore(&mut f.j, "R000001", f.now + 102 * HOUR).unwrap();
-    assert!(f.j.data.active(&f.tree.path));
+    assert!(f.j.data.active(&f.tree));
     sent(session_event(&f, "SessionEnd", "two", &f.tree.path));
     f.j.receive().unwrap();
-    assert!(!f.j.data.active(&f.tree.path));
+    assert!(!f.j.data.active(&f.tree));
+}
+/// An agent starts a session in a worktree that is set aside just as the next
+/// check removes it. Nobody can tell Botmop when that one ends.
+#[test]
+fn the_last_session_of_a_removed_worktree_does_not_hold_the_next_one() {
+    let mut f = finished(CLAUDE);
+    // Linux can give the numbers of deleted folders to the next ones. While
+    // these are open it can't, so the next worktree doesn't pass for this one.
+    let _numbers = [&f.tree.path, &f.tree.admin].map(|p| fs::File::open(p).unwrap());
+    let removed = f.tree.clone();
+    for hour in CHECKS {
+        check_at(&mut f, &Idle, hour);
+    }
+    assert_eq!(f.j.data.receipts[0].phase, Phase::Removed);
+    f.j.data.session(&removed, "late".into(), true, f.now);
+    let path = removed.path.to_str().unwrap();
+    let again = ["worktree", "add", path, "agent/done"];
+    git(&f.tree.repo, &again);
+    f.tree = git::lookup(&f.tree.repo, &removed.path).unwrap();
+    assert!(f.tree.id() == removed.id() && !f.tree.same(&removed));
+    assert!(!f.j.data.active(&f.tree));
+    assert_eq!(f.j.data.held(&f.tree), None);
+
+    // One that starts in the new worktree does, until it ends.
+    f.j.data.session(&f.tree, "new".into(), true, f.now);
+    assert_eq!(f.j.data.held(&f.tree), Some("session_open"));
+    assert_eq!(f.j.data.release_time(&f.tree), None);
+    f.j.data.session(&f.tree, "new".into(), false, f.now + 1);
+    assert_eq!(f.j.data.held(&f.tree), None);
+    assert_eq!(f.j.data.release_time(&f.tree), Some(f.now + 1));
+
+    // An earlier version looks only for any session at the path, so it waits.
+    assert!(!f.j.data.sessions[&f.tree.path].is_empty());
+    // One that such a version recorded counts, as nothing says where it was.
+    let sessions = f.j.data.sessions.get_mut(&f.tree.path).unwrap();
+    sessions.insert("earlier".into());
+    assert!(f.j.data.active(&f.tree));
+    f.j.data
+        .session(&f.tree, "earlier".into(), false, f.now + 2);
+    assert!(!f.j.data.active(&f.tree));
+}
+/// Only a removed worktree's sessions are over. Botmop knows of no reason to
+/// ignore any other, such as one from a worktree that someone else removed or
+/// whose build folder Botmop cleaned.
+#[test]
+fn a_session_counts_until_its_own_worktree_is_removed() {
+    let mut f = finished(CLAUDE);
+    let mut other = f.tree.clone();
+    other.root_id.ino += 1;
+    f.j.data.session(&other, "one".into(), true, f.now);
+    assert!(f.j.data.active(&f.tree));
+    f.j.data.clear_sessions(&f.tree, f.now);
+
+    for hour in &CHECKS[..3] {
+        check_at(&mut f, &Idle, *hour);
+    }
+    let tree = f.tree.clone();
+    f.j.data.session(&tree, "two".into(), true, f.now);
+    let mut next = tree.clone();
+    next.root_id.ino += 1;
+    let mut counts = |phase, output, remade| {
+        let r = &mut f.j.data.receipts[0];
+        (r.phase, r.remade) = (phase, remade);
+        r.output = output;
+        [f.j.data.active(&next), f.j.data.active(&tree)]
+    };
+    let made = Some((next.root_id.clone(), next.admin_id.clone()));
+    assert_eq!(counts(Phase::Staged, None, None), [true, true]);
+    assert_eq!(counts(Phase::Removing, None, None), [true, true]);
+    assert_eq!(counts(Phase::Restored, None, None), [true, true]);
+    // It always counts for a worktree with its own numbers.
+    assert_eq!(counts(Phase::Removed, None, None), [false, true]);
+    assert_eq!(counts(Phase::Restored, None, made), [false, true]);
 }
 /// A rule takes a Swift build folder along with a finished worktree, as a
 /// person does. While the folder doesn't pass, the worktree stays and the check

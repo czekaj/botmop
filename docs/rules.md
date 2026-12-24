@@ -65,6 +65,8 @@ A start protects the worktree. Botmop needs a matching end in the same worktree 
 
 **End older sessions first.** Botmop doesn’t know about sessions that started before you enabled the rule. Missing events and reused session IDs can also leave gaps in the record, and Botmop can’t see remote jobs. Use automation only where you control how sessions start and end.
 
+A session belongs to the worktree it started in. Once Botmop has removed that worktree, what is left of its record doesn’t hold a new one at the same path.
+
 If an agent crashes, its session stays open and protects the worktree. `botmop status` lists open sessions. Make sure no agent is working there, then clear the record.
 
 ```sh

@@ -513,7 +513,7 @@ fn show(cli: &Cli) -> Result<()> {
             let tree = &report.find(id)?.tree;
             let id = tree.id();
             ensure!(
-                state.active(&tree.path),
+                state.active(tree),
                 "no open sessions recorded in this worktree"
             );
             println!(
@@ -1771,9 +1771,11 @@ fn execute(cli: Cli) -> Result<()> {
                 for pin in &state.pins {
                     println!("Pinned  {pin}");
                 }
-                for path in state.sessions.keys().filter(|p| state.active(p)) {
+                for path in state.sessions.keys() {
                     // A worktree that no longer exists has nothing to clear.
-                    if let Ok(t) = git::primary(path).and_then(|repo| git::lookup(&repo, path)) {
+                    if let Ok(t) = git::primary(path).and_then(|repo| git::lookup(&repo, path))
+                        && state.active(&t)
+                    {
                         println!(
                             "Open session  {}  ·  If it crashed, run botmop clear-sessions {}",
                             console::human_path(path),
