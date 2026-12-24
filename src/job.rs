@@ -389,7 +389,8 @@ impl Scheduler {
         folder.unwrap_or_else(|_| self.folder.clone())
     }
     /// Wait for a Botmop with another state folder that is setting up or
-    /// removing the system's one job. Some disks can't do this.
+    /// removing the system's one job. Some disks can't do this, and then
+    /// someone who asks for the job still gets it.
     fn turn(&self) -> Option<File> {
         Check::turn(&self.folder()).ok()
     }
@@ -659,7 +660,7 @@ impl Scheduler {
         let j = Journal::open_to_undo(dir.to_path_buf())?;
         // A Botmop with another state folder may have set up its own job just
         // now, or be about to. What is there now counts.
-        let _turn = self.turn();
+        let turn = Check::turn(&self.folder());
         let Some(job) = self.outdated(dir, now).filter(|_| !idle(&j.data)) else {
             return Ok(false);
         };
@@ -672,6 +673,8 @@ impl Scheduler {
                 ..job.clone()
             },
         )?;
+        // Nobody asked for this, so it can't risk the job of another Botmop.
+        let _turn = turn.context("It can't tell whether another Botmop is changing it")?;
         allowed()?;
         self.replace(dir, Job { tried: None, ..job })?;
         Ok(true)
@@ -1220,6 +1223,43 @@ mod tests {
             assert!(!renews.join().unwrap().unwrap());
         });
         assert_eq!(read(), theirs);
+    }
+    #[test]
+    fn a_run_leaves_the_job_alone_when_it_cannot_wait_for_its_turn() {
+        let c = Computer::new();
+        let (system, state) = (c.system(Kind::Launchd), c.state());
+        let mut j = Journal::open(state.clone()).unwrap();
+        turn_on(&mut j, setting(NOW), &BTreeSet::new(), c.program(), &system).unwrap();
+        drop(j);
+        let file = c.jobs().join("dev.botmop.hourly.plist");
+        let new = fs::read_to_string(&file).unwrap();
+        let old = Job::load(&state).unwrap().earlier().remove(0).1;
+        fs::write(&file, &old).unwrap();
+        let read = || fs::read_to_string(&file).unwrap();
+        let problems = || {
+            let text = fs::read_to_string(log(&state)).unwrap();
+            text.matches("Problem · Botmop couldn't replace").count()
+        };
+        // Nobody can open the folder, but the files in it are as before.
+        let folder = |mode| {
+            let mode = Permissions::from_mode(mode);
+            fs::set_permissions(c.jobs(), mode).unwrap();
+        };
+        folder(0o300);
+        // The job is there, so the run goes on with its check. The next one
+        // doesn't try again.
+        for hour in 0..2 {
+            assert!(!system.renewed(&state, NOW + hour * HOUR).unwrap());
+            assert_eq!((read(), problems()), (old.clone(), 1));
+        }
+        folder(0o755);
+        assert!(system.renew(&state, NOW + DAY).unwrap());
+        assert_eq!(read(), new);
+        // Someone who asks for the job gets it anyway.
+        folder(0o300);
+        let job = system.install(&state, c.program(), Some(5));
+        folder(0o755);
+        assert_eq!(read(), job.unwrap().files().unwrap().remove(0).1);
     }
     #[test]
     fn a_job_that_takes_a_moment_to_end_is_waited_for() {

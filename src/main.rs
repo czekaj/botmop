@@ -671,6 +671,9 @@ fn remove(plans: Vec<maintenance::Checkout>, at: u64, motion: bool) -> Result<()
                 }
             }
             done += 1;
+            if j.usable().is_err() {
+                break;
+            }
         }
         Ok(())
     };

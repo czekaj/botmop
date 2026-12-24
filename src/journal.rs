@@ -526,7 +526,9 @@ pub struct Journal {
     at: Option<usize>,
     /// The journal as this last read or wrote it.
     seen: Option<(Identity, Stamp)>,
-    /// Why nothing may be written any more.
+    /// Why nothing may be written or deleted. That is so from the moment this
+    /// lets go of `lock` until it has it again and has read the journal again.
+    /// When either fails, it stays so.
     broken: Option<&'static str>,
 }
 enum Part {
@@ -535,6 +537,9 @@ enum Part {
 }
 /// Ends the work on a worktree that someone brought back meanwhile.
 pub const BROUGHT_BACK: &str = "brought_back";
+/// Ends everything, because nobody knows what someone else wrote meanwhile.
+pub const LOST: &str =
+    "Botmop couldn't read its records again, so it stopped before changing anything else";
 /// How long an undo waits for a run to make way. The longest step of a run
 /// that can't stop halfway is Git removing a large worktree.
 const UNDO_WAITS: Duration = Duration::from_secs(if cfg!(test) { 5 } else { 60 });
@@ -812,6 +817,7 @@ impl Journal {
         !disk::vacant(&path) && !disk::read(&path, 16).is_ok_and(|text| text == b"false")
     }
     pub(crate) fn off_done(&self) -> Result<()> {
+        self.usable()?;
         if self.off_asked() {
             store(&self.dir, OFF, &false)?;
         }
@@ -876,17 +882,25 @@ impl Journal {
     ///
     /// Whatever changed in `data` has to be saved before, because this may read
     /// it again.
+    ///
+    /// This is the only place that lets go of the lock. When it can't get that
+    /// back, or can't read the journal, this and everything after it fails.
     pub fn apart<T>(&mut self, work: impl FnOnce(&State) -> T) -> Result<T> {
+        self.usable()?;
         debug_assert!(self.saved(), "a change wasn't saved before letting go");
         let Part::Run { undo, .. } = &self.part else {
             return Ok(work(&self.data));
         };
-        self.lock.unlock()?;
+        self.broken = Some(LOST);
+        self.lock.unlock().context(LOST)?;
         let result = work(&self.data);
         // One that waits or is at work goes first.
-        undo.lock_shared()?;
-        self.lock.lock()?;
-        undo.unlock()?;
+        let locked = || {
+            undo.lock_shared()?;
+            self.lock.lock()?;
+            undo.unlock()
+        };
+        locked().context(LOST)?;
         self.catch_up()?;
         Ok(result)
     }
@@ -918,19 +932,22 @@ impl Journal {
         self.at = before;
         result
     }
-    /// Read what an undo wrote. Nothing else can come in between, except for an
-    /// earlier Botmop, which doesn't know that a run goes on.
+    /// Read what an undo wrote, now that the lock is back. Nothing else can come
+    /// in between, except for an earlier Botmop, which doesn't know that a run
+    /// goes on.
     fn catch_up(&mut self) -> Result<()> {
-        self.usable()?;
         if !stands(&self.dir, LOCK, &self.lock) {
             self.broken = Some("Botmop's records were deleted meanwhile");
             return self.usable();
         }
         let now = version(&self.dir);
         if now == self.seen {
+            self.broken = None;
+            // The files of one that was back already don't change the journal.
+            self.say_back();
             return Ok(());
         }
-        let new = read(&self.dir)?;
+        let new = read(&self.dir).context(LOST)?;
         let fixed = |s: &State| {
             let ids: Vec<_> = s.receipts.iter().map(|r| &r.id).collect();
             serde_json::to_vec(&(s.paused, &s.rules, &s.auto, ids))
@@ -941,12 +958,8 @@ impl Journal {
         }
         let old = std::mem::replace(&mut self.data, new);
         self.seen = now;
-        for (was, is) in old.receipts.iter().zip(&self.data.receipts) {
-            let whole = is.phase == Phase::Restored && !copies::unfinished(&self.dir, is);
-            if was.pending() && whole {
-                progress::back(&is.tree);
-            }
-        }
+        self.broken = None;
+        self.say_back();
         // A pin says so too, when whoever brought it back was stopped halfway.
         let Some(mine) = self.at.map(|i| &self.data.receipts[i]) else {
             return Ok(());
@@ -956,12 +969,21 @@ impl Journal {
         ensure!(mine.pending() && !wanted, BROUGHT_BACK);
         Ok(())
     }
+    /// Show which worktrees are back in their place, with all of their files.
+    fn say_back(&self) {
+        progress::back(|tree| {
+            let mut all = self.data.receipts.iter().rev();
+            let last = all.find(|r| r.output.is_none() && r.tree.admin_id == tree.admin_id);
+            last.is_some_and(|r| r.phase == Phase::Restored && !copies::unfinished(&self.dir, r))
+        });
+    }
     /// Whether this may still write. Without that, nothing may move either.
     pub fn usable(&self) -> Result<()> {
         self.broken.map_or(Ok(()), |why| bail!(why))
     }
     /// Save what changed in memory, if anything did.
     pub fn settle(&mut self) -> Result<()> {
+        self.usable()?;
         if self.saved() { Ok(()) } else { self.save() }
     }
     /// Whether the journal has everything that is in memory.
@@ -972,6 +994,7 @@ impl Journal {
     }
     /// Take in sessions that started or ended since the last look.
     pub fn receive(&mut self) -> Result<()> {
+        self.usable()?;
         let log = events(&self.dir)?;
         if self.data.replay(&log)? {
             self.save()?;
@@ -1008,6 +1031,7 @@ impl Journal {
     }
     /// Keep a private copy of someone else's file.
     pub fn keep_text(&self, name: &str, text: &str) -> Result<()> {
+        self.usable()?;
         // Only the owner can read a temporary file, and renaming keeps that.
         let mut file = tempfile::NamedTempFile::new_in(&self.dir)?;
         file.write_all(text.as_bytes())?;
@@ -1026,6 +1050,7 @@ impl Journal {
     /// Delete everything Botmop keeps, and return what it didn't put there.
     /// The journal goes last, so a failure on the way loses no history.
     pub fn erase(self) -> Result<Vec<PathBuf>> {
+        self.usable()?;
         ensure!(
             !self.data.receipts.iter().any(Receipt::pending),
             "folders are still set aside"

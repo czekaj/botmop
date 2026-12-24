@@ -473,7 +473,7 @@ pub fn turn_on(
     j.settle()?;
     let now = (w.now)();
     let rules = older.rules.iter().map(|r| r.id.clone()).collect();
-    let mut notes = maintenance::hand_over(&mut j, &rules, now);
+    let mut notes = maintenance::hand_over(&mut j, &rules, now)?;
     job::turn_on(&mut j, auto, &rules, program, &w.system)?;
     notes.extend(older.remove_hooks(&mut j));
     let result = maintenance::first(&mut j, &*w.host, &*w.provider, now, looked);

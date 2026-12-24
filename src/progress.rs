@@ -215,6 +215,9 @@ impl Item {
     pub(crate) fn tree(tree: &Tree) -> Self {
         Self::new(tree, 0, Size::default())
     }
+    fn same(&self, tree: &Tree, rel: Option<&Path>) -> bool {
+        self.tree.admin_id == tree.admin_id && self.rel.as_deref() == rel
+    }
     /// About how much there is to do, in the bytes that take as long.
     fn cost(&self) -> f64 {
         self.size.length as f64 + self.size.files as f64 * FILE
@@ -258,9 +261,12 @@ impl Progress {
     }
     /// Someone brought this one back, though it was set aside before.
     pub fn came_back(&self, tree: &Tree) {
+        self.all_back(|t| t.admin_id == tree.admin_id)
+    }
+    fn all_back(&self, is_back: impl Fn(&Tree) -> bool) {
         for item in held(&self.items).iter_mut() {
-            let same = item.tree.admin_id == tree.admin_id && item.rel.is_none();
-            if same && matches!(item.state, State::Aside | State::Held) {
+            let aside = item.rel.is_none() && matches!(item.state, State::Aside | State::Held);
+            if aside && is_back(&item.tree) {
                 item.state = State::Back;
             }
         }
@@ -331,13 +337,15 @@ impl Progress {
 
     fn find(&self, tree: &Tree, rel: Option<&Path>) -> usize {
         let mut items = held(&self.items);
-        let same = |i: &Item| i.tree.admin_id == tree.admin_id && i.rel.as_deref() == rel;
-        items.iter().position(same).unwrap_or_else(|| {
-            let mut item = Item::new(tree, 0, Size::default());
-            item.rel = rel.map(Path::to_owned);
-            items.push(item);
-            items.len() - 1
-        })
+        items
+            .iter()
+            .position(|i| i.same(tree, rel))
+            .unwrap_or_else(|| {
+                let mut item = Item::new(tree, 0, Size::default());
+                item.rel = rel.map(Path::to_owned);
+                items.push(item);
+                items.len() - 1
+            })
     }
 }
 /// How long worktrees with these costs take, going by the cost and the time of
@@ -375,10 +383,16 @@ struct Here {
 thread_local! {
     static HERE: RefCell<Option<Here>> = const { RefCell::new(None) };
 }
-/// Say what this thread's work is about before it begins.
+/// Say what this thread's work is about before it begins. One that had a turn
+/// before keeps its line.
 pub fn list(items: impl IntoIterator<Item = Item>) {
     if let Some(here) = here() {
-        held(&here.all.items).extend(items);
+        let mut all = held(&here.all.items);
+        for new in items {
+            if !all.iter().any(|i| i.same(&new.tree, new.rel.as_deref())) {
+                all.push(new);
+            }
+        }
     }
 }
 /// Work on this thread shows somewhere until this goes.
@@ -495,10 +509,10 @@ impl Drop for Turn {
     }
 }
 
-/// Someone brought this one back, though it was set aside before.
-pub(crate) fn back(tree: &Tree) {
+/// Say which ones someone brought back, of those that were set aside before.
+pub(crate) fn back(is_back: impl Fn(&Tree) -> bool) {
     if let Some(here) = here() {
-        here.all.came_back(tree);
+        here.all.all_back(is_back);
     }
 }
 

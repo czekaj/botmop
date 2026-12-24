@@ -24,7 +24,10 @@ use std::{
     collections::BTreeMap,
     fs,
     io::Write,
-    os::unix::fs::{MetadataExt, PermissionsExt, symlink},
+    os::{
+        fd::AsRawFd,
+        unix::fs::{MetadataExt, PermissionsExt, symlink},
+    },
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
@@ -9825,14 +9828,22 @@ fn undo(dir: &Path, id: &str, now: u64) -> Result<maintenance::Back> {
 /// One worktree that is past its undo hour, with a build and a few reports, and
 /// another one that the next check sets aside.
 fn two_in_turn() -> (Fixture, Hub, AgentRecords<'static>, PathBuf) {
-    let (mut f, hub) = automatic(CLAUDE);
+    let (mut f, hub, agents) = one_with_reports();
+    let run = hourly(&mut f, &agents, &hub, 0);
+    assert!(run.log[0].contains("Staged"), "{run:?}");
+    let next = one_more(&f, &agents);
+    (f, hub, agents, next)
+}
+fn one_with_reports() -> (Fixture, Hub, AgentRecords<'static>) {
+    let (f, hub) = automatic(CLAUDE);
     fs::write(f.tree.repo.join(".git/info/exclude"), "*.log\n").unwrap();
     let agents = quiet_chats(&f);
     for n in 0..20 {
         age(&f.put(&format!("run-{n}.log"), &format!("passed {n}")));
     }
-    let run = hourly(&mut f, &agents, &hub, 0);
-    assert!(run.log[0].contains("Staged"), "{run:?}");
+    (f, hub, agents)
+}
+fn one_more(f: &Fixture, agents: &AgentRecords) -> PathBuf {
     let next = f.tree.path.with_file_name("next");
     let place = next.to_str().unwrap();
     git(
@@ -9840,7 +9851,7 @@ fn two_in_turn() -> (Fixture, Hub, AgentRecords<'static>, PathBuf) {
         &["worktree", "add", "-b", "next", place, "agent/done"],
     );
     agents.wrote(&next, "next", f.now - 4 * DAY);
-    (f, hub, agents, next)
+    next
 }
 /// Let a command in that waits, now that the check is over.
 fn let_in<T>(j: &mut Journal, waits: std::thread::ScopedJoinHandle<T>) -> T {
@@ -10100,6 +10111,342 @@ impl Host for Each<'_> {
         self.0.chats()
     }
 }
+/// What keeps a run from going on after it let someone in.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Trouble {
+    /// The system refuses to lock the file again.
+    Lock,
+    /// Nobody can read what the journal says now.
+    Records,
+}
+/// The one open file of this process at that path, as its number.
+fn open_file(path: &Path) -> i32 {
+    let m = path.metadata().unwrap();
+    let same = |fd: &i32| {
+        let mut at = std::mem::MaybeUninit::<libc::stat>::zeroed();
+        // SAFETY: the pointer is valid for the call, and an all-zero `stat` is a
+        // valid value that stays when nothing has this number.
+        let at = unsafe {
+            libc::fstat(*fd, at.as_mut_ptr());
+            at.assume_init()
+        };
+        (at.st_dev as u64, at.st_ino as u64) == (m.dev(), m.ino())
+    };
+    let all: Vec<_> = (0..4096).filter(same).collect();
+    assert_eq!(all.len(), 1, "{path:?}: {all:?}");
+    all[0]
+}
+/// Put a file in the place of an open one that the system can't lock.
+fn never_locks_again(fd: i32) {
+    #[cfg(target_os = "linux")]
+    let other = {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut open = fs::File::options();
+        open.read(true).custom_flags(libc::O_PATH);
+        open.open("/").unwrap()
+    };
+    #[cfg(not(target_os = "linux"))]
+    let other = std::os::unix::net::UnixDatagram::unbound().unwrap();
+    // SAFETY: both numbers are of open files, and the one that owns `fd` still
+    // closes it once.
+    let done = unsafe { libc::dup2(other.as_raw_fd(), fd) };
+    assert_eq!(done, fd);
+}
+/// Everything in a folder, with what each file says.
+fn everything(root: &Path) -> BTreeMap<PathBuf, (u32, Vec<u8>)> {
+    let all = walkdir::WalkDir::new(root).into_iter().map(|e| {
+        let e = e.unwrap();
+        let m = e.metadata().unwrap();
+        let text = match () {
+            _ if m.is_file() => fs::read(e.path()).unwrap(),
+            _ if m.is_symlink() => {
+                let to = fs::read_link(e.path()).unwrap();
+                to.into_os_string().into_encoded_bytes()
+            }
+            _ => vec![],
+        };
+        (e.path().to_owned(), (m.mode(), text))
+    });
+    all.collect()
+}
+/// Someone who brings the first worktree back, once a run lets them in. After
+/// that, the run can't go on.
+struct CutsOff<'a> {
+    dir: &'a Path,
+    now: u64,
+    trouble: Trouble,
+}
+/// How everything was when the run got its turn again.
+struct Then {
+    all: BTreeMap<PathBuf, (u32, Vec<u8>)>,
+    /// Nothing before the first change.
+    journal: Option<Vec<u8>>,
+    /// Whether the worktree had been set aside by then, so that it came back.
+    came: bool,
+}
+impl CutsOff<'_> {
+    /// Returns once the run can see that someone waits.
+    fn start<'s, 'e>(
+        &'e self,
+        scope: &'s std::thread::Scope<'s, 'e>,
+    ) -> std::thread::ScopedJoinHandle<'s, Then> {
+        let lock = open_file(&self.dir.join("lock"));
+        let waits = scope.spawn(move || {
+            let mut j = Journal::open_to_undo(self.dir.into()).unwrap();
+            let came = maintenance::restore(&mut j, "R000001", self.now).is_ok();
+            let path = self.dir.join("journal.json");
+            let journal = fs::read(&path).ok();
+            match self.trouble {
+                Trouble::Lock => never_locks_again(lock),
+                Trouble::Records => fs::write(&path, "{").unwrap(),
+            }
+            Then {
+                all: everything(self.dir.parent().unwrap()),
+                journal,
+                came,
+            }
+        });
+        let undo = fs::File::open(self.dir.join("undo")).unwrap();
+        while undo.try_lock_shared().is_ok() {
+            undo.unlock().unwrap();
+            std::thread::yield_now();
+        }
+        waits
+    }
+    /// Nothing is different, and nothing can be from now on.
+    fn check(&self, j: &mut Journal, then: &Then, case: &str) {
+        let before = &then.all;
+        let same = || {
+            let after = everything(self.dir.parent().unwrap());
+            let new = after
+                .iter()
+                .filter(|(path, is)| before.get(*path) != Some(is));
+            let new: Vec<_> = new.map(|(path, _)| path).collect();
+            let gone = before.keys().filter(|path| !after.contains_key(*path));
+            let gone: Vec<_> = gone.collect();
+            assert!(
+                new.is_empty() && gone.is_empty(),
+                "{case}: {new:?} {gone:?}"
+            );
+        };
+        same();
+        let failed = [
+            j.save(),
+            j.settle(),
+            j.receive(),
+            j.make_way(),
+            j.apart(|_| ()),
+            j.set_auto(None),
+            j.keep_text("kept", ""),
+        ];
+        for (i, result) in failed.into_iter().enumerate() {
+            let e = result.expect_err(&format!("{case}: {i}"));
+            assert_eq!(e.to_string(), journal::LOST, "{case}: {i}");
+        }
+        if !j.data.receipts.is_empty() {
+            let e = maintenance::restore(j, "R000001", self.now).unwrap_err();
+            assert_eq!(e.to_string(), journal::LOST, "{case}");
+        }
+        same();
+        if let Some(journal) = &then.journal {
+            fs::write(self.dir.join("journal.json"), journal).unwrap();
+        }
+    }
+}
+/// Cut a check off from each look that it takes. It lets someone in at the next
+/// moment that it can, which is also between two files that it copies or deletes.
+/// `first` is the check right after someone turned the setting on, with both
+/// worktrees still in their place. Returns how far the one that came back was.
+fn cut_off_at_each_look(first: bool, trouble: Trouble) -> BTreeMap<String, u32> {
+    let mut phases = BTreeMap::new();
+    for at in 1.. {
+        let case = format!("{trouble:?} at {at}");
+        let (f, hub, agents, next) = match first {
+            false => two_in_turn(),
+            true => {
+                let (f, hub, agents) = one_with_reports();
+                let next = one_more(&f, &agents);
+                (f, hub, agents, next)
+            }
+        };
+        let Fixture {
+            _tmp,
+            tree,
+            mut j,
+            now,
+            ..
+        } = f;
+        let now = if first { now } else { now + HOUR };
+        let goes = Mutex::new(vec![]);
+        if first {
+            let each = |step| {
+                if let maintenance::Step::Goes(one) = step {
+                    goes.lock().unwrap().push(one);
+                }
+            };
+            let (mut auto, stop) = (j.data.auto.clone().unwrap(), AtomicBool::new(false));
+            maintenance::preview(&j.data, &mut auto, &agents, &hub, now, &stop, &each);
+            assert_eq!(goes.lock().unwrap().len(), 2, "{case}");
+        }
+        let looked = maintenance::Looked::new(goes.into_inner().unwrap(), BTreeMap::new());
+        let dir = j.dir.clone();
+        let cuts = CutsOff {
+            dir: &dir,
+            now,
+            trouble,
+        };
+        let then = std::thread::scope(|scope| {
+            let waits = Cell::new(None);
+            let asks = |_: &AgentRecords| waits.set(Some(cuts.start(scope)));
+            let agents = AgentRecords {
+                looks: Cell::new(0),
+                at,
+                act: &asks,
+                dir: agents.dir.clone(),
+            };
+            let run = match first {
+                false => maintenance::check(&mut j, &agents, &hub, now),
+                true => maintenance::first(&mut j, &agents, &hub, now, &looked),
+            };
+            let Some(waits) = waits.take() else {
+                run.unwrap();
+                return None;
+            };
+            match run {
+                // It says why, and not only what the system said.
+                Err(e) => assert_eq!(e.to_string(), journal::LOST, "{case}"),
+                // It was over before it could let anyone in.
+                Ok(_) => assert!(j.make_way().is_err(), "{case}"),
+            }
+            let then = waits.join().unwrap();
+            cuts.check(&mut j, &then, &case);
+            Some(then)
+        });
+        let Some(then) = then else { break };
+        let phase = j.data.receipts.first().map(|r| &r.phase);
+        *phases.entry(format!("{phase:?}")).or_insert(0) += 1;
+        close(j);
+        // What the undo wrote is still there, so the next run leaves that one
+        // alone, puts back what this one had begun, and goes on.
+        let mut j = Journal::open(dir.clone()).unwrap();
+        assert_eq!(j.data.pins.len(), usize::from(then.came), "{case}");
+        let run = maintenance::check(&mut j, &agents_again(&dir), &hub, now + 60).unwrap();
+        if then.came {
+            // A first check can begin with either of them.
+            let r = &j.data.receipts[0];
+            let logs = if r.tree.path == next { 0 } else { 20 };
+            assert!(is_back(&r.tree.path, logs), "{case}: {run:?}");
+            assert_eq!(r.phase, Phase::Restored, "{case}");
+        }
+        let held = j.data.receipts.iter().any(|r| r.phase == Phase::Held);
+        assert!(!held, "{case}: {run:?} {:?}", j.data.receipts);
+        drop(j);
+        let ids = ["R000001", "R000002", "R000003", "R000004"];
+        let all = ids.map(|id| undo(&dir, id, now + 90));
+        for (tree, logs) in [(&tree.path, 20), (&next, 0)] {
+            assert!(is_back(tree, logs), "{case}: {tree:?} {run:?} {all:?}");
+        }
+    }
+    phases
+}
+#[test]
+fn a_run_that_cannot_get_its_lock_back_changes_nothing_more() {
+    for trouble in [Trouble::Lock, Trouble::Records] {
+        // That was before, during and after the deletion.
+        let phases = cut_off_at_each_look(false, trouble);
+        assert!(phases.len() > 2, "{phases:?}");
+    }
+}
+#[test]
+fn a_first_check_that_cannot_get_its_lock_back_changes_nothing_more() {
+    for trouble in [Trouble::Lock, Trouble::Records] {
+        // That was before and after the first one moved.
+        let phases = cut_off_at_each_look(true, trouble);
+        assert!(phases.len() > 1, "{phases:?}");
+    }
+}
+#[test]
+fn cleaning_stops_at_the_folder_where_the_lock_does_not_come_back() {
+    let mut deleted = vec![];
+    for at in 1.. {
+        let mut f = Fixture::new();
+        f.site();
+        f.caches();
+        let outputs = f.inspect().outputs;
+        let all: Vec<_> = outputs.into_iter().filter_map(|o| o.target).collect();
+        assert!(all.len() > 1);
+        let dir = f.j.dir.clone();
+        let cuts = CutsOff {
+            dir: &dir,
+            now: f.now,
+            trouble: Trouble::Lock,
+        };
+        let cut = std::thread::scope(|scope| {
+            let waits = Cell::new(None);
+            let asks = |_: &AgentRecords| waits.set(Some(cuts.start(scope)));
+            let agents = AgentRecords {
+                at,
+                act: &asks,
+                ..AgentRecords::new(&f)
+            };
+            let method = Method::Permanent;
+            let log = maintenance::clean(&mut f.j, &all, method, 3, &agents, f.now).unwrap();
+            let Some(waits) = waits.take() else {
+                return false;
+            };
+            // It tells what is gone, why it stopped and how many are left.
+            let gone = log.iter().filter(|l| l.contains("  Removed ")).count();
+            deleted.push(gone);
+            if gone == all.len() {
+                assert!(f.j.make_way().is_err());
+            } else {
+                assert!(
+                    log.iter().any(|l| l.contains(journal::LOST)),
+                    "{at}: {log:?}"
+                );
+                let tail = ["Stopped · ", "Check botmop history", "Held "];
+                let last = log.last().unwrap();
+                assert!(tail.iter().any(|t| last.starts_with(t)), "{at}: {log:?}");
+            }
+            cuts.check(&mut f.j, &waits.join().unwrap(), &format!("{at}"));
+            true
+        });
+        if !cut {
+            break;
+        }
+    }
+    assert!(deleted.contains(&0) && deleted.contains(&1), "{deleted:?}");
+}
+#[test]
+fn turning_it_on_stops_when_the_lock_does_not_come_back() {
+    // An older rule had set one aside. Its owner brings that back while the
+    // setting takes over from the rule.
+    for trouble in [Trouble::Lock, Trouble::Records] {
+        let mut f = Fixture::new();
+        f.retire();
+        let (dir, now) = (f.j.dir.clone(), f.now + DAY);
+        let cuts = CutsOff {
+            dir: &dir,
+            now,
+            trouble,
+        };
+        std::thread::scope(|scope| {
+            let waits = cuts.start(scope);
+            let rules = ["A1".to_string()].into();
+            let e = maintenance::hand_over(&mut f.j, &rules, now).unwrap_err();
+            assert_eq!(e.to_string(), journal::LOST);
+            let then = waits.join().unwrap();
+            assert!(then.came);
+            cuts.check(&mut f.j, &then, &format!("{trouble:?}"));
+        });
+        assert!(f.tree.path.join("package.json").is_file());
+        close(f.j);
+        let state = journal::load(&dir).unwrap();
+        assert!(state.auto.is_none() && state.rules.len() == 1);
+        assert_eq!(state.receipts[0].phase, Phase::Restored);
+        assert!(state.pins.contains(&f.tree.id()));
+    }
+}
 #[test]
 fn an_undo_that_dies_is_finished_by_the_run_or_by_the_next_undo() {
     // By then it had noted the wish, or moved the worktree too, once with files
@@ -10209,6 +10556,22 @@ fn undoing_again_keeps_the_same_worktree_and_no_other() {
     // Someone no longer keeps the worktree, and then undoes the folder again.
     assert!(again(&mut f.j, "R000001").unwrap().before);
     assert!(f.j.data.pins.contains(&f.tree.id()));
+    // The line about it says the same as the answer.
+    let refused = |j: &mut Journal| {
+        let shown = Arc::new(Progress::default());
+        let _shown = progress::show(&shown);
+        let e = again(j, "R000001").unwrap_err().to_string();
+        let state = shown.items().remove(0).state;
+        assert!(matches!(state, progress::State::Stays(_)), "{state:?}");
+        assert!(j.data.pins.is_empty());
+        e
+    };
+    // A build made the folder again since.
+    fs::remove_dir_all(f.tree.path.join("dist")).unwrap();
+    f.site();
+    let e = refused(&mut f.j);
+    assert!(e.contains("dist is another folder now"), "{e}");
+    assert!(f.tree.path.join("dist/index.html").is_file());
 
     let (mut f, hub) = automatic(CLAUDE);
     let agents = quiet_chats(&f);
@@ -10222,7 +10585,65 @@ fn undoing_again_keeps_the_same_worktree_and_no_other() {
     let aside = aside.to_str().unwrap();
     git(&f.tree.repo, &["worktree", "move", place, aside]);
     git(&f.tree.repo, &["worktree", "add", "-b", "other", place]);
-    let e = again(&mut f.j, "R000001").unwrap_err().to_string();
+    let before = everything(&f.tree.path);
+    let e = refused(&mut f.j);
     assert!(e.contains("may be another worktree"), "{e}");
-    assert!(f.j.data.pins.is_empty());
+    assert!(everything(&f.tree.path) == before);
+}
+#[test]
+fn a_worktree_that_gets_its_files_later_shows_as_back() {
+    // An undo brings the worktree back during the deletion, and can't read one
+    // of the copied files. Another one finishes that while the run goes on.
+    let (mut f, hub, agents, _) = two_in_turn();
+    hourly(&mut f, &agents, &hub, 0);
+    let (dir, now) = (f.j.dir.clone(), f.now + HOUR);
+    let (staged, place) = (f.j.stage("R000001"), f.tree.path.clone());
+    let copy = copies::folder(&dir, "R000001").join("files/run-3.log");
+    let readable = |mode| {
+        let mode = fs::Permissions::from_mode(mode);
+        fs::set_permissions(&copy, mode).unwrap();
+    };
+    let shown = Arc::new(Progress::default());
+    let is_held = || {
+        let first = shown.items().into_iter().find(|i| i.tree.path == place);
+        match first.unwrap().state {
+            progress::State::Held => true,
+            progress::State::Back => false,
+            state => panic!("{state:?}"),
+        }
+    };
+    // Another command does this, so its own lines aren't these.
+    let undo = || {
+        std::thread::scope(|scope| {
+            let undo = scope.spawn(|| undo(&dir, "R000001", now));
+            undo.join().unwrap()
+        })
+    };
+    let tries = Cell::new(0);
+    let asks = || {
+        let begun = staged.exists() && !staged.join("run-9.log").exists();
+        if tries.get() == 0 && begun {
+            readable(0);
+            let e = undo().unwrap_err().to_string();
+            assert!(e.contains("not all of its local files"), "{e}");
+            tries.set(1);
+        } else if tries.get() == 1 {
+            // The run deletes the next one now.
+            assert!(is_held() && !is_back(&place, 20));
+            readable(0o600);
+            assert!(undo().unwrap().files > 0);
+            tries.set(2);
+        } else if tries.get() == 2 {
+            assert!(!is_held());
+            tries.set(3);
+        }
+    };
+    let _shown = progress::show(&shown);
+    let run = hourly(&mut f, &Each(agents, &asks), &hub, 1);
+    assert_eq!(tries.get(), 3, "{run:?}");
+    assert!(is_back(&place, 20), "{run:?}");
+    let phases: Vec<_> = f.j.data.receipts.iter().map(|r| &r.phase).collect();
+    assert_eq!(phases, [&Phase::Restored, &Phase::Removed], "{run:?}");
+    // The run looks at the first one again, which stays one line.
+    assert_eq!(shown.count(), (2, 2), "{:?}", shown.items());
 }

@@ -302,10 +302,17 @@ pub fn clean_with(
                     paths: batch.iter().map(|t| t.rel.clone()).collect(),
                     ..Default::default()
                 };
-                checked =
-                    Some(j.apart(|state| {
-                        inventory::inspect(&t.tree, &options, state, &p.snapshot())
-                    })?);
+                let look =
+                    |state: &State| inventory::inspect(&t.tree, &options, state, &p.snapshot());
+                match j.apart(look) {
+                    Ok(row) => checked = Some(row),
+                    // What went before this still counts.
+                    Err(e) => {
+                        messages.push(e.to_string());
+                        reached -= 1;
+                        break 'all;
+                    }
+                }
             }
             if !checked.as_ref().is_some_and(|row| {
                 let Ok(row) = row else { return false };
@@ -360,6 +367,9 @@ pub fn clean_with(
                     {
                         messages.push("Check botmop history before continuing.".into());
                         return Ok(messages);
+                    }
+                    if j.usable().is_err() {
+                        break 'all;
                     }
                 }
             }
@@ -1692,6 +1702,10 @@ pub fn check(j: &mut Journal, p: &dyn Host, provider: &dyn Provider, now: u64) -
             if let Err(e) = purge(j, i, &past_apps) {
                 if e.to_string() == BROUGHT_BACK {
                     run.log.push(finish_undo(j, i, now));
+                } else if j.usable().is_err() {
+                    // It stays as it is, and the next run goes on with it.
+                    turn.end(landed(&j.dir, &j.data.receipts[i], &e));
+                    return Err(e);
                 } else if j.data.receipts[i].auto() {
                     auto::failed(j, i, &e, now, &mut run)?;
                 } else {
@@ -1877,25 +1891,18 @@ pub fn restore(j: &mut Journal, id: &str, now: u64) -> Result<Back> {
     if r.output.is_none() && r.pending() && j.data.pins.insert(r.tree.id()) {
         j.save()?;
     }
-    let Some(files) = put_in_place(j, i, now)? else {
-        // A check may have put it back just now, without a pin. Someone may
-        // also have made another worktree there since it came back.
-        let own = |t: &Tree| {
-            (t.root_id == r.tree.root_id && t.admin_id == r.tree.admin_id)
-                || t.branch == Some(recovered(id))
-        };
-        let there = git::lookup(&r.tree.repo, &r.tree.path).ok().filter(own);
-        let there = there.with_context(|| {
-            let place = r.tree.path.display();
-            format!("It came back before, and {place} may be another worktree now")
-        })?;
-        if j.data.pins.insert(there.id()) {
-            j.save()?;
+    let files = match put_in_place(j, i, now)? {
+        Came::Now(files) => files,
+        // A check may have put it back just now, without a pin.
+        Came::Before(there) => {
+            if j.data.pins.insert(there.id()) {
+                j.save()?;
+            }
+            return Ok(Back {
+                before: true,
+                ..Back::default()
+            });
         }
-        return Ok(Back {
-            before: true,
-            ..Back::default()
-        });
     };
     let mut back = Back {
         files,
@@ -1940,9 +1947,14 @@ fn finish_undo(j: &mut Journal, i: usize, now: u64) -> String {
         Err(e) => format!("{id}  Held · {e:#}"),
     }
 }
-/// Returns how many local files came from the copy, or nothing when it was in
-/// its place already.
-fn put_in_place(j: &mut Journal, i: usize, now: u64) -> Result<Option<usize>> {
+/// How something came to be in its place.
+enum Came {
+    /// With so many local files from the copy.
+    Now(usize),
+    /// It was there already, in this worktree.
+    Before(Tree),
+}
+fn put_in_place(j: &mut Journal, i: usize, now: u64) -> Result<Came> {
     j.usable()?;
     let r = j.data.receipts[i].clone();
     let turn = progress::turn(&r.tree, r.output.as_ref().map(|t| t.rel.as_path()));
@@ -1958,7 +1970,7 @@ fn put_in_place(j: &mut Journal, i: usize, now: u64) -> Result<Option<usize>> {
     });
     result
 }
-fn recover(j: &mut Journal, i: usize, r: &Receipt, now: u64) -> Result<Option<usize>> {
+fn recover(j: &mut Journal, i: usize, r: &Receipt, now: u64) -> Result<Came> {
     let id = &r.id;
     // Another worktree's copy can have this number after the journal was
     // deleted and started again.
@@ -1977,28 +1989,47 @@ fn recover(j: &mut Journal, i: usize, r: &Receipt, now: u64) -> Result<Option<us
     }
     if r.phase == Phase::Restored && kept {
         // The worktree came back before, but not all of its local files.
-        return local_files(j, id, &r.tree, now).map(Some);
+        return local_files(j, id, &r.tree, now).map(Came::Now);
     }
     if r.phase == Phase::Restored {
-        let place = r.source();
-        ensure!(
-            !disk::vacant(&place),
-            "{} came back before, and isn't there now",
-            place.display()
-        );
-        return Ok(None);
+        return still_back(r).map(Came::Before);
     }
     bring_back(j, i, now)?;
     if !kept {
-        return Ok(Some(0));
+        return Ok(Came::Now(0));
     }
     if !matches!(r.phase, Phase::Removed | Phase::Removing) {
         // Nothing was deleted, so the worktree has the files themselves. A
         // copy that can't go now goes when it's too old.
         copies::remove(&j.dir, id).ok();
-        return Ok(Some(0));
+        return Ok(Came::Now(0));
     }
-    local_files(j, id, &r.tree, now).map(Some)
+    local_files(j, id, &r.tree, now).map(Came::Now)
+}
+/// Make sure that what came back before is still what is there. Someone may have
+/// made another worktree in its place since, or built the folder again.
+fn still_back(r: &Receipt) -> Result<Tree> {
+    let place = r.source();
+    let at = place.display();
+    ensure!(
+        !disk::vacant(&place),
+        "{at} came back before, and isn't there now"
+    );
+    let own = |t: &Tree| {
+        (t.root_id == r.tree.root_id && t.admin_id == r.tree.admin_id)
+            || t.branch == Some(recovered(&r.id))
+    };
+    let there = git::lookup(&r.tree.repo, &r.tree.path).ok().filter(own);
+    if let Some(folder) = &r.output {
+        ensure!(
+            disk::identity(&place).is_ok_and(|id| id == folder.root_id),
+            "It came back before, and {at} is another folder now"
+        );
+    }
+    there.with_context(|| {
+        let tree = r.tree.path.display();
+        format!("It came back before, and {tree} may be another worktree now")
+    })
 }
 /// Put the local files back into the worktree that restore made, and only that.
 fn local_files(j: &Journal, id: &str, removed: &Tree, now: u64) -> Result<usize> {
