@@ -859,9 +859,14 @@ impl Automatic {
         let (tx, after) = mpsc::channel();
         let (world, name) = (self.world.clone(), name(&item.tree));
         let (hold, one) = (signals::hold(), name.clone());
+        let progress = work.progress.clone();
         let thread = std::thread::spawn(move || {
             let _hold = hold;
             let said = bring_one_back(&world, &item.tree, &one);
+            // Its line says so at once. The work finds out a little later.
+            if said.is_ok() {
+                progress.came_back(&item.tree);
+            }
             let said = said.unwrap_or_else(|e| format!("{one}: {:#}", plain(e)));
             tx.send(said).ok();
         });

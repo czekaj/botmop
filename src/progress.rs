@@ -256,6 +256,15 @@ impl Progress {
             stop: Arc::default(),
         }
     }
+    /// Someone brought this one back, though it was set aside before.
+    pub fn came_back(&self, tree: &Tree) {
+        for item in held(&self.items).iter_mut() {
+            let same = item.tree.admin_id == tree.admin_id && item.rel.is_none();
+            if same && matches!(item.state, State::Aside | State::Held) {
+                item.state = State::Back;
+            }
+        }
+    }
     pub fn items(&self) -> Vec<Item> {
         held(&self.items).clone()
     }
@@ -488,12 +497,8 @@ impl Drop for Turn {
 
 /// Someone brought this one back, though it was set aside before.
 pub(crate) fn back(tree: &Tree) {
-    let Some(here) = here() else { return };
-    for item in held(&here.all.items).iter_mut() {
-        let same = item.tree.admin_id == tree.admin_id && item.rel.is_none();
-        if same && matches!(item.state, State::Aside | State::Held) {
-            item.state = State::Back;
-        }
+    if let Some(here) = here() {
+        here.all.came_back(tree);
     }
 }
 

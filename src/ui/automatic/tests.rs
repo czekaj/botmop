@@ -950,7 +950,11 @@ fn one_can_come_back_while_the_others_have_their_turn() {
         s.ui.poll().unwrap();
         std::thread::sleep(Duration::from_millis(5));
     }
-    s.shows(&["Brought back studio / claude/brand-colors. Botmop keeps it from now on."]);
+    s.shows(&[
+        "Brought back studio / claude/brand-colors. Botmop keeps it from now on.",
+        "Back in its place",
+    ]);
+    s.hides(&["u undo", "Set aside"]);
     let place = s.path("studio", "brand-colors");
     assert!(place.join("page.txt").is_file() && s.ui.working());
     s.gate.open();
@@ -1067,7 +1071,8 @@ fn undo_stays_on_offer_while_a_run_goes_on() {
         s.ui.poll().unwrap();
     };
     look(&mut s);
-    s.hides(&["u undo", "Press u"]);
+    assert!(s.ui.facts.running);
+    s.shows(&["Press u to undo.", "u undo"]);
     let says = |s: &mut Sample, text: &str| {
         s.reopen();
         s.ui.open();
