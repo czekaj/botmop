@@ -6149,28 +6149,32 @@ fn a_cleanup_that_moved_nothing_can_be_closed() {
 }
 /// The same for a whole worktree. Its copy of the local files goes only when
 /// the worktree that has them is still there.
+/// A removal that stopped after it copied the local files and before it moved
+/// the worktree.
+fn removal_that_moved_nothing() -> Fixture {
+    let mut f = Fixture::new();
+    f.retire();
+    move_worktree(&f, &f.j.stage("R000001"), &f.tree.path);
+    f.put(".env", "TOKEN=hunter2");
+    let dir = f.j.dir.clone();
+    copies::save(&dir, "R000001", &f.tree, &|_| false, f.now, &mut || Ok(())).unwrap();
+    f.j.data.receipts[0].phase = Phase::Intent;
+    f.j.save().unwrap();
+    f
+}
+fn move_worktree(f: &Fixture, from: &Path, to: &Path) {
+    let [from, to] = [from, to].map(|p| p.to_str().unwrap());
+    git(&f.tree.repo, &["worktree", "move", from, to]);
+}
 #[test]
 fn closing_a_removal_that_moved_nothing_keeps_the_only_copy() {
     for (replaced, deleted) in [(false, false), (true, false), (false, true)] {
-        let mut f = Fixture::new();
-        f.retire();
-        let (staged, place) = (f.j.stage("R000001"), f.tree.path.clone());
-        let path = |p: &Path| p.to_str().unwrap().to_owned();
-        let to = |from: &Path, to: &Path| {
-            git(&f.tree.repo, &["worktree", "move", &path(from), &path(to)]);
-        };
-        to(&staged, &place);
-        f.put(".env", "TOKEN=hunter2");
-        let (dir, now) = (f.j.dir.clone(), f.now);
-        copies::save(&dir, "R000001", &f.tree, &|_| false, now, &mut || Ok(())).unwrap();
-        f.j.data.receipts[0].phase = Phase::Intent;
-        f.j.save().unwrap();
+        let mut f = removal_that_moved_nothing();
+        let (dir, place, now) = (f.j.dir.clone(), f.tree.path.clone(), f.now);
         if replaced {
-            to(&place, &place.with_file_name("elsewhere"));
-            git(
-                &f.tree.repo,
-                &["worktree", "add", "--detach", &path(&place)],
-            );
+            move_worktree(&f, &place, &place.with_file_name("elsewhere"));
+            let at = place.to_str().unwrap();
+            git(&f.tree.repo, &["worktree", "add", "--detach", at]);
         }
         if deleted {
             fs::remove_file(place.join(".env")).unwrap();
@@ -6188,6 +6192,30 @@ fn closing_a_removal_that_moved_nothing_keeps_the_only_copy() {
             let file = fs::read_to_string(place.join(".env")).unwrap();
             assert_eq!(file, "TOKEN=hunter2");
             assert!(copies::load(&dir, "R000001").unwrap().is_none());
+        }
+    }
+}
+#[test]
+fn restoring_a_removal_that_moved_nothing_puts_back_a_missing_file() {
+    for now_there in [Some("TOKEN=hunter2"), None, Some("TOKEN=newer")] {
+        let mut f = removal_that_moved_nothing();
+        let env = f.tree.path.join(".env");
+        match now_there {
+            Some(text) => fs::write(&env, text).unwrap(),
+            None => fs::remove_file(&env).unwrap(),
+        }
+        let back = maintenance::restore(&mut f.j, "R000001", f.now);
+        let kept = copies::load(&f.j.dir, "R000001").unwrap().is_some();
+        let text = fs::read_to_string(&env).unwrap();
+        assert_eq!(f.j.data.receipts[0].phase, Phase::Restored);
+        if now_there == Some("TOKEN=newer") {
+            // Nobody says it's all back while the copy has something else.
+            let e = format!("{:#}", back.unwrap_err());
+            assert!(e.contains("1 local files there are different"), "{e}");
+            assert!(kept && text == "TOKEN=newer", "{text}");
+        } else {
+            assert_eq!(back.unwrap().files, usize::from(now_there.is_none()));
+            assert!(!kept && text == "TOKEN=hunter2", "{text}");
         }
     }
 }

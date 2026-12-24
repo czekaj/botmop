@@ -2137,10 +2137,10 @@ fn recover(j: &mut Journal, i: usize, r: &Receipt, now: u64) -> Result<Came> {
         return Ok(Came::Now(0));
     }
     if r.phase == Phase::Intent {
-        unneeded_copy(&j.dir, r, now);
-        return Ok(Came::Now(0));
-    }
-    if !matches!(r.phase, Phase::Removed | Phase::Removing) {
+        // People went on using this worktree, so a file can be gone since. The
+        // copy names the worktree that gets it, which is the same one.
+        copies::hand_to(&j.dir, id, &r.tree, &r.tree, now)?;
+    } else if !matches!(r.phase, Phase::Removed | Phase::Removing) {
         // Nothing was deleted, so the worktree has the files themselves. A
         // copy that can't go now goes when it's too old.
         copies::remove(&j.dir, id).ok();

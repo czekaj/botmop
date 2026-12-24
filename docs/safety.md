@@ -181,7 +181,7 @@ botmop discard R000001
 
 Botmop refuses while a program uses the copy, or if the copy contains something Botmop doesn’t delete, such as a link to another folder. The links of a pnpm install are the exception: its check said where each one goes when you chose it, and deleting a link never touches what it leads to. It never discards a whole worktree. Restore that and remove it with `git worktree remove`.
 
-When a cleanup stopped before it moved anything, history says “Nothing was moved”. The same command then only closes the receipt, also after a new commit in the worktree. It deletes nothing, and later cleanups can include the worktree again.
+When a cleanup stopped before it moved anything, history says “Nothing was moved”. The same command then only closes the receipt, also after a new commit in the worktree. The worktree stays as it is, and later cleanups can include it again. Botmop’s copy of the [local files](#local-files) goes when the worktree still has them all. If one changed or went since, the copy stays, and `botmop restore` puts back the missing ones.
 
 ### If macOS blocks access to Trash
 

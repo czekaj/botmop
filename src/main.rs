@@ -1512,7 +1512,15 @@ fn discard(cli: &Cli, id: &str) -> Result<()> {
     live::work(shown, &format!("{doing} {id}"), &Arc::default(), || {
         maintenance::discard(&mut j, id, &System, botmop::now())
     })?;
-    write_log(&[format!("{done} {id}")], false)
+    let mut log = vec![format!("{done} {id}")];
+    let closed = j.data.receipts.iter().find(|r| r.id == id);
+    let kept = closed.and_then(|r| copies::of(&j.dir, r).ok().flatten());
+    if !left && kept.is_some_and(|copy| copy.handed()) {
+        log.push(format!(
+            "Some local files changed or went since. Put back the missing ones with botmop restore {id}"
+        ));
+    }
+    write_log(&log, false)
 }
 /// Say when Botmop last ran and what it skipped or couldn't do.
 fn last_run(state: &journal::State, check: Option<&Check>) {
