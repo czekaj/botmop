@@ -5,8 +5,8 @@
 - Undo at any time during the undo hour, also while the hourly run is at work. Press `u` or run `botmop restore`, and the worktree is back within a few seconds. The run goes on without it, and Botmop keeps it from then on.
 - Bring back one worktree while others are still being set aside. Choose it with `↑` `↓` and press `u`.
 - Stop a deletion that has begun. Your commits and local files come back, and Botmop names the folders that were already going, such as `node_modules`. When the worktree has just been deleted, Botmop makes it again from its last commit and says so.
-- Wait less for the hourly run on a Mac. Botmop asked macOS for its slowest kind of background work, which made the same work take four to six times as long. It now runs at normal speed and lets your other programs go first. The first run after the update changes the background job by itself.
-- Delete large folders faster. Botmop still compares each file before it deletes it.
+- Wait less for the hourly run on a Mac. Botmop asked macOS for its slowest kind of background work, which made the same work take at least four times as long. It now runs at normal speed and lets your other programs go first. The first run after the update changes the background job by itself.
+- Wait less for a deletion too. Botmop asks GitHub while it compares the files, and stays in a folder until all its files are gone. It used to find its way there again for each file. Every check is still there.
 
 ## 0.3.16
 

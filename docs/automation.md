@@ -12,7 +12,7 @@ Botmop can remove finished Codex and Claude Code worktrees by itself. Your branc
 
 **Watch each worktree go.** Botmop checks every one again, moves it aside and shows what it is doing. The list stays as the result, with the reason beside a worktree that stays.
 
-![Botmop is setting eight worktrees aside. It compares the files of the largest one, 1.1 of 2.7 GB. Two others are checked and up next, and one stays because it has local changes.](media/automatic-working.png)
+![Botmop is setting eight worktrees aside. It compares the files of the largest one, 1.0 of 2.7 GB. Two others are checked and up next, and one stays because it has local changes.](media/automatic-working.png)
 
 - **Leave the screen** with Esc. The work goes on, and `a` brings the list back.
 - **Stop early** with `q` or by closing the window. Botmop finishes the worktree it is moving. The rest stays in place, and the next hourly run goes on with it.
