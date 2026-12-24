@@ -563,9 +563,9 @@ pub fn manifest(root: &Path) -> Result<Manifest> {
 /// How far a check of a worktree's files goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reading {
-    /// What Git tracks, and only names, sizes and dates of installs, builds
-    /// and ignored files. That's enough to choose a worktree. None can move
-    /// after it alone.
+    /// What Git tracks and Finder left, and only names, sizes and dates of
+    /// installs, builds and other ignored files. That's enough to choose a
+    /// worktree. None can move after it alone.
     Quick,
     /// What every file holds, as before a worktree moves or goes.
     Full,
