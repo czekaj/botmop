@@ -397,12 +397,16 @@ impl Scheduler {
     /// the earlier one comes back.
     pub fn start(&self, dir: &Path, job: Job) -> Result<Job> {
         allowed()?;
-        let files = job.files()?;
+        job.files()?;
         self.same_system(dir)?;
         let mut maker = DirBuilder::new();
         maker.recursive(true).mode(0o755).create(&self.folder)?;
-        let folder = self.folder();
         let _turn = self.turn();
+        self.replace(dir, job)
+    }
+    /// The part of `start` that needs its turn.
+    fn replace(&self, dir: &Path, job: Job) -> Result<Job> {
+        let (files, folder) = (job.files()?, self.folder());
         let was_on = self.on();
         let mut before = vec![];
         for (name, _) in &files {
@@ -653,6 +657,9 @@ impl Scheduler {
     fn renew(&self, dir: &Path, now: u64) -> Result<bool> {
         // That run waits for this, like for someone who brings a worktree back.
         let j = Journal::open_to_undo(dir.to_path_buf())?;
+        // A Botmop with another state folder may have set up its own job just
+        // now, or be about to. What is there now counts.
+        let _turn = self.turn();
         let Some(job) = self.outdated(dir, now).filter(|_| !idle(&j.data)) else {
             return Ok(false);
         };
@@ -665,8 +672,18 @@ impl Scheduler {
                 ..job.clone()
             },
         )?;
-        self.start(dir, Job { tried: None, ..job })?;
+        allowed()?;
+        self.replace(dir, Job { tried: None, ..job })?;
         Ok(true)
+    }
+    /// The same, and write down when it went wrong. An error says why no run
+    /// starts by itself any more, because no later run can say that.
+    fn renewed(&self, dir: &Path, now: u64) -> Result<bool> {
+        self.renew(dir, now).or_else(|e| {
+            let line = format!("Problem · Botmop couldn't replace its background job. {e:#}");
+            note(dir, now, &[line]).ok();
+            self.trouble(dir).map_or(Ok(false), |why| bail!(why))
+        })
     }
     /// Why the job doesn't start Botmop as it should, or nothing.
     pub fn trouble(&self, dir: &Path) -> Option<String> {
@@ -786,16 +803,16 @@ pub fn started() -> bool {
 }
 /// Whether this run is over because another one takes its place. After an
 /// update, the first run that the job starts replaces the job, and the system
-/// starts the new one at once.
-pub fn replaced(dir: &Path) -> bool {
+/// starts the new one at once. An error says why no other run starts by itself.
+pub fn replaced(dir: &Path) -> Result<bool> {
     let old = Job::load(dir).is_some_and(|job| !job.earlier().is_empty());
     let Some(system) = Scheduler::here().ok().filter(|_| old && started()) else {
-        return false;
+        return Ok(false);
     };
     let now = crate::now();
     if env::var_os(RENEWS).is_some() {
         // This goes on with the check itself when the job stays as it was.
-        return system.renew(dir, now).unwrap_or(false);
+        return system.renewed(dir, now);
     }
     let apart = || {
         let mut run = Command::new(env::current_exe()?);
@@ -803,7 +820,7 @@ pub fn replaced(dir: &Path) -> bool {
         run.stdout(Stdio::null()).stderr(Stdio::null());
         signals::apart(&mut run).spawn()
     };
-    system.outdated(dir, now).is_some() && apart().is_ok()
+    Ok(system.outdated(dir, now).is_some() && apart().is_ok())
 }
 /// The job starts a few seconds earlier or later each time. Without this spare
 /// minute, those seconds would choose between one hour to undo and two.
@@ -1174,15 +1191,35 @@ mod tests {
         // When the system refuses the new one, the old one goes on. The run
         // that it starts then doesn't try again until the next day.
         c.on.lock().unwrap().1 = true;
-        assert!(system.renew(&state, NOW).is_err());
+        let why = system.renewed(&state, NOW).unwrap_err().to_string();
         assert_eq!(read(), old);
+        // This one didn't come back either, and nothing else would say so.
+        assert_eq!(why, "The background job is off.");
+        let written = fs::read_to_string(log(&state)).unwrap();
+        let line = "Problem · Botmop couldn't replace its background job.";
+        assert!(written.contains(line), "{written}");
         c.on.lock().unwrap().1 = false;
         let before = starts();
         assert!(!system.renew(&state, NOW + HOUR).unwrap());
-        assert_eq!((read(), starts()), (old, before));
+        assert_eq!((read(), starts()), (old.clone(), before));
         assert!(system.renew(&state, NOW + DAY).unwrap());
         assert_eq!(read(), new);
         assert_eq!(Job::load(&state), Some(job));
+
+        // A Botmop with another state folder sets up its own job right now.
+        fs::write(&file, &old).unwrap();
+        let theirs = old.replace("Background", "Adaptive");
+        let turn = system.turn().unwrap();
+        std::thread::scope(|scope| {
+            let renews = scope.spawn(|| system.renew(&state, NOW + 2 * DAY));
+            while !journal::busy(&state) {
+                std::thread::yield_now();
+            }
+            fs::write(&file, &theirs).unwrap();
+            drop(turn);
+            assert!(!renews.join().unwrap().unwrap());
+        });
+        assert_eq!(read(), theirs);
     }
     #[test]
     fn a_job_that_takes_a_moment_to_end_is_waited_for() {

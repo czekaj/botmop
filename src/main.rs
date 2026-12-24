@@ -1252,9 +1252,11 @@ fn run(structured: bool, still: bool) -> Result<()> {
         botmop::disposable::check()?;
     }
     let dir = journal::location()?;
-    if job::replaced(&dir) {
-        return Ok(());
-    }
+    let alone = match job::replaced(&dir) {
+        Ok(true) => return Ok(()),
+        Ok(false) => None,
+        Err(why) => Some(why.to_string()),
+    };
     if job::started()
         && let Ok(state) = journal::load(&dir)
     {
@@ -1294,6 +1296,11 @@ fn run(structured: bool, still: bool) -> Result<()> {
             eprintln!("botmop · result not saved: {}", safe(&format!("{e:#}")));
         }
         drop(turn);
+    }
+    // This was the last run that starts by itself, so it can't wait for a day.
+    if let Some(why) = alone.as_deref().map(|why| why.trim_end_matches('.')) {
+        job::notice(&format!("Automatic cleanup needs a look. {why}."));
+        failure.get_or_insert_with(|| report::problem(why));
     }
     let sent = Channel::load(&dir)
         .and_then(|channel| channel.map_or(Ok(()), |mut c| c.deliver(&dir, &changes, failure)));
