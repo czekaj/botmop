@@ -4619,6 +4619,22 @@ fn a_finder_file_goes_with_a_finished_worktree() {
     }
     assert!(f.tree.path.exists() && f.j.data.receipts.is_empty());
 
+    // A copy leaves out every install. One that Botmop can't verify keeps the
+    // worktree in its place, also when it holds nothing but Finder's file.
+    for (copies, why) in [
+        (false, "Extra files or directories"),
+        (true, "Has packages that Botmop can't verify"),
+    ] {
+        let mut f = finished(CLAUDE);
+        copy_ignored(&mut f, copies);
+        f.put("node_modules/.DS_Store", FINDER);
+        for hour in CHECKS {
+            let log = check_at(&mut f, &Idle, hour);
+            assert!(log.ends_with(why), "{log}");
+        }
+        assert!(f.tree.path.exists() && f.j.data.receipts.is_empty());
+    }
+
     // The same goes for a worktree of your own, unless its rule is from 0.1.0
     // and takes nothing that is ignored.
     for generated in [true, false] {

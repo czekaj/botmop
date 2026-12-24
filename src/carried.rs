@@ -148,7 +148,9 @@ pub fn finder(
             let e = e?;
             let rel = e.path().strip_prefix(&t.path)?;
             if e.file_type().is_dir() {
-                if generated.contains_key(rel) {
+                // A copy leaves every install out, so nothing goes from one that
+                // Botmop couldn't verify.
+                if generated.contains_key(rel) || rel.ends_with(PACKAGES) {
                     walk.skip_current_dir();
                 }
                 continue;

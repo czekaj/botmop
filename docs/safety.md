@@ -112,7 +112,15 @@ Botmop checks ignored, untracked directories in registered Git worktrees. Each p
 - **Something changed** after review, such as the checkout, folder, parent directory, permissions, contents or PR.
 - **Staging failed.** Botmop needs private storage on the same volume. It won’t copy files across devices and delete the originals.
 
-<a id="finder-files"></a>**Finder’s `.DS_Store` doesn’t keep a finished worktree.** Finder writes this file when someone opens a folder, and it only stores how the folder looks. When Git ignores it, it goes with the worktree, and Botmop [copies it first](#local-files) like other local files. One in a folder that its tool marks as a cache goes without a copy, as the rest of that folder does. It has to be a regular file that starts with Finder’s signature. Botmop treats a link, or another file with that name, like any other ignored file: it keeps the worktree, unless a rule or automatic cleanup [copies it first](rules.md#copy-other-ignored-files). [Another Git repository](#nested-repositories) keeps the worktree as before.
+<a id="finder-files"></a>**Finder’s `.DS_Store` doesn’t keep a finished worktree.** Finder writes this file when someone opens a folder, and it only stores how the folder looks. When Git ignores it, it goes with the worktree, and Botmop [copies it first](#local-files) like other local files. One in a build or install that passes Botmop’s checks, or in a folder that its tool marks as a cache, goes without a copy, as the rest of that folder does. It has to be a regular file of at most 16 MiB that starts with Finder’s signature. Botmop treats a link, or another file with that name, like any other ignored file: it keeps the worktree, unless a rule or automatic cleanup [copies it first](rules.md#copy-other-ignored-files).
+
+These still keep the worktree, with or without Finder’s file in them:
+
+- A `node_modules` folder that doesn’t pass Botmop’s checks.
+- A folder such as `secrets` that the project ignores, when the rule or automatic cleanup [copies ignored files](rules.md#copy-other-ignored-files).
+- [Another Git repository](#nested-repositories).
+
+A [rule you approved in 0.1.0](rules.md#merged-pull-requests) refuses Finder’s file like every other ignored file.
 
 **Codex and Claude Code can stay open during interactive cleanup.** Scripted `botmop clean` runs skip worktrees held by an open agent app or queue eligible folders with `--when-quiet`. A worktree that has been idle long enough is eligible unless a program is using it, or a chat or recorded session there is still open. [Scheduled cleanup](rules.md#agent-sessions) of an agent’s worktree also needs a record that every session there ended. Botmop checks local processes, open files, working directories, recorded session events and the agents’ own records of their chats. Read the list before you confirm, because it can miss an agent that waits without any of these in the worktree. It can also miss custom app locations, other users and remote jobs. On Linux, it also finds your own programs in a container that shares the worktree. If Codex or Claude Code hides its open files on Linux, Botmop holds every worktree until it quits. Other programs that hide their files can go unnoticed. Avoid automation on shared machines, network mounts and untrusted repositories.
 
