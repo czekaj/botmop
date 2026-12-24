@@ -8282,6 +8282,38 @@ fn a_restore_tried_again_and_again_notes_each_folder_once() {
         fs::remove_dir(root.join("data")).unwrap();
     }
 }
+/// What this thread wrote until now, in bytes, wherever it went.
+#[cfg(target_os = "linux")]
+fn written() -> u64 {
+    let io = fs::read_to_string("/proc/thread-self/io").unwrap();
+    let wrote = io.lines().find_map(|line| line.strip_prefix("wchar: "));
+    wrote.unwrap().parse().unwrap()
+}
+#[test]
+#[cfg(target_os = "linux")]
+fn a_restore_of_twice_as_many_folders_writes_twice_as_much() {
+    let wrote = |folders: usize| {
+        let f = Fixture::new();
+        fs::write(f.tree.repo.join(".git/info/exclude"), "uploads/\n").unwrap();
+        let uploads = f.tree.path.join("uploads");
+        for n in 0..folders {
+            fs::create_dir_all(uploads.join(format!("customer-{n:04}"))).unwrap();
+        }
+        let none = &|_: &Path| false;
+        copies::save(&f.j.dir, "R000001", &f.tree, none, f.now, &mut || Ok(())).unwrap();
+        let tmp = disposable::folder().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let before = written();
+        copies::put_back(&f.j.dir, "R000001", &root).unwrap();
+        let wrote = written() - before;
+        assert_eq!(fs::read_dir(root.join("uploads")).unwrap().count(), folders);
+        wrote
+    };
+    let (some, twice) = (wrote(300), wrote(600));
+    // Each folder adds two short lines to the log.
+    assert!((300 * 50..300 * 300).contains(&some), "{some}");
+    assert!(twice < some * 5 / 2, "{some} and then {twice}");
+}
 #[test]
 fn a_copy_of_only_a_link_comes_back() {
     let mut f = Fixture::new();

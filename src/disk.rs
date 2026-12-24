@@ -800,79 +800,246 @@ pub(crate) fn private_folder(path: &Path) -> Result<()> {
     let mut make = fs::DirBuilder::new();
     Ok(make.recursive(true).mode(0o700).create(path)?)
 }
-/// Give a folder that Botmop made its saved settings. Nothing on the way is
-/// followed, and a folder that took its place keeps its own. True once the
-/// disk is sure to keep them.
-pub(crate) fn set_mode(
-    folder: &Path,
-    made: &Identity,
-    mode: u32,
-    group: Option<u32>,
-) -> Result<bool> {
-    let open = match open_folder(folder) {
-        Ok(open) => open,
-        // A folder this user may write to but not read, here or above. Then
-        // it has to be checked by its path, and the disk can't be told to
-        // keep what changed.
+/// Opens a folder to get to what is in it. This user may not be allowed to
+/// read it.
+#[cfg(target_os = "macos")]
+const REACH: OFlags = OFlags::from_bits_retain(libc::O_SEARCH as _);
+#[cfg(not(target_os = "macos"))]
+const REACH: OFlags = OFlags::PATH;
+/// Open a folder in `dir`, but never through a link.
+fn reach(dir: &File, name: &OsStr) -> Result<File> {
+    match open_at(dir, name) {
         Err(e) if denied(&e) => {
-            ensure!(identity(folder)? == *made, "another folder took its place");
-            let kept =
-                group.is_some_and(|g| std::os::unix::fs::lchown(folder, None, Some(g)).is_ok());
-            fs::set_permissions(folder, Permissions::from_mode(shared(kept, mode)))?;
-            return Ok(false);
+            let flags = REACH | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::DIRECTORY;
+            Ok(File::from(at::openat(dir, name, flags, Mode::empty())?))
         }
-        Err(e) => return Err(e),
-    };
-    let m = open.metadata()?;
-    ensure!(
-        m.uid() == uid() && Identity::from(&m) == *made,
-        "another folder took its place"
-    );
-    let mode = shared(regroup(&open, group), mode);
-    open.set_permissions(Permissions::from_mode(mode))?;
-    // It's still open, so this works also when the settings keep this user
-    // from reading it.
-    open.sync_all()?;
-    Ok(true)
+        opened => opened,
+    }
 }
-/// Take away any access to a folder that it didn't give before, and nothing
-/// else. This user keeps all of theirs, and another group gets none.
-pub(crate) fn narrow(folder: &Path, mode: u32, group: u32) -> Result<()> {
-    let narrowed = |m: &Metadata| {
+fn open_at(dir: &File, name: &OsStr) -> Result<File> {
+    let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::DIRECTORY;
+    Ok(File::from(at::openat(dir, name, flags, Mode::empty())?))
+}
+
+/// The one folder that a restore may write to, held open. Every look at what
+/// is in it and every change goes through this handle, one step at a time and
+/// never through a link. Another folder put at the same path gets nothing.
+pub(crate) struct Held(File);
+impl Held {
+    /// Open the folder at this path, which has to be the one `expected` names.
+    pub(crate) fn open(path: &Path, expected: &Identity) -> Result<Self> {
+        ensure!(path.is_absolute() && valid_path(path), "unsafe path");
+        let mut dir = File::open("/")?;
+        for part in path.components() {
+            if let Component::Normal(name) = part {
+                dir = reach(&dir, name)?;
+            }
+        }
+        let m = dir.metadata()?;
+        ensure!(
+            Identity::from(&m) == *expected && m.uid() == uid(),
+            "another folder took the place of {}",
+            path.display()
+        );
+        Ok(Self(dir))
+    }
+    /// One place in it, by its path from there. An empty one is the folder
+    /// itself. The folder that holds the place has to belong to this user.
+    pub(crate) fn at<'a>(&self, rel: &'a Path) -> Result<Spot<'a>> {
+        ensure!(!rel.is_absolute() && valid_path(rel), "unsafe path");
+        let mut dir = self.0.try_clone()?;
+        let Some(name) = rel.file_name() else {
+            let name = OsStr::new(".");
+            return Ok(Spot { dir, name });
+        };
+        for part in rel.parent().context("missing parent")? {
+            dir = reach(&dir, part)?;
+        }
+        ensure!(dir.metadata()?.uid() == uid(), "a folder has another owner");
+        Ok(Spot { dir, name })
+    }
+    /// Whether nothing is there, and nothing could be there without the
+    /// folders above it.
+    pub(crate) fn vacant(&self, rel: &Path) -> bool {
+        match self.at(rel) {
+            Ok(spot) => spot.vacant(),
+            Err(e) => e.downcast_ref() == Some(&rustix::io::Errno::NOENT),
+        }
+    }
+    /// Make sure the disk keeps everything that the calls for one place handed
+    /// to it. False when this user may not read the folder.
+    pub(crate) fn flush(&self) -> Result<bool> {
+        match open_at(&self.0, OsStr::new(".")) {
+            Ok(open) => Ok(open.sync_all().map(|()| true)?),
+            Err(e) if denied(&e) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+}
+/// One place in a folder that is held open.
+pub(crate) struct Spot<'a> {
+    dir: File,
+    name: &'a OsStr,
+}
+impl Spot<'_> {
+    fn stat(&self) -> rustix::io::Result<at::Stat> {
+        at::statat(&self.dir, self.name, AtFlags::SYMLINK_NOFOLLOW)
+    }
+    /// Which folder is there and its settings. Not a link to one, and not one
+    /// of another user.
+    fn folder(&self) -> Result<(Identity, u32, u32)> {
+        let m = self.stat()?;
+        ensure!(
+            at::FileType::from_raw_mode(m.st_mode).is_dir() && m.st_uid == uid(),
+            "directory changed or has a different owner"
+        );
+        // The types differ between systems.
+        #[allow(clippy::unnecessary_cast)]
+        let (dev, ino, mode) = (m.st_dev as u64, m.st_ino as u64, m.st_mode as u32);
+        Ok((Identity { dev, ino }, mode & 0o7777, m.st_gid))
+    }
+    pub(crate) fn vacant(&self) -> bool {
+        self.stat().err() == Some(rustix::io::Errno::NOENT)
+    }
+    pub(crate) fn identity(&self) -> Result<Identity> {
+        Ok(self.folder()?.0)
+    }
+    /// The folder there, if only this user can open it, as in one that
+    /// `new_folder` just made.
+    pub(crate) fn private(&self) -> Result<Identity> {
+        let (which, mode, _) = self.folder()?;
+        ensure!(mode & 0o777 == 0o700, "others can open it");
+        Ok(which)
+    }
+    pub(crate) fn digest(&self) -> Result<String> {
+        let file = regular(&self.dir, self.name)?;
+        let m = file.metadata()?;
+        file_digest(file, &m)
+    }
+    pub(crate) fn read_link(&self) -> Result<PathBuf> {
+        link(&self.dir, self.name)
+    }
+    /// Make a folder that only this user can open. None when something else
+    /// made it first.
+    pub(crate) fn new_folder(&self) -> Result<Option<Identity>> {
+        match at::mkdirat(&self.dir, self.name, Mode::RWXU) {
+            Ok(()) => Ok(Some(self.identity()?)),
+            Err(rustix::io::Errno::EXIST) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+    pub(crate) fn new_link(&self, to: &Path) -> Result<()> {
+        Ok(at::symlinkat(to, &self.dir, self.name)?)
+    }
+    /// Copy a file here, where other programs may write meanwhile. It never
+    /// replaces a file or a link that one of them puts there first. `scratch`
+    /// is a private folder on the same volume.
+    pub(crate) fn restore_file(
+        &self,
+        from: &Path,
+        scratch: &Path,
+        group: Option<u32>,
+    ) -> Result<String> {
+        let expected = digest(from)?;
+        let (dir, name) = parent(from)?;
+        let source = regular(&dir, name)?;
+        let access = (source.metadata()?.permissions(), group);
+        write_new(source, (&self.dir, self.name), access, &expected, scratch)?;
+        Ok(expected)
+    }
+    /// Give a folder that Botmop made its saved settings. One that took its
+    /// place keeps its own. True once the disk has them, which `flush` then
+    /// makes sure of.
+    pub(crate) fn set_mode(&self, made: &Identity, mode: u32, group: Option<u32>) -> Result<bool> {
+        let open = match open_at(&self.dir, self.name) {
+            Ok(open) => open,
+            // A folder this user may write to but not read. The disk can't be
+            // told to keep what changed.
+            Err(e) if denied(&e) => {
+                ensure!(self.identity()? == *made, "another folder took its place");
+                let kept = group.is_some_and(|g| {
+                    let (group, flags) = (at::Gid::from_raw(g), AtFlags::SYMLINK_NOFOLLOW);
+                    at::chownat(&self.dir, self.name, None, Some(group), flags).is_ok()
+                });
+                self.chmod(shared(kept, mode))?;
+                return Ok(false);
+            }
+            Err(e) => return Err(e),
+        };
+        let m = open.metadata()?;
+        ensure!(
+            m.uid() == uid() && Identity::from(&m) == *made,
+            "another folder took its place"
+        );
+        let mode = shared(regroup(&open, group), mode);
+        open.set_permissions(Permissions::from_mode(mode))?;
+        // It's still open, so this works also when the settings keep this user
+        // from reading it.
+        at::fsync(&open)?;
+        Ok(true)
+    }
+    /// Take away any access to a folder that it didn't give before, and nothing
+    /// else. This user keeps all of theirs, and another group gets none.
+    pub(crate) fn narrow(&self, mode: u32, group: u32) -> Result<()> {
+        let (_, now, gid) = self.folder()?;
         let gave = mode | 0o700;
-        let gave = if m.gid() == group {
+        let gave = if gid == group {
             gave
         } else {
             shared(false, gave)
         };
-        let now = m.mode() & 0o7777;
-        (now, now & !(0o777 & !gave))
-    };
-    let open = match open_folder(folder) {
-        Ok(open) => open,
-        // A folder this user may write to but not read, here or above.
-        Err(e) if denied(&e) => {
-            let m = fs::symlink_metadata(folder)?;
-            ensure!(
-                m.is_dir() && m.uid() == uid(),
-                "Cannot change {}",
-                folder.display()
-            );
-            let (now, to) = narrowed(&m);
-            if to != now {
-                fs::set_permissions(folder, Permissions::from_mode(to))?;
-            }
-            return Ok(());
+        let to = now & !(0o777 & !gave);
+        if to != now {
+            self.chmod(to)?;
         }
-        Err(e) => return Err(e),
-    };
-    let m = open.metadata()?;
-    ensure!(m.uid() == uid(), "Cannot change {}", folder.display());
-    let (now, to) = narrowed(&m);
-    if to != now {
-        open.set_permissions(Permissions::from_mode(to))?;
+        Ok(())
     }
-    Ok(())
+    /// Change the settings of what is here. A link stays as it is, and so does
+    /// what it points to.
+    fn chmod(&self, mode: u32) -> Result<()> {
+        let name = std::ffi::CString::new(self.name.as_encoded_bytes())?;
+        let dir = std::os::fd::AsRawFd::as_raw_fd(&self.dir);
+        // SAFETY: the descriptor stays open and the name is NUL terminated for
+        // the whole call, which keeps neither.
+        let rc =
+            unsafe { libc::fchmodat(dir, name.as_ptr(), mode as _, libc::AT_SYMLINK_NOFOLLOW) };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        Ok(())
+    }
+    /// Hand the names in a folder to the disk, such as a file just put in it.
+    /// False for a folder that this user may write to but not read.
+    pub(crate) fn sync_folder(&self) -> Result<bool> {
+        match open_at(&self.dir, self.name) {
+            Ok(open) => Ok(at::fsync(&open).map(|()| true)?),
+            Err(e) if denied(&e) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+    /// Hand a file's contents to the disk. False for a file that this user may
+    /// not read.
+    pub(crate) fn sync_file(&self) -> Result<bool> {
+        match regular(&self.dir, self.name) {
+            Ok(file) => Ok(at::fsync(&file).map(|()| true)?),
+            Err(e) if denied(&e) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+}
+/// Open one of Botmop's own files to add to its end. Only this user can read
+/// a new one.
+pub(crate) fn add_to(path: &Path) -> Result<File> {
+    let (dir, name) = parent(path)?;
+    let flags = OFlags::WRONLY | OFlags::APPEND | OFlags::CREATE;
+    let flags = flags | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mode = Mode::RUSR | Mode::WUSR;
+    Ok(File::from(at::openat(&dir, name, flags, mode)?))
+}
+/// Hand what was written to the disk, without waiting until it's sure to keep
+/// it. macOS does that much faster.
+pub(crate) fn sync_soon(file: &File) -> Result<()> {
+    Ok(at::fsync(file)?)
 }
 /// Give something restored the group it had. False when this user can't.
 fn regroup(open: &File, group: Option<u32>) -> bool {
@@ -889,8 +1056,7 @@ fn shared(kept: bool, mode: u32) -> u32 {
 }
 fn open_folder(path: &Path) -> Result<File> {
     let (dir, name) = parent(path)?;
-    let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::DIRECTORY;
-    Ok(File::from(at::openat(&dir, name, flags, Mode::empty())?))
+    open_at(&dir, name)
 }
 fn denied(e: &anyhow::Error) -> bool {
     e.downcast_ref::<rustix::io::Errno>() == Some(&rustix::io::Errno::ACCESS)
@@ -901,16 +1067,6 @@ fn denied(e: &anyhow::Error) -> bool {
 pub(crate) fn sync_folder(path: &Path) -> Result<bool> {
     match open_folder(path) {
         Ok(open) => Ok(open.sync_all().map(|()| true)?),
-        Err(e) if denied(&e) => Ok(false),
-        Err(e) => Err(e),
-    }
-}
-/// Make sure the disk keeps a file's contents. Nothing on the way is followed.
-/// False for a file that this user may not read, or one in a folder they may
-/// not read.
-pub(crate) fn sync_file(path: &Path) -> Result<bool> {
-    match parent(path).and_then(|(dir, name)| regular(&dir, name)) {
-        Ok(file) => Ok(file.sync_all().map(|()| true)?),
         Err(e) if denied(&e) => Ok(false),
         Err(e) => Err(e),
     }
@@ -932,37 +1088,12 @@ pub(crate) fn reading_database(file: &File) -> Result<()> {
     ensure!(rc != -1, "a program is closing the database");
     Ok(())
 }
-/// Make a folder that only this user can open. None when something else made
-/// it first.
-pub(crate) fn new_folder(path: &Path) -> Result<Option<Identity>> {
-    match fs::DirBuilder::new().mode(0o700).create(path) {
-        Ok(()) => Ok(Some(identity(path)?)),
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(None),
-        Err(e) => Err(e.into()),
-    }
-}
-/// Copy a file into a folder where other programs may write meanwhile. It
-/// never replaces a file or a link that one of them puts there first.
-/// `scratch` is a private folder on the same volume.
-pub(crate) fn restore_file(
-    from: &Path,
-    to: &Path,
-    scratch: &Path,
-    group: Option<u32>,
-) -> Result<String> {
-    let expected = digest(from)?;
-    let (dir, name) = parent(from)?;
-    let source = regular(&dir, name)?;
-    let permissions = source.metadata()?.permissions();
-    write_new(source, to, (permissions, group), &expected, scratch)?;
-    Ok(expected)
-}
 /// Write a new file in private storage, then put it in its place in one step
 /// that never replaces anything. If writing stops partway, such as on a full
 /// disk, nothing appears there, so a later restore can try again.
 fn write_new(
     mut source: impl Read,
-    to: &Path,
+    (dir, name): (&File, &OsStr),
     (permissions, group): (Permissions, Option<u32>),
     digest_of: &str,
     scratch: &Path,
@@ -978,7 +1109,8 @@ fn write_new(
     // A move leaves no second name in the copy. One left there by a restore
     // that stopped would keep the copy from being deleted.
     let temporary = file.into_temp_path();
-    match at::renameat_with(at::CWD, &*temporary, at::CWD, to, RenameFlags::NOREPLACE) {
+    let (own, written) = parent(&temporary)?;
+    match at::renameat_with(&own, written, dir, name, RenameFlags::NOREPLACE) {
         Err(rustix::io::Errno::EXIST) => anyhow::bail!("another file is in the way"),
         moved => {
             moved?;
@@ -1132,12 +1264,18 @@ mod tests {
         fs::set_permissions(&folder, Permissions::from_mode(0o755)).unwrap();
         let access = || fs::metadata(&folder).unwrap().mode() & 0o777;
         let gid = fs::metadata(&folder).unwrap().gid();
-        narrow(&folder, 0o707, gid).unwrap();
+        let above = folder.parent().unwrap();
+        let above = Held::open(above, &identity(above).unwrap()).unwrap();
+        let narrow = |mode, group| {
+            let config = above.at(Path::new("config")).unwrap();
+            config.narrow(mode, group).unwrap();
+        };
+        narrow(0o707, gid);
         assert_eq!(access(), 0o705);
-        narrow(&folder, 0o707, u32::MAX - 7).unwrap();
+        narrow(0o707, u32::MAX - 7);
         assert_eq!(access(), 0o700);
         // It never gives more.
-        narrow(&folder, 0o777, gid).unwrap();
+        narrow(0o777, gid);
         assert_eq!(access(), 0o700);
     }
     #[test]
@@ -1203,31 +1341,35 @@ mod tests {
         // Botmop follows no link on the way, and macOS keeps /var as one.
         let root = dir.path().canonicalize().unwrap();
         let (to, scratch) = (root.join(".env"), root.join("copy"));
+        let write = |source: &mut dyn Read, to: &Path, access, expected: &str| {
+            let (dir, name) = parent(to).unwrap();
+            write_new(source, (&dir, name), access, expected, &scratch)
+        };
         fs::DirBuilder::new().mode(0o700).create(&scratch).unwrap();
         let mode = Permissions::from_mode(0o640);
         let mine = (mode.clone(), Some(fs::metadata(&scratch).unwrap().gid()));
         let left = || fs::read_dir(&scratch).unwrap().count();
-        let e = write_new(Stops(100), &to, mine.clone(), "any", &scratch).unwrap_err();
+        let e = write(&mut Stops(100), &to, mine.clone(), "any").unwrap_err();
         assert!(e.to_string().contains("no space left"), "{e}");
         assert!(vacant(&to) && left() == 0);
 
         // Once there is space, the same file can be written.
         let data: &[u8] = b"TOKEN=1";
         let expected = blake3::hash(data).to_hex().to_string();
-        write_new(data, &to, mine.clone(), &expected, &scratch).unwrap();
+        write(&mut { data }, &to, mine.clone(), &expected).unwrap();
         assert_eq!(read(&to, 64).unwrap(), data);
         assert_eq!(fs::metadata(&to).unwrap().mode() & 0o777, 0o640);
 
         // With a group this user can't give it, no group shares it.
         let theirs = root.join(".env.other");
         let group = (mode, Some(u32::MAX - 7));
-        write_new(data, &theirs, group, &expected, &scratch).unwrap();
+        write(&mut { data }, &theirs, group, &expected).unwrap();
         assert_eq!(fs::metadata(&theirs).unwrap().mode() & 0o777, 0o600);
 
         // A file that another program writes meanwhile stays as it is.
         let other = root.join("settings");
-        let racing = Races(&other, data);
-        let e = write_new(racing, &other, mine, &expected, &scratch).unwrap_err();
+        let mut racing = Races(&other, data);
+        let e = write(&mut racing, &other, mine, &expected).unwrap_err();
         assert!(e.to_string().contains("in the way"), "{e}");
         assert_eq!(read(&other, 64).unwrap(), b"theirs");
         assert_eq!(left(), 0);

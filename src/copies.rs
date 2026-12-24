@@ -4,7 +4,7 @@
 //! because an earlier Botmop would drop that and leave the copy forever.
 use crate::{
     artifact::{self, Kind},
-    disk::{self, Manifest},
+    disk::{self, Held, Manifest},
     git::Tree,
     journal::{self, Phase, Receipt},
     policy::DAY,
@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
+    io::Write,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
@@ -22,6 +23,8 @@ use std::{
 pub const DAYS: u64 = 30;
 const LIMIT: &str = "copies.json";
 const RECORD: &str = "record.json";
+/// The folders a restore makes, until they are in the record.
+const LOG: &str = "made.log";
 /// The largest record that restore and expiry read.
 const RECORD_LIMIT: u64 = 256 * 1024 * 1024;
 const FILES: &str = "files";
@@ -43,6 +46,18 @@ enum Content {
 struct Made {
     path: PathBuf,
     folder: disk::Identity,
+}
+/// One line in the log of a restore. The record names every file in the copy, so
+/// writing it again for each new folder would take longer with each of them.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Note {
+    /// It's about to make this folder.
+    Making(PathBuf),
+    /// It made that one, which is this.
+    Made(disk::Identity),
+    /// Something else made that one first.
+    Other,
 }
 /// The worktree, or a folder Git has that holds what the copy has, with the
 /// access it gave. Git makes these again with its own settings.
@@ -135,16 +150,12 @@ pub fn of(dir: &Path, r: &Receipt) -> Result<Option<Saved>> {
     let Some(saved) = load(dir, &r.id)? else {
         return Ok(None);
     };
-    Ok((saved.worktree == owner(&r.tree)?).then_some(saved))
+    Ok((saved.worktree == r.tree.itself()?).then_some(saved))
 }
 /// Whether a worktree came back without all of its local files. Their copy goes
 /// once they're all back, so one that is there or can't be read says so.
 pub fn unfinished(dir: &Path, r: &Receipt) -> bool {
     r.phase == Phase::Restored && !matches!(of(dir, r), Ok(None))
-}
-/// Tells the worktree apart from any other, also after it moved.
-fn owner(t: &Tree) -> Result<String> {
-    Ok(crate::id(&serde_json::to_vec(&(&t.admin_id, &t.root_id))?))
 }
 /// The copies, each by its receipt's ID.
 #[derive(Default)]
@@ -290,7 +301,7 @@ fn copy(
     now: u64,
     way: &mut dyn FnMut() -> Result<()>,
 ) -> Result<Option<Saved>> {
-    let worktree = owner(t)?;
+    let worktree = t.itself()?;
     let to = folder(dir, id);
     // A removal that stopped before it began can leave a copy of files that
     // this worktree still has. Any other copy may be the last one.
@@ -525,10 +536,10 @@ pub fn hand_to(dir: &Path, id: &str, removed: &Tree, to: &Tree, now: u64) -> Res
 pub fn recipient(dir: &Path, id: &str, removed: &Tree, to: &Tree) -> Result<(Saved, String)> {
     let saved = load(dir, id)?.context("the copy is gone")?;
     ensure!(
-        saved.worktree == owner(removed)?,
+        saved.worktree == removed.itself()?,
         "the copy is of another worktree"
     );
-    let recipient = owner(to)?;
+    let recipient = to.itself()?;
     ensure!(
         saved.restored.as_ref().is_none_or(|was| *was == recipient),
         "{} isn't the worktree Botmop restored. Its local files are in {}",
@@ -558,10 +569,22 @@ fn keep(to: &Path, name: &str, value: &impl Serialize) -> Result<()> {
 pub fn put_back(dir: &Path, id: &str, root: &Path) -> Result<usize> {
     put_back_into(dir, id, root, &disk::identity(root)?)
 }
-/// As `put_back`, only while `root` is the folder `into` names. Botmop looks
-/// again before each file, so another folder put in its place gets no more,
-/// and the copy stays.
+/// As `put_back`, only while `root` is the folder `into` names. That folder stays
+/// open, and every look and every change goes through it. Botmop looks again
+/// before each file, so when another folder takes its place, that one gets
+/// nothing, this stops and the copy stays.
 pub fn put_back_into(dir: &Path, id: &str, root: &Path, into: &disk::Identity) -> Result<usize> {
+    replay(dir, id, root, into, &mut |_| ())
+}
+/// `at` comes right before each item goes back, which is when a test changes
+/// things.
+fn replay(
+    dir: &Path,
+    id: &str,
+    root: &Path,
+    into: &disk::Identity,
+    at: &mut dyn FnMut(&Path),
+) -> Result<usize> {
     let still = || -> Result<()> {
         ensure!(
             disk::identity(root)? == *into,
@@ -574,150 +597,231 @@ pub fn put_back_into(dir: &Path, id: &str, root: &Path, into: &disk::Identity) -
         return Ok(0);
     };
     still()?;
+    let held = Held::open(root, into)?;
+    fold(dir, id, &mut saved, &held)?;
     // Before any file is back, nobody may get further into the worktree than
     // the folders around the files let them before.
     for a in &saved.around {
-        let place = place(root, &a.path);
-        if !disk::vacant(&place) {
-            disk::narrow(&place, a.mode, a.group)?;
+        if !held.vacant(&a.path) {
+            held.at(&a.path)?.narrow(a.mode, a.group)?;
         }
     }
-    let (mut made, mut found) = (vec![], vec![]);
-    let (walked, back) = replay(dir, id, root, &mut saved, &mut made, &mut found, &still);
+    let mut pass = Pass::default();
+    let mut each = |path: &Path| {
+        still()?;
+        at(path);
+        Ok(())
+    };
+    let walked = pass.walk(&folder(dir, id), &saved, &held, &mut each);
     // A folder can refuse new files, so its own settings come last. If this
     // stopped partway, a folder that can't refuse them gets them already. The
     // record keeps every folder a restore made for the one that finishes.
-    let done = walked.as_ref().is_ok_and(|other| *other == 0);
-    let mut synced = true;
-    if done {
-        // A file that matches the copy may have been written just now by
-        // another program, and the disk has to keep it too.
-        for file in &found {
-            synced &= disk::sync_file(file)?;
+    let done = walked.is_ok() && pass.other == 0;
+    let ended = (|| -> Result<bool> {
+        let mut synced = true;
+        if done {
+            // A file that matches the copy may have been written just now by
+            // another program, and the disk has to keep it too.
+            for file in &pass.found {
+                synced &= held.at(file)?.sync_file()?;
+            }
+            // The disk has to keep every name before the copy goes, so this
+            // comes before any folder gets settings that would keep Botmop from
+            // reading it. That is each folder on the way to a file, Git's too,
+            // and the worktree's own name, which Git gave it again.
+            let above = saved.items.iter().flat_map(|i| i.path.ancestors().skip(1));
+            for folder in above.collect::<BTreeSet<_>>() {
+                synced &= held.at(folder)?.sync_folder()?;
+            }
+            synced &= disk::sync_folder(root.parent().context("missing parent")?)?;
         }
-        // The disk has to keep every name before the copy goes, so this comes
-        // before any folder gets settings that would keep Botmop from reading it.
-        // That is each folder on the way to a file, Git's too, and the worktree's
-        // own name, which Git gave it again.
-        let mut folders = BTreeSet::new();
-        for item in &saved.items {
-            let place = root.join(&item.path);
-            let above = place.ancestors().skip(1);
-            folders.extend(
-                above
-                    .take_while(|a| a.starts_with(root))
-                    .map(Path::to_path_buf),
-            );
+        for (Made { path, folder }, mode, group) in pass.made.iter().rev() {
+            if done || mode & 0o700 == 0o700 {
+                synced &= held.at(path)?.set_mode(folder, *mode, *group)?;
+            }
         }
-        folders.extend(root.parent().map(Path::to_path_buf));
-        for folder in folders {
-            synced &= disk::sync_folder(&folder)?;
-        }
-    }
-    for (Made { path, folder }, mode, group) in made.into_iter().rev() {
-        if done || mode & 0o700 == 0o700 {
-            synced &= disk::set_mode(&root.join(path), &folder, mode, group)?;
-        }
-    }
-    let other = walked?;
-    ensure!(other == 0, "{other} local files there are different");
-    // The files have to be in that worktree, and the disk has to keep them.
-    // Without that, the copy stays until it's too old.
-    still()?;
-    if synced {
+        walked?;
+        ensure!(
+            pass.other == 0,
+            "{} local files there are different",
+            pass.other
+        );
+        // The files have to be in that worktree, and the disk has to keep them.
+        // Without that, the copy stays until it's too old.
+        synced &= held.flush()?;
+        still()?;
+        Ok(synced)
+    })();
+    if let Ok(true) = ended {
         remove(dir, id)?;
+    } else {
+        // The next restore does this too, if it can't be done now.
+        fold(dir, id, &mut saved, &held).ok();
     }
-    Ok(back)
+    ended.map(|_| pass.back)
 }
-/// Returns how many entries differ, and how many files were missing. `found`
-/// gets each file that was there already and matches the copy. `still` says
-/// whether the worktree is the same one.
-fn replay(
-    dir: &Path,
-    id: &str,
-    root: &Path,
-    saved: &mut Saved,
-    made: &mut Vec<(Made, u32, Option<u32>)>,
-    found: &mut Vec<PathBuf>,
-    still: &dyn Fn() -> Result<()>,
-) -> (Result<usize>, usize) {
-    let mut back = 0;
-    let walked = (|| -> Result<usize> {
-        let mut other = 0;
-        for k in 0..saved.items.len() {
-            still()?;
-            // A copy, so that the record can change on the way.
-            let item = saved.items[k].clone();
+/// What one restore found and did.
+#[derive(Default)]
+struct Pass {
+    /// Folders that a restore made, with the settings they get in the end.
+    made: Vec<(Made, u32, Option<u32>)>,
+    /// Files that were there already and match the copy.
+    found: Vec<PathBuf>,
+    /// How many files were missing.
+    back: usize,
+    /// How many entries differ.
+    other: usize,
+}
+impl Pass {
+    /// Put back what is missing. `copy` is the folder of the copy, and `each`
+    /// comes before every item and can end this.
+    fn walk(
+        &mut self,
+        copy: &Path,
+        saved: &Saved,
+        held: &Held,
+        each: &mut dyn FnMut(&Path) -> Result<()>,
+    ) -> Result<()> {
+        let earlier: BTreeMap<_, _> = saved.made.iter().map(|m| (&m.path, &m.folder)).collect();
+        let mut log = Log::new(copy);
+        for item in &saved.items {
             let Item {
                 path,
                 mode,
                 group,
                 content,
-            } = &item;
+            } = item;
+            each(path)?;
             ensure!(
                 disk::valid_path(path) && path.is_relative(),
                 "unexpected path in the copy"
             );
-            let place = root.join(path);
             // This also refuses a folder that became a link to somewhere else.
-            disk::identity(place.parent().context("missing parent")?)?;
-            let missing = disk::vacant(&place);
+            let place = held.at(path)?;
+            let missing = place.vacant();
+            let mut own = |folder| {
+                let path = path.clone();
+                self.made.push((Made { path, folder }, *mode, *group));
+            };
             let same = match content {
                 Content::Folder if missing => {
-                    if let Some(which) = disk::new_folder(&place)? {
-                        // Before anything can stop this restore.
-                        let new = Made {
-                            path: path.clone(),
-                            folder: which,
-                        };
-                        // One for each place, also when it's made again.
-                        saved.made.retain(|m| m.path != *path);
-                        saved.made.push(new.clone());
-                        journal::store(&folder(dir, id), RECORD, saved)?;
-                        made.push((new, *mode, *group));
-                    } else {
+                    // Before it's made, so that a restore which stops right
+                    // after that still knows the folder as Botmop's.
+                    log.making(path)?;
+                    let made = place.new_folder()?;
+                    log.made(made.as_ref())?;
+                    match made {
+                        Some(folder) => own(folder),
                         // Another program made it first. Then it has to be a
                         // folder, and it stays as it is.
-                        other += usize::from(disk::identity(&place).is_err());
+                        None => self.other += usize::from(place.identity().is_err()),
                     }
                     continue;
                 }
                 // That has to be a folder, and not a link to one. One that an
                 // earlier restore made gets its settings with the rest.
-                Content::Folder => disk::identity(&place).is_ok_and(|folder| {
-                    let earlier = Made {
-                        path: path.clone(),
-                        folder,
-                    };
-                    if saved.made.contains(&earlier) {
-                        made.push((earlier, *mode, *group));
+                Content::Folder => place.identity().is_ok_and(|folder| {
+                    if earlier.get(path) == Some(&&folder) {
+                        own(folder);
                     }
                     true
                 }),
                 Content::File { digest, .. } if missing => {
-                    let from = folder(dir, id).join(FILES).join(path);
+                    let from = copy.join(FILES).join(path);
                     ensure!(disk::digest(&from)? == *digest, "the copy is damaged");
-                    disk::restore_file(&from, &place, &folder(dir, id), *group)? == *digest
+                    place.restore_file(&from, copy, *group)? == *digest
                 }
                 Content::File { digest, .. } => {
-                    let same = disk::digest(&place).is_ok_and(|d| d == *digest);
+                    let same = place.digest().is_ok_and(|d| d == *digest);
                     if same {
-                        found.push(place.clone());
+                        self.found.push(path.clone());
                     }
                     same
                 }
                 Content::Link(to) if missing => {
-                    std::os::unix::fs::symlink(to, &place)?;
+                    place.new_link(to)?;
                     true
                 }
-                Content::Link(to) => disk::read_link(&place).is_ok_and(|now| now == *to),
+                Content::Link(to) => place.read_link().is_ok_and(|now| now == *to),
             };
-            back += usize::from(missing);
-            other += usize::from(!same);
+            self.back += usize::from(missing);
+            self.other += usize::from(!same);
         }
-        Ok(other)
-    })();
-    (walked, back)
+        Ok(())
+    }
+}
+/// Notes the folders of one restore as it makes them.
+struct Log {
+    copy: PathBuf,
+    file: Option<fs::File>,
+}
+impl Log {
+    fn new(copy: &Path) -> Self {
+        let copy = copy.to_path_buf();
+        Self { copy, file: None }
+    }
+    /// The disk has this before the folder is there.
+    fn making(&mut self, path: &Path) -> Result<()> {
+        if self.file.is_none() {
+            self.file = Some(disk::add_to(&self.copy.join(LOG))?);
+            disk::sync_folder(&self.copy)?;
+        }
+        self.add(&Note::Making(path.into()))?;
+        disk::sync_soon(self.file.as_ref().context("the log isn't open")?)
+    }
+    /// If this line is lost, the folder's owner and settings still tell.
+    fn made(&mut self, folder: Option<&disk::Identity>) -> Result<()> {
+        self.add(&folder.map_or(Note::Other, |f| Note::Made(f.clone())))
+    }
+    fn add(&mut self, note: &Note) -> Result<()> {
+        let mut line = serde_json::to_vec(note)?;
+        line.push(b'\n');
+        let file = self.file.as_mut().context("the log isn't open")?;
+        Ok(file.write_all(&line)?)
+    }
+}
+/// Bring the log of a restore that stopped into the record, once for all of its
+/// folders. The log goes when the record has them.
+fn fold(dir: &Path, id: &str, saved: &mut Saved, held: &Held) -> Result<()> {
+    let to = folder(dir, id);
+    let log = to.join(LOG);
+    if disk::vacant(&log) {
+        return Ok(());
+    }
+    let mut made = BTreeMap::new();
+    let mut last = None;
+    // A line that was cut off, or that the disk lost, says nothing. A folder
+    // without its note keeps the private settings it was made with.
+    let text = disk::read(&log, 2 * RECORD_LIMIT)?;
+    for line in text.split(|b| *b == b'\n') {
+        match (serde_json::from_slice(line), last.take()) {
+            (Ok(Note::Making(path)), _) => {
+                made.insert(path.clone(), None);
+                last = Some(path);
+            }
+            (Ok(Note::Made(folder)), Some(path)) => {
+                made.insert(path, Some(folder));
+            }
+            (Ok(Note::Other), Some(path)) => {
+                made.remove(&path);
+            }
+            _ => {}
+        }
+    }
+    // One entry for each place, also when it was made again.
+    let mut all: BTreeMap<_, _> = saved.made.drain(..).map(|m| (m.path, m.folder)).collect();
+    for (path, folder) in made {
+        // Botmop stopped before it could note which folder it made. It's the
+        // one there, if it still is as Botmop makes them.
+        let folder = folder.or_else(|| held.at(&path).ok()?.private().ok());
+        if let Some(folder) = folder {
+            all.insert(path, folder);
+        }
+    }
+    let entry = |(path, folder)| Made { path, folder };
+    saved.made = all.into_iter().map(entry).collect();
+    keep(&to, RECORD, saved)?;
+    disk::unlink(&log)
 }
 
 /// Delete one copy for good.
@@ -758,7 +862,7 @@ pub(crate) fn expire_one(
     // A cleanup that hasn't finished keeps its own copy, but not one that
     // another worktree left under the same number.
     let own = |r: &Receipt| match load(dir, id) {
-        Ok(Some(saved)) => owner(&r.tree).map_or(true, |o| o == saved.worktree),
+        Ok(Some(saved)) => r.tree.itself().map_or(true, |o| o == saved.worktree),
         _ => true,
     };
     if !old || receipts.iter().any(|r| r.id == id && r.pending() && own(r)) {
@@ -773,6 +877,7 @@ pub(crate) fn expire_one(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn a_record_has_to_fit_once_restores_add_to_it() {
@@ -805,5 +910,119 @@ mod tests {
         assert!(fits(&saved, size(&saved)).is_err());
         assert!(fits(&saved, size(&grown(1 << 40)) - 1).is_err());
         assert!(fits(&saved, size(&grown(u64::MAX))).is_ok());
+    }
+    const ID: &str = "R000001";
+    /// A copy with a file, a folder that holds a file and a folder, and a link,
+    /// and an empty folder to put them back into.
+    #[allow(clippy::disallowed_methods)]
+    fn copy() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let tmp = crate::disposable::folder().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let (dir, root) = (base.join("state"), base.join("worktree"));
+        let files = folder(&dir, ID).join(FILES);
+        disk::private_folder(&files.join("data/empty")).unwrap();
+        disk::private_folder(&root).unwrap();
+        let file = |text: &str| Content::File {
+            bytes: text.len() as u64,
+            digest: blake3::hash(text.as_bytes()).to_hex().to_string(),
+        };
+        let items = [
+            (".env", 0o600, file("TOKEN=hunter2")),
+            ("data", 0o750, Content::Folder),
+            ("data/app.sqlite", 0o600, file("rows")),
+            ("data/empty", 0o755, Content::Folder),
+            ("shared", 0o777, Content::Link("/nowhere/shared".into())),
+        ];
+        fs::write(files.join(".env"), "TOKEN=hunter2").unwrap();
+        fs::write(files.join("data/app.sqlite"), "rows").unwrap();
+        let item = |(path, mode, content): (&str, u32, Content)| Item {
+            path: path.into(),
+            mode,
+            group: Some(fs::metadata(&root).unwrap().gid()),
+            content,
+        };
+        let saved = Saved {
+            at: 0,
+            worktree: crate::id(b"removed"),
+            restored: Some(crate::id(b"restored")),
+            made: vec![],
+            around: vec![],
+            items: items.map(item).into(),
+        };
+        keep(&folder(&dir, ID), RECORD, &saved).unwrap();
+        (tmp, dir, root)
+    }
+    fn mode(path: &Path) -> u32 {
+        fs::metadata(path).unwrap().mode() & 0o777
+    }
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn a_worktree_swapped_in_partway_gets_none_of_the_files() {
+        for swapped in [".env", "data", "data/app.sqlite", "data/empty", "shared"] {
+            let (_tmp, dir, root) = copy();
+            let into = disk::identity(&root).unwrap();
+            let moved = root.with_file_name("moved");
+            // After Botmop checked that the worktree is the right one, and
+            // before it puts this back.
+            let mut swap = |at: &Path| {
+                if at == Path::new(swapped) {
+                    fs::rename(&root, &moved).unwrap();
+                    disk::private_folder(&root.join("data")).unwrap();
+                }
+            };
+            let e = replay(&dir, ID, &root, &into, &mut swap).unwrap_err();
+            assert!(e.to_string().contains("another folder took"), "{e}");
+            let mut inside = walkdir::WalkDir::new(&root).min_depth(1).into_iter();
+            let data = inside.next().unwrap().unwrap();
+            assert_eq!(data.path(), root.join("data"), "{swapped}");
+            assert_eq!(mode(data.path()), 0o700);
+            assert!(inside.next().is_none(), "{swapped}");
+            // What was on its way went into the worktree that Botmop checked.
+            assert!(!disk::vacant(&moved.join(swapped)), "{swapped}");
+            let kept = folder(&dir, ID).join(FILES);
+            assert!(kept.join(".env").is_file() && kept.join("data/app.sqlite").is_file());
+
+            // Once the right one is back, the restore finishes.
+            fs::rename(&root, root.with_file_name("other")).unwrap();
+            fs::rename(&moved, &root).unwrap();
+            put_back_into(&dir, ID, &root, &into).unwrap();
+            assert_eq!(fs::read(root.join("data/app.sqlite")).unwrap(), b"rows");
+            assert_eq!(mode(&root.join("data")), 0o750, "{swapped}");
+            assert_eq!(mode(&root.join("data/empty")), 0o755, "{swapped}");
+            assert!(disk::vacant(&folder(&dir, ID)));
+        }
+    }
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn a_folder_made_just_before_a_stop_gets_its_settings() {
+        // Botmop stopped after it made the folder and before it noted which one
+        // that is. Someone can have put another one there since, or a file.
+        for (left, expected) in [(0o700, 0o750), (0o755, 0o755)] {
+            let (_tmp, dir, root) = copy();
+            let mut log = Log::new(&folder(&dir, ID));
+            log.making(Path::new("data")).unwrap();
+            // The line about it was cut off too.
+            let cut = br#"{"made":{"dev":1,"#;
+            log.file.as_mut().unwrap().write_all(cut).unwrap();
+            let data = root.join("data");
+            disk::private_folder(&data).unwrap();
+            fs::set_permissions(&data, fs::Permissions::from_mode(left)).unwrap();
+
+            assert_eq!(put_back(&dir, ID, &root).unwrap(), 3);
+            assert_eq!(mode(&data), expected);
+            assert!(data.join("app.sqlite").is_file());
+            assert!(disk::vacant(&folder(&dir, ID)));
+        }
+    }
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn a_folder_that_something_else_made_first_keeps_its_settings() {
+        let (_tmp, dir, root) = copy();
+        let mut log = Log::new(&folder(&dir, ID));
+        log.making(Path::new("data")).unwrap();
+        log.made(None).unwrap();
+        disk::private_folder(&root.join("data")).unwrap();
+        put_back(&dir, ID, &root).unwrap();
+        assert_eq!(mode(&root.join("data")), 0o700);
     }
 }
