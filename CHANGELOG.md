@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.20
+
+- Get local files back only in the worktree that `botmop restore` checked. If another folder takes its place meanwhile, that one gets nothing, restore stops and the copy stays.
+- Restore thousands of local folders without slowing down. Each new folder used to take longer than the one before. A folder also gets its own settings back when restore was stopped just as it made it.
+- Get a worktree back when its scheduled removal stops partway. It used to stay set aside as “Held”, and the log didn’t say how to bring it back. Botmop now puts it back in its folder and names the builds and packages that had begun to go. When something else is in that folder, the log and `botmop status` say so and give you the command, such as `botmop restore R000001`.
+- Use a removed worktree’s path again without its last session in the way. A session that started just before the removal used to hold every new worktree there until you ran `botmop clear-sessions`.
+
 ## 0.3.18
 
 - Keep every Git repository inside a worktree. Botmop didn’t notice a bare one, which has no `.git` folder around it. A cleanup could delete it with the worktree, an install or a build folder, along with commits that were nowhere else. Botmop now keeps the worktree and its folders and says “Holds another Git repository”.
