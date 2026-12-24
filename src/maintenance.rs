@@ -715,6 +715,31 @@ fn stage_checkout(
 ) -> Result<String> {
     j.on(None, |j| stage_this(j, t, rule, ready, ctx))
 }
+/// Read every file in full and look for the merge. Both take a while, and
+/// neither changes what the other finds. Nothing may go on before both are done.
+fn read_and_ask(
+    t: &Tree,
+    owner: Owner,
+    generated: &BTreeMap<PathBuf, String>,
+    rule: &Rule,
+    ctx: &Contexts<'_>,
+    known: Option<&Evidence>,
+) -> (Result<Files>, Result<Proof>) {
+    let shown = progress::share();
+    let (provider, now) = (ctx.provider, ctx.now);
+    std::thread::scope(|scope| {
+        let merged = scope.spawn(|| {
+            let _shown = shown.unlisted();
+            merge_proof(t, rule, provider, now, known)
+        });
+        let files = read_files(t, owner, generated, rule, Reading::Full);
+        if !merged.is_finished() {
+            progress::step(Doing::GitHub);
+        }
+        let merged = merged.join().expect("the look at the merge panicked");
+        (files, merged)
+    })
+}
 fn stage_this(
     j: &mut Journal,
     t: &Tree,
@@ -741,26 +766,7 @@ fn stage_this(
         disk::identity(&j.dir)?.dev == t.root_id.dev && !j.dir.starts_with(&t.path),
         "cannot stage on this volume"
     );
-    // Reading the files takes a while, and so does asking GitHub. Neither
-    // changes what the other finds, and nothing goes on before both are done.
-    let shown = progress::share();
-    let both = |_: &State| {
-        std::thread::scope(|scope| {
-            let merged = scope.spawn(|| {
-                let _shown = shown.unlisted();
-                merge_proof(t, rule, ctx.provider, now, known)
-            });
-            let files = read_files(t, t.owner, &generated, rule, Reading::Full);
-            if !merged.is_finished() {
-                progress::step(Doing::GitHub);
-            }
-            (
-                files,
-                merged.join().expect("the look at the merge panicked"),
-            )
-        })
-    };
-    let (files, merged) = j.apart(both)?;
+    let (files, merged) = j.apart(|_| read_and_ask(t, t.owner, &generated, rule, ctx, known))?;
     progress::go_on()?;
     ensure!(merged? == proof, "merge or files changed");
     let files = files?;
@@ -1080,14 +1086,10 @@ fn purge_this(j: &mut Journal, i: usize, ctx: &Contexts<'_>) -> Result<()> {
     let current = git::lookup(&t.repo, &staged)?;
     let look = |_: &State| -> Result<(Proof, Extras)> {
         progress::step(Doing::Compare);
-        ensure!(
-            moved_matches(t, &current)
-                && read_files(&current, t.owner, &retire.generated, &rule, Reading::Full)?.digest
-                    == retire.digest,
-            "staged checkout changed"
-        );
-        progress::step(Doing::GitHub);
-        let proof = merge_proof(&current, &rule, ctx.provider, ctx.now, known)?;
+        ensure!(moved_matches(t, &current), "staged checkout changed");
+        let (files, proof) = read_and_ask(&current, t.owner, &retire.generated, &rule, ctx, known);
+        ensure!(files?.digest == retire.digest, "staged checkout changed");
+        let proof = proof?;
         ensure!(
             proof.evidence == retire.evidence && proof.waiting(ctx.now).is_none(),
             "merge changed"
