@@ -1496,10 +1496,12 @@ fn discard(cli: &Cli, id: &str) -> Result<()> {
         return Ok(());
     }
     let mut j = Journal::open(dir)?;
-    // Someone may have asked for it back while the person decided.
+    // A cleanup may have moved it, or someone may have asked for it back, while
+    // the person decided. They agreed only to what they saw.
     let now = j.data.receipts.iter().find(|r| r.id == id);
+    let agreed = now.map(|r| maintenance::agreed(&j.dir, receipt, left, r));
     ensure!(
-        now.is_some_and(|r| r.wanted == receipt.wanted),
+        agreed.transpose()?.unwrap_or(false),
         "{id} changed while you decided. Nothing was deleted"
     );
     let shown = Shown::here(false, cli.plain || cli.no_motion);

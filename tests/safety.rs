@@ -6151,7 +6151,7 @@ fn a_cleanup_that_moved_nothing_can_be_closed() {
 /// the worktree that has them is still there.
 #[test]
 fn closing_a_removal_that_moved_nothing_keeps_the_only_copy() {
-    for replaced in [false, true] {
+    for (replaced, deleted) in [(false, false), (true, false), (false, true)] {
         let mut f = Fixture::new();
         f.retire();
         let (staged, place) = (f.j.stage("R000001"), f.tree.path.clone());
@@ -6172,12 +6172,45 @@ fn closing_a_removal_that_moved_nothing_keeps_the_only_copy() {
                 &["worktree", "add", "--detach", &path(&place)],
             );
         }
+        if deleted {
+            fs::remove_file(place.join(".env")).unwrap();
+        }
         maintenance::discard(&mut f.j, "R000001", &Idle, now).unwrap();
-        assert!(!f.j.data.receipts[0].pending(), "{replaced}");
-        assert!(place.join("package.json").is_file(), "{replaced}");
+        let case = format!("replaced {replaced}, deleted {deleted}");
+        assert!(!f.j.data.receipts[0].pending(), "{case}");
+        assert!(place.join("package.json").is_file(), "{case}");
         let copy = copies::load(&dir, "R000001").unwrap();
-        assert_eq!(copy.is_some(), replaced);
+        assert_eq!(copy.is_some(), replaced || deleted, "{case}");
+        if deleted {
+            // Restore puts back the one that is missing.
+            let back = maintenance::restore(&mut f.j, "R000001", now).unwrap();
+            assert_eq!(back.files, 1);
+            let file = fs::read_to_string(place.join(".env")).unwrap();
+            assert_eq!(file, "TOKEN=hunter2");
+            assert!(copies::load(&dir, "R000001").unwrap().is_none());
+        }
     }
+}
+/// Someone who agreed to close a record didn't agree to delete the folder that
+/// a cleanup set aside in the meantime.
+#[test]
+fn a_discard_does_only_what_the_person_saw() {
+    let mut f = interrupted();
+    let (staged, place) = (f.j.stage("R000001"), f.tree.path.join("dist"));
+    fs::rename(&staged, &place).unwrap();
+    f.j.data.receipts[0].phase = Phase::Intent;
+    let shown = f.j.data.receipts[0].clone();
+    let left = maintenance::leftover(&f.j.dir, &shown).unwrap();
+    let agreed = |r: &journal::Receipt| maintenance::agreed(&f.j.dir, &shown, left, r).unwrap();
+    assert!(!left && agreed(&shown));
+    let mut wanted = shown.clone();
+    wanted.wanted = true;
+    assert!(!agreed(&wanted));
+    fs::rename(&place, &staged).unwrap();
+    assert!(!agreed(&shown));
+    let mut held = shown.clone();
+    held.phase = Phase::Held;
+    assert!(!agreed(&held));
 }
 /// The folder belongs to its worktree, whatever is checked out there now.
 #[test]

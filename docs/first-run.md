@@ -127,7 +127,7 @@ Use the receipt ID from `botmop history` to [restore a folder from Trash](safety
 botmop clean --repo . --yes --delete --when-quiet
 ```
 
-Scripted cleanup holds worktrees owned by an open agent app. On Linux, an agent app can hide its open files, and Botmop then holds every worktree until the app quits. With `--when-quiet`, Botmop cleans eligible folders without prompting and queues the held ones for up to 24 hours. It cancels an entry if the checkout or files change, a check fails or approval expires. If it has to stop partway through a folder, the others stay queued.
+Scripted cleanup holds worktrees owned by an open agent app. On Linux, an agent app can hide its open files, and Botmop then holds every worktree until the app quits. With `--when-quiet`, Botmop cleans eligible folders without prompting and queues the held ones for up to 24 hours. It cancels an entry if the checkout or files change, a check fails or approval expires. If a run has to stop partway through a queued folder, the queued ones after it stay queued. If Botmop is killed during a run, choose the folders it didn’t reach again.
 
 Check the queue with `botmop status`. After quitting the app, run `botmop run` or wait for your next scheduled check on [macOS](rules.md#schedule-on-macos) or [Linux](rules.md#schedule-on-linux). **This processes all queued folders and enabled rules.** The queue doesn’t start a timer. Use `botmop pause` to cancel the whole queue and pause automation.
 

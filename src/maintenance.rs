@@ -1889,6 +1889,27 @@ pub fn leftover(dir: &Path, r: &Receipt) -> Result<bool> {
     );
     Ok(true)
 }
+/// Whether discarding this still does what the person saw when they agreed. A
+/// cleanup may have gone on while they decided. `left` is what `leftover` said.
+pub fn agreed(dir: &Path, shown: &Receipt, left: bool, now: &Receipt) -> Result<bool> {
+    let seen = |r: &Receipt| (r.phase.clone(), r.wanted, r.created);
+    let same = seen(now) == seen(shown) && now.tree == shown.tree && now.output == shown.output;
+    Ok(same && leftover(dir, now)? == left)
+}
+/// Nothing was moved, so the copy of the local files can go while the worktree
+/// still has them all. If someone deleted or changed one since, the copy stays,
+/// and restore can put back what is missing.
+fn unneeded_copy(dir: &Path, r: &Receipt, now: u64) {
+    let Ok(Some(saved)) = copies::of(dir, r) else {
+        return;
+    };
+    // One that can't go now goes when it's too old.
+    if saved.all_in(&r.tree.path) {
+        copies::remove(dir, &r.id).ok();
+    } else {
+        copies::hand_to(dir, &r.id, &r.tree, &r.tree, now).ok();
+    }
+}
 /// Finish a cleanup that stopped partway. The person agreed to lose what is
 /// left, so it doesn't have to match what they approved at first.
 pub fn discard(j: &mut Journal, id: &str, p: &dyn Host, now: u64) -> Result<()> {
@@ -1898,9 +1919,7 @@ pub fn discard(j: &mut Journal, id: &str, p: &dyn Host, now: u64) -> Result<()> 
     let r = &j.data.receipts[i];
     if !leftover(&j.dir, r)? {
         if r.phase == Phase::Intent && r.in_place() {
-            // The worktree has the files themselves. A copy that can't go now
-            // goes when it's too old.
-            copies::remove(&j.dir, id).ok();
+            unneeded_copy(&j.dir, r, now);
         }
         // Another worktree in that place isn't the one that this was about.
         let there = r.in_place() || (r.output.is_some() && r.untouched(&j.dir));
@@ -2115,6 +2134,10 @@ fn recover(j: &mut Journal, i: usize, r: &Receipt, now: u64) -> Result<Came> {
     }
     bring_back(j, i, now)?;
     if !kept {
+        return Ok(Came::Now(0));
+    }
+    if r.phase == Phase::Intent {
+        unneeded_copy(&j.dir, r, now);
         return Ok(Came::Now(0));
     }
     if !matches!(r.phase, Phase::Removed | Phase::Removing) {

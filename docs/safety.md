@@ -165,7 +165,7 @@ botmop restore R000001
 
 Restore also works while Botmop cleans up something else. The other command waits a moment, then goes on without that worktree. If it was cleaning another folder of the same worktree, that folder stays set aside, and `botmop history` says how to put it back or finish the cleanup.
 
-A folder goes back to its worktree also after a new commit or on another branch. If a restore is stopped before it’s done, the next run or another `botmop restore` finishes it.
+A folder goes back to its worktree also after a new commit or on another branch. If a restore is stopped before the folder or worktree is back, the next run brings it back. When the worktree is back but some of its [local files](#local-files) aren’t, run `botmop restore` again.
 
 Restore won’t overwrite a new folder. If a build recreated the path, inspect both copies before moving the new one aside. If the parent or Git registration changed, preserve both paths and recover manually.
 

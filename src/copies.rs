@@ -84,6 +84,17 @@ impl Saved {
     pub fn handed(&self) -> bool {
         self.restored.is_some()
     }
+    /// Whether this worktree has everything that is in the copy, unchanged.
+    pub fn all_in(&self, root: &Path) -> bool {
+        self.items.iter().all(|item| {
+            let place = root.join(&item.path);
+            match &item.content {
+                Content::Folder => disk::identity(&place).is_ok(),
+                Content::File { digest, .. } => disk::digest(&place).is_ok_and(|d| d == *digest),
+                Content::Link(to) => disk::read_link(&place).is_ok_and(|now| now == *to),
+            }
+        })
+    }
     /// Files and links. The folders only hold them.
     pub fn files(&self) -> usize {
         let held = |i: &&Item| !matches!(i.content, Content::Folder);
