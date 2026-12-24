@@ -76,7 +76,7 @@ Only one process can write the journal at a time. It syncs a temporary snapshot,
 
 An ordinary command gives `lock` back while it only reads, such as during a comparison, a question to GitHub or a look at open programs. While it copies or deletes, it asks before each file whether someone holds `undo`, and lets them in. After it has `lock` again, it reads the journal again. It drops the worktree it was on when that one came back, and goes on with the next. A move is one step that nobody interrupts. When it can’t get `lock` back or read the journal again, it writes and deletes nothing more and ends with an error. The next run goes on from there.
 
-A worktree that a person brings back is pinned before it moves, so no check takes it again. If its deletion had begun, Botmop puts back what is left, checks out missing tracked files from the saved commit and returns the local files from their copy. It names the generated folders that are no longer whole.
+A worktree that a person brings back is pinned before it moves, so no check takes it again. If its deletion had begun, Botmop puts back what is left, checks out missing tracked files from the saved commit and returns the local files from their copy. It names the generated folders that are no longer whole. Bringing back one folder keeps its whole worktree. A cleanup that is on another folder of that worktree goes no further then, and leaves what is left of it set aside for a person. The pin comes before the move, and the journal tells a folder that is back in its place from one that was deleted. So when someone is stopped in between, the next check or another `botmop restore` finishes it.
 
 Queued jobs and rules keep the method approved at setup.
 

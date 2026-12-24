@@ -390,6 +390,16 @@ impl Receipt {
             Phase::Removed | Phase::Trashed | Phase::Restored
         )
     }
+    /// Whether the very folder that Botmop took is back where it was. The phase
+    /// doesn't say so yet when whoever brought it back was stopped right then.
+    pub fn in_place(&self) -> bool {
+        let is = |path: &Path, id: &Identity| disk::identity(path).is_ok_and(|at| at == *id);
+        let t = &self.tree;
+        match &self.output {
+            Some(folder) => is(&folder.path(), &folder.root_id),
+            None => is(&t.path, &t.root_id) && is(&t.admin, &t.admin_id),
+        }
+    }
 }
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
@@ -779,8 +789,10 @@ fn read(dir: &Path) -> Result<State> {
     for r in &mut state.receipts {
         ensure!(receipt_id(&r.id), "invalid receipt");
         // The folder itself goes last. If it's gone, Botmop only stopped
-        // before it could save the result.
-        if r.phase == Phase::Removing && disk::vacant(&dir.join(&r.id)) {
+        // before it could save the result. One that is back in its place didn't
+        // go. Then someone who brought it back was stopped.
+        let gone = || disk::vacant(&dir.join(&r.id)) && !r.in_place();
+        if r.phase == Phase::Removing && gone() {
             r.phase = Phase::Removed;
         }
     }
@@ -963,12 +975,14 @@ impl Journal {
         self.broken = None;
         self.say_back();
         // A pin says so too, when whoever brought it back was stopped halfway.
+        // So does the place itself.
         let Some(mine) = self.at.map(|i| &self.data.receipts[i]) else {
             return Ok(());
         };
         let pinned = |s: &State| s.pins.contains(&mine.tree.id());
         let wanted = mine.output.is_none() && !pinned(&old) && pinned(&self.data);
-        ensure!(mine.pending() && !wanted, BROUGHT_BACK);
+        let back = mine.phase == Phase::Removing && mine.in_place();
+        ensure!(mine.pending() && !wanted && !back, BROUGHT_BACK);
         Ok(())
     }
     /// Show which worktrees are back in their place, with all of their files.

@@ -207,6 +207,14 @@ fn clean_one(
     let a = check_idle(j, p, t, &staged)?;
     no_chat_since(&a.chats, &t.path, &t.path, now)?;
     no_chat_since(&a.chats, &original, &staged, now)?;
+    // Whoever brings back another folder of this worktree keeps all of it, so
+    // this one goes no further either. A person decides about what is left.
+    let tree = t.id();
+    let wanted = |j: &Journal| -> Result<()> {
+        ensure!(!j.data.pins.contains(&tree), "kept");
+        Ok(())
+    };
+    wanted(j)?;
     ensure!(
         disk::identity(parent)? == target.parent_id && disk::vacant(&original),
         "output recreated"
@@ -224,7 +232,10 @@ fn clean_one(
     j.mark(i, Phase::Removing, now)?;
     progress::step(Doing::Delete);
     progress::expect(frozen.length);
-    disk::discard(&staged, &frozen, &mut || j.make_way())?;
+    disk::discard(&staged, &frozen, &mut || {
+        j.make_way()?;
+        wanted(j)
+    })?;
     commit_delta(j, i, before, now)?;
     Ok(Some(id))
 }
@@ -334,7 +345,17 @@ pub fn clean_with(
                 turn.end(Fate::stays(&anyhow::anyhow!("changed_since")));
                 continue;
             }
-            match j.on(None, |j| clean_one(j, t, method, p, now, &stopping)) {
+            let mut result = j.on(None, |j| clean_one(j, t, method, p, now, &stopping));
+            // Whoever brought it back may have been stopped before that was
+            // noted, so this finishes it.
+            let i = j.data.receipts.len().saturating_sub(1);
+            if matches!(&result, Err(e) if e.to_string() == BROUGHT_BACK)
+                && j.data.receipts[i].pending()
+                && let Err(e) = put_in_place(j, i, now)
+            {
+                result = Err(e);
+            }
+            match result {
                 Ok(Some(id)) => {
                     let (what, fate) = if method == Method::Trash {
                         ("Moved to Trash", Fate::Trashed)
@@ -2071,8 +2092,10 @@ fn bring_back(j: &mut Journal, i: usize, now: u64) -> Result<()> {
     let original = r.source();
     let staged = j.stage(id);
     let files_gone = r.output.is_none() && matches!(r.phase, Phase::Removed | Phase::Removing);
-    // Botmop may have stopped right after a folder moved back, too.
-    let stopped = r.phase == Phase::Intent || (r.output.is_some() && r.pending());
+    // Botmop may have stopped right after a folder moved back, too. One that was
+    // deleted for good can't be back, whatever is in its place now.
+    let moved = r.pending() || (r.phase == Phase::Trashed && r.in_place());
+    let stopped = r.phase == Phase::Intent || (r.output.is_some() && moved);
     if stopped && disk::vacant(&staged) && !disk::vacant(&original) {
         ensure!(r.tree.refresh()? == r.tree, "original checkout changed");
         if let Some(ref target) = r.output {
@@ -2113,12 +2136,16 @@ fn bring_back(j: &mut Journal, i: usize, now: u64) -> Result<()> {
             &staged
         };
         let parent = source.parent().context("missing source parent")?;
-        let move_back = || {
+        let mut move_back = || {
             let parent_id = disk::identity(parent)?;
             ensure!(
                 disk::identity(source)? == output.root_id,
                 "folder was replaced"
             );
+            // Note that it's wanted before it moves, as for a whole worktree.
+            if j.data.pins.insert(r.tree.id()) {
+                j.save()?;
+            }
             disk::move_unique(
                 source,
                 &original,
@@ -2201,6 +2228,10 @@ fn bring_back(j: &mut Journal, i: usize, now: u64) -> Result<()> {
             })?;
             if files_gone && copies::of(&j.dir, &j.data.receipts[i])?.is_some() {
                 copies::hand_to(&j.dir, id, &r.tree, &made, now)?;
+            }
+            // Its keep mark comes first here too, and goes with it.
+            if j.data.pins.insert(made.id()) {
+                j.save()?;
             }
             git::run(
                 &r.tree.repo,

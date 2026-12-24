@@ -7,6 +7,7 @@
 - Stop a deletion that has begun. Your commits and local files come back, and Botmop names the folders that were already going, such as `node_modules`. When the worktree has just been deleted, Botmop makes it again from its last commit and says so.
 - Wait less for the hourly run on a Mac. Botmop asked macOS for its slowest kind of background work, which made the same work take at least four times as long. It now runs at normal speed and lets your other programs go first. The first run after the update changes the background job by itself.
 - Wait less for a deletion too. Botmop asks GitHub while it compares the files, and stays in a folder until all its files are gone. It used to find its way there again for each file. Every check is still there.
+- Get everything back when Botmop was stopped just as a worktree or folder moved back. Its history then said that it was deleted. The next run or `botmop restore` now finishes that, with the worktree’s local files.
 
 ## 0.3.16
 

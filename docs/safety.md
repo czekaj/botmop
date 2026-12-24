@@ -162,7 +162,7 @@ Replace `R000001` with the receipt ID from your history.
 botmop restore R000001
 ```
 
-Restore also works while Botmop cleans up something else. The other command waits a moment, then goes on without that worktree.
+Restore also works while Botmop cleans up something else. The other command waits a moment, then goes on without that worktree. If it was cleaning another folder of the same worktree, that folder stays set aside, and `botmop history` says how to put it back or finish the cleanup.
 
 Restore won’t overwrite a new folder. If a build recreated the path, inspect both copies before moving the new one aside. If the parent or Git registration changed, preserve both paths and recover manually.
 

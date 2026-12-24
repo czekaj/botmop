@@ -1835,7 +1835,7 @@ fn execute(cli: Cli) -> Result<()> {
                     if !disk::vacant(&left) {
                         println!("         Review {}", console::human_path(&left));
                     }
-                    if !disk::vacant(&left) || r.phase == journal::Phase::Intent {
+                    if !disk::vacant(&left) || r.phase == journal::Phase::Intent || r.in_place() {
                         println!("         Put it back with botmop restore {}", r.id);
                     }
                     if maintenance::leftover(&dir, r).is_ok() {

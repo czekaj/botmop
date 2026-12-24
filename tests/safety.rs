@@ -1241,6 +1241,8 @@ fn finder_put_back_allows_retry_without_trash_access() {
     assert!(err.to_string().contains("Finder"));
     assert!(path.is_dir());
     assert!(!f.tree.path.join("dist").exists());
+    // Nothing came back, so nothing is kept.
+    assert!(f.j.data.pins.is_empty());
     fs::rename(&held, f.j.stage("R000001")).unwrap();
     maintenance::restore(&mut f.j, "R000001", f.now).unwrap();
     assert!(f.tree.path.join("dist/index.html").is_file());
@@ -10111,6 +10113,17 @@ impl Host for Each<'_> {
         self.0.chats()
     }
 }
+/// The same, with a Trash of its own.
+struct Looks<'a>(Bin, &'a dyn Fn());
+impl Host for Looks<'_> {
+    fn snapshot(&self) -> Activity {
+        (self.1)();
+        self.0.snapshot()
+    }
+    fn trash(&self, path: &Path) -> Result<PathBuf> {
+        self.0.trash(path)
+    }
+}
 /// What keeps a run from going on after it let someone in.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Trouble {
@@ -10512,6 +10525,267 @@ fn an_undo_that_dies_is_finished_by_the_run_or_by_the_next_undo() {
             assert!(is_back(&tree.path, 20), "{case} {by_run}");
         }
     }
+}
+#[test]
+fn a_check_that_dies_as_it_puts_a_worktree_back_is_finished_by_the_next() {
+    // Some of its files had gone by then, and only their copy has them.
+    let (f, hub, agents, _) = two_in_turn();
+    let Fixture {
+        _tmp, tree, j, now, ..
+    } = f;
+    let (dir, now) = (j.dir.clone(), now + HOUR);
+    let staged = j.stage("R000001");
+    close(j);
+    let dies = || {
+        if staged.exists() && !staged.join("run-9.log").exists() {
+            let (from, to) = (staged.to_str().unwrap(), tree.path.to_str().unwrap());
+            git(&tree.repo, &["worktree", "move", from, to]);
+            panic!("the run dies");
+        }
+    };
+    let run = || {
+        let mut j = Journal::open(dir.clone()).unwrap();
+        maintenance::check(&mut j, &Each(agents, &dies), &hub, now).unwrap()
+    };
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).unwrap_err();
+    assert!(!is_back(&tree.path, 20));
+    let mut j = Journal::open(dir.clone()).unwrap();
+    let r = &j.data.receipts[0];
+    assert_eq!(r.phase, Phase::Removing);
+    let run = maintenance::check(&mut j, &agents_again(&dir), &hub, now + 60).unwrap();
+    assert!(is_back(&tree.path, 20), "{run:?}");
+    let r = &j.data.receipts[0];
+    assert!(r.phase == Phase::Restored && !copies::unfinished(&dir, r));
+    // Nobody asked to keep it.
+    assert!(j.data.pins.is_empty());
+}
+const CACHE: &str = "node_modules/.vitest-cache";
+/// A worktree with a build that is in the Trash and a cache of so many files.
+fn trash_and_cache(files: usize) -> (Fixture, Bin, Target) {
+    let mut f = Fixture::new();
+    f.site();
+    f.caches();
+    // It has two of its own.
+    for n in 2..files {
+        f.put(&format!("{CACHE}/{n:040x}"), "cache");
+    }
+    let bin = Bin(f.tree.repo.clone());
+    let find = |f: &Fixture, path: &str| {
+        let mut outputs = f.inspect().outputs.into_iter();
+        let found = outputs.find(|o| o.path == Path::new(path)).unwrap();
+        found.target.unwrap()
+    };
+    let dist = find(&f, "dist");
+    maintenance::clean(&mut f.j, &[dist], Method::Trash, 3, &bin, f.now).unwrap();
+    assert_eq!(f.j.data.receipts[0].phase, Phase::Trashed);
+    let cache = find(&f, CACHE);
+    (f, bin, cache)
+}
+/// How many of its files are in this folder.
+fn cached(folder: &Path) -> usize {
+    fs::read_dir(folder).map_or(0, Iterator::count)
+}
+#[test]
+fn a_folder_that_comes_back_keeps_the_others_of_its_worktree() {
+    // Someone brings the build back at each look that the cleanup of the cache
+    // takes. The last one comes after the cache moved.
+    for method in [Method::Trash, Method::Permanent] {
+        for at in 1..=3 {
+            let (mut f, bin, cache) = trash_and_cache(20);
+            let (dir, now, looks) = (f.j.dir.clone(), f.now, Cell::new(0));
+            let host = Looks(bin, &|| {
+                looks.set(looks.get() + 1);
+                if looks.get() == at {
+                    undo(&dir, "R000001", now).unwrap();
+                }
+            });
+            let log = maintenance::clean(&mut f.j, &[cache], method, 3, &host, now).unwrap();
+            let case = format!("{method:?} {at}: {log:?}");
+            assert_eq!(looks.get(), at, "{case}");
+            assert!(f.tree.path.join("dist/index.html").is_file(), "{case}");
+            assert!(f.j.data.pins.contains(&f.tree.id()), "{case}");
+            let place = f.tree.path.join(CACHE);
+            if at < 3 {
+                assert_eq!(f.j.data.receipts.len(), 1, "{case}");
+            } else {
+                assert!(log[0].starts_with("Held "), "{case}");
+                assert!(log[0].ends_with("Pinned in Botmop"), "{case}");
+                assert_eq!(f.j.data.receipts[1].phase, Phase::Held, "{case}");
+                assert!(!place.exists(), "{case}");
+                maintenance::restore(&mut f.j, "R000002", now).unwrap();
+            }
+            assert_eq!(cached(&place), 20, "{case}");
+        }
+    }
+}
+/// Clean the cache, and do something in another command once its files begin to
+/// go. Returns none when it was over before that.
+fn as_it_goes<T: Send>(
+    f: &mut Fixture,
+    cache: Target,
+    act: impl FnOnce() -> T + Send,
+) -> Option<(T, Vec<String>)> {
+    let (staged, over) = (f.j.stage("R000002"), AtomicBool::new(false));
+    std::thread::scope(|scope| {
+        let other = scope.spawn(|| {
+            // The last one goes first.
+            while !staged.exists() || staged.join(format!("{:040x}", 1400)).exists() {
+                if over.load(Relaxed) {
+                    return None;
+                }
+                std::thread::yield_now();
+            }
+            Some(act())
+        });
+        let method = Method::Permanent;
+        let log = maintenance::clean(&mut f.j, &[cache], method, 3, &Idle, f.now);
+        over.store(true, Relaxed);
+        Some((let_in(&mut f.j, other)?, log.unwrap()))
+    })
+}
+#[test]
+fn a_folder_that_comes_back_stops_the_deletion_of_another_one() {
+    for _ in 0..10 {
+        let (mut f, _, cache) = trash_and_cache(1500);
+        let (dir, now, staged) = (f.j.dir.clone(), f.now, f.j.stage("R000002"));
+        let act = || {
+            undo(&dir, "R000001", now).unwrap();
+            cached(&staged)
+        };
+        let Some((left, log)) = as_it_goes(&mut f, cache, act) else {
+            continue;
+        };
+        assert!(f.tree.path.join("dist/index.html").is_file(), "{log:?}");
+        if left == 0 {
+            continue;
+        }
+        // Not one more went after that.
+        assert_eq!(cached(&staged), left, "{log:?}");
+        assert!(log[0].ends_with("Pinned in Botmop"), "{log:?}");
+        assert_eq!(f.j.data.receipts[1].phase, Phase::Removing);
+        // A person can still say that the rest may go.
+        maintenance::discard(&mut f.j, "R000002", &Idle, now).unwrap();
+        assert_eq!(f.j.data.receipts[1].phase, Phase::Removed);
+        assert!(!staged.exists());
+        return;
+    }
+    panic!("the undo never came in time");
+}
+#[test]
+fn a_cleanup_finishes_the_undo_of_a_folder_that_died() {
+    for _ in 0..10 {
+        let (mut f, _, cache) = trash_and_cache(1500);
+        let (dir, tree) = (f.j.dir.clone(), f.tree.clone());
+        let (staged, place) = (f.j.stage("R000002"), f.tree.path.join(CACHE));
+        let act = || {
+            let mut j = Journal::open_to_undo(dir.clone()).unwrap();
+            if !staged.exists() {
+                return 0;
+            }
+            j.data.pins.insert(tree.id());
+            j.save().unwrap();
+            fs::rename(&staged, &place).unwrap();
+            cached(&place)
+        };
+        let Some((left @ 1.., log)) = as_it_goes(&mut f, cache, act) else {
+            continue;
+        };
+        assert_eq!(cached(&place), left, "{log:?}");
+        assert!(log[0].starts_with("Brought back "), "{log:?}");
+        let state = journal::load(&f.j.dir).unwrap();
+        assert_eq!(state.receipts[1].phase, Phase::Restored);
+        assert!(state.pins.contains(&f.tree.id()));
+        return;
+    }
+    panic!("the undo never came in time");
+}
+#[test]
+fn an_undo_of_a_folder_that_died_can_be_done_again() {
+    // It had moved back, whole or not, and nothing said so yet.
+    for case in ["held", "going", "trash"] {
+        let mut f = match case {
+            "trash" => {
+                let mut f = Fixture::new();
+                f.site();
+                let (t, bin) = (f.target(), Bin(f.tree.repo.clone()));
+                maintenance::clean(&mut f.j, &[t], Method::Trash, 3, &bin, f.now).unwrap();
+                f
+            }
+            _ => interrupted(),
+        };
+        let r = &mut f.j.data.receipts[0];
+        let from = r.trash_path.clone();
+        let from = from.unwrap_or_else(|| f.j.dir.join("R000001"));
+        if case == "going" {
+            r.phase = Phase::Removing;
+            fs::remove_file(from.join("index.html")).unwrap();
+        }
+        fs::rename(&from, f.tree.path.join("dist")).unwrap();
+        // Other commands read and write the journal before someone tries again.
+        for _ in 0..2 {
+            f.j.save().unwrap();
+            f.j.data = journal::load(&f.j.dir).unwrap();
+        }
+        let back = maintenance::restore(&mut f.j, "R000001", f.now).unwrap();
+        let lost = if case == "going" {
+            vec!["dist"]
+        } else {
+            vec![]
+        };
+        let lost: Vec<_> = lost.into_iter().map(PathBuf::from).collect();
+        assert_eq!(back.lost, lost, "{case}");
+        assert_eq!(f.j.data.receipts[0].phase, Phase::Restored, "{case}");
+        assert!(f.j.data.pins.contains(&f.tree.id()), "{case}");
+        assert!(f.tree.path.join("dist/assets").is_dir(), "{case}");
+    }
+
+    // One that was deleted for good can't be back. A new build can have the
+    // number of the old folder, because Linux uses those again.
+    let mut f = Fixture::new();
+    f.site();
+    f.clean("dist");
+    f.site();
+    let built = f.tree.path.join("dist");
+    let output = f.j.data.receipts[0].output.as_mut().unwrap();
+    output.root_id = disk::identity(&built).unwrap();
+    let before = everything(&f.tree.path);
+    let e = maintenance::restore(&mut f.j, "R000001", f.now).unwrap_err();
+    assert!(e.to_string().contains("destination occupied"), "{e:#}");
+    assert!(f.j.data.pins.is_empty() && everything(&f.tree.path) == before);
+    assert_eq!(f.j.data.receipts[0].phase, Phase::Removed);
+}
+#[test]
+fn the_wish_to_keep_it_is_noted_before_anything_moves_back() {
+    let refuses = |folder: &Path, refuses: bool| {
+        let mode = fs::Permissions::from_mode(if refuses { 0o555 } else { 0o755 });
+        fs::set_permissions(folder, mode).unwrap();
+    };
+    // The folder can't move, as when Botmop stops right before that.
+    let mut f = interrupted();
+    refuses(&f.tree.path, true);
+    maintenance::restore(&mut f.j, "R000001", f.now).unwrap_err();
+    refuses(&f.tree.path, false);
+    let state = journal::load(&f.j.dir).unwrap();
+    assert!(state.pins.contains(&f.tree.id()));
+    maintenance::restore(&mut f.j, "R000001", f.now).unwrap();
+    assert!(f.tree.path.join("dist/index.html").is_file());
+
+    // The same for a worktree that Git made again.
+    let (mut f, hub) = automatic(CLAUDE);
+    let agents = quiet_chats(&f);
+    hourly(&mut f, &agents, &hub, 0);
+    hourly(&mut f, &agents, &hub, 1);
+    assert_eq!(f.j.data.receipts[0].phase, Phase::Removed);
+    let above = f.tree.path.parent().unwrap().to_owned();
+    refuses(&above, true);
+    let later = f.now + 2 * HOUR;
+    maintenance::restore(&mut f.j, "R000001", later).unwrap_err();
+    refuses(&above, false);
+    let state = journal::load(&f.j.dir).unwrap();
+    assert_eq!(state.pins.len(), 1);
+    maintenance::restore(&mut f.j, "R000001", later).unwrap();
+    assert!(is_back(&f.tree.path, 0));
+    assert!(state.pins.contains(&f.tree.refresh().unwrap().id()));
 }
 #[test]
 fn an_undo_after_turning_off_died_ends_well() {
