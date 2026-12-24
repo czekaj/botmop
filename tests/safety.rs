@@ -8009,6 +8009,9 @@ fn a_folder_put_in_its_place_between_restores_keeps_its_settings() {
 #[test]
 fn a_restore_that_stopped_after_git_made_the_worktree_finishes() {
     let mut f = with_local_files();
+    // Linux can give the numbers of deleted folders to the next ones. While
+    // these are open it can't, so no worktree below passes for the removed one.
+    let _numbers = [&f.tree.path, &f.tree.admin].map(|p| fs::File::open(p).unwrap());
     let plan = f.review().unwrap();
     let id = maintenance::remove_checkout(&mut f.j, plan, &Idle, f.now).unwrap();
     let path = f.tree.path.to_str().unwrap().to_owned();
@@ -11423,8 +11426,9 @@ fn undoing_again_keeps_the_same_worktree_and_no_other() {
         assert!(j.data.pins.is_empty());
         e
     };
-    // A build made the folder again since.
-    fs::remove_dir_all(f.tree.path.join("dist")).unwrap();
+    // A build made the folder again since. The old one is still somewhere else,
+    // because Linux can give the number of a deleted folder to the next one.
+    fs::rename(f.tree.path.join("dist"), f.tree.repo.join("replaced")).unwrap();
     f.site();
     let e = refused(&mut f.j);
     assert!(e.contains("dist is another folder now"), "{e}");
