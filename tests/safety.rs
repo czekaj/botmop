@@ -10156,3 +10156,39 @@ fn an_undo_that_dies_is_finished_by_the_run_or_by_the_next_undo() {
         }
     }
 }
+#[test]
+fn an_undo_after_turning_off_died_ends_well() {
+    // It had put the first one back, and stopped before it wrote that down.
+    for undo_first in [true, false] {
+        let (f, hub, agents, next) = two_in_turn();
+        let Fixture {
+            _tmp, tree, j, now, ..
+        } = f;
+        let (dir, now) = (j.dir.clone(), now + HOUR);
+        let staged = j.stage("R000001");
+        close(j);
+        journal::ask_off(&dir).unwrap();
+        let (from, to) = (staged.to_str().unwrap(), tree.path.to_str().unwrap());
+        git(&tree.repo, &["worktree", "move", from, to]);
+        let turn_off = || {
+            let mut j = Journal::open(dir.clone()).unwrap();
+            let run = maintenance::check(&mut j, &agents, &hub, now).unwrap();
+            let log = run.log.join("\n");
+            assert!(log.contains("Automatic cleanup is off"), "{log}");
+            assert!(!log.contains("Held"), "{log}");
+        };
+        if !undo_first {
+            turn_off();
+        }
+        let back = undo(&dir, "R000001", now).unwrap();
+        assert_eq!(back.before, !undo_first, "{back:?}");
+        if undo_first {
+            turn_off();
+        }
+        assert!(is_back(&tree.path, 20) && next.join("feature.js").is_file());
+        assert!(tree.path.join("dist/index.html").is_file());
+        let state = journal::load(&dir).unwrap();
+        assert_eq!(state.receipts[0].phase, Phase::Restored);
+        assert!(state.auto.is_none() && state.pins.contains(&tree.id()));
+    }
+}
