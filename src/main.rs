@@ -579,10 +579,12 @@ fn show(cli: &Cli) -> Result<()> {
                 vec![]
             };
             for row in &report.rows {
-                if row.reasons.iter().any(|reason| reason == "incomplete") {
+                let unseen = |code: &&String| ["incomplete", git::NESTED].contains(&code.as_str());
+                if let Some(code) = row.reasons.iter().find(unseen) {
+                    let why = policy::describe(code);
                     report
                         .warnings
-                        .push(format!("{} · incomplete worktree scan", row.id));
+                        .push(format!("{} · incomplete worktree scan · {why}", row.id));
                 }
             }
             if !report.warnings.is_empty() {

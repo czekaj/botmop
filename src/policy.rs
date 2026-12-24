@@ -96,6 +96,7 @@ fn explain(code: &str) -> Option<&'static str> {
         "later_writes" => "Files changed after the build or install ended",
         "staged" => "Staged for recovery",
         "incomplete" => "Incomplete inventory",
+        "nested_repository" => "Holds another Git repository",
         "unknown_cache_file" => "Unrecognized cache contents",
         "extra_files" => "Extra files or directories",
         "unverified_packages" => "Has packages that Botmop can't verify",

@@ -1305,14 +1305,16 @@ fn watch_key(rule: &Rule, t: &Tree) -> String {
     format!("{}-{}", rule.id, t.id())
 }
 /// A Swift build folder can hold repositories, and goes with its worktree only
-/// when it passes. Otherwise this says what is wrong with the folder.
+/// when it passes. Otherwise this says what is wrong with the folder. Any
+/// other repository keeps the worktree.
 fn removable(row: &inventory::Row) -> Result<()> {
     let mut outputs = row.outputs.iter();
     let failed = outputs.find(|o| o.kind == Kind::Swift && o.reason != "ready");
     match failed.filter(|_| row.stamp.is_none()) {
         Some(output) => bail!("{}", output.reason),
-        None => Ok(()),
+        None => ensure!(!row.reasons.iter().any(|r| r == git::NESTED), git::NESTED),
     }
+    Ok(())
 }
 /// The build and package folders here that passed their check.
 fn verified(row: inventory::Row) -> BTreeMap<PathBuf, String> {
