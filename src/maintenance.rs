@@ -174,6 +174,7 @@ fn clean_one(
         changed: now,
         observed_delta: None,
         trash_path: None,
+        remade: None,
         left: None,
         bytes: None,
     })?;
@@ -1059,6 +1060,7 @@ fn move_checkout(j: &mut Journal, t: &Tree, mut retirement: Retirement, now: u64
         changed: now,
         observed_delta: None,
         trash_path: None,
+        remade: None,
         left: None,
         bytes: None,
     })?;
@@ -2016,8 +2018,15 @@ fn still_back(r: &Receipt) -> Result<Tree> {
         "{at} came back before, and isn't there now"
     );
     let own = |t: &Tree| {
-        (t.root_id == r.tree.root_id && t.admin_id == r.tree.admin_id)
-            || t.branch == Some(recovered(&r.id))
+        let is = |root: &disk::Identity, admin: &disk::Identity| {
+            t.root_id == *root && t.admin_id == *admin
+        };
+        is(&r.tree.root_id, &r.tree.admin_id)
+            || match &r.remade {
+                Some((root, admin)) => is(root, admin),
+                // Up to 0.3.16, Botmop didn't note which one it had made.
+                None => t.branch == Some(recovered(&r.id)),
+            }
     };
     let there = git::lookup(&r.tree.repo, &r.tree.path).ok().filter(own);
     if let Some(folder) = &r.output {
@@ -2273,5 +2282,7 @@ fn back(
         j.save()?;
         copies::hand_to(&j.dir, &id, removed, t, now)?;
     }
+    let same = t.root_id == removed.root_id && t.admin_id == removed.admin_id;
+    j.data.receipts[i].remade = (!same).then(|| (t.root_id.clone(), t.admin_id.clone()));
     j.mark(i, Phase::Restored, now)
 }

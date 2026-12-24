@@ -752,19 +752,24 @@ fn execute_batch(approved: ui::Approved, scanned_at: u64, days: u64, cli: &Cli) 
         live::work(shown, &format!("Cleaning {folders}"), &progress, work)
     }?;
     let new = &j.data.receipts[start..];
+    let completed = new
+        .iter()
+        .filter(|r| matches!(r.phase, journal::Phase::Removed | journal::Phase::Trashed))
+        .filter_map(|r| r.output.as_ref());
+    let count = completed.clone().count();
+    const SOME: &str = "Some selected folders could not be cleaned";
     if interactive {
-        return ui::receipts(&log, new, method, queued, remember);
+        ui::receipts(&log, new, method, queued, remember)?;
+        // A folder that someone changed meanwhile just stays. But Botmop fails
+        // when it's the one that couldn't go on.
+        ensure!(count == ready.len() || j.usable().is_ok(), SOME);
+        return Ok(());
     }
     if queued > 0 {
         log.push(format!(
             "Queued {queued} folders. Run botmop run after quitting apps."
         ));
     }
-    let completed = new
-        .iter()
-        .filter(|r| matches!(r.phase, journal::Phase::Removed | journal::Phase::Trashed))
-        .filter_map(|r| r.output.as_ref());
-    let count = completed.clone().count();
     let bytes = Target::together(completed);
     write_log(&log, cli.json)?;
     if !cli.json {
@@ -786,10 +791,7 @@ fn execute_batch(approved: ui::Approved, scanned_at: u64, days: u64, cli: &Cli) 
             }
         }
     }
-    ensure!(
-        count == ready.len(),
-        "Some selected folders could not be cleaned"
-    );
+    ensure!(count == ready.len(), SOME);
     Ok(())
 }
 fn auto(cli: &Cli, auto: &Auto, mut form: Option<ui::Wizard>) -> Result<()> {

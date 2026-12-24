@@ -364,6 +364,10 @@ pub struct Receipt {
     /// The estimated space of a whole worktree.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bytes: Option<u64>,
+    /// The worktree that a restore made again from the commit: its folder and
+    /// the one Git has for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remade: Option<(Identity, Identity)>,
 }
 impl Receipt {
     /// Whether the automatic setting took this, not a person or a rule.
@@ -895,12 +899,10 @@ impl Journal {
         self.lock.unlock().context(LOST)?;
         let result = work(&self.data);
         // One that waits or is at work goes first.
-        let locked = || {
-            undo.lock_shared()?;
-            self.lock.lock()?;
-            undo.unlock()
-        };
-        locked().context(LOST)?;
+        let locked = undo.lock_shared().and_then(|()| self.lock.lock());
+        // Others can go on even when this one can't.
+        let let_go = undo.unlock();
+        locked.and(let_go).context(LOST)?;
         self.catch_up()?;
         Ok(result)
     }

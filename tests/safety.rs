@@ -34,7 +34,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering::Relaxed},
     },
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 
 fn git(p: &Path, args: &[&str]) {
@@ -10244,6 +10244,14 @@ impl CutsOff<'_> {
             let e = result.expect_err(&format!("{case}: {i}"));
             assert_eq!(e.to_string(), journal::LOST, "{case}: {i}");
         }
+        // Someone else can still undo while this one is there.
+        let undo = fs::File::open(self.dir.join("undo")).unwrap();
+        let from = Instant::now();
+        while undo.try_lock().is_err() {
+            assert!(from.elapsed() < Duration::from_secs(20), "{case}");
+            std::thread::yield_now();
+        }
+        undo.unlock().unwrap();
         if !j.data.receipts.is_empty() {
             let e = maintenance::restore(j, "R000001", self.now).unwrap_err();
             assert_eq!(e.to_string(), journal::LOST, "{case}");
@@ -10591,6 +10599,32 @@ fn undoing_again_keeps_the_same_worktree_and_no_other() {
     let e = refused(&mut f.j);
     assert!(e.contains("may be another worktree"), "{e}");
     assert!(everything(&f.tree.path) == before);
+
+    // Botmop makes one that was deleted again, on a branch of its own.
+    let (mut f, hub) = automatic(CLAUDE);
+    let agents = quiet_chats(&f);
+    hourly(&mut f, &agents, &hub, 0);
+    hourly(&mut f, &agents, &hub, 1);
+    assert_eq!(f.j.data.receipts[0].phase, Phase::Removed);
+    let back = again(&mut f.j, "R000001").unwrap();
+    let branch = back.branch.unwrap();
+    assert!(again(&mut f.j, "R000001").unwrap().before);
+    // Another one that someone put there on the same branch isn't that one.
+    let place = f.tree.path.to_str().unwrap();
+    let aside = f.tree.path.with_file_name("elsewhere");
+    git(
+        &f.tree.repo,
+        &["worktree", "move", place, aside.to_str().unwrap()],
+    );
+    git(&aside, &["switch", "--detach"]);
+    git(&f.tree.repo, &["worktree", "add", place, &branch]);
+    let before = everything(&f.tree.path);
+    let e = refused(&mut f.j);
+    assert!(e.contains("may be another worktree"), "{e}");
+    assert!(everything(&f.tree.path) == before);
+    // An earlier Botmop didn't note which one it had made.
+    f.j.data.receipts[0].remade = None;
+    assert!(again(&mut f.j, "R000001").unwrap().before);
 }
 #[test]
 fn a_worktree_that_gets_its_files_later_shows_as_back() {
