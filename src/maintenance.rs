@@ -2195,7 +2195,7 @@ fn bring_back(j: &mut Journal, i: usize, now: u64) -> Result<()> {
     if stopped && disk::vacant(&staged) && !disk::vacant(&original) {
         ensure!(
             r.tree.refresh()?.same(&r.tree),
-            "{} is another worktree now, and nothing was moved. Close this with botmop discard {id}",
+            "{} is another worktree now, and Botmop has nothing to put back. Close this with botmop discard {id}",
             r.tree.path.display()
         );
         if let Some(ref target) = r.output {
