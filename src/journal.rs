@@ -534,7 +534,7 @@ impl State {
 pub struct Journal {
     pub dir: PathBuf,
     pub data: State,
-    lock: File,
+    lock: Lock,
     part: Part,
     /// The receipt that this command works on.
     at: Option<usize>,
@@ -546,8 +546,26 @@ pub struct Journal {
     broken: Option<&'static str>,
 }
 enum Part {
-    Run { _run: File, undo: File },
-    Undo { _undo: File },
+    Run { _run: Lock, undo: Lock },
+    Undo { _undo: Lock },
+}
+/// An open file whose lock ends when this goes. Closing the file isn't enough:
+/// when this process is starting a program at that moment, its copy of the open
+/// file keeps the lock until that program runs. Others would read that as a
+/// Botmop command that is still at work.
+#[derive(Debug)]
+pub struct Lock(File);
+impl std::ops::Deref for Lock {
+    type Target = File;
+    fn deref(&self) -> &File {
+        &self.0
+    }
+}
+impl Drop for Lock {
+    fn drop(&mut self) {
+        // This ends the lock for every copy of the open file.
+        self.0.unlock().ok();
+    }
 }
 /// Ends the work on a worktree that someone brought back meanwhile.
 pub const BROUGHT_BACK: &str = "brought_back";
@@ -594,14 +612,10 @@ fn prepare(dir: &Path) -> Result<()> {
     DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
     validate(dir)
 }
-fn private(path: &Path) -> Result<File> {
-    Ok(File::options()
-        .read(true)
-        .append(true)
-        .create(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .mode(0o600)
-        .open(path)?)
+fn private(path: &Path) -> Result<Lock> {
+    let mut options = File::options();
+    options.read(true).append(true).create(true).mode(0o600);
+    Ok(Lock(options.custom_flags(libc::O_NOFOLLOW).open(path)?))
 }
 
 /// Replace a private file in one step.
@@ -656,9 +670,9 @@ pub struct Waiting {
 impl Check {
     const FILE: &str = "last-check.json";
     /// Wait until no other run is between reading the last check and saving
-    /// its own. It's this one's turn until the file is dropped.
-    pub fn turn(dir: &Path) -> Result<File> {
-        let turn = File::open(dir)?;
+    /// its own. It's this one's turn until the lock is dropped.
+    pub fn turn(dir: &Path) -> Result<Lock> {
+        let turn = Lock(File::open(dir)?);
         turn.lock()?;
         Ok(turn)
     }
@@ -706,7 +720,7 @@ pub fn busy(dir: &Path) -> bool {
     held(dir, RUN) || held(dir, LOCK)
 }
 fn held(dir: &Path, name: &str) -> bool {
-    let lock = File::open(dir.join(name));
+    let lock = File::open(dir.join(name)).map(Lock);
     lock.is_ok_and(|lock| soon(|| lock.try_lock_shared()).is_err())
 }
 /// Try to get a lock for so long. False when someone else still has it.
@@ -739,7 +753,7 @@ fn soon<E>(get: impl Fn() -> std::result::Result<(), E>) -> std::result::Result<
     get()
 }
 /// The lock is held only while reading or writing events.
-fn events(dir: &Path) -> Result<File> {
+fn events(dir: &Path) -> Result<Lock> {
     let log = private(&dir.join("sessions.jsonl"))?;
     log.lock()?;
     Ok(log)
@@ -748,7 +762,7 @@ pub fn record(dir: &Path, event: &Event) -> Result<()> {
     prepare(dir)?;
     let mut line = serde_json::to_vec(event)?;
     line.push(b'\n');
-    events(dir)?.write_all(&line)?;
+    (&*events(dir)?).write_all(&line)?;
     Ok(())
 }
 /// Read the state with the events that the journal doesn't have yet.
@@ -879,7 +893,7 @@ impl Journal {
             }
         }
     }
-    fn begin(dir: PathBuf, lock: File, part: Part) -> Result<Self> {
+    fn begin(dir: PathBuf, lock: Lock, part: Part) -> Result<Self> {
         let mut journal = Self {
             data: read(&dir)?,
             seen: version(&dir),

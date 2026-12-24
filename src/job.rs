@@ -5,7 +5,7 @@ use crate::{
     clock::{self, Awake},
     disk::{self, valid_path},
     disposable,
-    journal::{self, Auto, Check, Journal, Phase, State},
+    journal::{self, Auto, Check, Journal, Lock, Phase, State},
     maintenance,
     policy::{DAY, HOUR},
     signals,
@@ -16,7 +16,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     env,
     ffi::OsStr,
-    fs::{self, DirBuilder, File, Permissions},
+    fs::{self, DirBuilder, Permissions},
     hash::{BuildHasher, Hasher},
     io::Write,
     os::unix::fs::{DirBuilderExt, PermissionsExt},
@@ -391,7 +391,7 @@ impl Scheduler {
     /// Wait for a Botmop with another state folder that is setting up or
     /// removing the system's one job. Some disks can't do this, and then
     /// someone who asks for the job still gets it.
-    fn turn(&self) -> Option<File> {
+    fn turn(&self) -> Option<Lock> {
         Check::turn(&self.folder()).ok()
     }
     /// Start this job in place of an earlier one. When the system refuses it,
