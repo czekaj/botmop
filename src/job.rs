@@ -830,12 +830,12 @@ pub fn replaced(dir: &Path) -> Result<bool> {
 pub const SPARE: u64 = 60;
 /// How many seconds a run of the job waits before it opens the journal, so
 /// that an undo hour that is almost over can end.
-pub fn wait(state: &State, now: u64) -> u64 {
+pub fn wait(state: &State, now: u64, awake: &Awake) -> u64 {
     let aside = state
         .receipts
         .iter()
         .filter(|r| r.auto() && r.phase == Phase::Staged);
-    let left = aside.map(|r| r.due().saturating_sub(now));
+    let left = aside.map(|r| r.due(now, awake).saturating_sub(now));
     left.filter(|left| *left <= SPARE).max().unwrap_or(0)
 }
 /// What a check did, going on from the one before it.

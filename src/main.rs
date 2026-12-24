@@ -16,12 +16,13 @@ use botmop::removal::Method;
 use botmop::{
     arrival,
     artifact::Kind,
+    clock::Awake,
     copies, disk, git,
     inventory::{Options, Scan},
     job,
     journal::{self, Action, Agents, Check, Event, Journal, Rule, Target},
     maintenance::{self, System},
-    policy::{self, DAY, UNDO},
+    policy::{self, DAY},
     progress::{self, Progress},
     projects,
     provider::{self, Github, Provider, Remote},
@@ -1271,7 +1272,7 @@ fn run(structured: bool, still: bool) -> Result<()> {
         && let Ok(state) = journal::load(&dir)
     {
         // The journal is free meanwhile, so someone can still undo.
-        let wait = job::wait(&state, botmop::now());
+        let wait = job::wait(&state, botmop::now(), &Awake::now());
         std::thread::sleep(std::time::Duration::from_secs(wait));
     }
     let now = botmop::now();
@@ -1482,6 +1483,8 @@ fn discard(cli: &Cli, id: &str) -> Result<()> {
             "Permanently delete the copy in {}, including any edits. No undo.",
             console::human_path(&dir.join(id))
         );
+    } else if receipt.untouched(&dir) {
+        println!("Nothing was moved. This only closes {id}.");
     } else if receipt.output.is_some() {
         println!("Botmop has no copy left to restore. Look for {id} in Trash if you need it.");
     } else {
@@ -1493,11 +1496,21 @@ fn discard(cli: &Cli, id: &str) -> Result<()> {
         return Ok(());
     }
     let mut j = Journal::open(dir)?;
+    // Someone may have asked for it back while the person decided.
+    let now = j.data.receipts.iter().find(|r| r.id == id);
+    ensure!(
+        now.is_some_and(|r| r.wanted == receipt.wanted),
+        "{id} changed while you decided. Nothing was deleted"
+    );
     let shown = Shown::here(false, cli.plain || cli.no_motion);
-    live::work(shown, &format!("Deleting {id}"), &Arc::default(), || {
+    let (doing, done) = match left {
+        true => ("Deleting", "Discarded"),
+        false => ("Closing", "Closed"),
+    };
+    live::work(shown, &format!("{doing} {id}"), &Arc::default(), || {
         maintenance::discard(&mut j, id, &System, botmop::now())
     })?;
-    write_log(&[format!("Discarded {id}")], false)
+    write_log(&[format!("{done} {id}")], false)
 }
 /// Say when Botmop last ran and what it skipped or couldn't do.
 fn last_run(state: &journal::State, check: Option<&Check>) {
@@ -1780,7 +1793,8 @@ fn execute(cli: Cli) -> Result<()> {
                     console::human_path(&r.source())
                 );
                 if r.phase == journal::Phase::Staged {
-                    println!("         Undo before {}", console::date(r.changed + UNDO));
+                    let due = r.due(botmop::now(), &Awake::now());
+                    println!("         Undo before {}", console::date(due));
                 }
                 if r.phase == journal::Phase::Trashed {
                     println!("         macOS Trash  ·  botmop restore {}", r.id);
@@ -1839,6 +1853,13 @@ fn execute(cli: Cli) -> Result<()> {
                     let left = dir.join(&r.id);
                     if !disk::vacant(&left) {
                         println!("         Review {}", console::human_path(&left));
+                    }
+                    if r.untouched(&dir) {
+                        println!(
+                            "         Nothing was moved. Close it with botmop discard {}",
+                            r.id
+                        );
+                        continue;
                     }
                     if !disk::vacant(&left) || r.phase == journal::Phase::Intent || r.in_place() {
                         println!("         Put it back with botmop restore {}", r.id);

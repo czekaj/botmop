@@ -7,6 +7,7 @@ use botmop::{
     activity::Activity,
     artifact::{self, Kind},
     chats::Chats,
+    clock::Awake,
     copies, disk, disposable,
     git::{self, Tree},
     inventory::{self, Options},
@@ -3836,6 +3837,46 @@ fn stopping_a_run_keeps_what_was_approved() {
     }
     assert!(partway > 0);
 }
+/// Can't see what runs once this folder is there, such as one just set aside.
+struct BlindTo(PathBuf);
+impl Host for BlindTo {
+    fn snapshot(&self) -> Activity {
+        let mut a = Activity::default();
+        a.unavailable = self.0.exists();
+        a
+    }
+}
+/// One folder that can't be finished doesn't cost the approval of the others.
+#[test]
+fn a_folder_that_cannot_be_finished_leaves_the_rest_queued() {
+    let provider = Local {
+        merged: 0,
+        failed: AtomicBool::new(true),
+    };
+    let mut f = Fixture::new();
+    f.site();
+    f.caches();
+    let outputs = f.inspect().outputs.into_iter();
+    let targets: Vec<_> = outputs.filter_map(|o| o.target).collect();
+    let rest = targets.len() - 1;
+    assert!(rest > 1);
+    let there = |targets: &[Target]| targets.iter().filter(|t| t.path().exists()).count();
+    maintenance::queue(&mut f.j, targets.clone(), Method::Permanent, 3, f.now).unwrap();
+    let host = BlindTo(f.j.stage("R000001"));
+    let log = maintenance::run(&mut f.j, &host, &provider, f.now + 1).unwrap();
+    assert_eq!(f.j.data.receipts[0].phase, Phase::Held, "{log:?}");
+    let said = format!("{rest} folders stay queued for a later run.");
+    assert_eq!(log.last(), Some(&said), "{log:?}");
+    let queued = |f: &Fixture| journal::load(&f.j.dir).unwrap().queue.len();
+    assert_eq!((queued(&f), there(&targets)), (rest, rest));
+    // They wait until someone has looked at the first one.
+    let log = maintenance::run(&mut f.j, &Idle, &provider, f.now + 2).unwrap();
+    assert!(log.is_empty(), "{log:?}");
+    assert_eq!((queued(&f), there(&targets)), (rest, rest));
+    maintenance::discard(&mut f.j, "R000001", &Idle, f.now + 3).unwrap();
+    let log = maintenance::run(&mut f.j, &Idle, &provider, f.now + 4).unwrap();
+    assert_eq!((queued(&f), there(&targets)), (0, 0), "{log:?}");
+}
 #[test]
 fn unreadable_processes_only_delay_cleanup() {
     let mut f = Fixture::new();
@@ -4189,6 +4230,61 @@ fn the_undo_hour_starts_when_the_worktree_has_moved() {
     let system = maintenance::System;
     assert!(maintenance::WithoutApps(&system).now(0) >= botmop::now() - 5);
     assert_eq!(system.now(u64::MAX), u64::MAX);
+}
+/// Nobody can undo while the computer sleeps.
+#[test]
+fn sleep_does_not_use_up_the_undo_hour() {
+    /// A computer that has slept for so many seconds.
+    struct Slept(AgentRecords<'static>, u64);
+    impl Host for Slept {
+        fn snapshot(&self) -> Activity {
+            self.0.snapshot()
+        }
+        fn chats(&self) -> Chats {
+            self.0.chats()
+        }
+        fn awake(&self, now: u64) -> Awake {
+            up(now - self.1)
+        }
+    }
+    fn up(seconds: u64) -> Awake {
+        let boot = "one".into();
+        Awake { boot, seconds }
+    }
+    const MINUTE: u64 = 60;
+    let (mut f, hub) = automatic(CLAUDE);
+    let mut host = Slept(quiet_chats(&f), 0);
+    let set = f.now;
+    let run = maintenance::check(&mut f.j, &host, &hub, set).unwrap();
+    assert!(run.log[0].contains("Staged"), "{run:?}");
+    // It slept for 80 minutes right after that.
+    host.1 = 80 * MINUTE;
+    for minutes in [90, 139] {
+        let run = maintenance::check(&mut f.j, &host, &hub, set + minutes * MINUTE).unwrap();
+        assert_eq!(f.j.data.receipts[0].phase, Phase::Staged, "{run:?}");
+    }
+    // The job waits for the last seconds of the hour, not of the clock's.
+    let at = set + 140 * MINUTE - 20;
+    let wait = |now: u64| job::wait(&f.j.data, now, &host.awake(now));
+    assert_eq!(
+        (wait(set + 60 * MINUTE), wait(at), wait(at + 20)),
+        (0, 20, 0)
+    );
+    // A restart counts from zero again, and an earlier Botmop noted nothing.
+    let r = &f.j.data.receipts[0];
+    let boot = "two".into();
+    let restarted = Awake { boot, seconds: 600 };
+    assert_eq!(r.due(at, &restarted), at + HOUR - 600);
+    let mut earlier = r.clone();
+    earlier.awake = None;
+    assert_eq!(earlier.due(at, &restarted), set + HOUR);
+
+    let run = maintenance::check(&mut f.j, &host, &hub, at + 20).unwrap();
+    assert_eq!(f.j.data.receipts[0].phase, Phase::Removed, "{run:?}");
+    // Outside tests it's the real time, also behind the wrapper.
+    let system = maintenance::System;
+    let (before, real) = (Awake::now(), maintenance::WithoutApps(&system).awake(0));
+    assert!(real.boot == before.boot && real.seconds - before.seconds < 60);
 }
 #[test]
 fn a_program_in_the_moved_folder_stops_the_removal() {
@@ -5991,6 +6087,121 @@ fn an_unwanted_held_folder_can_be_discarded() {
     maintenance::discard(&mut f.j, "R000001", &Idle, f.now).unwrap();
     assert!(trash.join("index.html").exists());
     assert_eq!(f.j.data.held(&f.tree), None);
+}
+/// A cleanup that stopped before its folder moved holds the worktree until
+/// someone closes it. A commit in the meantime changes nothing about that.
+#[test]
+fn a_cleanup_that_moved_nothing_can_be_closed() {
+    let commit = |f: &Fixture| git(&f.tree.path, &["commit", "--allow-empty", "-m", "Later"]);
+    let stopped = || {
+        let mut f = interrupted();
+        fs::rename(f.j.stage("R000001"), f.tree.path.join("dist")).unwrap();
+        f.j.data.receipts[0].phase = Phase::Intent;
+        f.j.save().unwrap();
+        f
+    };
+    for (committed, replaced) in [(false, false), (true, false), (true, true)] {
+        let case = format!("committed {committed}, replaced {replaced}");
+        for restores in [true, false] {
+            let mut f = stopped();
+            if committed {
+                commit(&f);
+            }
+            if replaced {
+                fs::rename(f.tree.path.join("dist"), f.tree.repo.join("aside")).unwrap();
+                f.site();
+            }
+            assert_eq!(f.j.data.held(&f.tree), Some("staged"), "{case}");
+            let before = everything(&f.tree.path);
+            if restores {
+                let back = maintenance::restore(&mut f.j, "R000001", f.now);
+                assert_eq!(back.is_err(), replaced, "{case}: {back:?}");
+                if let Err(e) = back {
+                    let e = e.to_string();
+                    assert!(e.contains("botmop discard R000001"), "{e}");
+                    assert!(f.j.data.receipts[0].pending() && f.j.data.pins.is_empty());
+                    continue;
+                }
+                assert!(f.j.data.pins.contains(&f.tree.id()), "{case}");
+            } else {
+                maintenance::discard(&mut f.j, "R000001", &Idle, f.now).unwrap();
+                assert_eq!(f.j.data.held(&f.tree), None, "{case}");
+            }
+            assert_eq!(f.j.data.receipts[0].phase, Phase::Restored, "{case}");
+            assert_eq!(everything(&f.tree.path), before, "{case}");
+        }
+    }
+
+    // The commands say so before they ask.
+    let f = stopped();
+    let home = f.command_journal().dir.clone();
+    fs::copy(f.j.dir.join("journal.json"), home.join("journal.json")).unwrap();
+    let show = |args: &[&str]| {
+        let out = botmop(&f, args).output().unwrap();
+        String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).into_owned()
+    };
+    let history = show(&["history"]);
+    let close = "Nothing was moved. Close it with botmop discard R000001";
+    assert!(history.contains(close), "{history}");
+    let asked = show(&["discard", "R000001"]);
+    let closes = "Nothing was moved. This only closes R000001.";
+    assert!(asked.contains(closes), "{asked}");
+}
+/// The same for a whole worktree. Its copy of the local files goes only when
+/// the worktree that has them is still there.
+#[test]
+fn closing_a_removal_that_moved_nothing_keeps_the_only_copy() {
+    for replaced in [false, true] {
+        let mut f = Fixture::new();
+        f.retire();
+        let (staged, place) = (f.j.stage("R000001"), f.tree.path.clone());
+        let path = |p: &Path| p.to_str().unwrap().to_owned();
+        let to = |from: &Path, to: &Path| {
+            git(&f.tree.repo, &["worktree", "move", &path(from), &path(to)]);
+        };
+        to(&staged, &place);
+        f.put(".env", "TOKEN=hunter2");
+        let (dir, now) = (f.j.dir.clone(), f.now);
+        copies::save(&dir, "R000001", &f.tree, &|_| false, now, &mut || Ok(())).unwrap();
+        f.j.data.receipts[0].phase = Phase::Intent;
+        f.j.save().unwrap();
+        if replaced {
+            to(&place, &place.with_file_name("elsewhere"));
+            git(
+                &f.tree.repo,
+                &["worktree", "add", "--detach", &path(&place)],
+            );
+        }
+        maintenance::discard(&mut f.j, "R000001", &Idle, now).unwrap();
+        assert!(!f.j.data.receipts[0].pending(), "{replaced}");
+        assert!(place.join("package.json").is_file(), "{replaced}");
+        let copy = copies::load(&dir, "R000001").unwrap();
+        assert_eq!(copy.is_some(), replaced);
+    }
+}
+/// The folder belongs to its worktree, whatever is checked out there now.
+#[test]
+fn a_set_aside_folder_comes_back_after_a_commit_or_a_branch_change() {
+    for args in [
+        &["commit", "--allow-empty", "-m", "Later"][..],
+        &["switch", "-c", "another"],
+    ] {
+        let mut f = interrupted();
+        git(&f.tree.path, args);
+        assert_ne!(f.tree.refresh().unwrap(), f.tree);
+        maintenance::restore(&mut f.j, "R000001", f.now).unwrap();
+        assert!(f.tree.path.join("dist/index.html").is_file(), "{args:?}");
+        assert_eq!(f.j.data.receipts[0].phase, Phase::Restored, "{args:?}");
+    }
+    // Another worktree in that place gets nothing.
+    let mut f = interrupted();
+    let (place, repo) = (f.tree.path.to_str().unwrap(), &f.tree.repo);
+    let away = f.tree.path.with_file_name("elsewhere");
+    git(repo, &["worktree", "move", place, away.to_str().unwrap()]);
+    git(repo, &["worktree", "add", "--detach", place]);
+    let e = maintenance::restore(&mut f.j, "R000001", f.now).unwrap_err();
+    assert!(e.to_string().contains("checkout changed"), "{e:#}");
+    assert!(!f.tree.path.join("dist").exists() && f.j.stage("R000001").exists());
 }
 #[test]
 fn a_held_worktree_is_never_discarded() {
@@ -10811,7 +11022,19 @@ fn as_it_goes<T: Send>(
     cache: Target,
     act: impl FnOnce() -> T + Send,
 ) -> Option<(T, Vec<String>)> {
-    let (staged, over) = (f.j.stage("R000002"), AtomicBool::new(false));
+    let (staged, now) = (f.j.stage("R000002"), f.now);
+    let method = Method::Permanent;
+    let cleans = |j: &mut Journal| maintenance::clean(j, &[cache], method, 3, &Idle, now);
+    as_files_go(&mut f.j, &staged, cleans, act)
+}
+/// The same for anything that deletes the files of the cache.
+fn as_files_go<T: Send>(
+    j: &mut Journal,
+    staged: &Path,
+    deletes: impl FnOnce(&mut Journal) -> Result<Vec<String>>,
+    act: impl FnOnce() -> T + Send,
+) -> Option<(T, Vec<String>)> {
+    let over = AtomicBool::new(false);
     std::thread::scope(|scope| {
         let other = scope.spawn(|| {
             // The last one goes first.
@@ -10823,11 +11046,16 @@ fn as_it_goes<T: Send>(
             }
             Some(act())
         });
-        let method = Method::Permanent;
-        let log = maintenance::clean(&mut f.j, &[cache], method, 3, &Idle, f.now);
+        let log = deletes(j);
         over.store(true, Relaxed);
-        Some((let_in(&mut f.j, other)?, log.unwrap()))
+        Some((let_in(j, other)?, log.unwrap()))
     })
+}
+/// Set the cache aside, and hold it there because nobody can see what runs.
+fn hold(f: &mut Fixture, cache: Target) {
+    let host = BlindTo(f.j.stage("R000002"));
+    maintenance::clean(&mut f.j, &[cache], Method::Permanent, 3, &host, f.now).unwrap();
+    assert_eq!(f.j.data.receipts[1].phase, Phase::Held);
 }
 #[test]
 fn a_folder_that_comes_back_stops_the_deletion_of_another_one() {
@@ -10885,6 +11113,123 @@ fn a_cleanup_finishes_the_undo_of_a_folder_that_died() {
     }
     panic!("the undo never came in time");
 }
+/// How far someone who brings a folder back got before that was stopped.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Died {
+    /// It said which folder comes back.
+    Asked,
+    /// The folder was back, and only the pin said why, as in 0.3.17.
+    Moved,
+}
+fn undo_that_dies(dir: &Path, tree: &Tree, id: &str, died: Died) {
+    let mut j = Journal::open_to_undo(dir.into()).unwrap();
+    let r = j.data.receipts.iter_mut().find(|r| r.id == id).unwrap();
+    r.wanted = died == Died::Asked;
+    let place = r.source();
+    j.save().unwrap();
+    if died == Died::Moved {
+        j.data.pins.insert(tree.id());
+        j.save().unwrap();
+        fs::rename(j.stage(id), place).unwrap();
+    }
+}
+#[test]
+fn a_cleanup_finishes_an_undo_that_died_before_it_deletes() {
+    for method in [Method::Trash, Method::Permanent] {
+        for died in [Died::Asked, Died::Moved] {
+            let (mut f, bin, cache) = trash_and_cache(20);
+            let (dir, tree, staged) = (f.j.dir.clone(), f.tree.clone(), f.j.stage("R000002"));
+            let once = Cell::new(true);
+            let host = Looks(bin, &|| {
+                // The cache was set aside, and its files are still whole.
+                if staged.exists() && once.replace(false) {
+                    undo_that_dies(&dir, &tree, "R000002", died);
+                }
+            });
+            let log = maintenance::clean(&mut f.j, &[cache], method, 3, &host, f.now).unwrap();
+            let case = format!("{method:?} {died:?}: {log:?}");
+            assert!(!once.get() && log[0].starts_with("Brought back "), "{case}");
+            assert_eq!(cached(&f.tree.path.join(CACHE)), 20, "{case}");
+            let state = journal::load(&f.j.dir).unwrap();
+            let r = &state.receipts[1];
+            assert!(r.phase == Phase::Restored && !r.wanted, "{case}");
+            assert!(state.pins.contains(&f.tree.id()), "{case}");
+        }
+    }
+}
+#[test]
+fn a_deletion_stops_for_an_undo_that_died_before_the_folder_moved() {
+    // Once in a cleanup, and once in a discard that someone confirmed.
+    for discards in [false, true] {
+        let done = (0..10).any(|_| {
+            let (mut f, _, cache) = trash_and_cache(1500);
+            let (dir, tree) = (f.j.dir.clone(), f.tree.clone());
+            let (staged, place) = (f.j.stage("R000002"), f.tree.path.join(CACHE));
+            if discards {
+                hold(&mut f, cache.clone());
+            }
+            let act = || {
+                undo_that_dies(&dir, &tree, "R000002", Died::Asked);
+                cached(&staged)
+            };
+            let cleans = |j: &mut Journal| match discards {
+                false => maintenance::clean(j, &[cache], Method::Permanent, 3, &Idle, f.now),
+                true => match maintenance::discard(j, "R000002", &Idle, f.now) {
+                    Ok(()) => Ok(vec!["Discarded".into()]),
+                    Err(e) => Ok(vec![e.to_string()]),
+                },
+            };
+            let Some((left @ 1.., log)) = as_files_go(&mut f.j, &staged, cleans, act) else {
+                return false;
+            };
+            let said = if discards {
+                "R000002 came back"
+            } else {
+                "Brought back "
+            };
+            assert!(log[0].starts_with(said), "{log:?}");
+            // Not one more went after that.
+            assert_eq!(cached(&place), left, "{log:?}");
+            assert!(!staged.exists(), "{log:?}");
+            let state = journal::load(&dir).unwrap();
+            assert_eq!(state.receipts[1].phase, Phase::Restored);
+            assert!(state.pins.contains(&tree.id()));
+            true
+        });
+        assert!(done, "the undo never came in time");
+    }
+}
+/// When nothing else runs, the next check finishes it. Someone who then says
+/// that the folder may go has the last word.
+#[test]
+fn a_check_finishes_the_undo_of_a_folder_that_died() {
+    let provider = Local {
+        merged: 0,
+        failed: AtomicBool::new(true),
+    };
+    let mut f = interrupted();
+    f.j.data.receipts[0].wanted = true;
+    f.j.save().unwrap();
+    let log = maintenance::run(&mut f.j, &Idle, &provider, f.now + 1).unwrap();
+    assert!(log[0].contains("Brought back"), "{log:?}");
+    assert!(f.tree.path.join("dist/index.html").is_file());
+    assert_eq!(f.j.data.receipts[0].phase, Phase::Restored);
+
+    let mut f = interrupted();
+    f.j.data.receipts[0].wanted = true;
+    f.j.save().unwrap();
+    maintenance::discard(&mut f.j, "R000001", &Idle, f.now).unwrap();
+    assert!(!f.j.stage("R000001").exists() && !f.tree.path.join("dist").exists());
+
+    // One that can't come back waits for the person, who hears why.
+    let mut f = interrupted();
+    let built = f.put("dist/index.html", "a new build");
+    let e = maintenance::restore(&mut f.j, "R000001", f.now).unwrap_err();
+    assert!(e.to_string().contains("destination occupied"), "{e:#}");
+    fs::remove_dir_all(built.parent().unwrap()).unwrap();
+    let log = maintenance::run(&mut f.j, &Idle, &provider, f.now + 1).unwrap();
+    assert!(log.is_empty() && f.j.stage("R000001").exists(), "{log:?}");
+}
 #[test]
 fn an_undo_of_a_folder_that_died_can_be_done_again() {
     // It had moved back, whole or not, and nothing said so yet.
@@ -10905,6 +11250,8 @@ fn an_undo_of_a_folder_that_died_can_be_done_again() {
         if case == "going" {
             r.phase = Phase::Removing;
             fs::remove_file(from.join("index.html")).unwrap();
+            // An undo notes this before anything moves.
+            f.j.data.pins.insert(f.tree.id());
         }
         fs::rename(&from, f.tree.path.join("dist")).unwrap();
         // Other commands read and write the journal before someone tries again.
@@ -10939,6 +11286,13 @@ fn an_undo_of_a_folder_that_died_can_be_done_again() {
     assert!(e.to_string().contains("destination occupied"), "{e:#}");
     assert!(f.j.data.pins.is_empty() && everything(&f.tree.path) == before);
     assert_eq!(f.j.data.receipts[0].phase, Phase::Removed);
+    // The same when Botmop was stopped before it could save that it was gone.
+    f.j.data.receipts[0].phase = Phase::Removing;
+    f.j.save().unwrap();
+    f.j.data = journal::load(&f.j.dir).unwrap();
+    assert_eq!(f.j.data.receipts[0].phase, Phase::Removed);
+    maintenance::restore(&mut f.j, "R000001", f.now).unwrap_err();
+    assert!(f.j.data.pins.is_empty() && everything(&f.tree.path) == before);
 }
 #[test]
 fn the_wish_to_keep_it_is_noted_before_anything_moves_back() {

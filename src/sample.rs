@@ -274,7 +274,8 @@ impl Computer {
         self.later(HOUR);
         let world = self.world();
         let mut j = crate::automatic::open(&world).unwrap();
-        self.later(job::wait(&j.data, (world.now)()));
+        let now = (world.now)();
+        self.later(job::wait(&j.data, now, &world.host.awake(now)));
         let now = (world.now)();
         let result = maintenance::check(&mut j, &*world.host, &*world.provider, now);
         let mut check = job::check(&world.dir, now, &result);

@@ -657,6 +657,12 @@ impl Tree {
     pub fn id(&self) -> String {
         format!("W{}", crate::id(self.admin.as_os_str().as_encoded_bytes()))
     }
+    /// Whether this is the same worktree, also after a commit or on another
+    /// branch.
+    pub fn same(&self, other: &Self) -> bool {
+        let ids = |t: &Self| [&t.repo_id, &t.admin_id, &t.root_id].map(Identity::clone);
+        ids(self) == ids(other)
+    }
     pub fn refresh(&self) -> Result<Self> {
         lookup(&self.repo, &self.path)
     }

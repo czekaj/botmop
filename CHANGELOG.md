@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.3.18
+
+- Keep every Git repository inside a worktree. Botmop didn’t notice a bare one, which has no `.git` folder around it. A cleanup could delete it with the worktree, an install or a build folder, along with commits that were nowhere else. Botmop now keeps the worktree and its folders and says “Holds another Git repository”.
+- Cut the output of a command short, such as `botmop status | head`, without a crash.
+- Get your full hour to undo when your computer sleeps. The hour counts only the time the computer was awake.
+- Keep the rest of the queue when Botmop has to stop partway through one folder. It used to drop the folders after it, and now says how many stay queued.
+- Close a cleanup that stopped before it moved anything with `botmop discard`, also after a new commit. Such a worktree was left out of every later cleanup.
+- Bring a folder back after a new commit or a branch change in its worktree. Restore used to say “checkout changed”.
+- Bring a folder back even if `botmop restore` was stopped halfway. The cleanup that was on that folder, or the next run, finishes it. `botmop discard` stops for it too, instead of deleting the rest.
+- See the right history on Linux when Botmop was stopped just after it deleted a folder. A new build in that place could look like the old folder, and restore said that it was back.
+
 ## 0.3.17
 
 - Undo at any time during the undo hour, also while the hourly run is at work. Press `u` or run `botmop restore`, and the worktree is back within a few seconds. The run goes on without it, and Botmop keeps it from then on.

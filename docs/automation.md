@@ -17,7 +17,7 @@ Botmop can remove finished Codex and Claude Code worktrees by itself. Your branc
 - **Leave the screen** with Esc. The work goes on, and `a` brings the list back.
 - **Stop early** with `q` or by closing the window. Botmop finishes the worktree it is moving. The rest stays in place, and the next hourly run goes on with it.
 
-Botmop deletes what it set aside an hour or two later. Press `u` until then to bring it back. That works at any time, also while Botmop is at work. It goes on without that worktree and keeps it from then on.
+Botmop deletes what it set aside an hour or two later. The time your computer sleeps doesn’t count toward that hour. Press `u` until then to bring it back. That works at any time, also while Botmop is at work. It goes on without that worktree and keeps it from then on.
 
 **If Botmop is already deleting the worktree**, `u` stops that. Your commits and [local files](safety.md#local-files) come back, and Botmop says which folders are missing, such as packages to install again.
 

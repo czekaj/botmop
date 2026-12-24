@@ -368,6 +368,13 @@ pub struct Receipt {
     /// the one Git has for it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remade: Option<(Identity, Identity)>,
+    /// How long the computer had been awake when the undo hour began.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub awake: Option<Awake>,
+    /// Someone asked to have this back. That is noted before anything moves,
+    /// so whoever finds it still pending can finish it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub wanted: bool,
 }
 impl Receipt {
     /// Whether the automatic setting took this, not a person or a rule.
@@ -375,9 +382,15 @@ impl Receipt {
         let grant = self.retirement.as_ref().and_then(|r| r.grant.as_ref());
         grant.is_some_and(|id| id.starts_with(AUTO))
     }
-    /// From when a check may delete what is set aside.
-    pub fn due(&self) -> u64 {
-        self.changed + UNDO
+    /// From when a check may delete what is set aside, as it looks at `now`.
+    /// Nobody can undo while the computer sleeps, so that doesn't count.
+    pub fn due(&self, now: u64, awake: &Awake) -> u64 {
+        let up = self.awake.as_ref().map_or(UNDO, |then| awake.since(then));
+        let hour = self.changed + UNDO;
+        match UNDO.saturating_sub(up) {
+            0 => hour,
+            left => hour.max(now + left),
+        }
     }
     pub fn source(&self) -> PathBuf {
         self.output
@@ -389,6 +402,12 @@ impl Receipt {
             self.phase,
             Phase::Removed | Phase::Trashed | Phase::Restored
         )
+    }
+    /// Whether the cleanup stopped before anything moved. `dir` is where Botmop
+    /// sets things aside.
+    pub fn untouched(&self, dir: &Path) -> bool {
+        let aside = !disk::vacant(&dir.join(&self.id));
+        self.phase == Phase::Intent && !aside && !disk::vacant(&self.source())
     }
     /// Whether the very folder that Botmop took is back where it was. The phase
     /// doesn't say so yet when whoever brought it back was stopped right then.
@@ -804,8 +823,11 @@ fn read(dir: &Path) -> Result<State> {
         ensure!(receipt_id(&r.id), "invalid receipt");
         // The folder itself goes last. If it's gone, Botmop only stopped
         // before it could save the result. One that is back in its place didn't
-        // go. Then someone who brought it back was stopped.
-        let gone = || disk::vacant(&dir.join(&r.id)) && !r.in_place();
+        // go. Then someone who brought it back was stopped. A new build can
+        // have the number of the old folder, because Linux uses those again.
+        // It has no pin, and one that someone brings back gets that first.
+        let pinned = r.output.is_none() || state.pins.contains(&r.tree.id());
+        let gone = || disk::vacant(&dir.join(&r.id)) && !(pinned && r.in_place());
         if r.phase == Phase::Removing && gone() {
             r.phase = Phase::Removed;
         }
@@ -988,14 +1010,15 @@ impl Journal {
         self.seen = now;
         self.broken = None;
         self.say_back();
-        // A pin says so too, when whoever brought it back was stopped halfway.
-        // So does the place itself.
+        // Whoever brought it back may have been stopped halfway. Then the
+        // receipt or a pin says so, and so does the place itself.
         let Some(mine) = self.at.map(|i| &self.data.receipts[i]) else {
             return Ok(());
         };
         let pinned = |s: &State| s.pins.contains(&mine.tree.id());
-        let wanted = mine.output.is_none() && !pinned(&old) && pinned(&self.data);
-        let back = mine.phase == Phase::Removing && mine.in_place();
+        let kept = mine.output.is_none() && !pinned(&old) && pinned(&self.data);
+        let wanted = mine.wanted || kept;
+        let back = mine.phase != Phase::Intent && mine.in_place();
         ensure!(mine.pending() && !wanted && !back, BROUGHT_BACK);
         Ok(())
     }
@@ -1151,8 +1174,10 @@ impl Journal {
         Ok(i)
     }
     pub fn mark(&mut self, i: usize, phase: Phase, now: u64) -> Result<()> {
-        self.data.receipts[i].phase = phase;
-        self.data.receipts[i].changed = now;
+        let r = &mut self.data.receipts[i];
+        r.phase = phase;
+        r.changed = now;
+        r.wanted &= r.pending();
         self.save()
     }
 }

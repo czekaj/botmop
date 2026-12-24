@@ -24,8 +24,8 @@ Before Botmop removes a whole worktree, it copies the files in it that Git doesn
 
 A copy for a cleanup that didn’t finish stays past that time, because it may be the only one. `botmop status` lists it with what you can do:
 
-- If any of the worktree is still in Botmop’s staging folder, or nothing was moved yet, run `botmop restore <ID>`. If you don’t want the worktree back, remove it afterwards with `git worktree remove`.
-- If nothing is left in staging, `botmop discard <ID>` [finishes the cleanup](#finish-an-interrupted-cleanup).
+- If any of the worktree is still in Botmop’s staging folder, run `botmop restore <ID>`. If you don’t want the worktree back, remove it afterwards with `git worktree remove`.
+- If nothing is left in staging, or nothing was moved yet, `botmop discard <ID>` [finishes the cleanup](#finish-an-interrupted-cleanup).
 
 After either, the copy goes as described above. A copy that no receipt has, such as one from a removal that stopped right after copying, also shows in `botmop status`, and `botmop discard <ID>` deletes it. So does an unfinished copy from a removal that stopped while copying. Nothing was removed for it, so the files are still in the worktree.
 
@@ -149,8 +149,8 @@ botmop history
 
 | Receipt | What you can do |
 | --- | --- |
-| `Intent` | Check the original and staging paths. Restore can recognize an unchanged original if the move never happened. |
-| `Staged` | Restore a worktree staged by automatic cleanup or a scheduled merge rule. You have at least an hour. |
+| `Intent` | If history says that nothing was moved, [close the receipt](#finish-an-interrupted-cleanup). Otherwise check the original and staging paths. Restoring one that never moved pins its worktree. |
+| `Staged` | Restore a worktree staged by automatic cleanup or a scheduled merge rule. You have at least an hour, not counting the time your computer sleeps. |
 | `Held` | Inspect the staging path in history, then restore the folder or [finish the cleanup](#finish-an-interrupted-cleanup). |
 | `Trashed` | Restore the folder while it remains in Trash. |
 | `Removing` | Restore what remains, which may be only part of the folder, or [finish the cleanup](#finish-an-interrupted-cleanup). |
@@ -165,6 +165,8 @@ botmop restore R000001
 
 Restore also works while Botmop cleans up something else. The other command waits a moment, then goes on without that worktree. If it was cleaning another folder of the same worktree, that folder stays set aside, and `botmop history` says how to put it back or finish the cleanup.
 
+A folder goes back to its worktree also after a new commit or on another branch. If a restore is stopped before it’s done, the next run or another `botmop restore` finishes it.
+
 Restore won’t overwrite a new folder. If a build recreated the path, inspect both copies before moving the new one aside. If the parent or Git registration changed, preserve both paths and recover manually.
 
 ### Finish an interrupted cleanup
@@ -178,6 +180,8 @@ botmop discard R000001
 **This permanently deletes the copy, including any edits.** Type `DISCARD R000001` to confirm. The folder in your worktree stays as it is.
 
 Botmop refuses while a program uses the copy, or if the copy contains something Botmop doesn’t delete, such as a link to another folder. The links of a pnpm install are the exception: its check said where each one goes when you chose it, and deleting a link never touches what it leads to. It never discards a whole worktree. Restore that and remove it with `git worktree remove`.
+
+When a cleanup stopped before it moved anything, history says “Nothing was moved”. The same command then only closes the receipt, also after a new commit in the worktree. It deletes nothing, and later cleanups can include the worktree again.
 
 ### If macOS blocks access to Trash
 
