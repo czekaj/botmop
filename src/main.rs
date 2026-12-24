@@ -1873,6 +1873,18 @@ fn execute(cli: Cli) -> Result<()> {
                         );
                         continue;
                     }
+                    if r.phase == journal::Phase::Removing && r.output.is_none() {
+                        println!(
+                            "         Its removal had begun, so some builds and packages may be gone"
+                        );
+                    }
+                    let source = r.source();
+                    if !disk::vacant(&left) && !disk::vacant(&source) {
+                        println!(
+                            "         Something else is at {} now. Move that away first",
+                            console::human_path(&source)
+                        );
+                    }
                     if !disk::vacant(&left) || r.phase == journal::Phase::Intent || r.in_place() {
                         println!("         Put it back with botmop restore {}", r.id);
                     }

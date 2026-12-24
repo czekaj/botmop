@@ -1751,6 +1751,10 @@ pub fn check(j: &mut Journal, p: &dyn Host, provider: &dyn Provider, now: u64) -
             run.log.push(auto::undo(j, i, None, now));
             continue;
         }
+        if partway(&j.dir, r) {
+            run.log.push(give_back(j, i, None, now)?);
+            continue;
+        }
         if auto::unfinished(j, r, now) {
             // The setting leaves it alone in this check.
             j.mark(i, Phase::Restored, now)?;
@@ -1792,11 +1796,14 @@ pub fn check(j: &mut Journal, p: &dyn Host, provider: &dyn Provider, now: u64) -
                     return Err(e);
                 } else if j.data.receipts[i].auto() {
                     auto::failed(j, i, &e, now, &mut run)?;
+                } else if partway(&j.dir, &j.data.receipts[i]) {
+                    run.log.push(give_back(j, i, Some(&e), now)?);
                 } else {
                     if j.data.receipts[i].phase == Phase::Staged {
                         j.mark(i, Phase::Held, now)?
                     }
-                    run.log.push(format!("{id}  Held · {}", policy::reason(&e)));
+                    let why = with_restore(&id, policy::reason(&e));
+                    run.log.push(format!("{id}  Held · {why}"));
                 }
                 turn.end(landed(&j.dir, &j.data.receipts[i], &e));
             } else {
@@ -1873,6 +1880,34 @@ pub fn check(j: &mut Journal, p: &dyn Host, provider: &dyn Provider, now: u64) -
     }
     auto::end(j, now, &mut run)?;
     Ok(run)
+}
+
+/// Whether a rule had begun to delete a worktree and stopped. Only builds,
+/// packages and files with a copy can be gone, so it can go back.
+fn partway(dir: &Path, r: &Receipt) -> bool {
+    let grant = r.retirement.as_ref().and_then(|r| r.grant.as_ref());
+    r.phase == Phase::Removing && grant.is_some() && !disk::vacant(&dir.join(&r.id))
+}
+/// Put such a worktree back and say so. Its rule counts the quiet days from the
+/// start again, and nothing keeps it for good.
+fn give_back(j: &mut Journal, i: usize, why: Option<&anyhow::Error>, now: u64) -> Result<String> {
+    let said = auto::undo(j, i, why, now);
+    j.usable()?;
+    if !j.data.receipts[i].pending() {
+        let tree = j.data.receipts[i].tree.id();
+        j.data.watches.retain(|key, _| !key.contains(&tree));
+        j.save()?;
+    }
+    Ok(said)
+}
+/// Say what brings back a worktree that stays aside, unless the text does.
+fn with_restore(id: &str, why: String) -> String {
+    let command = format!("botmop restore {id}");
+    if why.contains(&command) {
+        why
+    } else {
+        format!("{why} · Put it back with {command}")
+    }
 }
 
 /// Whether an unfinished cleanup left a folder that can be deleted. A whole
@@ -2046,27 +2081,50 @@ pub fn restore(j: &mut Journal, id: &str, now: u64) -> Result<Back> {
         files,
         ..Back::default()
     };
-    let whole = |rel: &Path, digest: &str| {
-        disk::outline(&r.tree.path.join(rel)).is_ok_and(|found| found.matches(digest))
-    };
     if r.phase == Phase::Removed {
         let made = git::lookup(&r.tree.repo, &r.tree.path)?;
         back.branch = made.branch.filter(|name| *name == recovered(id));
     }
-    let went = matches!(r.phase, Phase::Removing | Phase::Removed);
-    if went && back.branch.is_none() {
-        let folders = match (&r.output, &r.retirement) {
-            (Some(target), _) => vec![(&target.rel, &target.digest)],
-            (None, Some(retire)) => retire.generated.iter().collect(),
-            (None, None) => vec![],
-        };
-        let lost = folders.into_iter().filter(|(rel, was)| !whole(rel, was));
-        back.lost = lost.map(|(rel, _)| rel.clone()).collect();
-        // They go only after all of these folders.
-        let retire = r.retirement.as_ref();
-        back.caches = retire.is_some_and(|r| r.caches && back.lost.len() == r.generated.len());
+    if back.branch.is_none() {
+        (back.lost, back.caches) = lost(&r);
     }
     Ok(back)
+}
+/// The build and package folders that a cleanup had begun to delete, once what
+/// it was on is back, and whether other caches may have begun to go too. `r` is
+/// the receipt from before that.
+fn lost(r: &Receipt) -> (Vec<PathBuf>, bool) {
+    if !matches!(r.phase, Phase::Removing | Phase::Removed) {
+        return (vec![], false);
+    }
+    let folders = match (&r.output, &r.retirement) {
+        (Some(target), _) => vec![(&target.rel, &target.digest)],
+        (None, Some(retire)) => retire.generated.iter().collect(),
+        (None, None) => vec![],
+    };
+    let whole = |rel: &Path, digest: &str| {
+        disk::outline(&r.tree.path.join(rel)).is_ok_and(|found| found.matches(digest))
+    };
+    let lost = folders.into_iter().filter(|(rel, was)| !whole(rel, was));
+    let lost: Vec<_> = lost.map(|(rel, _)| rel.clone()).collect();
+    // The caches go only after all of these folders.
+    let retire = r.retirement.as_ref();
+    let caches = retire.is_some_and(|r| r.caches && lost.len() == r.generated.len());
+    (lost, caches)
+}
+/// Name the build and package folders that a cleanup had begun to delete, if
+/// there are any.
+pub fn begun(lost: &[PathBuf], caches: bool) -> Option<String> {
+    let mut lost: Vec<_> = lost.iter().map(|p| p.display().to_string()).collect();
+    if lost.len() > 3 {
+        let more = lost.len() - 2;
+        lost.truncate(2);
+        lost.push(format!("{more} more folders"));
+    }
+    if caches {
+        lost.push("its caches".into());
+    }
+    (!lost.is_empty()).then(|| policy::list(&lost))
 }
 /// The branch of a worktree that Botmop makes again.
 fn recovered(id: &str) -> String {
@@ -2240,7 +2298,11 @@ fn bring_back(j: &mut Journal, i: usize, now: u64) -> Result<()> {
     {
         return back(j, i, &r.tree, &t, files_gone, now);
     }
-    ensure!(disk::vacant(&original), "destination occupied");
+    ensure!(
+        disk::vacant(&original),
+        "Something else is at {} now. Move that away, then run botmop restore {id}",
+        original.display()
+    );
     ensure!(
         disk::identity(&r.tree.repo.join(".git"))? == r.tree.repo_id,
         "repository changed"

@@ -827,15 +827,33 @@ pub(super) fn failed(
     out.log.push(undo(j, i, Some(e), now));
     Ok(())
 }
-/// Put it back and say so.
+/// Put it back and say so, with the build folders that a removal had begun to
+/// delete. One that can't go back stays aside, and this says what to do.
 pub(super) fn undo(j: &mut Journal, i: usize, why: Option<&anyhow::Error>, now: u64) -> String {
-    let r = &j.data.receipts[i];
-    let (id, path) = (r.id.clone(), r.tree.path.display().to_string());
+    let r = j.data.receipts[i].clone();
+    let (id, path) = (&r.id, r.tree.path.display());
     let why = why.map_or(String::new(), |e| format!(" · {}", policy::reason(e)));
-    match put_back(j, i, now) {
+    let result = put_back(j, i, now);
+    let phase = &j.data.receipts[i].phase;
+    let mut said = match result {
         Ok(()) => format!("{id}  Put back {path}{why}"),
-        Err(e) => format!("{id}  Held{why} · {e:#}"),
+        Err(e) => {
+            // Nothing had gone from one that is held.
+            let word = match phase {
+                Phase::Removing => "Stopped partway",
+                _ => "Held",
+            };
+            let e = with_restore(id, format!("{e:#}"));
+            format!("{id}  {word}{why} · {e}")
+        }
+    };
+    if *phase == Phase::Restored {
+        let (folders, caches) = lost(&r);
+        if let Some(folders) = begun(&folders, caches) {
+            said += &format!(" · The removal had begun to delete {folders}");
+        }
     }
+    said
 }
 /// Put a worktree that the setting took back in its place. Someone who brings
 /// one back also keeps it from then on. This doesn't, so the setting can take

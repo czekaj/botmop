@@ -50,6 +50,14 @@ pub fn reason(err: &anyhow::Error) -> String {
     };
     explain(code).map_or(text.clone(), String::from)
 }
+/// Names as in a sentence.
+pub fn list(names: &[String]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => one.clone(),
+        [all @ .., last] => format!("{} and {last}", all.join(", ")),
+    }
+}
 fn explain(code: &str) -> Option<&'static str> {
     Some(match code {
         "ready" => "Can clean now",

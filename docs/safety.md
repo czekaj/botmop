@@ -153,7 +153,7 @@ botmop history
 | `Staged` | Restore a worktree staged by automatic cleanup or a scheduled merge rule. You have at least an hour, not counting the time your computer sleeps. |
 | `Held` | Inspect the staging path in history, then restore the folder or [finish the cleanup](#finish-an-interrupted-cleanup). |
 | `Trashed` | Restore the folder while it remains in Trash. |
-| `Removing` | Restore what remains, which may be only part of the folder, or [finish the cleanup](#finish-an-interrupted-cleanup). |
+| `Removing` | Restore what remains, which may be only part of the folder, or [finish the cleanup](#finish-an-interrupted-cleanup). A scheduled worktree removal that stops partway does that by itself, see [below](#stopped-removal). |
 | `Removed` | Rebuild generated files. You can recover a whole worktree while its Git recovery reference exists, with its [local files](#local-files) while Botmop keeps the copy. |
 | `Restored` | The worktree stays pinned until you run `botmop unkeep <ID>`. |
 
@@ -166,6 +166,8 @@ botmop restore R000001
 Restore also works while Botmop cleans up something else. The other command waits a moment, then goes on without that worktree. If it was cleaning another folder of the same worktree, that folder stays set aside, and `botmop history` says how to put it back or finish the cleanup.
 
 A folder goes back to its worktree also after a new commit or on another branch. If a restore is stopped before the folder or worktree is back, the next run brings it back. When the worktree is back but some of its [local files](#local-files) aren’t, run `botmop restore` again.
+
+<a id="stopped-removal"></a>**A scheduled removal that stops partway puts the worktree back.** Botmop checks for programs, sessions and the merge again before each build folder it deletes. When one of those checks fails, nothing more goes. The worktree returns to its folder with its commits and local files, and the log names the build folders that had begun to go. A rule then counts its quiet days from the start. If something else is in that folder by then, the worktree stays set aside. The log and `botmop status` say so and give you the command, such as `botmop restore R000001`. The next run tries again too, so moving the other folder away is enough.
 
 Restore won’t overwrite a new folder. If a build recreated the path, inspect both copies before moving the new one aside. If the parent or Git registration changed, preserve both paths and recover manually.
 

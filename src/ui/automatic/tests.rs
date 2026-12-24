@@ -988,7 +988,7 @@ fn one_that_could_not_come_back_stays_on_offer() {
     let mut j = Journal::open_to_undo(s.dir()).unwrap();
     let id = j.data.receipts.last().unwrap().id.clone();
     let e = maintenance::restore(&mut j, &id, s.now.load(Relaxed)).unwrap_err();
-    assert!(e.to_string().contains("occupied"), "{e:#}");
+    assert!(e.to_string().contains("Something else is at"), "{e:#}");
     drop(j);
     s.gate.open();
     s.settle();
