@@ -1899,6 +1899,7 @@ fn a_run_says_which_install_the_pnpm_store_could_not_confirm() {
             // All of it is still there.
             let back = maintenance::restore(&mut f.j, id, f.now + 101 * HOUR).unwrap();
             assert!(back.unsure.is_empty() && own.exists());
+            assert!(f.j.data.receipts[0].unsure.is_empty());
             f.j.data.pins.clear();
         }
     }
@@ -1907,6 +1908,8 @@ fn a_run_says_which_install_the_pnpm_store_could_not_confirm() {
     let back = maintenance::restore(&mut f.j, "R000002", f.now + 303 * HOUR).unwrap();
     assert!(back.branch.is_some() && !own.exists());
     assert_eq!(back.unsure, unsure);
+    // The history goes on saying so.
+    assert_eq!(f.j.data.receipts[1].unsure, unsure);
 }
 /// pnpm's store may have a file of `node_modules` under another name, and each
 /// checkout that installs it then moves its change time. A file that has all
@@ -1927,6 +1930,13 @@ fn an_edit_after_the_review_keeps_the_worktree_also_in_a_file_with_two_names() {
     let gone = maintenance::remove_checkout(&mut f.j, plan, &Idle, f.now);
     assert_eq!(gone.unwrap_err().to_string(), "Files changed since review");
     assert!(file.exists() && f.j.data.receipts.is_empty());
+}
+/// Copy a file, or make a link to a folder.
+fn symlink_or_copy(from: &Path, to: &Path) {
+    match from.is_dir() {
+        true => symlink(from, to).unwrap(),
+        false => drop(fs::copy(from, to).unwrap()),
+    }
 }
 /// Give every file of a store another name, as one more install does.
 fn linked_elsewhere(store: &Path, name: &str) {
@@ -2041,7 +2051,21 @@ fn a_pnpm_install_linked_to_the_home_store_goes_and_the_store_stays() {
     let mine = f.tree.repo.join("mine.js");
     fs::hard_link(&index, &mine).unwrap();
     assert_eq!(f.install_reason(top), "shared_store");
+    // Also when only a link outside leads to the store's files.
+    let own = f.tree.path.join("node_modules/.pnpm-store");
+    let outside = f.tree.repo.parent().unwrap().join("linked");
+    fs::create_dir_all(outside.join("v11")).unwrap();
+    for name in ["index.db", "index.db-wal", "files"] {
+        let from = own.join("v11").join(name);
+        if from.exists() {
+            symlink_or_copy(&from, &outside.join("v11").join(name));
+        }
+    }
+    f.store_moved(&own, &outside);
+    assert_eq!(f.install_reason(top), "shared_store");
+    f.store_moved(&outside, &own);
     fs::remove_file(&mine).unwrap();
+    assert_eq!(f.install_reason(top), "ready");
     let home = f.store_at_home();
     let found = target(&f);
     interrupt(&mut f, found);

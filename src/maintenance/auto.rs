@@ -853,8 +853,7 @@ pub(super) fn undo(j: &mut Journal, i: usize, why: Option<&anyhow::Error>, now: 
         if let Some(folders) = begun(&gone, caches) {
             said += &format!(" · {BEGUN} {folders}, so install and build again");
         }
-        let went = r.unsure.iter().filter(|rel| gone.contains(rel)).cloned();
-        if let Some(text) = missing(&went.collect::<Vec<_>>()) {
+        if let Some(text) = missing(&j.data.receipts[i].unsure) {
             said += &format!(" · {text}");
         }
     }

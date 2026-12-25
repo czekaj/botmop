@@ -156,6 +156,9 @@ impl Install {
         let home = Path::new(record["storeDir"].as_str().unwrap_or_default());
         let home = Some(home).filter(|p| p.is_absolute());
         let home = home.and_then(|p| p.canonicalize().ok()).unwrap_or_default();
+        // A store in the install goes with it, so it keeps none of the files.
+        let files = home.join("files").canonicalize();
+        let keeps = home.is_absolute() && files.is_ok_and(|files| !files.starts_with(&modules));
         // The files that the store has as well, by their volume and number.
         let mut stored = BTreeSet::new();
         // The project's own part of both lockfiles.
@@ -260,9 +263,8 @@ impl Install {
             ensure!(!timed || e.mtime <= end, "later_writes");
             if let Some((package, store)) = inside {
                 packages.compare(&store, &package, &place, e.size)?;
-                // A store in the install goes with it.
-                let stays = !store.starts_with(&modules);
-                if e.outside && stays && packages.stored(&store, &package, &place, e) {
+                let keeps = keeps && store == home;
+                if e.outside && keeps && packages.stored(&store, &package, &place, e) {
                     stored.insert((e.identity.dev, e.identity.ino));
                 }
             }

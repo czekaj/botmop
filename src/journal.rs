@@ -438,7 +438,7 @@ pub struct Receipt {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
     /// The installs in it that can hold a file that pnpm's store couldn't
-    /// confirm.
+    /// confirm. Once this is restored, only those that went.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unsure: Vec<PathBuf>,
 }

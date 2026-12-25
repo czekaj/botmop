@@ -1819,9 +1819,11 @@ fn execute(cli: Cli) -> Result<()> {
                     println!("         Undo before {}", console::date(due));
                 }
                 let unsure = match r.phase {
-                    journal::Phase::Removed => maintenance::missing(&r.unsure),
-                    // Nothing is gone, or all of it is back.
-                    journal::Phase::Trashed | journal::Phase::Restored => None,
+                    journal::Phase::Removed | journal::Phase::Restored => {
+                        maintenance::missing(&r.unsure)
+                    }
+                    // The Trash still has all of it.
+                    journal::Phase::Trashed => None,
                     _ => maintenance::unconfirmed(&r.unsure),
                 };
                 if let Some(text) = unsure {

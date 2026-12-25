@@ -2146,8 +2146,7 @@ pub fn restore(j: &mut Journal, id: &str, now: u64) -> Result<Back> {
     if back.branch.is_none() {
         (back.lost, back.caches) = lost(&r);
     }
-    let went = |rel: &PathBuf| back.branch.is_some() || back.lost.contains(rel);
-    back.unsure = r.unsure.iter().filter(|rel| went(rel)).cloned().collect();
+    back.unsure.clone_from(&j.data.receipts[i].unsure);
     Ok(back)
 }
 /// The build and package folders that a cleanup had begun to delete, once what
@@ -2235,6 +2234,13 @@ fn put_in_place(j: &mut Journal, i: usize, now: u64) -> Result<Came> {
         Ok(_) => Fate::Back,
         Err(e) => Fate::stays(e),
     });
+    let back = &mut j.data.receipts[i];
+    if !back.unsure.is_empty() && back.phase == Phase::Restored && r.phase != Phase::Restored {
+        // Only an install that went is still worth a note.
+        let (gone, again) = (lost(&r).0, back.remade.is_some());
+        back.unsure.retain(|rel| again || gone.contains(rel));
+        j.save()?;
+    }
     result
 }
 fn recover(j: &mut Journal, i: usize, r: &Receipt, now: u64) -> Result<Came> {
