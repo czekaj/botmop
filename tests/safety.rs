@@ -1826,19 +1826,9 @@ fn a_rule_removes_a_finished_agent_worktree_with_its_pnpm_installs() {
         finished_pnpm_worktree_goes(f, home);
     }
 }
-fn finished_pnpm_worktree_goes(mut f: Fixture, home: bool) {
-    let path = f.tree.repo.join(".claude/worktrees/pnpm");
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    let from = f.tree.path.clone();
-    let (old, new) = (from.to_str().unwrap(), path.to_str().unwrap());
-    git(&f.tree.repo, &["worktree", "move", old, new]);
-    f.tree = git::lookup(&f.tree.repo, &path).unwrap();
-    f.store_moved(&from, &path);
-    let store = home.then(|| f.store_at_home());
+fn finished_pnpm_worktree_goes(f: Fixture, home: bool) {
+    let (mut f, store) = finished_pnpm_worktree(f, home);
     assert_eq!(pnpm_installs(&f), both("ready"));
-    f.enroll(merged_into_main(Some(3)));
-    f.j.data.session(&f.tree, "one".into(), true, f.now);
-    f.j.data.session(&f.tree, "one".into(), false, f.now);
     let provider = Local {
         merged: f.now,
         failed: AtomicBool::new(false),
@@ -1850,13 +1840,73 @@ fn finished_pnpm_worktree_goes(mut f: Fixture, home: bool) {
         }
         maintenance::run(&mut f.j, &Idle, &provider, f.now + hour * HOUR).unwrap();
     }
-    assert_eq!(f.j.data.receipts[0].phase, Phase::Removed);
+    let r = &f.j.data.receipts[0];
+    assert!(r.phase == Phase::Removed && r.unsure.is_empty());
     assert!(!f.tree.path.exists());
     assert!(store.is_none_or(|store| store.join("v11/index.db").is_file()));
     git(
         &f.tree.repo,
         &["rev-parse", "--verify", "refs/heads/agent/fix"],
     );
+}
+/// The sample pnpm workspace as an agent's finished worktree that a rule
+/// covers, and the store when that is in the home folder.
+fn finished_pnpm_worktree(mut f: Fixture, home: bool) -> (Fixture, Option<PathBuf>) {
+    let path = f.tree.repo.join(".claude/worktrees/pnpm");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let from = f.tree.path.clone();
+    let (old, new) = (from.to_str().unwrap(), path.to_str().unwrap());
+    git(&f.tree.repo, &["worktree", "move", old, new]);
+    f.tree = git::lookup(&f.tree.repo, &path).unwrap();
+    f.store_moved(&from, &path);
+    let store = home.then(|| f.store_at_home());
+    f.enroll(merged_into_main(Some(3)));
+    f.j.data.session(&f.tree, "one".into(), true, f.now);
+    f.j.data.session(&f.tree, "one".into(), false, f.now);
+    (f, store)
+}
+/// A run also takes an install when pnpm's store couldn't confirm every file
+/// in it. Someone's own file may be among them, so the run says so while they
+/// can still undo it, and so does a restore after that.
+#[test]
+fn a_run_says_which_install_the_pnpm_store_could_not_confirm() {
+    let Some(f) = Fixture::pnpm() else {
+        return;
+    };
+    let (mut f, _) = finished_pnpm_worktree(f, false);
+    fs::remove_dir_all(f.tree.path.join("node_modules/.pnpm-store")).unwrap();
+    let own = f.put("node_modules/.pnpm/vue@3.5.22/node_modules/vue/mine", "");
+    age(&own);
+    assert_eq!(pnpm_installs(&f), both("ready"));
+    let provider = Local {
+        merged: f.now,
+        failed: AtomicBool::new(false),
+    };
+    let unsure = [PathBuf::from("node_modules")];
+    for (id, start) in [("R000001", 0), ("R000002", 200)] {
+        let mut log = vec![];
+        for hour in &CHECKS[..3] {
+            let at = f.now + (start + hour) * HOUR;
+            log = maintenance::run(&mut f.j, &Idle, &provider, at).unwrap();
+        }
+        let said = format!(
+            "{id}  Staged {} · pnpm's store couldn't confirm every file in node_modules · undo with botmop restore {id}",
+            f.tree.path.display()
+        );
+        assert!(log.contains(&said), "{log:?}");
+        assert_eq!(f.j.data.receipts.last().unwrap().unsure, unsure);
+        if start == 0 {
+            // All of it is still there.
+            let back = maintenance::restore(&mut f.j, id, f.now + 101 * HOUR).unwrap();
+            assert!(back.unsure.is_empty() && own.exists());
+            f.j.data.pins.clear();
+        }
+    }
+    maintenance::run(&mut f.j, &Idle, &provider, f.now + 302 * HOUR).unwrap();
+    assert_eq!(f.j.data.receipts[1].phase, Phase::Removed);
+    let back = maintenance::restore(&mut f.j, "R000002", f.now + 303 * HOUR).unwrap();
+    assert!(back.branch.is_some() && !own.exists());
+    assert_eq!(back.unsure, unsure);
 }
 /// Give every file of a store another name, as one more install does.
 fn linked_elsewhere(store: &Path, name: &str) {
@@ -2109,7 +2159,7 @@ fn a_changed_pnpm_install_keeps_its_worktree_and_says_why() {
 /// person who chooses the install is told.
 #[test]
 fn a_file_that_the_pnpm_store_does_not_list_keeps_the_install() {
-    let Some(f) = Fixture::pnpm() else {
+    let Some(mut f) = Fixture::pnpm() else {
         return;
     };
     let top = "node_modules";
@@ -2185,6 +2235,14 @@ fn a_file_that_the_pnpm_store_does_not_list_keeps_the_install() {
     let old = f.put(&format!("{vue}/notes.txt"), "mine");
     age(&old);
     assert_eq!(found(), ("ready".into(), unsure));
+    // What cleaning it leaves behind says so too.
+    let mut outputs = f.downloads().outputs.into_iter();
+    let one = outputs.find(|o| o.path == Path::new(top)).unwrap();
+    let target = one.target.unwrap();
+    let log = maintenance::clean(&mut f.j, &[target], Method::Permanent, 3, &Idle, f.now);
+    let said = "node_modules · pnpm's store couldn't confirm every file in node_modules";
+    assert!(log.unwrap()[0].ends_with(said));
+    assert_eq!(f.j.data.receipts[0].unsure, [PathBuf::from(top)]);
 }
 /// pnpm leaves the packages of earlier installs in place for a while, and
 /// neither lockfile lists them. They go with the install, unless the project

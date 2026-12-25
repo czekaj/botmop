@@ -196,7 +196,11 @@ pub fn changes(before: &Before, state: &State) -> String {
                 trashed.push(format!("{line} · {}", bytes(size)));
             }
             Phase::Removed => retired.push(line),
-            Phase::Staged => staged.push(format!("{line} · `botmop restore {}`", r.id)),
+            Phase::Staged => {
+                let unsure = crate::maintenance::unconfirmed(&r.unsure).map(|s| safe(&s));
+                let unsure = unsure.map_or(String::new(), |s| format!(" · {s}"));
+                staged.push(format!("{line}{unsure} · `botmop restore {}`", r.id));
+            }
             Phase::Intent | Phase::Held | Phase::Removing => held.push(line),
             Phase::Restored => {}
         }

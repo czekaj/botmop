@@ -54,6 +54,10 @@ impl Target {
     pub fn path(&self) -> PathBuf {
         self.tree.path.join(&self.rel)
     }
+    /// Whether it can hold a file that pnpm's store couldn't confirm.
+    pub fn unsure(&self) -> bool {
+        self.note == Some(crate::artifact::pnpm::UNSURE)
+    }
     /// As versions up to 0.3.20 noted it, for digests that outlast an update.
     pub fn numbered(&self) -> Self {
         Self {
@@ -433,6 +437,10 @@ pub struct Receipt {
     /// The Botmop that last wrote this. Versions up to 0.3.20 didn't say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
+    /// The installs in it that can hold a file that pnpm's store couldn't
+    /// confirm.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unsure: Vec<PathBuf>,
 }
 impl Receipt {
     /// Fails for an entry about a type of folder that only a newer Botmop

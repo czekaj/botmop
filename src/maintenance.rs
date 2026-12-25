@@ -133,7 +133,8 @@ fn commit_delta(j: &mut Journal, i: usize, before: u64, now: u64) -> Result<()> 
         .map(|after| after as i64 - before as i64);
     j.mark(i, Phase::Removed, now)
 }
-fn check_target(j: &mut Journal, target: &Target, p: &dyn Host, now: u64) -> Result<()> {
+/// Returns the target as this look found it.
+fn check_target(j: &mut Journal, target: &Target, p: &dyn Host, now: u64) -> Result<Target> {
     let t = &target.tree;
     ensure!(j.data.held(t).is_none(), "paused or protected");
     ensure!(t.refresh()? == *t, "worktree changed");
@@ -143,9 +144,11 @@ fn check_target(j: &mut Journal, target: &Target, p: &dyn Host, now: u64) -> Res
     );
     t.check()?;
     let found = j.apart(|_| inventory::assess(t, &target.rel, target.kind, target.bytes))?;
-    ensure!(found?.0 == *target, "target changed");
+    let (found, _) = found?;
+    ensure!(found == *target, "target changed");
     let a = check_idle(j, p, t, &target.path())?;
-    no_chat_since(&a.chats, &t.path, &t.path, now)
+    no_chat_since(&a.chats, &t.path, &t.path, now)?;
+    Ok(found)
 }
 fn clean_one(
     j: &mut Journal,
@@ -155,7 +158,7 @@ fn clean_one(
     now: u64,
     stopping: &dyn Fn() -> bool,
 ) -> Result<Option<String>> {
-    check_target(j, target, p, now)?;
+    let found = check_target(j, target, p, now)?;
     let t = &target.tree;
     let original = target.path();
     // Read every file while the folder is still in place. One that can't be
@@ -195,6 +198,7 @@ fn clean_one(
         version: None,
         left: None,
         bytes: None,
+        unsure: found.unsure().then_some(found.rel).into_iter().collect(),
     })?;
     let [before, after] = disk::move_unique(
         &original,
@@ -400,7 +404,15 @@ fn clean_all(
                     } else {
                         ("Removed", Fate::Removed)
                     };
-                    messages.push(format!("{id}  {what} {}", t.path().display()));
+                    // The Trash still has all of its files.
+                    let gone = j
+                        .data
+                        .receipts
+                        .last()
+                        .filter(|_| method == Method::Permanent);
+                    let unsure = gone.and_then(|r| unconfirmed(&r.unsure));
+                    let unsure = unsure.map_or(String::new(), |text| format!(" · {text}"));
+                    messages.push(format!("{id}  {what} {}{unsure}", t.path().display()));
                     turn.end(fate);
                 }
                 // Stopped before this folder moved, so it counts as left.
@@ -786,6 +798,8 @@ struct Ready {
     /// What the check saw of its files, to compare with the next look.
     seen: String,
     generated: BTreeMap<PathBuf, String>,
+    /// Those of them that can hold a file that pnpm's store couldn't confirm.
+    unsure: Vec<PathBuf>,
     bytes: Option<u64>,
     size: Size,
     /// When something last used it.
@@ -797,7 +811,7 @@ fn stage_checkout(
     rule: &Rule,
     ready: Ready,
     ctx: &Contexts<'_>,
-) -> Result<String> {
+) -> Result<usize> {
     j.on(None, |j| stage_this(j, t, rule, ready, ctx))
 }
 /// Read every file in full and look for the merge. Both take a while, and
@@ -831,12 +845,13 @@ fn stage_this(
     rule: &Rule,
     ready: Ready,
     ctx: &Contexts<'_>,
-) -> Result<String> {
+) -> Result<usize> {
     let now = ctx.now;
     let Ready {
         proof,
         seen,
         generated,
+        unsure,
         bytes,
         ..
     } = ready;
@@ -888,6 +903,7 @@ fn stage_this(
         now,
     )?;
     j.data.receipts[i].bytes = bytes;
+    j.data.receipts[i].unsure = unsure;
     j.save()?;
     let id = j.data.receipts[i].id.clone();
     let current = git::lookup(&t.repo, &j.stage(&id))?;
@@ -914,7 +930,7 @@ fn stage_this(
     let at = ctx.processes.now(now);
     j.data.receipts[i].awake = Some(ctx.processes.awake(at));
     j.mark(i, Phase::Staged, at)?;
-    Ok(id)
+    Ok(i)
 }
 
 /// An interactive removal never enters the scheduled queue. If interrupted,
@@ -1142,6 +1158,7 @@ fn move_checkout(j: &mut Journal, t: &Tree, mut retirement: Retirement, now: u64
         version: None,
         left: None,
         bytes: None,
+        unsure: vec![],
     })?;
     git::run(&t.repo, &["update-ref", &name, &t.head, ""])?;
     reference(t, &name)?;
@@ -1374,11 +1391,21 @@ fn removable(row: &inventory::Row) -> Result<()> {
     }
     Ok(())
 }
-/// The build and package folders here that passed their check.
-fn verified(row: inventory::Row) -> BTreeMap<PathBuf, String> {
+/// The build and package folders here that passed their check, and the installs
+/// among them that can hold a file that pnpm's store couldn't confirm.
+fn verified(row: inventory::Row) -> (BTreeMap<PathBuf, String>, Vec<PathBuf>) {
     let ready = row.outputs.into_iter().filter(|o| o.reason == "ready");
-    let targets = ready.filter_map(|o| o.target);
-    targets.map(|t| (t.rel, t.digest)).collect()
+    let targets: Vec<_> = ready.filter_map(|o| o.target).collect();
+    let unsure = targets.iter().filter(|t| t.unsure());
+    let unsure = unsure.map(|t| t.rel.clone()).collect();
+    let all = targets.into_iter().map(|t| (t.rel, t.digest));
+    (all.collect(), unsure)
+}
+/// The line for a worktree that is in its undo hour from now on.
+fn staged(r: &Receipt) -> String {
+    let (id, path) = (&r.id, r.tree.path.display());
+    let unsure = unconfirmed(&r.unsure).map_or(String::new(), |text| format!(" · {text}"));
+    format!("{id}  Staged {path}{unsure} · undo with botmop restore {id}")
 }
 fn run_rule(
     j: &mut Journal,
@@ -1491,6 +1518,7 @@ fn run_rule(
                 }
             };
             let mut generated = BTreeMap::new();
+            let mut unsure = vec![];
             let mut bytes = None;
             let mut size = Size::default();
             let mut latest = 0;
@@ -1510,7 +1538,7 @@ fn run_rule(
                 }
                 bytes = Some(row.usage.estimate());
                 size = Size::from(&row.usage);
-                generated = verified(row);
+                (generated, unsure) = verified(row);
             }
             let look = |_: &State| -> Result<(String, Proof)> {
                 let digest = read_files(t, t.owner, &generated, rule, Reading::Full)?.digest;
@@ -1555,16 +1583,14 @@ fn run_rule(
                     proof,
                     seen: digest,
                     generated,
+                    unsure,
                     bytes,
                     size,
                     latest,
                 };
                 j.settle()?;
-                let id = stage_checkout(j, t, rule, ready, ctx)?;
-                log.push(format!(
-                    "{id}  Staged {} · undo with botmop restore {id}",
-                    t.path.display()
-                ));
+                let i = stage_checkout(j, t, rule, ready, ctx)?;
+                log.push(staged(&j.data.receipts[i]));
             }
         }
     }
@@ -2061,6 +2087,9 @@ pub struct Back {
     pub lost: Vec<PathBuf>,
     /// Other caches may have begun to go too.
     pub caches: bool,
+    /// The installs that went, or had begun to, that can have held a file that
+    /// pnpm's store couldn't confirm.
+    pub unsure: Vec<PathBuf>,
 }
 /// Put something back where it was, because a person asks for it. Botmop keeps
 /// it from then on. A whole worktree gets the local files that Botmop copied
@@ -2106,6 +2135,8 @@ pub fn restore(j: &mut Journal, id: &str, now: u64) -> Result<Back> {
     if back.branch.is_none() {
         (back.lost, back.caches) = lost(&r);
     }
+    let went = |rel: &PathBuf| back.branch.is_some() || back.lost.contains(rel);
+    back.unsure = r.unsure.iter().filter(|rel| went(rel)).cloned().collect();
     Ok(back)
 }
 /// The build and package folders that a cleanup had begun to delete, once what
@@ -2143,6 +2174,17 @@ pub fn begun(lost: &[PathBuf], caches: bool) -> Option<String> {
         lost.push("its caches".into());
     }
     (!lost.is_empty()).then(|| policy::list(&lost))
+}
+/// Say which installs can hold a file that pnpm's store couldn't confirm, if
+/// there are any. Such a file may be someone's own.
+pub fn unconfirmed(installs: &[PathBuf]) -> Option<String> {
+    let all = begun(installs, false)?;
+    Some(format!("pnpm's store couldn't confirm every file in {all}"))
+}
+/// The same about installs that are gone.
+pub fn missing(installs: &[PathBuf]) -> Option<String> {
+    let text = unconfirmed(installs)?;
+    Some(format!("{text}, so files you added there don't come back"))
 }
 /// The branch of a worktree that Botmop makes again.
 fn recovered(id: &str) -> String {

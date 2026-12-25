@@ -540,6 +540,7 @@ pub fn status_json(facts: &Facts) -> serde_json::Value {
     let aside = aside.iter().map(|r| {
         serde_json::json!({
             "receipt": r.id, "path": r.tree.path, "bytes": r.bytes, "deleted_at": facts.deletion(r),
+            "unconfirmed": r.unsure,
         })
     });
     let removed = facts.removed();

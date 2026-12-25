@@ -47,7 +47,8 @@ const SHARED: &str = "shared_store";
 const CHANGED: &str = "changed_package";
 /// What to say when the store couldn't answer for every file. It may be gone,
 /// or from another version of pnpm, or pnpm may have tidied it up.
-const UNSURE: &str = "pnpm's store couldn't confirm every file. Reinstalling may need downloads.";
+pub(crate) const UNSURE: &str =
+    "pnpm's store couldn't confirm every file. Reinstalling may need downloads.";
 /// What to say about an install whose files are the store's own.
 const STORED: &str = "Frees little, because its files stay in pnpm's store.";
 /// The most a lockfile may hold. A large workspace's is a few megabytes.

@@ -384,6 +384,29 @@ fn later_it_lists_what_went_and_brings_one_back() {
     assert!(checkout.join("page.txt").is_file());
 }
 
+/// Someone's own file may be in packages that pnpm's store couldn't confirm.
+#[test]
+fn it_names_the_packages_that_the_store_could_not_confirm() {
+    let mut s = Sample::new();
+    s.at(4 * DAY + HOUR);
+    s.turn_on();
+    let mut j = open(&s.ui.world).unwrap();
+    j.data.receipts[0].unsure = vec!["node_modules".into()];
+    j.save().unwrap();
+    drop(j);
+    s.reopen();
+    s.ui.open();
+    s.says("couldn't confirm every package file in atlas / claude/checkout.");
+    s.hourly();
+    s.hourly();
+    assert_eq!(s.state().receipts[0].phase, Phase::Removed);
+    s.shows(&["pnpm's store couldn't confirm every file in node_modules, so"]);
+    s.press("u");
+    s.says(
+        "Botmop keeps it from now on. pnpm's store couldn't confirm every file in node_modules, so files you added there don't come back.",
+    );
+}
+
 #[test]
 fn a_worktree_goes_when_the_screen_said() {
     for early in [0, 40] {

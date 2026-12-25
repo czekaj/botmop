@@ -13,7 +13,7 @@ use std::{
     sync::Mutex,
 };
 
-mod pnpm;
+pub(crate) mod pnpm;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "snake_case")]

@@ -1818,6 +1818,15 @@ fn execute(cli: Cli) -> Result<()> {
                     let due = r.due(botmop::now(), &Awake::now());
                     println!("         Undo before {}", console::date(due));
                 }
+                let unsure = match r.phase {
+                    journal::Phase::Removed => maintenance::missing(&r.unsure),
+                    // Nothing is gone, or all of it is back.
+                    journal::Phase::Trashed | journal::Phase::Restored => None,
+                    _ => maintenance::unconfirmed(&r.unsure),
+                };
+                if let Some(text) = unsure {
+                    println!("         {text}");
+                }
                 if r.phase == journal::Phase::Trashed {
                     println!("         macOS Trash  ·  botmop restore {}", r.id);
                     if let Some(path) = &r.trash_path {
