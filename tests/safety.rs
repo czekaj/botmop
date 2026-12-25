@@ -5337,7 +5337,10 @@ fn a_removal_that_stops_partway_names_the_command_when_its_place_is_taken() {
 #[test]
 fn a_run_finishes_a_return_that_was_cut_off() {
     let (none, leaves, person, closes, at_once, deletes, early) = (0, 1, 2, 3, 4, 5, 6);
-    for conflict in [none, leaves, person, closes, at_once, deletes, early] {
+    let unsure = 7;
+    for conflict in [
+        none, leaves, person, closes, at_once, deletes, early, unsure,
+    ] {
         let mut f = with_unverified(CLAUDE, true);
         let mut j = f.command_journal();
         j.data = f.j.data.clone();
@@ -5372,9 +5375,22 @@ fn a_run_finishes_a_return_that_was_cut_off() {
         git(&f.tree.repo, &["worktree", "move", from, to]);
         assert_eq!(f.j.data.receipts[0].phase, Phase::Removing);
         assert!(!place.join(local).exists());
-        if conflict != none {
+        let folder = place.join("dist");
+        if conflict == unsure {
+            // Botmop can put files into this one, but can't read it to make sure
+            // that the disk keeps their names.
+            fs::create_dir_all(&folder).unwrap();
+            chmod(&folder, 0o300);
+        } else if conflict != none {
             f.put(local, "someone's");
         }
+        // The copy still has the file itself, not only its record.
+        let whole = |f: &Fixture| {
+            let copy = copies::folder(&f.j.dir, "R000001");
+            assert!(copies::load(&f.j.dir, "R000001").unwrap().is_some());
+            let saved = fs::read_to_string(copy.join("files").join(local));
+            assert_eq!(saved.unwrap(), local);
+        };
         f.j.data.session(&tree, "new".into(), false, now);
         if conflict == early {
             // Someone deletes it before Botmop could note anything more.
@@ -5382,7 +5398,7 @@ fn a_run_finishes_a_return_that_was_cut_off() {
             f.j.data = journal::load(&f.j.dir).unwrap();
             assert_eq!(f.j.data.receipts[0].phase, Phase::Removed);
             check_at(&mut f, &Idle, 103 + 60 * 24);
-            assert!(copies::folder(&f.j.dir, "R000001").exists());
+            whole(&f);
             continue;
         }
         if conflict == at_once {
@@ -5413,6 +5429,19 @@ fn a_run_finishes_a_return_that_was_cut_off() {
             assert!(log.contains("R000001  Put back "), "{log}");
             assert!(phase(&f) == Phase::Restored && text(local) == local);
             assert!(!copy.exists());
+            continue;
+        }
+        if conflict == unsure {
+            // Every file is back, so the copy only stays for its usual time.
+            assert!(log.contains("R000001  Put back "), "{log}");
+            assert!(phase(&f) == Phase::Restored && text(local) == local);
+            whole(&f);
+            assert!(!undecided(&f));
+            check_at(&mut f, &Idle, 103 + 29 * 24);
+            assert!(copy.exists());
+            check_at(&mut f, &Idle, 103 + 31 * 24);
+            assert!(!copy.exists());
+            chmod(&folder, 0o700);
             continue;
         }
         // A year goes by.
@@ -5471,7 +5500,7 @@ fn a_run_finishes_a_return_that_was_cut_off() {
             assert_eq!(phase(&f), Phase::Removed);
             for days in [60, 400] {
                 check_at(&mut f, &Idle, year + days * 24);
-                assert!(copy.exists(), "{days}");
+                whole(&f);
             }
             let out = botmop(&f, &["status"]).output().unwrap();
             let said = String::from_utf8(out.stdout).unwrap();

@@ -2242,6 +2242,11 @@ fn recover(j: &mut Journal, i: usize, r: &Receipt, now: u64) -> Result<Came> {
         return Ok(Came::Now(0));
     }
     let files = local_files(j, id, &r.tree, from)?;
+    if from != now && copies::of(&j.dir, r)?.is_some() {
+        // Every file is back, so nobody has anything left to decide. The disk
+        // couldn't confirm it, so the copy still gets its usual time.
+        copies::renew(&j.dir, id, now)?;
+    }
     if j.data.receipts[i].pending() {
         j.mark(i, Phase::Restored, now)?;
     }
