@@ -2209,6 +2209,23 @@ fn a_file_that_the_pnpm_store_does_not_list_keeps_the_install() {
     // The store in the install.
     assert_eq!(found(), ready);
     refused();
+    // A patch explains a changed file only in the package that it is for.
+    let listed = f.tree.path.join(vue).join("index.js");
+    let before = fs::read_to_string(&listed).unwrap();
+    kept_time(&listed, &format!("{before}// patched\n"));
+    let lock = f.tree.path.join("node_modules/.pnpm/lock.yaml");
+    let text = fs::read_to_string(&lock).unwrap();
+    for (package, expected) in [
+        ("vite@8.4.4", changed.clone()),
+        ("vue@3.5.22", ("ready".into(), unsure)),
+    ] {
+        let patch = format!("\n\npatchedDependencies:\n  {package}: 01ab\n");
+        kept_time(&lock, &format!("{}{patch}", text.trim_end()));
+        assert_eq!(found(), expected, "{package}");
+    }
+    kept_time(&lock, &text);
+    kept_time(&listed, &before);
+    assert_eq!(found(), ready);
 
     // The store in the home folder, where the check only reads it.
     let own = f.tree.path.join("node_modules/.pnpm-store");

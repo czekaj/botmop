@@ -633,7 +633,8 @@ impl Packages<'_> {
         }
         // What a package's own scripts or a patch changed isn't in the list
         // when pnpm didn't record it.
-        let open = |l: &Listing| l.unrecorded || self.installed.patched && !l.recorded;
+        let patched = package_name(&package.id).is_some_and(|n| self.installed.patched.contains(n));
+        let open = |l: &Listing| l.unrecorded || patched && !l.recorded;
         ensure!(listing.is_none_or(open), CHANGED);
         self.sure = false;
         Ok(())
@@ -741,8 +742,8 @@ struct Lockfile {
     /// Each package as `name@version`, with its `resolution` as pnpm wrote
     /// it. That is empty for one without any, or with two that differ.
     packages: BTreeMap<String, String>,
-    /// The project changes some of them with patches of its own.
-    patched: bool,
+    /// The names of those that the project changes with patches of its own.
+    patched: BTreeSet<String>,
 }
 impl Lockfile {
     fn read(path: &Path) -> Result<Self> {
@@ -788,7 +789,6 @@ impl Lockfile {
                     return None;
                 }
                 version |= name == "lockfileVersion";
-                found.patched |= name == "patchedDependencies";
                 if rest.is_empty() {
                     part = name;
                 }
@@ -812,6 +812,12 @@ impl Lockfile {
                     found.packages.entry(key.clone()).or_default();
                     package = Some(key);
                 }
+                // For some versions or for all. A name that doesn't read as one
+                // stands for no package, so its patch changes nothing here.
+                ("patchedDependencies", Some(entry)) => {
+                    let name = package_name(entry.trim_start_matches(['\'', '"']));
+                    found.patched.extend(name.map(String::from));
+                }
                 ("packages", None) => {
                     let Some(resolution) = line.strip_prefix("    resolution: ") else {
                         continue;
@@ -831,6 +837,12 @@ impl Lockfile {
         }
         version.then_some(found)
     }
+}
+/// The name of a package at the start of a text such as `@vue/shared@3.5.22`.
+/// No name has these characters after its first.
+fn package_name(text: &str) -> Option<&str> {
+    let end = 1 + text.get(1..)?.find(['@', ':', '\'', '"', ' '])?;
+    Some(&text[..end])
 }
 /// A key as pnpm writes it: bare, or in single quotes when it has to be.
 fn unquote(key: &str) -> Option<String> {
@@ -905,6 +917,26 @@ snapshots:
         assert!(registry(&lock.packages["@pnpm/exe@12.8.1"]));
         assert!(!registry(&lock.packages["local@1.0.0"]));
         assert_eq!(lock.packages.len(), 4);
+    }
+
+    #[test]
+    fn only_a_patched_package_counts_as_patched() {
+        let patched = |entries: &str| {
+            let text =
+                format!("{LOCK}\npatchedDependencies:\n{entries}\noverrides:\n  no@1.0.0: 1.0.1\n");
+            let found = Lockfile::parse(&text).unwrap().patched;
+            found.into_iter().collect::<Vec<_>>().join(" ")
+        };
+        // As pnpm 10 writes it, and as later versions do.
+        let long = "  is-odd@3.0.1:\n    hash: 01ab\n    path: patches/is-odd@3.0.1.patch\n";
+        assert_eq!(patched(long), "is-odd");
+        let short = "  '@vue/shared@3.5.22': 01ab\n  vite: 02cd\n  a@>=1.0.0 <2.0.0: 03ef\n  \"b@*\": 04ab\n";
+        assert_eq!(patched(short), "@vue/shared a b vite");
+        assert_eq!(patched(""), "");
+        assert_eq!(patched("  é\n  @\n  :\n"), "");
+        assert!(Lockfile::parse(LOCK).unwrap().patched.is_empty());
+        assert_eq!(package_name("vue@3.5.22"), Some("vue"));
+        assert_eq!(package_name(""), None);
     }
 
     #[test]
