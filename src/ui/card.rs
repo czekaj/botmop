@@ -3,7 +3,7 @@
 use super::*;
 use crate::console::{self, app_name, blocker, brief, cleanable, label, unmerged, unmerged_brief};
 use botmop::{
-    git::{Comparisons, Heads, History, Tree},
+    git::{Comparisons, Heads, History, Listing, Tree},
     inventory::{self, OFFERED, Report, Row},
     policy::DAY,
 };
@@ -76,9 +76,7 @@ impl Job {
     }
     fn run(self, cache: &Comparisons) -> Answer {
         match self {
-            Self::List(repo, trees, round) => {
-                Answer::Listed(cache.relist(&repo).ok(), trees, round)
-            }
+            Self::List(repo, trees, round) => Answer::Listed(cache.list(&repo).ok(), trees, round),
             Self::Read(tree, round) => {
                 let commits = match cache.history(&tree) {
                     Ok(Some(h)) => Commits::Read(h),
@@ -92,7 +90,7 @@ impl Job {
 }
 enum Answer {
     /// Nothing when Git couldn't list them.
-    Listed(Option<Heads>, Vec<Tree>, u64),
+    Listed(Option<Listing>, Vec<Tree>, u64),
     Read(String, Commits, u64),
 }
 impl Default for Reader {
@@ -147,10 +145,12 @@ impl Reader {
         while let Ok(answer) = self.rx.try_recv() {
             self.running -= 1;
             match answer {
-                Answer::Listed(heads, trees, round) if round == self.round => {
+                Answer::Listed(listing, trees, round) if round == self.round => {
+                    let heads = listing.and_then(|new| self.cache.renew(new).ok());
                     self.listed(heads, &trees);
                 }
-                // The next review lists them anew.
+                // The next review lists them anew. An older listing must not
+                // take the place of the newer one's.
                 Answer::Listed(..) => {}
                 Answer::Read(id, commits, round) => self.answered(id, commits, round),
             }
@@ -214,7 +214,10 @@ impl Reader {
                 format!("{warning}  ·  Botmop couldn't check for newer ones")
             }
             (_, Some(Again::Failed), None) => "Botmop couldn't check for new commits".into(),
-            (_, _, Some(warning)) => warning,
+            (_, Some(Again::Reading), Some(warning)) => {
+                format!("{warning}  ·  Checking for newer ones…")
+            }
+            (_, None, Some(warning)) => warning,
             (_, Some(Again::Reading), None) => CHECKING.into(),
             (_, None, None) => return None,
         };
