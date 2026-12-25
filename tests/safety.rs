@@ -5140,8 +5140,12 @@ fn a_file_goes_only_when_the_copy_has_the_same_version() {
             if f.j.data.receipts[0].phase != Phase::Removed {
                 held += 1;
             }
-            if file.exists() {
-                kept_time(&file, "mine");
+            // The program puts it back as it was. A removal that had begun has
+            // put the worktree in its place already.
+            for file in [&file, &f.tree.path.join(name)] {
+                if file.exists() {
+                    kept_time(file, "mine");
+                }
             }
             // Whatever happened, the versions that were there come back.
             maintenance::restore(&mut f.j, "R000001", f.now + 103 * HOUR).unwrap();
