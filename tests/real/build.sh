@@ -1,6 +1,14 @@
 #!/bin/sh
 # Build the sample projects with the published tools. Runs inside an image.
 set -eu
+# Install with npm, then again from its cache. When npm has to wait for a
+# download, a package's files can be seconds apart, as if someone had changed
+# one. The tests need an install without that.
+packages() {
+  npm install --no-audit --no-fund "$@"
+  rm -rf node_modules
+  npm ci --prefer-offline --no-audit --no-fund "$@"
+}
 cd /real/app
 mkdir src/pages
 i=0
@@ -8,12 +16,12 @@ while [ $i -lt 40 ]; do
   echo "export default 'page $i'" > src/pages/page$i.js
   i=$((i + 1))
 done
-npm install --ignore-scripts --no-audit --no-fund
+packages --ignore-scripts
 npx vite build
 npx vite optimize
 npx vitest run
 cd /real/docs
-npm install --ignore-scripts --no-audit --no-fund
+packages --ignore-scripts
 # A normal install also runs this script, which hard-links esbuild's program.
 npm rebuild esbuild
 npm run docs:build
@@ -39,7 +47,7 @@ bun patch is-odd
 # a Mac, which has links in it. It doesn't run here, but everything is in place
 # by then.
 cd /real/electron
-npm install --no-audit --no-fund
+packages
 ELECTRON_INSTALL_PLATFORM=darwin ELECTRON_INSTALL_ARCH=arm64 \
   node node_modules/electron/cli.js --version || true
 test -f node_modules/electron/path.txt
