@@ -1947,6 +1947,14 @@ fn unasked(r: &Receipt) -> bool {
     let grant = r.retirement.as_ref().and_then(|r| r.grant.as_ref());
     r.pending() && !r.wanted && grant.is_some()
 }
+/// From when the time limit of its copy counts. While a rule puts a worktree
+/// back by itself, nobody has decided about the local files.
+fn counts_from(r: &Receipt, now: u64) -> u64 {
+    match unasked(r) && !r.auto() {
+        true => copies::UNDECIDED,
+        false => now,
+    }
+}
 /// Put such a worktree back and say so. Its rule counts the quiet days from the
 /// start again. The cleanup stays open until its local files are all back.
 fn give_back(j: &mut Journal, i: usize, why: Option<&anyhow::Error>, now: u64) -> Result<String> {
@@ -2014,6 +2022,13 @@ pub fn discard(j: &mut Journal, id: &str, p: &dyn Host, now: u64) -> Result<()> 
     if !leftover(&j.dir, r)? {
         if r.phase == Phase::Intent && r.in_place() {
             unneeded_copy(&j.dir, r, now);
+        } else if let Ok(Some(_)) = copies::of(&j.dir, r) {
+            // Until now, the copy had no time limit. It gets the full time, and
+            // a worktree that is back can still get the files.
+            match r.in_place() {
+                true => copies::hand_to(&j.dir, id, &r.tree, &r.tree, now)?,
+                false => copies::renew(&j.dir, id, now)?,
+            }
         }
         // Another worktree in that place isn't the one that this was about.
         let there = r.in_place() || (r.output.is_some() && r.untouched(&j.dir));
@@ -2262,13 +2277,15 @@ fn recover(j: &mut Journal, i: usize, r: &Receipt, now: u64) -> Result<Came> {
         })
     };
     let kept = r.output.is_none() && read()?.is_some();
+    let from = counts_from(r, now);
     if kept && matches!(r.phase, Phase::Removed | Phase::Removing | Phase::Restored) {
-        // A restore that stops partway still leaves the copy its full time.
-        copies::renew(&j.dir, id, now)?;
+        // A restore that stops partway still leaves the copy its full time. This
+        // comes before anything moves, so it holds wherever the worktree goes.
+        copies::renew(&j.dir, id, from)?;
     }
     if r.phase == Phase::Restored && kept {
         // The worktree came back before, but not all of its local files.
-        return local_files(j, id, &r.tree, now).map(Came::Now);
+        return local_files(j, id, &r.tree, from).map(Came::Now);
     }
     if r.phase == Phase::Restored {
         return still_back(r).map(|there| Came::Before(there.into()));
@@ -2287,7 +2304,12 @@ fn recover(j: &mut Journal, i: usize, r: &Receipt, now: u64) -> Result<Came> {
         copies::remove(&j.dir, id).ok();
         return Ok(Came::Now(0));
     }
-    let files = local_files(j, id, &r.tree, now)?;
+    let files = local_files(j, id, &r.tree, from)?;
+    if from != now && copies::of(&j.dir, r)?.is_some() {
+        // Every file is back, so nobody has anything left to decide. The disk
+        // couldn't confirm it, so the copy still gets its usual time.
+        copies::renew(&j.dir, id, now)?;
+    }
     if j.data.receipts[i].pending() {
         j.mark(i, Phase::Restored, now)?;
     }
@@ -2373,7 +2395,9 @@ fn bring_back(j: &mut Journal, i: usize, now: u64) -> Result<()> {
                 original.display()
             );
         }
-        j.data.pins.insert(r.tree.id());
+        if !unasked(&r) {
+            j.data.pins.insert(r.tree.id());
+        }
         return j.mark(i, Phase::Restored, now);
     }
     // Git may have made the worktree again before Botmop could note that.
@@ -2501,7 +2525,7 @@ fn bring_back(j: &mut Journal, i: usize, now: u64) -> Result<()> {
                 format!("Git didn't finish the worktree in {at}. Remove it with git worktree remove --force --force '{quoted}', then run botmop restore {id} again")
             })?;
             if files_gone && copies::of(&j.dir, &j.data.receipts[i])?.is_some() {
-                copies::hand_to(&j.dir, id, &r.tree, &made, now)?;
+                copies::hand_to_new(&j.dir, id, &r.tree, &made, now)?;
             }
             // Its keep mark comes first here too, and goes with it.
             if j.data.pins.insert(made.id()) {
@@ -2588,7 +2612,8 @@ fn back(
         // restore checks the worktree again. The pin, or the open cleanup,
         // keeps the schedule away from the worktree meanwhile.
         j.save()?;
-        copies::hand_to(&j.dir, &id, removed, t, now)?;
+        let from = counts_from(&j.data.receipts[i], now);
+        copies::hand_to(&j.dir, &id, removed, t, from)?;
     }
     let same = t.root_id == removed.root_id && t.admin_id == removed.admin_id;
     j.data.receipts[i].remade = (!same).then(|| (t.root_id.clone(), t.admin_id.clone()));

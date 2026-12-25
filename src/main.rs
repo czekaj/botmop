@@ -1490,9 +1490,19 @@ fn discard(cli: &Cli, id: &str) -> Result<()> {
     } else if receipt.output.is_some() {
         println!("Botmop has no copy left to restore. Look for {id} in Trash if you need it.");
     } else {
-        println!(
-            "Nothing is left to delete. This closes {id}, so restore can look for its commit."
-        );
+        match receipt.in_place() {
+            true => println!("The worktree is back in its folder, so this only closes {id}."),
+            false => println!(
+                "Nothing is left to delete. This closes {id}, so restore can look for its commit."
+            ),
+        }
+        if let Ok(Some(kept)) = copies::of(&dir, receipt) {
+            println!(
+                "Botmop keeps the copy of {} until {}.",
+                console::local_files(&kept),
+                console::date(botmop::now() + copies::limit(&dir)? * DAY)
+            );
+        }
     }
     if !confirm(&format!("DISCARD {id}"))? {
         return Ok(());
@@ -1794,7 +1804,10 @@ fn execute(cli: Cli) -> Result<()> {
             for r in state.receipts.iter().rev() {
                 let read = copies::of(&dir, r);
                 // A restore that hasn't put back every local file isn't done.
-                let unfinished = copies::unfinished(&dir, r);
+                // Nor is one that waits for a decision about them.
+                let waits = matches!(&read, Ok(Some(kept)) if kept.undecided());
+                let waits = waits && r.phase == journal::Phase::Removed;
+                let unfinished = waits || copies::unfinished(&dir, r);
                 // The lines about automatic cleanup already name this one.
                 if on && r.auto() && r.phase == journal::Phase::Staged {
                     continue;
@@ -1856,7 +1869,14 @@ fn execute(cli: Cli) -> Result<()> {
                         None
                     }
                 };
-                if r.phase == journal::Phase::Removed
+                if waits && let Some(kept) = &kept {
+                    println!(
+                        "         {}  ·  not all of them went back  ·  kept until you decide",
+                        console::local_files(kept)
+                    );
+                    println!("         Get them with botmop restore {}", r.id);
+                    println!("         Delete the copy with botmop discard {}", r.id);
+                } else if r.phase == journal::Phase::Removed
                     && let Some(kept) = &kept
                 {
                     println!(

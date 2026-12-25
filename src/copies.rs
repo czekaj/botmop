@@ -28,6 +28,9 @@ const LOG: &str = "made.log";
 /// The largest record that restore and expiry read.
 const RECORD_LIMIT: u64 = 256 * 1024 * 1024;
 const FILES: &str = "files";
+/// From when the time limit of a copy counts while nobody has decided about it,
+/// which is the start of the year 3000. Every version of Botmop keeps it then.
+pub const UNDECIDED: u64 = 32_503_680_000;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -87,7 +90,9 @@ impl Folders {
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Saved {
-    /// When it was made, or when a restore last began to use it.
+    /// When it was made, or when a restore last began to use it. `UNDECIDED` from
+    /// when a rule puts the worktree back by itself until a person restores or
+    /// discards it.
     pub at: u64,
     /// Tells the worktree apart from any other, also after it moved.
     worktree: String,
@@ -110,6 +115,10 @@ pub struct Saved {
     items: Vec<Item>,
 }
 impl Saved {
+    /// Whether this waits for a person, without any time limit.
+    pub fn undecided(&self) -> bool {
+        self.at == UNDECIDED
+    }
     /// Whether the files are of this worktree.
     fn from(&self, t: &Tree) -> Result<bool> {
         let there = Folders::of(t);
@@ -561,6 +570,16 @@ fn fits(saved: &Saved, limit: u64) -> Result<()> {
 pub fn hand_to(dir: &Path, id: &str, removed: &Tree, to: &Tree, now: u64) -> Result<()> {
     let (mut saved, recipient) = recipient(dir, id, removed, to)?;
     (saved.at, saved.restored) = (now, Some(recipient));
+    saved.restored_at = Some(Folders::of(to));
+    keep(&folder(dir, id), RECORD, &saved)
+}
+/// As `hand_to`, for a worktree that Botmop just made in its private storage.
+/// Nobody else can have put that one there, so it can stand in for an earlier
+/// one that someone moved or deleted.
+pub fn hand_to_new(dir: &Path, id: &str, removed: &Tree, to: &Tree, now: u64) -> Result<()> {
+    let mut saved = load(dir, id)?.context("the copy is gone")?;
+    ensure!(saved.from(removed)?, "the copy is of another worktree");
+    (saved.at, saved.restored) = (now, Some(to.itself()?));
     saved.restored_at = Some(Folders::of(to));
     keep(&folder(dir, id), RECORD, &saved)
 }
