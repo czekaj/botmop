@@ -2835,7 +2835,7 @@ fn a_patch_behind_a_link_to_another_checkout_stays_there() {
 fn a_removal_by_hand_says_which_install_can_have_had_someones_own_file() {
     const VUE: &str = "node_modules/.pnpm/vue@3.5.22/node_modules/vue";
     type Change = fn(&Fixture);
-    let cases: [(&str, bool, Change); 9] = [
+    let cases: [(&str, bool, Change); 10] = [
         ("as pnpm left it", false, |_| ()),
         ("a folder of their own, which comes back", false, |f| {
             age(&f.put("node_modules/stub/index.js", "mine"));
@@ -2874,6 +2874,14 @@ fn a_removal_by_hand_says_which_install_can_have_had_someones_own_file() {
         ("no store to ask", true, |f| {
             fs::remove_dir_all(f.tree.path.join("node_modules/.pnpm-store")).unwrap();
         }),
+        (
+            "a patch, which comes back, and no store to ask",
+            true,
+            |f| {
+                f.put("node_modules/.pnpm_patches/vue@3.5.22/index.js", "mine");
+                fs::remove_dir_all(f.tree.path.join("node_modules/.pnpm-store")).unwrap();
+            },
+        ),
     ];
     let install = [PathBuf::from("node_modules")];
     for (case, own, change) in cases {
@@ -2896,9 +2904,10 @@ fn a_removal_by_hand_says_which_install_can_have_had_someones_own_file() {
         assert_eq!(back.unsure, unsure, "{case}");
         let stub = f.tree.path.join("node_modules/stub/index.js");
         assert_eq!(stub.exists(), case.starts_with("a folder"), "{case}");
-        let said = maintenance::missing(&back.unsure, &back.packages, back.remade);
-        let text = "Botmop couldn't confirm every file in node_modules, so files you added or changed there don't come back";
-        assert_eq!(said.as_deref(), own.then_some(text), "{case}");
+        let said = maintenance::missing(&back.unsure, back.remade);
+        assert_eq!(said.as_deref(), own.then_some(NO_COPY), "{case}");
+        let patch = f.tree.path.join("node_modules/.pnpm_patches/vue@3.5.22");
+        assert_eq!(patch.exists(), case.contains("patch"), "{case}");
     }
 }
 /// Nobody wrote down what was in the install, so a restore can't tell whether
@@ -2956,9 +2965,9 @@ fn restored_by_command(f: &Fixture) -> (bool, String) {
 }
 const SAVE_FIRST: &str =
     "Save any changes in node_modules/stub first, because an install can undo them";
-const NO_COPY: &str = "Botmop couldn't confirm every file in node_modules, so other files you added or changed there don't come back";
+const NO_COPY: &str = "Botmop couldn't confirm every file in node_modules, so files you added or changed there don't come back unless Botmop copied them";
 /// The same when nobody knows how far the removal came.
-const PERHAPS: &str = "Botmop couldn't confirm every file in node_modules, so other files you added or changed there may be gone";
+const PERHAPS: &str = "Botmop couldn't confirm every file in node_modules, so files you added or changed there may be gone";
 /// Nobody wrote down which folders had begun to go, but the next install can
 /// still undo what came back from the copy. A run that finishes the restore of
 /// someone who was stopped says the same.

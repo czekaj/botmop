@@ -1594,7 +1594,7 @@ impl On {
         if history {
             let chosen = aside.iter().chain(&removed).nth(self.index);
             let unsure = chosen.and_then(|r| match r.phase {
-                Phase::Removed => maintenance::missing(&r.unsure, &[], true),
+                Phase::Removed => maintenance::missing(&r.unsure, true),
                 _ => maintenance::unconfirmed(&r.unsure),
             });
             let (text, style) = match unsure {

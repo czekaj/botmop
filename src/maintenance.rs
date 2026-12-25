@@ -2249,20 +2249,16 @@ pub fn unconfirmed(installs: &[PathBuf]) -> Option<String> {
     let all = begun(installs, false)?;
     Some(format!("Botmop couldn't confirm every file in {all}"))
 }
-/// The same once they went, or had begun to. `kept` are the packages that a copy
-/// has. When all the rest is `gone`, it doesn't come back. In a worktree that
-/// went back as it was, nobody knows whether the removal had come to such a file.
-pub fn missing(installs: &[PathBuf], kept: &[PathBuf], gone: bool) -> Option<String> {
+/// The same once they went, or had begun to. When what no copy has is `gone`, it
+/// doesn't come back. In a worktree that went back as it was, nobody knows
+/// whether the removal had come to such a file.
+pub fn missing(installs: &[PathBuf], gone: bool) -> Option<String> {
     let text = unconfirmed(installs)?;
-    let other = if kept.is_empty() { "" } else { "other " };
-    let end = if gone {
-        "don't come back"
-    } else {
-        "may be gone"
+    let end = match gone {
+        true => "don't come back unless Botmop copied them",
+        false => "may be gone",
     };
-    Some(format!(
-        "{text}, so {other}files you added or changed there {end}"
-    ))
+    Some(format!("{text}, so files you added or changed there {end}"))
 }
 /// Say which packages came back that the next install can put back as they were.
 pub fn undone(packages: &[PathBuf]) -> Option<String> {
@@ -2293,7 +2289,7 @@ fn finish_undo(j: &mut Journal, i: usize, now: u64) -> String {
 /// What a line in the log says about the packages that came back, and about the
 /// installs that may have held more.
 fn told(packages: &[PathBuf], r: &Receipt) -> String {
-    let missing = missing(&r.unsure, packages, r.remade.is_some());
+    let missing = missing(&r.unsure, r.remade.is_some());
     let told = [undone(packages), missing].into_iter().flatten();
     told.map(|text| format!(" · {text}")).collect()
 }

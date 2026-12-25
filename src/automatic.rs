@@ -710,7 +710,7 @@ pub fn came_back(name: &str, back: &Back, late: bool) -> String {
     if back.before {
         return format!("{name} is already back. Botmop keeps it from now on.");
     }
-    let unsure = maintenance::missing(&back.unsure, &back.packages, back.remade);
+    let unsure = maintenance::missing(&back.unsure, back.remade);
     let unsure = unsure.map_or(String::new(), |text| format!(" {text}."));
     let first = maintenance::undone(&back.packages);
     let first = first.map_or(String::new(), |text| format!("{text}. "));
