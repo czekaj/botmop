@@ -1054,7 +1054,7 @@ impl Blob {
         sha1::Digest::update(&mut self.0, part)
     }
     fn id(self) -> String {
-        format!("{:x}", sha1::Digest::finalize(self.0))
+        crate::hex(&sha1::Digest::finalize(self.0))
     }
 }
 /// Botmop reads a whole tracked file to compare it, up to this size.

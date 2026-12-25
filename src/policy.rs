@@ -103,6 +103,7 @@ fn explain(code: &str) -> Option<&'static str> {
         "sensitive_file" => "Local data or credentials inside",
         "later_writes" => "Files changed after the build or install ended",
         "staged" => "Staged for recovery",
+        "partly_back" => "Back without all of its files",
         "incomplete" => "Incomplete inventory",
         "nested_repository" => "Holds another Git repository",
         "unknown_cache_file" => "Unrecognized cache contents",

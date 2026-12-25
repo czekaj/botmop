@@ -118,6 +118,7 @@ fn look(t: &Tree, install: &Path, found: &[Entry], reading: bool) -> Option<Foun
     let mut packages = Map::new();
     let mut changed = BTreeMap::new();
     let mut compared = BTreeMap::new();
+    let mut unknown = BTreeMap::new();
     let mut unsure = false;
     let note = |name: &str, later| {
         let place = around.join(name);
@@ -146,16 +147,26 @@ fn look(t: &Tree, install: &Path, found: &[Entry], reading: bool) -> Option<Foun
         }
         Manager::Unlisted => {
             let bun = bun(&dir);
-            let lock = if bun { "bun.lock" } else { "yarn.lock" };
+            let lock = dir.join(if bun { "bun.lock" } else { "yarn.lock" });
+            // Nobody but Bun can read the lockfile it wrote before 1.2.
+            let older = bun && disk::vacant(&lock);
             let fits;
-            (packages, fits) = asked(there, &dir.join(lock));
-            unsure = !fits;
+            (packages, fits) = asked(there, &lock);
+            unsure = !fits && !older;
             let late = npm::late(&packages, &BTreeSet::new(), found);
             changed = (late.into_iter())
                 .map(|(name, later)| note(name, later))
                 .collect();
             let cache = cache().filter(|dir| bun && dir.is_dir());
             let folder = t.path.join(around);
+            if older {
+                // Bun has a copy of nearly every package that it put there. Any
+                // other one can be someone's own, so the copy has it too.
+                let copy = |place: &str| original(cache.as_ref()?, &folder, place);
+                let known = |place: &str| copy(place).is_some_and(|dir| dir.is_dir());
+                let others = packages.keys().filter(|place| !known(place));
+                unknown = others.map(|name| (around.join(name), false)).collect();
+            }
             // Only a removal is worth reading all of them.
             let limit = if reading { usize::MAX } else { 20 };
             let edits = cache.map(|cache| patched(&cache, &folder, &packages, limit));
@@ -186,7 +197,7 @@ fn look(t: &Tree, install: &Path, found: &[Entry], reading: bool) -> Option<Foun
         compared.clear();
         unsure = true;
     }
-    let (mut changed, whole) = both(changed, compared, all);
+    let (mut changed, whole) = together([changed, compared, unknown], all);
     unsure |= !whole;
     changed.append(&mut beside);
     // pnpm's store confirms the files of a package that it only links to.
@@ -217,18 +228,14 @@ fn look(t: &Tree, install: &Path, found: &[Entry], reading: bool) -> Option<Foun
     Some(Found { own, unsure })
 }
 
-/// Put together the packages that their dates gave away and those that differ
-/// from Bun's copies, each with whether that is certain. When one of the two has
-/// most of the install, it says nothing about what someone changed. The other
-/// one still does, and then this isn't all of it.
-fn both(
-    dated: BTreeMap<PathBuf, bool>,
-    compared: BTreeMap<PathBuf, bool>,
-    all: usize,
-) -> (BTreeMap<PathBuf, bool>, bool) {
+/// Put together the packages that their dates gave away, those that differ from
+/// Bun's copies and those that Bun has none of, each with whether that is certain.
+/// When one of these has most of the install, it says nothing about what someone
+/// changed. The others still do, and then this isn't all of it.
+fn together(kinds: [BTreeMap<PathBuf, bool>; 3], all: usize) -> (BTreeMap<PathBuf, bool>, bool) {
     let mut changed = BTreeMap::new();
     let mut whole = true;
-    for found in [dated, compared] {
+    for found in kinds {
         if most(found.len(), all) {
             whole = false;
             continue;
@@ -240,10 +247,12 @@ fn both(
     (changed, whole)
 }
 /// The packages of an install that its lockfile asks for, and true. When the
-/// lockfile is from another install, that is all of them, and false.
+/// lockfile is from another install or can't be read, that is all of them, and
+/// false.
 fn asked(there: Map<String, Value>, lock: &Path) -> (Map<String, Value>, bool) {
     let Some(listed) = names(lock) else {
-        return (there, true);
+        let none = there.is_empty();
+        return (there, none);
     };
     let mut known = there.clone();
     known.retain(|place, _| listed.has(place));
@@ -308,7 +317,7 @@ impl Names {
     }
 }
 /// The names of the packages that a lockfile asks for. None when it can't be
-/// read, as with the one that Bun wrote before 1.2.
+/// read.
 fn names(lock: &Path) -> Option<Names> {
     let text = disk::read(lock, 64 * 1024 * 1024).ok()?;
     let part = |c: char| c.is_ascii_alphanumeric() || "@/._-~".contains(c);
@@ -324,6 +333,12 @@ fn names(lock: &Path) -> Option<Names> {
     Some(Names(words.map(name).collect()))
 }
 
+/// Where Bun's cache has its own copy of the package in this place, if it does.
+fn original(cache: &Path, around: &Path, place: &str) -> Option<PathBuf> {
+    let about = json(&around.join(place).join("package.json")).ok()?;
+    let name = place.rsplit("node_modules/").next()?;
+    Some(cache.join(format!("{name}@{}@@@1", about["version"].as_str()?)))
+}
 /// The packages that `bun patch` put there for someone to edit, and that are no
 /// longer like Bun's own copy of them. An edit can follow at once, and then its
 /// date says nothing. This reads no more packages than the limit, and says how
@@ -344,10 +359,7 @@ fn patched<'a>(
         about.ok().map(|m| disk::written(&m))
     };
     let prepared = |place: &'a String| {
-        let folder = around.join(place);
-        let version = json(&folder.join("package.json")).ok()?;
-        let name = place.rsplit("node_modules/").next()?;
-        let copy = cache.join(format!("{name}@{}@@@1", version["version"].as_str()?));
+        let (folder, copy) = (around.join(place), original(&cache, around, place)?);
         // A disk that keeps only the seconds can have both in the same one.
         let own = written(&copy).is_some_and(|date| date.1 == 0 || written(&folder) != Some(date));
         own.then_some((place.as_str(), folder, copy))
@@ -440,7 +452,8 @@ mod tests {
             (&one, &some(7..8, false), &one, true),
             (&some(7..8, false), &one, &one, true),
         ] {
-            let found = both(dated.clone(), compared.clone(), 40);
+            let (dated, compared) = (dated.clone(), compared.clone());
+            let found = together([dated, compared, none()], 40);
             assert_eq!(found, (changed.clone(), whole));
         }
     }

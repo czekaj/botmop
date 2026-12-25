@@ -467,7 +467,9 @@ fn off_everything_waits_for_missing_local_files() {
     let r = j.data.receipts[0].clone();
     let staged = j.stage(&r.id);
     let tree = git::lookup(&r.tree.repo, &staged).unwrap();
-    let saved = copies::save(&j.dir, &r.id, &tree, &|_| false, r.changed, &mut || Ok(())).unwrap();
+    let saved = copies::save(&j.dir, &r.id, &tree, &|_| false, r.changed, &mut || Ok(()))
+        .unwrap()
+        .saved;
     assert!(saved.is_some());
     j.data.receipts[0].phase = Phase::Removing;
     j.save().unwrap();
@@ -475,7 +477,8 @@ fn off_everything_waits_for_missing_local_files() {
     fs::remove_file(staged.join("test.log")).unwrap();
     fs::remove_dir_all(copies::folder(&c.dir(), &r.id).join("files")).unwrap();
     let said = give(&c, PERSON, |w, s| off(w, s, true));
-    said.has(&["not everything went back. 1 worktree went back.", "  Held"]);
+    said.has(&["not everything went back. 1 worktree went back."]);
+    said.has(&["  Stopped partway", "Run botmop restore R000001 again"]);
     let error = said.error.clone().unwrap();
     assert!(error.contains("without all of their files"), "{error}");
     assert!(said.asked.is_empty() && c.state().auto.is_none());
@@ -483,11 +486,13 @@ fn off_everything_waits_for_missing_local_files() {
     let said = give(&c, PERSON, |w, s| off(w, s, true));
     assert!(said.asked.is_empty() && said.error.unwrap().contains("without all of"));
     let j = open(&c.world()).unwrap();
-    assert!(copies::unfinished(&c.dir(), &j.data.receipts[0]));
+    assert!(copies::partly_back(&c.dir(), &j.data.receipts[0]));
     assert!(j.erase().is_err());
     // So it does for a worktree that a person removed and restored.
     let mut j = open(&c.world()).unwrap();
+    j.data.receipts[0].phase = Phase::Restored;
     j.data.receipts[0].retirement.as_mut().unwrap().grant = None;
+    assert!(copies::unfinished(&c.dir(), &j.data.receipts[0]));
     j.save().unwrap();
     drop(j);
     let said = give(&c, PERSON, |w, s| off(w, s, true));
@@ -648,6 +653,69 @@ fn status_says_what_the_screen_shows() {
             .join("\n")
             .contains("Removed      1 worktree")
     );
+}
+
+/// One that waits for a decision about a file isn't set aside any more.
+#[test]
+fn one_that_is_back_without_a_local_file_is_not_called_set_aside() {
+    let c = Computer::new(Kind::Systemd);
+    fs::write(c.path("atlas", "checkout").join("test.log"), "passed").unwrap();
+    c.at(4 * DAY + HOUR);
+    turn_on(&c);
+    let before = botmop::report::before(&c.state());
+    // Another check can have died in the middle of the removal, and then only
+    // where the worktree is changes.
+    let mut j = open(&c.world()).unwrap();
+    let phase = std::mem::replace(&mut j.data.receipts[0].phase, Phase::Removing);
+    let removing = botmop::report::before(&j.data);
+    j.data.receipts[0].phase = phase;
+    drop(j);
+    c.cut_off();
+    c.hourly();
+    let text = botmop::report::changes(&before, &c.state());
+    assert_eq!(botmop::report::changes(&removing, &c.state()), text);
+    // It says so once.
+    let now = botmop::report::before(&c.state());
+    c.hourly();
+    assert_eq!(botmop::report::changes(&now, &c.state()), "");
+    let title = "**Botmop put back 1 worktree without all of its files** · see `botmop status`";
+    assert!(text.starts_with(title), "{text}");
+    let line = "- `atlas / checkout` · `botmop restore R000001`";
+    assert!(text.contains(line) && !text.contains("review"), "{text}");
+    let text = status(&facts(&c)).join("\n");
+    let part = "\n1 worktree is back, but not all of its local files are.\n  atlas / claude/checkout   botmop restore R000001\n";
+    assert!(text.contains(part), "{text}");
+    assert!(
+        text.contains("claude/checkout   Back without all of its files"),
+        "{text}"
+    );
+    assert!(!text.to_lowercase().contains("set aside"), "{text}");
+    let value = status_json(&facts(&c));
+    assert_eq!(value["set_aside"], serde_json::json!([]));
+    assert_eq!(value["partly_back"][0]["receipt"], "R000001");
+    // Turning it off tries again, also a second time.
+    for _ in 0..2 {
+        let said = give(&c, PERSON, |w, s| off(w, s, false));
+        said.has(&[
+            "Automatic cleanup is off, but not everything went back.",
+            "R000001  Stopped partway · Restored the worktree, but not all of its local files.",
+        ]);
+        assert!(!said.out.contains("aside"), "{}", said.out);
+        let error = said.error.unwrap();
+        assert_eq!(error, "Some worktrees came back without all of their files");
+    }
+    // A rule leaves one open too, and the history can't go before that ends.
+    let mut j = open(&c.world()).unwrap();
+    let retirement = j.data.receipts[0].retirement.as_mut().unwrap();
+    retirement.grant = Some("A000001".into());
+    j.save().unwrap();
+    drop(j);
+    let error = give(&c, PERSON, |w, s| off(w, s, true)).error.unwrap();
+    assert!(
+        error.contains("came back without all of its local files"),
+        "{error}"
+    );
+    assert!(error.contains("botmop discard R000001"), "{error}");
 }
 
 #[test]

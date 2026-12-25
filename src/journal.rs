@@ -507,6 +507,11 @@ impl Receipt {
             None => is(&t.path, &t.root_id) && is(&t.admin, &t.admin_id),
         }
     }
+    /// Whether a worktree is back in its folder while its cleanup is still
+    /// open. The removal had begun by then, so some of its files can be missing.
+    pub fn partly_back(&self) -> bool {
+        self.output.is_none() && self.phase == Phase::Removing && self.in_place()
+    }
 }
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
@@ -653,14 +658,12 @@ impl State {
         if self.active(t) {
             return Some("session_open");
         }
-        if self
-            .receipts
-            .iter()
-            .any(|r| r.pending() && r.tree.admin_id == t.admin_id)
-        {
-            return Some("staged");
-        }
-        None
+        let mut all = self.receipts.iter();
+        let open = all.find(|r| r.pending() && r.tree.admin_id == t.admin_id)?;
+        Some(match open.partly_back() {
+            true => "partly_back",
+            false => "staged",
+        })
     }
     pub fn freeze(&mut self, tree: Option<&str>) {
         self.watches

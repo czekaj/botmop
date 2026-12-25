@@ -6,10 +6,10 @@ use anyhow::{Result, ensure};
 use botmop::{
     activity::Activity,
     chats::Chats,
-    disk, disposable, git,
+    copies, disk, disposable, git,
     hooks::Settings,
     job::{self, Kind, Scheduler},
-    journal::{self, Action, Agents, Rule, State},
+    journal::{self, Action, Agents, Phase, Rule, State},
     maintenance::{self, Host},
     policy::{self, DAY},
     provider::{Merge, Provider, Remote},
@@ -292,6 +292,23 @@ impl Computer {
     }
     pub fn state(&self) -> State {
         journal::load(&self.dir()).unwrap()
+    }
+    /// A check stopped once the `test.log` of the first worktree was gone, right
+    /// after Git had put the worktree back. Then someone made another one there.
+    pub fn cut_off(&self) {
+        let mut j = crate::automatic::open(&self.world()).unwrap();
+        let r = j.data.receipts[0].clone();
+        let staged = j.stage(&r.id);
+        let tree = git::lookup(&r.tree.repo, &staged).unwrap();
+        let go_on = &mut || Ok(());
+        let copied = copies::save(&j.dir, &r.id, &tree, &|_| false, r.changed, go_on).unwrap();
+        assert_eq!(copied.saved.unwrap().files(), 1);
+        j.data.receipts[0].phase = Phase::Removing;
+        j.save().unwrap();
+        drop(j);
+        let [from, to] = [&staged, &r.tree.path].map(|p| p.to_str().unwrap());
+        self.git(&r.tree.repo, &["worktree", "move", from, to]);
+        fs::write(r.tree.path.join("test.log"), "someone's").unwrap();
     }
     /// What the background job does when its time comes.
     pub fn hourly(&self) {

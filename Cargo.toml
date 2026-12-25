@@ -1,6 +1,6 @@
 [package]
 name = "botmop"
-version = "0.3.22"
+version = "0.3.23"
 edition = "2024"
 rust-version = "1.89"
 description = "Find and clean generated files in idle Git worktrees used by coding agents"
@@ -23,8 +23,8 @@ throbber-widgets-tui = "0.11"
 libc = "0.2"
 rustix = { version = "1", features = ["fs", "process"] }
 walkdir = "2"
-sha1 = "0.10"
-sha2 = "0.10"
+sha1 = "0.11"
+sha2 = "0.11"
 crc32fast = "1"
 signal-hook = { version = "0.3", default-features = false }
 serde = { version = "1", features = ["derive"] }

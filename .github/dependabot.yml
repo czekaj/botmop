@@ -10,6 +10,19 @@ updates:
     # Also the packages that Botmop's own packages use.
     allow:
       - dependency-type: all
+    ignore:
+      # Version 3 is a rewrite from December 2026. It describes files with a type
+      # of its own that can't be turned into Rust's. The checks before Botmop
+      # deletes a folder compare both kinds of file details, so moving to it
+      # changes those checks. It also sets no limit on open folders any more.
+      # That needs a change and a review of its own.
+      - dependency-name: walkdir
+        versions: [">=3"]
+      # crossterm still uses 0.3, so 0.4 would be built in a second time beside
+      # it, and it changes nothing that Botmop uses. Remove this once crossterm
+      # has moved to 0.4.
+      - dependency-name: signal-hook
+        versions: [">=0.4"]
     groups:
       rust-packages:
         patterns: ["*"]
@@ -40,6 +53,7 @@ updates:
       - /tests/real/docs
       - /tests/real/offline
       - /tests/real/pnpm
+      - /tests/real/pnpm/packages/web
     schedule:
       interval: monthly
     # Not a tool, only something to install. The pnpm tests name its version.

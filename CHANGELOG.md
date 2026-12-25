@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.3.23
+
+- Get more of what you added or changed in `node_modules` back when you remove a worktree. Botmop now also copies a package you added yourself to a Bun install with the older lockfile, `bun.lockb`, and what you changed deeper in an install that has some of its packages in Git. Both used to go without a warning. When Bun’s cache lacks more than half of a large install’s packages, Botmop can’t tell which ones are yours, and the page that asks you to confirm warns you instead.
+- Keep your version of a local file when automatic cleanup stops partway and a different file is in its place. Botmop puts the worktree back but never overwrites that file. It used to delete its copy of your version after 30 days, though nobody had chosen between the two. It now [keeps the worktree and the copy](https://github.com/czekaj/botmop/blob/main/docs/safety.md#stopped-removal) until every file is back or you decide, as it already does for rules. The screen and `botmop status` now say that the worktree is back without all of its local files, and `botmop status` names the commands.
+- Know before you remove a worktree when you put more of your own folders beside pnpm’s packages than Botmop copies. The page that asks you to confirm now [warns you](https://github.com/czekaj/botmop/blob/main/docs/safety.md#your-changes).
+- Keep a worktree when Electron’s download leaves its cache while Botmop copies your files. Without the download, Botmop can’t tell whether you changed the program. It now stops and removes nothing, and the page warns you the next time.
+- Remove a worktree with a changed Electron program when a second download of the same version is damaged. Botmop now skips the damaged one. It used to stop every time.
+- Read that nothing was removed when Botmop can’t check its copy of your files. The error used to name only the cause.
+
 ## 0.3.22
 
 - Get a package you are patching back when you remove its worktree. `pnpm patch` keeps your edits in `node_modules` until you save them, and Botmop used to delete them with the packages. It now [copies them](https://github.com/czekaj/botmop/blob/main/docs/safety.md#pnpm-patches) like your other local files, says so before you confirm, and `botmop restore` brings them back.

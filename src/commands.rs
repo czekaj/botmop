@@ -399,14 +399,17 @@ pub fn off(w: &World, shell: &mut Shell, everything: bool) -> Result<()> {
 /// Delete what Botmop keeps about this computer.
 fn erase(w: &World, shell: &mut Shell) -> Result<()> {
     let mut j = open(w)?;
-    let pending = j.data.receipts.iter().filter(|r| r.pending()).count();
+    // One that is back without all of its local files is named below.
+    let partly = |r: &Receipt| copies::partly_back(&j.dir, r);
+    let pending = j.data.receipts.iter();
+    let pending = pending.filter(|r| r.pending() && !partly(r)).count();
     ensure!(
         pending == 0,
         "Botmop still holds {} that it moved aside. Restore or discard them first. See botmop history",
         count(pending, "folder", "folders")
     );
     let mut all = j.data.receipts.iter();
-    if let Some(r) = all.find(|r| copies::unfinished(&j.dir, r)) {
+    if let Some(r) = all.find(|r| copies::unfinished(&j.dir, r) || partly(r)) {
         bail!(
             "{} came back without all of its local files. Botmop still has a copy. Get them with botmop restore {}, or give them up with botmop discard {1}",
             name(&r.tree),
@@ -509,6 +512,14 @@ pub fn status(facts: &Facts) -> Vec<String> {
             lines.push(format!("  {name}   botmop restore {id}"));
         }
     }
+    let partly = facts.partly_back();
+    if let Some(text) = automatic::incomplete(&partly) {
+        lines.extend([String::new(), text]);
+        for r in &partly {
+            let (id, name) = (&r.id, name(&r.tree));
+            lines.push(format!("  {name}   botmop restore {id}"));
+        }
+    }
     let waiting = facts.last.as_ref().map_or(&[][..], |c| &c.waiting);
     if !waiting.is_empty() {
         lines.extend([String::new(), "Waiting".into()]);
@@ -543,6 +554,10 @@ pub fn status_json(facts: &Facts) -> serde_json::Value {
             "unconfirmed": r.unsure,
         })
     });
+    let partly = facts.partly_back();
+    let partly = partly
+        .iter()
+        .map(|r| serde_json::json!({"receipt": r.id, "path": r.tree.path}));
     let removed = facts.removed();
     let all = facts.last.iter().flat_map(|c| &c.waiting);
     serde_json::json!({
@@ -554,6 +569,7 @@ pub fn status_json(facts: &Facts) -> serde_json::Value {
         "removed": removed.len(),
         "removed_bytes": removed.iter().filter_map(|r| r.bytes).sum::<u64>(),
         "set_aside": aside.collect::<Vec<_>>(),
+        "partly_back": partly.collect::<Vec<_>>(),
         "waiting": all.map(waiting).collect::<Vec<_>>(),
     })
 }

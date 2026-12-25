@@ -65,3 +65,7 @@ pub fn bytes(n: u64) -> String {
 pub fn id(value: &[u8]) -> String {
     blake3::hash(value).to_hex()[..16].to_string()
 }
+/// A hash as Git and checksum files write it.
+pub(crate) fn hex(hash: &[u8]) -> String {
+    hash.iter().map(|b| format!("{b:02x}")).collect()
+}

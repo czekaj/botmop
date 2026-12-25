@@ -1,7 +1,6 @@
 //! A path is a hint for discovery. Every candidate also needs repository
 //! evidence. A layout we can’t verify needs a separate choice in the browser.
 use crate::{
-    copies,
     disk::{self, Entry, Manifest, Time},
     git::{self, Tree},
 };
@@ -298,15 +297,9 @@ pub(crate) fn own(t: &Tree, install: &Path, found: &[Entry], reading: bool) -> e
     let modules = t.path.join(install);
     // pnpm's store confirms the files of its packages.
     if modules.join(".modules.yaml").is_file() {
-        own.unsure = pnpm::Install::unconfirmed(t, &modules, found).unwrap_or(true);
+        own.unsure |= pnpm::Install::unconfirmed(t, &modules, found).unwrap_or(true);
     }
     own
-}
-/// Whether a `node_modules` folder can hold a file of somebody's own that a copy
-/// of the worktree's local files leaves out.
-pub(crate) fn unconfirmed(t: &Tree, install: &Path) -> bool {
-    let found = copies::listed(&t.path.join(install));
-    found.map_or(true, |found| own(t, install, &found, true).unsure)
 }
 /// Make sure that Electron's program in an install that was set aside can still
 /// be compared with its download. The cache may have lost that since.

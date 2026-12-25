@@ -92,11 +92,11 @@ pub struct Row {
     /// Where each of those is. A removal has to copy them all.
     #[serde(skip)]
     pub promised: Vec<PathBuf>,
-    /// Whether an install can hold something else of theirs that a removal
+    /// The installs that can hold something else of theirs, which a removal
     /// deletes without a copy. Like the two above, only for a worktree that a
     /// person can remove.
     #[serde(skip)]
-    pub left_out: bool,
+    pub left_out: Vec<PathBuf>,
     /// Its commits, compared with the main branch. A scan leaves this out:
     /// `Report::read_commits` fills it in for a report that names them.
     #[serde(rename = "commits", skip_serializing_if = "Option::is_none")]
@@ -197,7 +197,7 @@ impl Row {
             filtered: 0,
             patches: vec![],
             promised: vec![],
-            left_out: false,
+            left_out: vec![],
             history: None,
         }
     }
@@ -841,7 +841,7 @@ fn examine(
     let mut groups: BTreeMap<PathBuf, (Kind, Usage)> = BTreeMap::new();
     let mut stack: Vec<(PathBuf, Kind)> = vec![];
     let (mut patches, mut promised) = (vec![], vec![]);
-    let mut left_out = false;
+    let mut left_out = vec![];
     // What is in each install, and whether that is all.
     let mut installs: Vec<(PathBuf, Vec<Entry>, bool)> = vec![];
     let (reasons, latest, stamp, mut checked) =
@@ -893,15 +893,20 @@ fn examine(
     // Only a worktree without a reason to stay can go, and this takes a moment.
     let removable = reasons.is_empty() && stamp.is_some();
     let untracked = match removable && !installs.is_empty() {
-        true => t.untracked()?,
-        false => vec![],
+        true => Some(copies::Untracked::of(t)?),
+        false => None,
     };
-    installs.retain(|(install, ..)| copies::deleted(&untracked, install));
-    promised.retain(|patch| installs.iter().any(|(rel, ..)| patch.starts_with(rel)));
+    promised.retain(|patch| untracked.as_ref().is_some_and(|u| u.has(patch)));
     patches.extend(promised.iter().filter_map(|rel| copies::patch(rel)));
-    for (install, found, whole) in installs {
+    let installs = installs.into_iter().filter(|_| untracked.is_some());
+    for (install, mut found, whole) in installs {
+        let takes = untracked
+            .as_ref()
+            .is_some_and(|u| u.takes(&install, &mut found));
         let found = artifact::own(t, &install, &found, false);
-        left_out |= found.unsure || !whole;
+        if takes && (found.unsure || !whole) {
+            left_out.push(install);
+        }
         // A guess is copied, but isn't news.
         for own in found.own.into_iter().filter(|own| own.sure) {
             patches.push(own.name());

@@ -91,7 +91,8 @@ pub(super) fn program(
         let Ok(mut zip) = disk::regular_file(&path) else {
             continue;
         };
-        if !matches(&zip, &sum)? {
+        // Nor does one that can't be read through.
+        if !matches(&zip, &sum).unwrap_or(false) {
             continue;
         }
         let Ok(list) = list(&mut zip) else {
@@ -191,7 +192,7 @@ fn matches(mut zip: &File, sum: &str) -> Result<bool> {
     let mut hash = Sha256::new();
     disk::read_through(zip.try_clone()?, &m, &mut |part| hash.update(part))?;
     zip.seek(SeekFrom::Start(0))?;
-    let is = format!("{:x}", hash.finalize());
+    let is = crate::hex(&hash.finalize());
     let same = is == sum;
     read.push((which, size, date, is));
     Ok(same)

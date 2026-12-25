@@ -784,8 +784,10 @@ fn full(e: &anyhow::Error) -> bool {
 /// how long Botmop goes on with one that it couldn't put back in full.
 const PATIENCE: u64 = DAY;
 /// Whether a worktree that the setting took came back without all of its local
-/// files. Nothing is left to do once someone deleted it. After a day the copy
-/// stays for `botmop restore`.
+/// files and its cleanup ended with that, as when a person asked for it. While
+/// one stays open, every check goes on with it. Nothing is left to do once
+/// someone deleted the worktree. After a day the copy stays for `botmop
+/// restore`.
 pub(super) fn unfinished(j: &Journal, r: &Receipt, now: u64) -> bool {
     r.auto()
         && r.phase == Phase::Restored
@@ -868,7 +870,7 @@ fn put_back(j: &mut Journal, i: usize, now: u64) -> Result<Vec<PathBuf>> {
     let tree = j.data.receipts[i].tree.id();
     let kept = j.data.pins.contains(&tree);
     let result = put_in_place(j, i, now);
-    // It can be back without all of its local files. The next check goes on.
+    // Without all of its local files it stays open, and the next check goes on.
     let back = j.data.receipts[i].phase == Phase::Restored;
     if back && !kept && j.data.pins.remove(&tree) {
         j.save()?;
