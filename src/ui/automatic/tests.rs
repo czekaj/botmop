@@ -606,10 +606,8 @@ fn turning_off_names_the_builds_that_had_begun_to_go() {
     j.save().unwrap();
     drop(j);
     s.press("xy");
-    s.shows(&[
-        "Automatic cleanup is off. 1 worktree went back.",
-        "had begun to delete dist, so install and build again",
-    ]);
+    s.shows(&["Automatic cleanup is off. 1 worktree went back."]);
+    s.says("had begun to delete dist, so install and build again");
     assert!(!s.ui.on() && checkout.join("page.txt").is_file());
 }
 
