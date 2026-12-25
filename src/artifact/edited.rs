@@ -306,7 +306,8 @@ fn patched<'a>(cache: &Path, around: &Path, packages: &'a Map<String, Value>) ->
         let version = json(&folder.join("package.json")).ok()?;
         let name = place.rsplit("node_modules/").next()?;
         let copy = cache.join(format!("{name}@{}@@@1", version["version"].as_str()?));
-        let own = written(&copy).is_some_and(|date| written(&folder) != Some(date));
+        // A disk that keeps only the seconds can have both in the same one.
+        let own = written(&copy).is_some_and(|date| date.1 == 0 || written(&folder) != Some(date));
         own.then_some((place.as_str(), folder, copy))
     };
     let mut prepared: Vec<_> = packages.keys().filter_map(prepared).collect();
@@ -371,7 +372,10 @@ mod tests {
     #[test]
     #[allow(clippy::disallowed_methods)]
     fn an_edit_shows_when_every_package_differs_in_date_from_the_cache() {
-        use std::{fs, time::Duration};
+        use std::{
+            fs,
+            time::{Duration, UNIX_EPOCH},
+        };
         let tmp = crate::disposable::folder().unwrap();
         let tmp = tmp.path().canonicalize().unwrap();
         let (cache, project) = (tmp.join("cache"), tmp.join("project"));
@@ -408,5 +412,24 @@ mod tests {
                 assert_eq!(patched(cache, &project, &packages), own, "{text}");
             }
         }
+        // On a disk that keeps only the seconds, the install and the patch can
+        // be from the same one.
+        for k in 0..30 {
+            let second = 1_800_000_000 + if k == 7 { 30 } else { k };
+            for folder in [
+                cache.join(format!("p{k}@1.0.0@@@1")),
+                project.join(format!("node_modules/p{k}")),
+            ] {
+                let about = folder.join("package.json");
+                let file = fs::File::options().write(true).open(&about).unwrap();
+                file.set_modified(UNIX_EPOCH + Duration::from_secs(second))
+                    .unwrap();
+            }
+        }
+        assert_eq!(patched(&cache, &project, &packages), ["node_modules/p7"]);
+        let own = project.join("node_modules/p7");
+        fs::remove_file(own.join("mine.js")).unwrap();
+        fs::write(own.join("index.js"), "theirs").unwrap();
+        assert!(patched(&cache, &project, &packages).is_empty());
     }
 }
