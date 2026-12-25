@@ -156,13 +156,12 @@ impl Install {
     /// one it has no answer for. It may be somebody's own. A worktree that a
     /// person removes takes the install along whatever is in it, so nothing
     /// else counts here, nor whether the project asks for the same packages.
-    pub(super) fn unconfirmed(t: &Tree, modules: &Path) -> Result<bool> {
+    pub(super) fn unconfirmed(t: &Tree, modules: &Path, found: &[Entry]) -> Result<bool> {
         let install = Self {
             workspace: modules.parent().context(UNREADABLE)?.into(),
         };
         let (mut packages, home, end) = install.read(t, &modules.join(".pnpm/lock.yaml"))?;
-        let found = disk::outline(modules)?;
-        for e in found.entries.iter().filter(|e| !e.directory) {
+        for e in found.iter().filter(|e| !e.directory) {
             let (package, store) = match parts(&e.relative)[..] {
                 [".pnpm", dir, "node_modules", ..] if dir != "node_modules" => {
                     let folder = packages.store.join(dir);

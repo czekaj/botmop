@@ -6,8 +6,7 @@
 //! the rest of its package in time came from somewhere else. That stays true
 //! after another install, which moves the date of npm's record forward and
 //! leaves the packages that were there as they are.
-use super::{Entry, Manifest, Map, Result, Time, Value, disk, json};
-use anyhow::Context;
+use super::{Entry, Manifest, Map, Result, Time, Tree, Value, disk, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
@@ -31,8 +30,9 @@ const LONG: i128 = 10 * SECOND;
 const TIMEOUT: i128 = 5 * 60 * SECOND;
 /// The longest that npm may take to write one byte. The date of a file is from
 /// when it was finished, so a large program looks later than the small files
-/// around it.
-const BYTE: i128 = SECOND / 50_000;
+/// around it. That can't clear a file, because it may as well be an edit from
+/// then. It only means that Botmop can't be sure.
+const BYTE: i128 = SECOND / 200_000;
 
 /// Whether a package has files that came after npm had installed it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -47,51 +47,76 @@ struct File<'a> {
     package: &'a str,
     /// The package's description of itself, which npm always writes.
     described: bool,
-    /// When npm can have begun to write it, and when it was finished.
+    size: u64,
+    /// When npm began to write it, as far as this knows, and when it was
+    /// finished.
     from: i128,
     to: i128,
 }
 /// The package whose download has this file. One that came in another one's
 /// download goes by that one.
-fn package<'a>(packages: &'a Map<String, Value>, place: &Path) -> Option<&'a str> {
+pub(super) fn package<'a>(packages: &'a Map<String, Value>, place: &Path) -> Option<&'a str> {
     let mut around = place
         .ancestors()
         .filter_map(|p| packages.get_key_value(p.to_str()?));
     let (name, _) = around.find(|(_, record)| record["inBundle"] != true)?;
     Some(name)
 }
-/// Every file that is in a package, by when npm can have begun to write it.
-fn files<'a>(packages: &'a Map<String, Value>, found: &[Entry]) -> Vec<File<'a>> {
-    let file = |e: &Entry| {
-        // Finder writes one when someone only looks at a folder, and Python
-        // the other when a package's script runs node-gyp.
-        let left = e.relative.ends_with(".DS_Store")
-            || e.relative.extension().is_some_and(|kind| kind == "pyc");
-        if e.directory || e.link.is_some() || left {
+/// Finder writes one when someone only looks at a folder, and Python the other
+/// when a package's script runs node-gyp.
+fn nobodys(e: &Entry) -> bool {
+    e.relative.ends_with(".DS_Store") || e.relative.extension().is_some_and(|kind| kind == "pyc")
+}
+/// The files beside the packages, in places that only a person makes. Tools begin
+/// the names of theirs with a dot.
+pub(super) fn beside(
+    found: &[Entry],
+    packaged: impl Fn(&Path) -> bool,
+) -> impl Iterator<Item = &Entry> {
+    found.iter().filter(move |e| {
+        let top = e.relative.iter().next().unwrap_or_default();
+        let tools = top.as_encoded_bytes().starts_with(b".");
+        !e.directory && e.link.is_none() && !tools && !nobodys(e) && !packaged(&e.relative)
+    })
+}
+/// Every file that is in a package, by when it was finished.
+fn files<'a, 'e>(packages: &'a Map<String, Value>, found: &'e [Entry]) -> Vec<File<'a>> {
+    // The files of a folder come one after the other.
+    let mut last: Option<(&Path, Option<&'a str>)> = None;
+    let file = |e: &'e Entry| {
+        if e.directory || e.link.is_some() || nobodys(e) {
             return None;
         }
+        let folder = e.relative.parent()?;
         let place = Path::new("node_modules").join(&e.relative);
-        let package = package(packages, &place)?;
+        let known = last.filter(|(of, _)| *of == folder);
+        let (_, package) =
+            *last.insert(known.unwrap_or_else(|| (folder, package(packages, &place))));
+        let package = package?;
         let to = nanoseconds(e.mtime);
         Some(File {
             package,
             described: place == Path::new(package).join("package.json"),
-            from: to - i128::from(e.size) * BYTE,
+            size: e.size,
+            from: to,
             to,
         })
     };
     let mut files: Vec<_> = found.iter().filter_map(file).collect();
+    files.sort_by_key(|f| f.to);
+    files
+}
+/// Give npm as long for each file as its size allows.
+fn slowly(files: &mut [File]) {
     // It didn't begin with any of them before the package's first file.
     let mut first = BTreeMap::new();
-    for f in &files {
-        let first = first.entry(f.package).or_insert(f.to);
-        *first = f.to.min(*first);
+    for f in &*files {
+        first.entry(f.package).or_insert(f.to);
     }
-    for f in &mut files {
-        f.from = f.from.max(first[f.package]);
+    for f in &mut *files {
+        f.from = (f.to - i128::from(f.size) * BYTE).max(first[f.package]);
     }
     files.sort_by_key(|f| f.from);
-    files
 }
 fn nanoseconds((seconds, nanoseconds): Time) -> i128 {
     i128::from(seconds) * SECOND + i128::from(nanoseconds)
@@ -145,14 +170,25 @@ pub(super) fn late<'a>(
     scripted: &BTreeSet<&str>,
     found: &[Entry],
 ) -> Vec<(&'a str, Later)> {
-    let files = files(packages, found);
+    let mut files = files(packages, found);
+    let mut all = apart(&files, scripted);
+    // Is it still certain when npm had to wait for the large files?
+    slowly(&mut files);
+    let certain = apart(&files, scripted);
+    for (name, later) in &mut all {
+        *later = certain.get(name).map_or(Later::Perhaps, |sure| *sure);
+    }
+    all.into_iter().collect()
+}
+/// The packages with a file that is far from the rest.
+fn apart<'a>(files: &[File<'a>], scripted: &BTreeSet<&str>) -> BTreeMap<&'a str, Later> {
     let mut owned: BTreeMap<_, Vec<_>> = BTreeMap::new();
-    for f in &files {
+    for f in files {
         owned.entry(f.package).or_default().push(f);
     }
     // Between which long pauses of the whole install each package has files.
     // npm was at work when a whole package was written.
-    let mut begins = pauses(&files);
+    let mut begins = pauses(files);
     begins.retain(|(_, pause)| *pause >= LONG);
     let spells = |own: &[&File]| -> BTreeSet<_> {
         let spell = |f: &&File| begins.partition_point(|(at, _)| *at <= f.to);
@@ -166,7 +202,7 @@ pub(super) fn late<'a>(
         if scripted.contains(name) {
             let since = own.iter().copied().filter(|f| Some(f.to) >= start);
             return match longest(since) {
-                LONG.. => Later::Perhaps,
+                PAUSE.. => Later::Perhaps,
                 _ => Later::No,
             };
         }
@@ -191,16 +227,41 @@ fn packages(root: &Path) -> Result<Map<String, Value>> {
 pub(super) fn dates(root: &Path, m: &Manifest) -> Result<Later> {
     Ok(later(&packages(root)?, &m.entries))
 }
-/// Whether a package here can have a file that npm didn't write. A worktree
-/// that a person removes takes the install along whatever is in it, so nothing
-/// else counts here, nor whether the project asks for the same packages.
-pub(super) fn unconfirmed(root: &Path) -> Result<bool> {
-    let packages = packages(root)?;
-    let m = disk::outline(root)?;
-    let record = m.entries.iter().find(|e| e.relative == Path::new(RECORD));
-    let end = nanoseconds(record.context("missing_install_record")?.mtime);
-    let after = files(&packages, &m.entries).iter().any(|f| f.to > end);
-    Ok(after || later(&packages, &m.entries) != Later::No)
+/// The packages that npm put below a folder, by their places from there, and when
+/// it was done. A workspace has one record for all of its folders.
+pub(super) fn listed(
+    t: &Tree,
+    project: &Path,
+    around: &Path,
+) -> Result<(Map<String, Value>, i128)> {
+    let root = t.path.join(project).join("node_modules");
+    let folder = around.strip_prefix(project)?;
+    let below = |(place, record): (String, Value)| {
+        // The record also has the workspace's own projects.
+        let place = Path::new(&place).strip_prefix(folder).ok()?;
+        let packaged = place.starts_with("node_modules");
+        packaged.then_some((place.to_str()?.to_owned(), record))
+    };
+    let listed = packages(&root)?.into_iter().filter_map(below).collect();
+    let end = root.join(RECORD).symlink_metadata()?;
+    Ok((listed, nanoseconds(disk::written(&end))))
+}
+/// The packages with a file that may not be npm's, and whether that is certain. A
+/// worktree that goes takes the install along whatever is in it.
+pub(super) fn changed<'a>(
+    packages: &'a Map<String, Value>,
+    end: i128,
+    found: &[Entry],
+) -> BTreeMap<&'a str, bool> {
+    let scripted = scripted(packages, found);
+    let late = late(packages, &scripted, found).into_iter();
+    let mut changed: BTreeMap<_, _> = late
+        .map(|(name, later)| (name, later == Later::Yes))
+        .collect();
+    for f in files(packages, found).iter().filter(|f| f.to > end) {
+        changed.insert(f.package, !scripted.contains(f.package));
+    }
+    changed
 }
 
 #[cfg(test)]
@@ -261,10 +322,15 @@ mod tests {
     #[test]
     fn a_large_file_or_a_script_may_come_long_after_the_rest() {
         let program = |size| ("node_modules/a/program", 160, size);
-        assert_eq!(says(&[A, B, program(3_000_000)], &[]), Later::No);
+        assert_eq!(says(&[A, B, program(30_000_000)], &[]), Later::Perhaps);
+        // Even the size of TypeScript's or Next.js's own code.
+        assert_eq!(says(&[A, B, program(9_000_000)], &[]), Later::Yes);
         assert_eq!(says(&[A, B, program(1_000)], &[]), Later::Yes);
         let script = ("node_modules/a", "hasInstallScript");
         assert_eq!(says(&[A, B, program(1_000)], &[script]), Later::Perhaps);
+        let soon = |second| ("node_modules/a/build.node", second, 1_000);
+        assert_eq!(says(&[A, B, soon(104)], &[script]), Later::Perhaps);
+        assert_eq!(says(&[A, B, soon(102)], &[script]), Later::No);
         // What a script downloads can have dates from when it was made.
         let old = ("node_modules/a/build.node", -9999, 1_000);
         assert_eq!(says(&[A, B, old], &[script]), Later::No);

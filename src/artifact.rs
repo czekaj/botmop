@@ -13,7 +13,7 @@ use std::{
     sync::Mutex,
 };
 
-pub(crate) mod bun;
+pub(crate) mod edited;
 pub(crate) mod npm;
 pub(crate) mod pnpm;
 
@@ -281,12 +281,22 @@ pub(crate) fn assess(t: &Tree, rel: &Path, kind: Kind) -> Result<(Manifest, Opti
     };
     Ok((m, review))
 }
-/// Whether an npm or pnpm install can hold a file of somebody's own in one of
-/// its packages. It can when Botmop doesn't know how to read the install.
-pub(crate) fn unconfirmed(t: &Tree, modules: &Path) -> bool {
-    let has = |record: &str| modules.join(record).is_file();
-    has(".modules.yaml") && pnpm::Install::unconfirmed(t, modules).unwrap_or(true)
-        || has(".package-lock.json") && npm::unconfirmed(modules).unwrap_or(true)
+/// Whether a `node_modules` folder can hold a file of somebody's own that a copy
+/// of the worktree's local files leaves out.
+pub(crate) fn unconfirmed(t: &Tree, install: &Path) -> bool {
+    let modules = t.path.join(install);
+    let look = || {
+        let found = disk::outline(&modules)?.entries;
+        if modules.join(".modules.yaml").is_file() {
+            return pnpm::Install::unconfirmed(t, &modules, &found);
+        }
+        Ok(match edited::own(t, install, &found) {
+            Some(own) => own.iter().any(edited::Own::electron),
+            // Botmop doesn't know what put the packages there.
+            None => npm::beside(&found, |_| false).next().is_some(),
+        })
+    };
+    look().unwrap_or(true)
 }
 /// A file named like a sample of the settings that a package reads. It can go
 /// with an install only when it is right in the folder of one of its packages.

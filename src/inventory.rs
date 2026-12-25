@@ -1,6 +1,6 @@
 use crate::{
     activity::Activity,
-    artifact::{self, Kind, Review, bun},
+    artifact::{self, Kind, Review, edited},
     carried, copies,
     disk::{self, Copies, Entry, Manifest, Usage},
     git::{self, History, Tree},
@@ -84,7 +84,7 @@ pub struct Row {
     #[serde(skip)]
     pub filtered: usize,
     /// The packages that someone is patching with pnpm, such as `vue@3.5.22`,
-    /// or that they changed in an install from Bun, such as `vue`. Their edits
+    /// and what they changed or added in any other install, such as `vue`. Those
     /// are in `node_modules`, where nobody would look for them before removing
     /// the worktree.
     #[serde(skip)]
@@ -831,7 +831,7 @@ fn examine(
     let mut groups: BTreeMap<PathBuf, (Kind, Usage)> = BTreeMap::new();
     let mut stack: Vec<(PathBuf, Kind)> = vec![];
     let mut patches = vec![];
-    // What is in each install that Bun made.
+    // What is in each install.
     let mut installs: Vec<(PathBuf, Vec<Entry>)> = vec![];
     let (reasons, latest, stamp, mut checked) =
         worktree(t, options, state, activity, stop, |p, rel, m, changed| {
@@ -839,7 +839,7 @@ fn examine(
                 patches.extend(copies::patch(rel));
             }
             if let Some(kind) = enter(&mut stack, rel, m.is_dir()) {
-                if kind == Kind::Npm && bun::fills(t, rel) {
+                if kind == Kind::Npm {
                     installs.push((rel.into(), vec![]));
                 }
                 groups.insert(rel.into(), (kind, Usage::default()));
@@ -877,10 +877,10 @@ fn examine(
             }
         })?;
     for (install, found) in installs {
-        let changed = bun::changed(t, &install, &found).into_iter();
-        // A file that a package's own script wrote is copied, but isn't news.
-        let own = changed.filter(|package| !package.script);
-        patches.extend(own.map(|package| package.name()));
+        let own = edited::own(t, &install, &found).into_iter().flatten();
+        // A guess is copied, but isn't news.
+        let own = own.filter(|own| own.sure && !own.electron());
+        patches.extend(own.map(|own| own.name()));
     }
     usage.latest = latest;
     let mut outputs = vec![];

@@ -24,6 +24,7 @@ use anyhow::{Context, Result, bail, ensure};
 pub use auto::{BEGUN, Goes, Looked, Step, first, goes_on, hand_over, preview, put_back, turn_off};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fs::Metadata,
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering::Relaxed},
 };
@@ -1050,16 +1051,11 @@ fn remove_reviewed(j: &mut Journal, plan: Checkout, host: &dyn Host, now: u64) -
         let seen = host.snapshot();
         progress::go_on()?;
         let stop = AtomicBool::new(false);
-        // Each folder with a record that npm or pnpm wrote in it.
         let mut installs = BTreeSet::new();
-        let records = [
-            "node_modules/.package-lock.json",
-            "node_modules/.modules.yaml",
-        ];
-        let note = |_: &Path, rel: &Path, _: &_, _| {
-            if records.iter().any(|record| rel.ends_with(record)) {
-                installs.extend(rel.parent().map(Path::to_path_buf));
-            }
+        let note = |_: &Path, rel: &Path, m: &Metadata, _| {
+            let mut around = rel.iter().rev().skip(1);
+            let first = rel.ends_with("node_modules") && !around.any(|p| p == "node_modules");
+            installs.extend((first && m.is_dir()).then(|| rel.to_owned()));
         };
         let (reasons, _, stamp, _) = inventory::worktree(t, &options, state, &seen, &stop, note)?;
         if let Some(reason) = reasons.first() {
@@ -1069,8 +1065,13 @@ fn remove_reviewed(j: &mut Journal, plan: Checkout, host: &dyn Host, now: u64) -
             stamp.as_ref() == Some(&plan.digest),
             "Files changed since review"
         );
-        // The installs go whatever is in them, and no copy has their packages.
-        installs.retain(|rel| artifact::unconfirmed(t, &t.path.join(rel)));
+        // The installs go whatever is in them, and the copy has only what Botmop
+        // can tell apart. Git has the ones that a project keeps for its tests.
+        let own = t.untracked()?;
+        installs.retain(|rel| {
+            let own = own.iter().any(|top| rel.starts_with(top));
+            own && !copies::unplugged(rel) && artifact::unconfirmed(t, rel)
+        });
         progress::go_on()?;
         Ok(installs.into_iter().collect::<Vec<_>>())
     };
@@ -1272,6 +1273,12 @@ fn purge_this(j: &mut Journal, i: usize, ctx: &Contexts<'_>) -> Result<()> {
     let way = &mut || j.make_way();
     let saved = copies::save(&dir, &r.id, &current, &rebuilt, ctx.now, way)?;
     copies::complete(saved.as_ref(), &extras.ignored, &caches)?;
+    // The copy also has the packages that Botmop wasn't sure of, where it could
+    // tell which ones those are.
+    let left = |rel: &PathBuf| artifact::unconfirmed(&current, rel);
+    let unsure = j.data.receipts[i].unsure.iter().filter(|rel| left(rel));
+    let unsure = unsure.cloned().collect();
+    j.data.receipts[i].unsure = unsure;
     // Scheduled removal covers only the generated folders in the rule.
     let before = disk::settled(&j.dir)?;
     progress::step(Doing::Delete);

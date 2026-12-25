@@ -23,8 +23,12 @@ npm run build
 npm run build:own
 # The tests only need the builds.
 rm -rf node_modules
-# A package that someone is about to patch, in both of Bun's layouts.
+# A package that someone is about to patch, in both of Bun's layouts. Yarn has
+# no such step, and people edit the package where it is.
 cp -a /real/bun /real/bun-isolated
+cp -a /real/bun /real/yarn
+cd /real/yarn
+yarn install --non-interactive
 cd /real/bun
 bun install --linker hoisted
 bun patch is-odd

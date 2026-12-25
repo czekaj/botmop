@@ -3,7 +3,7 @@
 //! folder with a record beside the files. The journal doesn't mention it,
 //! because an earlier Botmop would drop that and leave the copy forever.
 use crate::{
-    artifact::{self, Kind, bun},
+    artifact::{self, Kind, edited},
     disk::{self, Entry, Held, Manifest},
     git::Tree,
     journal::{self, Phase, Receipt},
@@ -257,11 +257,11 @@ pub(crate) fn patch(rel: &Path) -> Option<PathBuf> {
 /// Whether this is where Yarn unpacks a package that someone asked for with
 /// `yarn unplug`, to look at it or edit it. Yarn otherwise reads packages from
 /// their archives, and leaves one it unpacked as it is.
-fn unplugged(rel: &Path) -> bool {
+pub(crate) fn unplugged(rel: &Path) -> bool {
     rel.ancestors().any(|p| p.ends_with(".yarn/unplugged"))
 }
-/// The folders of packages that someone is changing in this folder, which is an
-/// install or can hold some.
+/// What may be someone's own in this folder, which is an install or can hold
+/// some: packages they changed, and what they put beside the packages.
 fn patches(t: &Tree, rel: &Path) -> Result<Vec<PathBuf>> {
     let mut found = vec![];
     let mut walk = walkdir::WalkDir::new(t.path.join(rel)).into_iter();
@@ -276,18 +276,16 @@ fn patches(t: &Tree, rel: &Path) -> Result<Vec<PathBuf>> {
         if !disk::vacant(&t.path.join(&patches)) {
             found.push(patches);
         }
-        if bun::fills(t, rel) {
-            let mut entries = vec![];
-            for e in walkdir::WalkDir::new(install.path()) {
-                let (e, below) = (e?, install.path());
-                if e.file_type().is_file() {
-                    let below = e.path().strip_prefix(below)?;
-                    entries.push(Entry::of(below, &e.metadata()?));
-                }
+        let mut entries = vec![];
+        for e in walkdir::WalkDir::new(install.path()).sort_by_file_name() {
+            let (e, below) = (e?, install.path());
+            if e.file_type().is_file() {
+                let below = e.path().strip_prefix(below)?;
+                entries.push(Entry::of(below, &e.metadata()?));
             }
-            let changed = bun::changed(t, rel, &entries).into_iter();
-            found.extend(changed.map(|package| package.folder));
         }
+        let own = edited::own(t, rel, &entries).into_iter().flatten();
+        found.extend(own.filter(|own| !own.electron()).map(|own| own.place));
     }
     Ok(found)
 }
@@ -400,8 +398,8 @@ fn copy(
     let mut skipped = vec![];
     for top in t.untracked()? {
         gather(t, &top, &mut items, &mut |rel, m| {
-            // Every package manager fills this folder again, except for the
-            // packages that someone is patching in it. A link to another
+            // Every package manager fills this folder again, except for what
+            // someone changed or added in it. A link to another
             // checkout's folder has none of this worktree's. Yarn puts each
             // package it unplugs below a folder with the same name.
             let again = !unplugged(rel) && (rel.ends_with("node_modules") || rebuilt(rel));
@@ -411,8 +409,8 @@ fn copy(
             again
         })?;
     }
-    // Nothing makes any part of a patch again. A restore needs the folders that
-    // lead to the patches too, because Git doesn't have those.
+    // Nothing makes any part of those again. A restore needs the folders that
+    // lead to them too, because Git doesn't have those.
     for folder in skipped {
         let patches = patches(t, &folder)?;
         if patches.is_empty() {
