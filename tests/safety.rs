@@ -2198,8 +2198,14 @@ fn a_worktree_whose_electron_download_goes_during_its_undo_hour_stays() {
     fs::remove_dir_all(&own).unwrap();
     let at = f.now + CHECKS[3] * HOUR;
     let log = maintenance::run(&mut f.j, &Idle, &provider, at).unwrap();
-    let why = "Electron's download isn't in its cache";
-    assert!(log.iter().any(|line| line.contains(why)), "{log:?}");
+    let line = log.iter().find(|line| line.starts_with("R000001  Held"));
+    let line = line.unwrap_or_else(|| panic!("{log:?}"));
+    for text in [
+        "Electron's download isn't in its cache",
+        "botmop restore R000001",
+    ] {
+        assert!(line.contains(text), "{line}");
+    }
     assert_eq!(f.j.data.receipts[0].phase, Phase::Held);
     maintenance::restore(&mut f.j, "R000001", at).unwrap();
     assert!(f.tree.path.join(APP).join("Info.plist").is_file());

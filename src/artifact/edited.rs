@@ -116,10 +116,12 @@ fn look(t: &Tree, install: &Path, found: &[Entry], reading: bool) -> Option<Foun
     let all = there.len();
     let mut packages = Map::new();
     let mut changed = BTreeMap::new();
+    let mut compared = BTreeMap::new();
     let mut unsure = false;
-    let mut note = |place: PathBuf, later| {
+    let note = |name: &str, later| {
+        let place = around.join(name);
         let sure = later == Later::Yes && !writes(&t.path.join(&place));
-        changed.insert(place, sure);
+        (place, sure)
     };
     match manager {
         Manager::Links => (),
@@ -136,9 +138,10 @@ fn look(t: &Tree, install: &Path, found: &[Entry], reading: bool) -> Option<Foun
             let end = pnpm::end(&dir.join("node_modules")).ok()?;
             unsure = all > 0;
             (packages, _) = asked(there, &dir.join("pnpm-lock.yaml"));
-            for (name, later) in npm::after(&packages, npm::nanoseconds(end), found) {
-                note(around.join(name), later);
-            }
+            let after = npm::after(&packages, npm::nanoseconds(end), found);
+            changed = (after.into_iter())
+                .map(|(name, later)| note(name, later))
+                .collect();
         }
         Manager::Unlisted => {
             let bun = bun(&dir);
@@ -146,17 +149,18 @@ fn look(t: &Tree, install: &Path, found: &[Entry], reading: bool) -> Option<Foun
             let fits;
             (packages, fits) = asked(there, &dir.join(lock));
             unsure = !fits;
-            for (name, later) in npm::late(&packages, &BTreeSet::new(), found) {
-                note(around.join(name), later);
-            }
+            let late = npm::late(&packages, &BTreeSet::new(), found);
+            changed = (late.into_iter())
+                .map(|(name, later)| note(name, later))
+                .collect();
             let cache = cache().filter(|dir| bun && dir.is_dir());
             let folder = t.path.join(around);
             // Only a removal is worth reading all of them.
             let most = if reading { usize::MAX } else { 20 };
             let edits = cache.map(|cache| patched(&cache, &folder, &packages, most));
-            for (name, later) in edits.into_iter().flatten() {
-                note(around.join(name), later);
-            }
+            compared = (edits.into_iter().flatten())
+                .map(|(name, later)| note(name, later))
+                .collect();
         }
     }
     let packaged = |rel: &Path| npm::package(&packages, &Path::new("node_modules").join(rel));
@@ -172,12 +176,11 @@ fn look(t: &Tree, install: &Path, found: &[Entry], reading: bool) -> Option<Foun
         // The list is from another install, and so is its date.
         beside.clear();
         changed.clear();
+        compared.clear();
         unsure = true;
     }
-    if most(changed.len(), all) {
-        changed.clear();
-        unsure = true;
-    }
+    let (mut changed, whole) = both(changed, compared, all);
+    unsure |= !whole;
     changed.append(&mut beside);
     // pnpm's store confirms the files of a package that it only links to.
     let programs = match manager {
@@ -207,6 +210,28 @@ fn look(t: &Tree, install: &Path, found: &[Entry], reading: bool) -> Option<Foun
     Some(Found { own, unsure })
 }
 
+/// Put together the packages that their dates gave away and those that differ
+/// from Bun's copies, each with whether that is certain. When one of the two has
+/// most of the install, it says nothing about what someone changed. The other
+/// one still does, and then this isn't all of it.
+fn both(
+    dated: BTreeMap<PathBuf, bool>,
+    compared: BTreeMap<PathBuf, bool>,
+    all: usize,
+) -> (BTreeMap<PathBuf, bool>, bool) {
+    let mut changed = BTreeMap::new();
+    let mut whole = true;
+    for found in [dated, compared] {
+        if most(found.len(), all) {
+            whole = false;
+            continue;
+        }
+        for (place, sure) in found {
+            *changed.entry(place).or_default() |= sure;
+        }
+    }
+    (changed, whole)
+}
 /// The packages of an install that its lockfile asks for, and true. When the
 /// lockfile is from another install, that is all of them, and false.
 fn asked(there: Map<String, Value>, lock: &Path) -> (Map<String, Value>, bool) {
@@ -388,6 +413,28 @@ fn differs(one: &Path, other: &Path) -> Option<bool> {
 mod tests {
     use super::*;
 
+    /// A tool can change every package, or Botmop can't read Bun's copies. An
+    /// edit that its date gives away still shows.
+    #[test]
+    fn too_many_changes_of_one_kind_do_not_hide_the_other() {
+        let some = |of: std::ops::Range<usize>, sure| -> BTreeMap<_, _> {
+            of.map(|k| (PathBuf::from(format!("p{k}")), sure)).collect()
+        };
+        let (one, most) = (some(7..8, true), some(0..30, false));
+        let none = BTreeMap::new;
+        for (dated, compared, changed, whole) in [
+            (&one, &most, &one, false),
+            (&most, &one, &one, false),
+            (&most, &most, &none(), false),
+            (&none(), &one, &one, true),
+            // What is certain stays certain.
+            (&one, &some(7..8, false), &one, true),
+            (&some(7..8, false), &one, &one, true),
+        ] {
+            let found = both(dated.clone(), compared.clone(), 40);
+            assert_eq!(found, (changed.clone(), whole));
+        }
+    }
     /// Bun can have written every package again, and not only the one that
     /// someone patched.
     #[test]
