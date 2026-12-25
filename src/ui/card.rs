@@ -3,12 +3,13 @@
 use super::*;
 use crate::console::{self, app_name, blocker, brief, cleanable, label, unmerged, unmerged_brief};
 use botmop::{
-    git::{Comparisons, History, Tree},
+    git::{Comparisons, Heads, History, Tree},
     inventory::{self, OFFERED, Report, Row},
     policy::DAY,
 };
 use std::{
     collections::{BTreeMap, VecDeque, btree_map::Entry},
+    path::PathBuf,
     sync::{Arc, mpsc},
 };
 
@@ -43,20 +44,66 @@ impl Commits {
 pub(super) struct Reader {
     pub(super) cache: Arc<Comparisons>,
     known: BTreeMap<String, Commits>,
-    queue: VecDeque<Tree>,
+    /// How often a review asked for the commits as they are now.
+    round: u64,
+    /// The round that each known answer is from. Those of the first read
+    /// aren't listed.
+    from: BTreeMap<String, u64>,
+    /// The worktrees of the last round, until its answer is there.
+    again: BTreeMap<String, Again>,
+    queue: VecDeque<Job>,
     running: usize,
     /// How many may run at once.
     pub(super) limit: usize,
     tx: mpsc::Sender<Answer>,
     rx: mpsc::Receiver<Answer>,
 }
-type Answer = (String, Commits);
+/// A worktree whose commits are read again.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Again {
+    Reading,
+    Failed,
+}
+/// Something to ask Git, and the round that wants it.
+enum Job {
+    /// Where these worktrees of one project are now.
+    List(PathBuf, Vec<Tree>, u64),
+    Read(Tree, u64),
+}
+impl Job {
+    fn reads(&self, tree: &Tree) -> bool {
+        matches!(self, Self::Read(t, _) if t.path == tree.path)
+    }
+    fn run(self, cache: &Comparisons) -> Answer {
+        match self {
+            Self::List(repo, trees, round) => {
+                Answer::Listed(cache.relist(&repo).ok(), trees, round)
+            }
+            Self::Read(tree, round) => {
+                let commits = match cache.history(&tree) {
+                    Ok(Some(h)) => Commits::Read(h),
+                    Ok(None) => Commits::NoBase,
+                    Err(_) => Commits::Failed,
+                };
+                Answer::Read(tree.id(), commits, round)
+            }
+        }
+    }
+}
+enum Answer {
+    /// Nothing when Git couldn't list them.
+    Listed(Option<Heads>, Vec<Tree>, u64),
+    Read(String, Commits, u64),
+}
 impl Default for Reader {
     fn default() -> Self {
         let (tx, rx) = mpsc::channel();
         Self {
             cache: Arc::default(),
             known: BTreeMap::new(),
+            round: 0,
+            from: BTreeMap::new(),
+            again: BTreeMap::new(),
             queue: VecDeque::new(),
             running: 0,
             limit: 2,
@@ -71,35 +118,84 @@ impl Reader {
     pub(super) fn want(&mut self, tree: &Tree, first: bool) {
         if let Entry::Vacant(new) = self.known.entry(tree.id()) {
             new.insert(Commits::Reading);
-            self.queue.push_back(tree.clone());
+            self.queue.push_back(Job::Read(tree.clone(), 0));
         }
-        if first && let Some(at) = self.queue.iter().position(|t| t.path == tree.path) {
-            let tree = self.queue.remove(at).unwrap();
-            self.queue.push_front(tree);
+        if first && let Some(at) = self.queue.iter().position(|j| j.reads(tree)) {
+            let job = self.queue.remove(at).unwrap();
+            self.queue.push_front(job);
+        }
+    }
+    /// Read these worktrees again for a review, as they are now. A chat may
+    /// have made a commit since the scan. What is known stays until then.
+    pub(super) fn refresh(&mut self, trees: &[&Tree]) {
+        self.round += 1;
+        self.queue.retain(|j| !matches!(j, Job::List(..)));
+        self.again.clear();
+        let mut projects: BTreeMap<PathBuf, Vec<Tree>> = BTreeMap::new();
+        for tree in trees.iter().rev() {
+            self.want(tree, true);
+            self.again.insert(tree.id(), Again::Reading);
+            let project = projects.entry(tree.repo.clone()).or_default();
+            project.push((*tree).clone());
+        }
+        for (repo, trees) in projects {
+            self.queue.push_front(Job::List(repo, trees, self.round));
         }
     }
     /// History is informational. Removing a checkout checks the base afresh.
     pub(super) fn poll(&mut self) -> bool {
-        while let Ok((id, answer)) = self.rx.try_recv() {
+        while let Ok(answer) = self.rx.try_recv() {
             self.running -= 1;
-            self.known.insert(id, answer);
+            match answer {
+                Answer::Listed(heads, trees, round) if round == self.round => {
+                    self.listed(heads, &trees);
+                }
+                // The next review lists them anew.
+                Answer::Listed(..) => {}
+                Answer::Read(id, commits, round) => self.answered(id, commits, round),
+            }
         }
         while self.running < self.limit
-            && let Some(tree) = self.queue.pop_front()
+            && let Some(job) = self.queue.pop_front()
         {
             let tx = self.tx.clone();
             self.running += 1;
             let cache = Arc::clone(&self.cache);
             std::thread::spawn(move || {
-                let answer = match cache.history(&tree) {
-                    Ok(Some(h)) => Commits::Read(h),
-                    Ok(None) => Commits::NoBase,
-                    Err(_) => Commits::Failed,
-                };
-                let _ = tx.send((tree.id(), answer));
+                let _ = tx.send(job.run(&cache));
             });
         }
         self.running > 0
+    }
+    fn listed(&mut self, heads: Option<Heads>, trees: &[Tree]) {
+        for tree in trees {
+            let Some(now) = heads.as_ref().and_then(|heads| heads.tree(tree)) else {
+                self.again.insert(tree.id(), Again::Failed);
+                continue;
+            };
+            self.queue.retain(|j| !j.reads(tree));
+            self.queue.push_front(Job::Read(now, self.round));
+        }
+    }
+    fn answered(&mut self, id: String, commits: Commits, round: u64) {
+        let failed = matches!(commits, Commits::Failed);
+        if round == self.round && self.again.contains_key(&id) {
+            if failed {
+                self.again.insert(id.clone(), Again::Failed);
+            } else {
+                self.again.remove(&id);
+            }
+        }
+        // Neither an older answer nor a failed one replaces what is known.
+        let newer = round >= self.from.get(&id).copied().unwrap_or(0);
+        let known = matches!(
+            self.known.get(&id),
+            Some(Commits::Read(_) | Commits::NoBase)
+        );
+        if newer && !(failed && known) {
+            self.from.insert(id.clone(), round);
+            self.known.insert(id, commits);
+        }
     }
     pub(super) fn get(&self, id: &str) -> Option<&Commits> {
         self.known.get(id)
@@ -107,10 +203,20 @@ impl Reader {
     /// What a cleanup review says about a worktree's commits, when there is
     /// something to say.
     pub(super) fn note(&self, row: &Row) -> Option<String> {
-        let note = match self.get(&row.id)? {
-            Commits::Reading => "Checking commits…".into(),
-            Commits::Failed => "Botmop couldn't read its commits".into(),
-            commits => unmerged_brief(commits.unmerged()?),
+        const CHECKING: &str = "Checking commits…";
+        let commits = self.get(&row.id)?;
+        let warning = commits.unmerged().map(unmerged_brief);
+        let note = match (commits, self.again.get(&row.id), warning) {
+            (Commits::Reading, ..) => CHECKING.into(),
+            (Commits::Failed, Some(Again::Reading), _) => CHECKING.into(),
+            (Commits::Failed, ..) => "Botmop couldn't read its commits".into(),
+            (_, Some(Again::Failed), Some(warning)) => {
+                format!("{warning}  ·  Botmop couldn't check for newer ones")
+            }
+            (_, Some(Again::Failed), None) => "Botmop couldn't check for new commits".into(),
+            (_, _, Some(warning)) => warning,
+            (_, Some(Again::Reading), None) => CHECKING.into(),
+            (_, None, None) => return None,
         };
         Some(format!("{}  ·  {note}", label(row)))
     }

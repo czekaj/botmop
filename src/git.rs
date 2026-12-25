@@ -585,7 +585,10 @@ fn owner(path: &Path, admin: &Path) -> Result<Owner> {
 }
 
 fn records(repo: &Path) -> Result<Vec<String>> {
-    let raw = run(repo, &["worktree", "list", "--porcelain", "-z"])?;
+    records_by(repo, None)
+}
+fn records_by(repo: &Path, until: Option<Instant>) -> Result<Vec<String>> {
+    let raw = run_by(repo, &["worktree", "list", "--porcelain", "-z"], until)?;
     let mut records = raw.split("\0\0").filter(|s| !s.is_empty());
     let main = records.next().context("no primary checkout")?;
     ensure!(
@@ -601,19 +604,43 @@ pub fn list(repo: &Path) -> Result<impl Iterator<Item = Result<Tree>> + '_> {
 }
 /// Inspect only the worktrees whose path matches.
 fn matching(repo: &Path, test: impl Fn(&Path) -> bool) -> Result<Vec<Tree>> {
-    let path = |r: &str| {
-        Some(PathBuf::from(
-            r.split('\0').next()?.strip_prefix("worktree ")?,
-        ))
-    };
+    let path = |r: &str| field(r, "worktree ").map(PathBuf::from);
     Ok(records(repo)?
         .iter()
         .filter(|r| path(r).is_some_and(|p| test(&p)))
         .filter_map(|r| parse(repo, r).ok())
         .collect())
 }
+fn field<'a>(record: &'a str, key: &str) -> Option<&'a str> {
+    record.split('\0').find_map(|line| line.strip_prefix(key))
+}
+/// The commit and branch of each worktree of a project, by its path.
+pub struct Heads(BTreeMap<PathBuf, (String, Option<String>)>);
+impl Heads {
+    pub fn read(repo: &Path) -> Result<Self> {
+        Self::read_by(repo, None)
+    }
+    fn read_by(repo: &Path, until: Option<Instant>) -> Result<Self> {
+        let read = |record: &String| {
+            let head = field(record, "HEAD ")?.to_owned();
+            let branch = field(record, "branch refs/heads/").map(str::to_owned);
+            Some((field(record, "worktree ")?.into(), (head, branch)))
+        };
+        let records = records_by(repo, until)?;
+        Ok(Self(records.iter().filter_map(read).collect()))
+    }
+    /// The same worktree on the commit and branch it has here.
+    pub fn tree(&self, tree: &Tree) -> Option<Tree> {
+        let (head, branch) = self.0.get(&tree.path)?.clone();
+        Some(Tree {
+            head,
+            branch,
+            ..tree.clone()
+        })
+    }
+}
 fn parse(repo: &Path, record: &str) -> Result<Tree> {
-    let field = |key: &str| record.split('\0').find_map(|line| line.strip_prefix(key));
+    let field = |key: &str| field(record, key);
     let path = PathBuf::from(field("worktree ").context("missing worktree path")?);
     ensure!(
         disk::valid_path(&path) && path != repo && !repo.starts_with(&path),
@@ -1160,6 +1187,23 @@ impl Comparisons {
         }
     }
 
+    /// List a project's worktrees and branches again, so the next answers
+    /// are about its commits as they are now.
+    ///
+    /// The worktrees come first. A commit that is made between the two
+    /// listings is then on its branch in the second one, and the branch
+    /// decides.
+    pub fn relist(&self, repo: &Path) -> Result<Heads> {
+        let until = Some(Instant::now() + self.patience);
+        let heads = Heads::read_by(repo, until)?;
+        let listed = tips_by(repo, until)?;
+        self.refs
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Git scan interrupted"))?
+            .insert(repo.into(), Arc::new(OnceLock::from(Some(listed))));
+        Ok(heads)
+    }
+
     pub fn history(&self, tree: &Tree) -> Result<Option<History>> {
         // Resolve a repository once per scan, outside the map lock so
         // unrelated repositories can still be read in parallel.
@@ -1224,11 +1268,12 @@ impl Tree {
         // A final check has no limit, so a slow disk never decides whether a
         // worktree can go.
         let until = cache.map(|cache| Instant::now() + cache.patience);
-        let (ahead, behind, landed) = match cached
-            .as_ref()
-            .and_then(|(cache, key)| cache.previous.get(key))
-        {
-            Some(&answer) => answer,
+        let known = cached.as_ref().and_then(|(cache, key)| {
+            let seen = cache.seen.lock().ok()?.get(key).copied();
+            seen.or_else(|| cache.previous.get(key).copied())
+        });
+        let (ahead, behind, landed) = match known {
+            Some(answer) => answer,
             None => self.compare_commits(&tip, until)?,
         };
         if let Some((cache, key)) = cached
@@ -1337,11 +1382,30 @@ impl Tree {
         let mut only = command(&self.repo);
         only.args(["rev-list", "--count", "--stdin", &self.head]);
         only.arg(format!("^{base}")).arg("--");
-        let commits = known.iter().filter_map(|line| line.split(' ').nth(1));
-        let others: String = commits.map(|commit| format!("^{commit}\n")).collect();
+        let named = known.iter().filter_map(|line| {
+            let mut words = line.strip_prefix("refs/remotes/")?.split(' ');
+            Some((words.next()?, words.next()?, words.next()?))
+        });
+        let mut named: Vec<_> = named.collect();
+        let others = named.iter().map(|(_, commit, _)| format!("^{commit}\n"));
+        let others: String = others.collect();
         let only = fed(only, others.into_bytes(), until).ok()?;
         let only: usize = String::from_utf8_lossy(&only).trim().parse().ok()?;
-        (only > 0).then_some(Held::Here(only))
+        if only > 0 {
+            return Some(Held::Here(only));
+        }
+        // The listed branches hold every commit, so one of them holds the
+        // newest. A fetch removed or moved it since. Its listed commit still
+        // tells which one it was.
+        named.retain(|(_, _, other)| other.is_empty());
+        named.sort_by_key(|(_, commit, _)| *commit != self.head);
+        let holds = |commit: &str| {
+            let mut c = command(&self.repo);
+            c.args(["merge-base", "--is-ancestor", &self.head, commit]);
+            commit == self.head || within(c, until).is_ok()
+        };
+        let (name, ..) = named.iter().find(|(_, commit, _)| holds(commit))?;
+        Some(Held::Remote(crate::safe(name)))
     }
     /// Where this worktree's own commits stand on `base`. Like `history`,
     /// this only reads and stays out of the worktree. Nothing when it can't

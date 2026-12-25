@@ -7689,6 +7689,33 @@ fn a_worktree_says_where_else_its_unmerged_commits_are() {
     git(main, &["update-ref", "-d", pushed]);
     let then = newer.history_from(&listed).unwrap().unwrap();
     assert_eq!(then.held, Some(git::Held::Here(1)));
+    // The same goes for a branch with every commit, whether it's gone or
+    // names another commit by then.
+    let past = main.with_file_name("past");
+    let detach = ["worktree", "add", "--detach"];
+    git(
+        main,
+        &[detach[0], detach[1], detach[2], past.to_str().unwrap()],
+    );
+    git(&past, &["reset", "--hard", &newer.head]);
+    fs::write(past.join("three"), "three").unwrap();
+    git(&past, &["add", "."]);
+    git(&past, &["commit", "-m", "Go on elsewhere"]);
+    let beyond = git_output(&past, &["rev-parse", "HEAD"]);
+    for held in [&newer.head, beyond.trim()] {
+        for after in [None, Some(&tree.head)] {
+            git(main, &["update-ref", pushed, held]);
+            let listed = git::tips(main).unwrap();
+            match after {
+                None => git(main, &["update-ref", "-d", pushed]),
+                Some(older) => git(main, &["update-ref", pushed, older]),
+            }
+            let then = newer.history_from(&listed).unwrap().unwrap();
+            let remote = git::Held::Remote("origin/agent/fix".into());
+            assert_eq!(then.held, Some(remote));
+        }
+    }
+    git(main, &["worktree", "remove", past.to_str().unwrap()]);
     git(main, &["update-ref", pushed, &tree.head]);
 
     // Once main has the commits, nothing is said about copies.
@@ -7714,6 +7741,19 @@ fn a_new_read_sees_moved_branches_and_detached_heads() {
     git(&f.tree.path, &["add", "."]);
     git(&f.tree.path, &["commit", "-m", "Add a late fix"]);
     let h = f.tree.history().unwrap().unwrap();
+    assert_eq!(
+        (h.ahead, h.commits[0].subject.as_str()),
+        (1, "Add a late fix")
+    );
+    git(&f.tree.path, &["reset", "-q", "--hard", "HEAD~1"]);
+    // A review lists the worktrees and then the branches. A commit between
+    // the two is only on the branch, and counts.
+    let heads = git::Heads::read(main).unwrap();
+    git(&f.tree.path, &["reset", "-q", "--hard", "HEAD@{1}"]);
+    let listed = git::tips(main).unwrap();
+    let before = heads.tree(&f.tree).unwrap();
+    assert_eq!(before, f.tree);
+    let h = before.history_from(&listed).unwrap().unwrap();
     assert_eq!(
         (h.ahead, h.commits[0].subject.as_str()),
         (1, "Add a late fix")

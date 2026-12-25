@@ -123,6 +123,101 @@ fn a_slow_count_still_gives_its_warning() {
 }
 
 #[test]
+#[allow(clippy::disallowed_methods)] // Every file is in the sample computer's own folder.
+fn a_review_reads_the_commits_again_and_says_when_it_can_not() {
+    let c = Computer::new(Kind::Systemd);
+    let commit = |tree: &std::path::Path, file: &str| {
+        std::fs::write(tree.join(file), "new").unwrap();
+        c.git(tree, &["add", "."]);
+        c.git(tree, &["commit", "-qm", "Add a file"]);
+    };
+    // This one is on no branch, so only the worktree itself has its commit.
+    let loose = c.tree("atlas", "loose", true);
+    c.git(&loose, &["checkout", "-q", "--detach"]);
+    let rows = rows(&c);
+    let loose_note = |reads: &Reader| {
+        let row = rows.iter().find(|r| r.tree.path == loose).unwrap();
+        let note = reads.note(row)?;
+        Some(note.split_once("  ·  ").unwrap().1.to_owned())
+    };
+    let trees: Vec<_> = rows.iter().map(|r| &r.tree).collect();
+    let mut reads = reader(2);
+    for tree in &trees {
+        reads.want(tree, false);
+    }
+    wait(&mut reads);
+    let merged = "claude/checkout";
+    assert_eq!(note(&reads, &rows, merged), None);
+    assert_eq!(loose_note(&reads), None);
+
+    // Both get a commit after the scan.
+    let checkout = rows
+        .iter()
+        .find(|r| r.tree.branch.as_deref() == Some(merged));
+    commit(&checkout.unwrap().tree.path, "late");
+    commit(&loose, "loose");
+    reads.refresh(&trees);
+    let checking = Some("Checking commits…".to_owned());
+    assert_eq!(note(&reads, &rows, merged), checking);
+    // What is known stays while Git looks.
+    let coupons = "claude/coupons";
+    assert_eq!(note(&reads, &rows, coupons).as_deref(), Some(ONLY_HERE));
+    wait(&mut reads);
+    assert_eq!(note(&reads, &rows, merged).as_deref(), Some(ONLY_HERE));
+    assert_eq!(loose_note(&reads).as_deref(), Some(ONLY_HERE));
+
+    // Main gets one of them. Then Git can't list anything any more.
+    let project = c.root.join("dev/atlas");
+    c.git(&project, &["merge", "-q", "--no-edit", merged]);
+    reads.refresh(&trees);
+    wait(&mut reads);
+    assert_eq!(note(&reads, &rows, merged), None);
+    let pipe = stuck(&project.join(".git/packed-refs"));
+    reads.refresh(&trees);
+    assert!(wait(&mut reads) < Duration::from_secs(20));
+    let unsure = "Botmop couldn't check for new commits";
+    assert_eq!(note(&reads, &rows, merged).as_deref(), Some(unsure));
+    let more = format!("{ONLY_HERE}  ·  Botmop couldn't check for newer ones");
+    assert_eq!(note(&reads, &rows, coupons), Some(more.clone()));
+    assert_eq!(loose_note(&reads), Some(more));
+    // The next review asks once more.
+    std::fs::remove_file(pipe).unwrap();
+    reads.refresh(&trees);
+    wait(&mut reads);
+    assert_eq!(note(&reads, &rows, merged), None);
+    assert_eq!(note(&reads, &rows, coupons).as_deref(), Some(ONLY_HERE));
+}
+
+#[test]
+fn an_older_answer_never_replaces_a_newer_one() {
+    let mut reads = Reader::default();
+    let history = |ahead| History {
+        base: "main".into(),
+        tip: String::new(),
+        ahead,
+        behind: 0,
+        commits: vec![],
+        remote: false,
+        landed: (ahead > 0).then_some(git::Landed::Missing),
+        held: None,
+    };
+    let ahead = |reads: &Reader| match reads.get("W1") {
+        Some(Commits::Read(h)) => Some(h.ahead),
+        _ => None,
+    };
+    reads.know("W1", Commits::Reading);
+    reads.round = 1;
+    reads.again.insert("W1".into(), Again::Reading);
+    reads.answered("W1".into(), Commits::Read(history(2)), 1);
+    assert!(reads.again.is_empty());
+    // The first read took longer than the one the review asked for.
+    reads.answered("W1".into(), Commits::Read(history(0)), 0);
+    assert_eq!(ahead(&reads), Some(2));
+    reads.answered("W1".into(), Commits::Failed, 1);
+    assert_eq!(ahead(&reads), Some(2));
+}
+
+#[test]
 fn a_card_whose_commits_git_did_not_give_says_so() {
     let mut reads = Reader::default();
     let row = Row::waiting(&Tree {

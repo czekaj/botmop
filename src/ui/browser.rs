@@ -871,9 +871,8 @@ fn show(
                 // Folders keep their checkout, so the screen opens without
                 // waiting for Git. The commits of these worktrees come first
                 // now, and the review shows each answer when it's there.
-                for r in included.iter().rev() {
-                    b.commits.want(&r.tree, true);
-                }
+                let trees: Vec<_> = included.iter().map(|r| &r.tree).collect();
+                b.commits.refresh(&trees);
                 let mut commits = || {
                     let reading = b.commits.poll();
                     let note = |r: &&Row| Some((r.tree.id(), b.commits.note(r)?));

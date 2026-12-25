@@ -113,7 +113,7 @@ On first use, press Space to clear **Save as my default** if you want to choose 
 
 Read the full paths, then type `TRASH` or `CLEAN` as shown. The review expires after 15 minutes. Botmop rechecks each folder before moving it.
 
-The review names each worktree with unmerged commits, each one Git is still checking and each one whose commits Botmop couldn’t read. It opens right away and fills in these answers as Git gives them. Git gets a minute to list a project’s branches and another to count a worktree’s commits. The cleanup removes only the listed folders.
+The review names each worktree with unmerged commits, each one Git is still checking and each one whose commits Botmop couldn’t read. It opens right away, reads the commits as they are now and fills in the answers as Git gives them. When Git can’t say what is new since the scan, the review names the worktrees that this goes for. Git gets a minute to list a project’s branches and another to count a worktree’s commits. The cleanup removes only the listed folders.
 
 The list shows how far each folder is and what became of it. Press `q` or Ctrl-C to stop a cleanup. Botmop finishes a folder it has already moved and leaves the others as they were.
 
