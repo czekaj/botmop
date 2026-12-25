@@ -828,8 +828,8 @@ fn auto(cli: &Cli, auto: &Auto, mut form: Option<ui::Wizard>) -> Result<()> {
         form = Some(ui::Wizard::open(console::human_path(&repo))?);
     }
     let root = grant.root.canonicalize()?;
-    let root_id = disk::identity(&root)?;
-    let repo_id = disk::identity(&repo.join(".git"))?;
+    let root_id = disk::identity(&root)?.numbers();
+    let repo_id = disk::identity(&repo.join(".git"))?.numbers();
     ensure!(
         disk::valid_path(&root)
             && !repo.starts_with(&root)
@@ -1148,7 +1148,8 @@ fn hook() -> Result<()> {
         });
     let Some(t) = tree else { return Ok(()) };
     ensure!(!string("session_id")?.is_empty(), "empty session id");
-    let key = botmop::id(&serde_json::to_vec(&(id, &t.admin_id, &t.root_id))?);
+    let ids = (t.admin_id.numbers(), t.root_id.numbers());
+    let key = botmop::id(&serde_json::to_vec(&(id, ids.0, ids.1))?);
     let event = Event {
         tree: t,
         session: key,
@@ -1454,6 +1455,7 @@ fn discard(cli: &Cli, id: &str) -> Result<()> {
         return discard_unclaimed(cli, &dir, id);
     };
     ensure!(!cli.json, "discarding a folder requires a terminal");
+    receipt.known()?;
     if !receipt.pending()
         && let Some(kept) = copies::of(&dir, receipt)?
     {
@@ -1777,6 +1779,9 @@ fn execute(cli: Cli) -> Result<()> {
                         item.method.label(),
                         console::human_path(&item.target.path())
                     );
+                    if let Err(e) = item.known() {
+                        println!("         {e}");
+                    }
                 }
                 for pin in &state.pins {
                     println!("Pinned  {pin}");
@@ -1818,9 +1823,24 @@ fn execute(cli: Cli) -> Result<()> {
                     console::date(r.changed),
                     console::human_path(&r.source())
                 );
+                if let Err(e) = r.known() {
+                    println!("         {e}");
+                    continue;
+                }
                 if r.phase == journal::Phase::Staged {
                     let due = r.due(botmop::now(), &Awake::now());
                     println!("         Undo before {}", console::date(due));
+                }
+                let unsure = match r.phase {
+                    journal::Phase::Removed | journal::Phase::Restored => {
+                        maintenance::missing(&r.unsure)
+                    }
+                    // The Trash still has all of it.
+                    journal::Phase::Trashed => None,
+                    _ => maintenance::unconfirmed(&r.unsure),
+                };
+                if let Some(text) = unsure {
+                    println!("         {text}");
                 }
                 if r.phase == journal::Phase::Trashed {
                     println!("         macOS Trash  ·  botmop restore {}", r.id);

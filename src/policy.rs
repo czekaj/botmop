@@ -118,6 +118,10 @@ fn explain(code: &str) -> Option<&'static str> {
         "browser_consumers" => "Browser installation has shared consumers",
         "lock_mismatch" => "Installed packages differ from the lockfile",
         "unknown_package" => "Unexpected package data",
+        "changed_package" => "Has a package file that pnpm didn't install or that changed since",
+        "store_changed" => {
+            "pnpm's store can't confirm every file any more. Choose it again to clean it"
+        }
         "no_outputs" => "None of the folders Botmop cleans is here",
         "unsupported_kind" => "Its generated folders are of a kind Botmop doesn't clean",
         "filtered_out" => "Its folders are left out by --kind or --path",
@@ -205,6 +209,9 @@ mod tests {
             "default_days",
             // A folder of Codex.
             "archived_sessions",
+            // Tables in the index of pnpm's store.
+            "package_index",
+            "package_index_alias",
             // Fields in GitHub's answers.
             "full_name",
             "merged_at",

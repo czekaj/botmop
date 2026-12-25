@@ -28,9 +28,10 @@ pub(super) struct Batch<'a> {
     pub installs: Vec<Offer>,
     pub explicit: Option<Method>,
     pub saved: Option<Method>,
-    /// The worktrees whose commits the main branch lacks, by ID, each with
-    /// the line that says so.
-    pub unmerged: &'a BTreeMap<String, String>,
+    /// What the review says about each worktree's commits as of now, by the
+    /// worktree's ID, and whether Git still reads some. Git goes on with that
+    /// while the screen is open, and the screen never waits for it.
+    pub commits: &'a mut dyn FnMut() -> (BTreeMap<String, String>, bool),
     /// What the list doesn't know, such as chats Botmop can't read.
     pub notes: &'a [String],
 }
@@ -39,9 +40,20 @@ pub(super) struct Item {
     /// Waits for an app to quit.
     pub(super) later: bool,
     pub(super) selected: bool,
-    /// An install that joined beside the folders inside it, because the
-    /// person had unselected one of them. Selecting it takes them along.
-    pub(super) beside: Option<Offer>,
+    /// For an install that joined the list.
+    install: Option<Install>,
+}
+/// Cleaning an install removes the folders inside it too. While it is
+/// selected they aren't in the list, and they come back with it unselected.
+struct Install {
+    offer: Offer,
+    /// The rows it took along, as they were.
+    inside: Vec<Item>,
+    /// Installs inside it that were still on offer, or would be without it.
+    offers: Vec<Offer>,
+    /// It joined unselected, because it holds a folder the person had
+    /// unselected, and they haven't selected it since.
+    held_back: bool,
 }
 pub(super) struct Folders {
     pub(super) items: Vec<Item>,
@@ -65,7 +77,7 @@ impl Folders {
                 target: target.clone(),
                 later,
                 selected: target.review.is_none(),
-                beside: None,
+                install: None,
             }
         };
         let items = ready.iter().map(item(false));
@@ -79,42 +91,97 @@ impl Folders {
     }
     /// Select the row in focus, or take it out of the selection.
     pub(super) fn toggle(&mut self) {
-        if let Some(item) = self.items.get_mut(self.index) {
-            item.selected ^= true;
-        }
-        self.absorb();
+        self.change(|folders| {
+            if let Some(item) = folders.items.get_mut(folders.index) {
+                item.selected ^= true;
+            }
+        });
     }
     /// Select every row, or none.
     pub(super) fn all(&mut self, selected: bool) {
-        for item in &mut self.items {
-            if !selected || item.target.review.is_none() {
-                item.selected = selected;
+        self.change(|folders| {
+            loop {
+                for item in &mut folders.items {
+                    if !selected || item.target.review.is_none() {
+                        item.selected = selected;
+                    }
+                }
+                // The rows an unselected install gives back are to be
+                // unselected too.
+                if selected || !folders.release() {
+                    break;
+                }
             }
-        }
-        self.absorb();
+        });
     }
-    /// A selected install takes the folders inside it along: cleaning it
-    /// removes them, so they leave the list. The row in focus stays in focus.
-    fn absorb(&mut self) {
-        let chosen = self.items.iter_mut().filter(|item| item.selected);
-        let taken: Vec<Offer> = chosen.filter_map(|item| item.beside.take()).collect();
-        if taken.is_empty() {
-            return;
-        }
+    /// Make a change to the rows. Then have the unselected installs give back
+    /// what they had taken along, and the selected ones take what is inside
+    /// them. The row in focus stays in focus.
+    fn change(&mut self, change: impl FnOnce(&mut Self)) {
         let focus = self.items.get(self.index).map(|item| item.target.path());
-        self.items
-            .retain(|item| !taken.iter().any(|install| install.holds(&item.target)));
-        // An install inside it that is still on offer goes with it too.
-        self.installs
-            .retain(|offer| !taken.iter().any(|install| offer.inside(install)));
+        change(self);
+        while self.release() {}
+        while self.take() {}
         let same = |item: &Item| Some(item.target.path()) == focus;
         let last = self.items.len().saturating_sub(1);
-        self.index = self
-            .items
-            .iter()
-            .position(same)
-            .unwrap_or(self.index)
-            .min(last);
+        let at = self.items.iter().position(same);
+        self.index = at.unwrap_or(self.index).min(last);
+    }
+    /// Put the rows inside each unselected install back below it, with the
+    /// selection they had. Whether any came back.
+    fn release(&mut self) -> bool {
+        let mut any = false;
+        for i in (0..self.items.len()).rev() {
+            let item = &mut self.items[i];
+            let Some(install) = item.install.as_mut().filter(|_| !item.selected) else {
+                continue;
+            };
+            self.installs.append(&mut install.offers);
+            let rows = std::mem::take(&mut install.inside);
+            any |= !rows.is_empty();
+            self.items.splice(i + 1..i + 1, rows);
+        }
+        any
+    }
+    /// Have one selected install take the rows inside it out of the list, and
+    /// the installs inside it that are still on offer. Whether one did.
+    fn take(&mut self) -> bool {
+        let takes = |item: &Item| {
+            let install = item.install.as_ref().filter(|_| item.selected);
+            install.is_some_and(|Install { offer, .. }| {
+                self.items.iter().any(|item| offer.holds(&item.target))
+                    || self.installs.iter().any(|inner| inner.inside(offer))
+            })
+        };
+        let Some(i) = self.items.iter().position(takes) else {
+            return false;
+        };
+        let mut item = self.items.remove(i);
+        let install = item.install.as_mut().unwrap();
+        // Rows above it that go make its place move up.
+        let holds = |row: &Item| install.offer.holds(&row.target);
+        let above = self.items[..i].iter().filter(|row| holds(row)).count();
+        let (inside, rest) = std::mem::take(&mut self.items).into_iter().partition(holds);
+        self.items = rest;
+        let inner = |offer: &Offer| offer.inside(&install.offer);
+        let (offers, rest) = std::mem::take(&mut self.installs)
+            .into_iter()
+            .partition(inner);
+        self.installs = rest;
+        install.inside.extend::<Vec<_>>(inside);
+        install.offers.extend::<Vec<_>>(offers);
+        install.held_back = false;
+        self.items.insert(i - above, item);
+        true
+    }
+    /// Whether an install is unselected while the list has a folder inside it
+    /// that is unselected too. Selecting the install would remove that one.
+    fn beside(&self, item: &Item) -> bool {
+        let install = item.install.as_ref().filter(|_| !item.selected);
+        install.is_some_and(|Install { offer, .. }| {
+            let mut rows = self.items.iter();
+            rows.any(|row| !row.selected && offer.holds(&row.target))
+        })
     }
     fn chosen(&self) -> impl Iterator<Item = &Item> + Clone {
         self.items.iter().filter(|item| item.selected)
@@ -149,9 +216,9 @@ impl Folders {
             self.items.iter().filter(inside).all(|item| item.selected)
         };
         // An install that passed and joins selected takes the installs inside
-        // it along, so those neither join the list nor stay on offer. One
-        // inside an install that failed, or that joins unselected, still
-        // stands by itself.
+        // it along, so those don't join the list. They are on offer again once
+        // it is unselected. One inside an install that failed, or that joins
+        // unselected, still stands by itself.
         let taking: Vec<Offer> = offers
             .iter()
             .zip(&answers)
@@ -161,6 +228,7 @@ impl Folders {
         let mut new = vec![];
         for (offer, answer) in offers.into_iter().zip(answers) {
             if taking.iter().any(|outer| offer.inside(outer)) {
+                self.installs.push(offer);
                 continue;
             }
             match answer {
@@ -169,14 +237,17 @@ impl Folders {
                 Some(Ok(target)) => {
                     let same = |o: &Offer| o.tree.path == offer.tree.path && o.path == offer.path;
                     let selected = taking.iter().any(same);
-                    if selected {
-                        self.items.retain(|item| !offer.holds(&item.target));
-                    }
+                    let (inside, offers) = (vec![], vec![]);
                     new.push(Item {
                         target,
                         later: false,
                         selected,
-                        beside: (!selected).then_some(offer),
+                        install: Some(Install {
+                            offer,
+                            inside,
+                            offers,
+                            held_back: !selected,
+                        }),
                     });
                     added += 1;
                 }
@@ -184,9 +255,10 @@ impl Folders {
         }
         let at = self.items.iter().position(|item| item.later);
         let at = at.unwrap_or(self.items.len());
-        self.items.splice(at..at, new);
+        self.change(|folders| {
+            folders.items.splice(at..at, new);
+        });
         self.added = Some((added, failed));
-        self.index = self.index.min(self.items.len().saturating_sub(1));
     }
     /// What the screen says about installs, when there is something to say.
     fn installs_note(&self, t: Theme, width: usize) -> Option<Line<'static>> {
@@ -215,7 +287,9 @@ impl Folders {
         };
         // An install takes the folders inside it along, also one the person
         // had unselected. The install is then theirs to select.
-        let left = self.items.iter().filter(|item| item.beside.is_some());
+        let held_back = |item: &&Item| item.install.as_ref().is_some_and(|i| i.held_back);
+        let left = self.items.iter().filter(held_back);
+        let left = left.filter(|item| self.beside(item));
         match left.count() {
             0 => {}
             1 => note += "  ·  1 not selected: it holds a folder you unselected",
@@ -320,12 +394,18 @@ impl Folders {
             return;
         };
         let target = &item.target;
+        let noted;
         let hint = if let Some(why) = &target.review {
             why.as_str()
+        } else if item.later && target.unsure() {
+            "After the app quits. pnpm's store couldn't confirm every file."
         } else if item.later {
             "After the app quits. Approval lasts 24 hours."
-        } else if item.beside.is_some() {
+        } else if self.beside(item) {
             "□ Holds a folder you unselected. Selecting this removes that folder too."
+        } else if let Some(note) = target.note {
+            noted = format!("↻ {note}");
+            &noted
         } else if target.kind.download() {
             "↻ Reinstalling may require downloads and scripts."
         } else {
@@ -461,22 +541,28 @@ fn check(ui: &mut Ui, installs: &[Offer], motion: bool) -> Result<Vec<Option<Res
     Ok(answers)
 }
 
-/// What the review says before it asks for the word that starts a cleanup,
-/// and that word.
+/// The word that starts a cleanup.
+pub(super) fn phrase(method: Method) -> &'static str {
+    match method {
+        Method::Trash => "TRASH",
+        Method::Permanent => "CLEAN",
+    }
+}
+/// What the review says before it asks for that word.
 pub(super) fn outline(
     ready: &[Target],
     waiting: &[Target],
-    unmerged: &BTreeMap<String, String>,
+    commits: &BTreeMap<String, String>,
     method: Method,
     remember: bool,
-) -> (&'static str, Vec<String>) {
+) -> Vec<String> {
     let mut lines = Vec::new();
     // What a person could lose by mistaking this for the removal of a
     // worktree comes before everything else.
     let mut named = std::collections::BTreeSet::new();
     for folder in ready.iter().chain(waiting) {
         let id = folder.tree.id();
-        if let Some(line) = unmerged.get(&id).filter(|_| named.insert(id.clone())) {
+        if let Some(line) = commits.get(&id).filter(|_| named.insert(id.clone())) {
             if lines.is_empty() {
                 lines.push("Branch checks at review time".to_owned());
             }
@@ -515,12 +601,9 @@ pub(super) fn outline(
         lines.push(format!("  {:>9}  {}", bytes(shared), SHARED));
         lines.push(String::new());
     }
-    let (phrase, impact) = match method {
-        Method::Trash => ("TRASH", "Space stays in use until Trash is emptied."),
-        Method::Permanent => (
-            "CLEAN",
-            "Any edits inside these folders will be lost. No undo.",
-        ),
+    let impact = match method {
+        Method::Trash => "Space stays in use until Trash is emptied.",
+        Method::Permanent => "Any edits inside these folders will be lost. No undo.",
     };
     lines.push(impact.to_owned());
     if remember {
@@ -530,7 +613,7 @@ pub(super) fn outline(
         lines.push("Reinstallation may require downloads and scripts.".into());
     }
     lines.push(crate::console::UNSEEN.into());
-    (phrase, lines)
+    lines
 }
 
 #[derive(Clone, Copy)]
@@ -547,7 +630,7 @@ pub(super) fn pick(ui: &mut Ui, batch: Batch, motion: bool) -> Result<form::Deci
         installs,
         explicit,
         saved,
-        unmerged,
+        commits,
         notes,
     } = batch;
     let locked = explicit.is_some() || !cfg!(target_os = "macos");
@@ -566,7 +649,11 @@ pub(super) fn pick(ui: &mut Ui, batch: Batch, motion: bool) -> Result<form::Deci
         let (count, total) = folders.total();
         match stage {
             Stage::Folders => {
-                let key = ui.key(|f, r, t| folders.draw(f, r, t, chosen))?;
+                let wait = commits().1.then(|| super::progress::tick(motion));
+                let key = ui.turn(wait, &mut |f, r, t| folders.draw(f, r, t, chosen))?;
+                let Some(key) = key else {
+                    continue;
+                };
                 if move_by(key, &mut folders.index, folders.items.len(), 7) {
                     continue;
                 }
@@ -634,10 +721,15 @@ pub(super) fn pick(ui: &mut Ui, batch: Batch, motion: bool) -> Result<form::Deci
                     chosen.map(|item| item.target.clone()).collect()
                 };
                 let (ready, waiting) = (group(false), group(true));
-                let (phrase, mut lines) = outline(&ready, &waiting, unmerged, method, remember);
-                if !notes.is_empty() {
-                    lines.splice(0..0, notes.iter().cloned().chain([String::new()]));
-                }
+                let phrase = phrase(method);
+                let mut body = || {
+                    let (commits, reading) = commits();
+                    let mut lines = outline(&ready, &waiting, &commits, method, remember);
+                    if !notes.is_empty() {
+                        lines.splice(0..0, notes.iter().cloned().chain([String::new()]));
+                    }
+                    (lines, reading.then(|| super::progress::tick(motion)))
+                };
                 let summary = format!(
                     "{}  ·  {}  ·  {count} {}",
                     method.label(),
@@ -645,7 +737,7 @@ pub(super) fn pick(ui: &mut Ui, batch: Batch, motion: bool) -> Result<form::Deci
                     if count == 1 { "folder" } else { "folders" }
                 );
                 let steps = Some(folders.steps());
-                match review(ui, "Clean once", phrase, &summary, &lines, steps)? {
+                match review(ui, "Clean once", phrase, &summary, &mut body, steps)? {
                     Back => {
                         stage = if picked {
                             Stage::Method

@@ -225,7 +225,7 @@ fn look_through(
     let latest = chat.max(j.session_end(t)).unwrap_or(0);
     let latest = latest.max(row.usage.latest);
     let size = Size::from(&row.usage);
-    let generated = verified(row);
+    let (generated, unsure) = verified(row);
     progress::step(Doing::Tracked);
     // Moving it reads every file, and compares with what this saw.
     let seen = read_files(t, t.owner, &generated, rule, Reading::Quick)?.seen();
@@ -233,6 +233,7 @@ fn look_through(
         proof,
         seen,
         generated,
+        unsure,
         bytes,
         size,
         latest,
@@ -543,11 +544,8 @@ fn take(
         })
     });
     let e = match staged {
-        Ok(id) => {
-            out.log.push(format!(
-                "{id}  Staged {} · undo with botmop restore {id}",
-                t.path.display()
-            ));
+        Ok(i) => {
+            out.log.push(super::staged(&j.data.receipts[i]));
             turn.end(Fate::Aside);
             return true;
         }
@@ -851,9 +849,12 @@ pub(super) fn undo(j: &mut Journal, i: usize, why: Option<&anyhow::Error>, now: 
         }
     };
     if *phase == Phase::Restored {
-        let (folders, caches) = lost(&r);
-        if let Some(folders) = begun(&folders, caches) {
+        let (gone, caches) = lost(&r);
+        if let Some(folders) = begun(&gone, caches) {
             said += &format!(" · {BEGUN} {folders}, so install and build again");
+        }
+        if let Some(text) = missing(&j.data.receipts[i].unsure) {
+            said += &format!(" · {text}");
         }
     }
     said

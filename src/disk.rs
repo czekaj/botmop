@@ -24,16 +24,43 @@ pub fn uid() -> u32 {
     rustix::process::geteuid().as_raw()
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+/// Which file or folder something is, whatever its name.
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
 pub struct Identity {
     pub dev: u64,
     pub ino: u64,
+    /// When it was made, for a folder on Linux, which can give the numbers of
+    /// a deleted folder to the next one. Nothing where the disk doesn't say,
+    /// and in what versions up to 0.3.20 noted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub born: Option<Time>,
+}
+/// The numbers decide where either side doesn't know when it was made.
+impl PartialEq for Identity {
+    fn eq(&self, other: &Self) -> bool {
+        let made = self.born.zip(other.born);
+        self.dev == other.dev && self.ino == other.ino && made.is_none_or(|(a, b)| a == b)
+    }
+}
+impl Eq for Identity {}
+impl Identity {
+    /// Only the numbers, as every earlier version noted them. Digests that
+    /// have to stay the same after an update use these. So does a folder that
+    /// people keep using: in a container, the first change to one that came
+    /// with the image makes it again with the same number.
+    pub fn numbers(&self) -> Self {
+        Self {
+            born: None,
+            ..*self
+        }
+    }
 }
 impl From<&Metadata> for Identity {
     fn from(m: &Metadata) -> Self {
         Self {
             dev: m.dev(),
             ino: m.ino(),
+            born: None,
         }
     }
 }
@@ -47,13 +74,29 @@ pub struct Stamp {
 impl From<&Metadata> for Stamp {
     fn from(m: &Metadata) -> Self {
         Self {
-            mtime: (m.mtime(), m.mtime_nsec()),
+            mtime: written(m),
             ctime: (m.ctime(), m.ctime_nsec()),
         }
     }
 }
+/// A time in seconds, and in nanoseconds within the last one. A tool writes
+/// many files in one second, so seconds alone can't tell which came last. Some
+/// disks keep only the seconds.
+pub type Time = (i64, i64);
+/// When a file was last written, or a folder last got or lost an entry.
+pub fn written(m: &Metadata) -> Time {
+    (m.mtime(), m.mtime_nsec())
+}
 pub fn latest(m: &Metadata) -> u64 {
     m.mtime().max(m.ctime()).max(0) as u64
+}
+/// Whether a file of a worktree can be one that pnpm's store has too. Each
+/// checkout that installs it then moves its change time, which says nothing
+/// about this worktree. Its write time still does. Only a look at the whole
+/// worktree tells whether one of its names is elsewhere, as `CheckoutStamp`
+/// does.
+pub(crate) fn stored(rel: &Path, m: &Metadata) -> bool {
+    m.is_file() && m.nlink() > 1 && rel.iter().any(|part| part == "node_modules")
 }
 
 pub fn identity(path: &Path) -> Result<Identity> {
@@ -62,7 +105,26 @@ pub fn identity(path: &Path) -> Result<Identity> {
         m.is_dir() && m.uid() == uid() && path.canonicalize()? == path,
         "directory changed or has a different owner"
     );
-    Ok((&m).into())
+    Ok(Identity {
+        born: born(path, &m),
+        ..(&m).into()
+    })
+}
+/// When a folder was made. The standard library can't say so in the programs
+/// that Botmop publishes for Linux, so this asks the system itself.
+#[cfg(target_os = "linux")]
+fn born(path: &Path, m: &Metadata) -> Option<Time> {
+    let asked = at::StatxFlags::INO | at::StatxFlags::BTIME;
+    let found = at::statx(at::CWD, path, AtFlags::SYMLINK_NOFOLLOW, asked).ok()?;
+    let given = at::StatxFlags::from_bits_retain(found.stx_mask).contains(asked);
+    let time = (found.stx_btime.tv_sec, found.stx_btime.tv_nsec.into());
+    (given && found.stx_ino == m.ino()).then_some(time)
+}
+/// Other systems don't give a number again, and on macOS an older write time
+/// also moves this one back.
+#[cfg(not(target_os = "linux"))]
+fn born(_: &Path, _: &Metadata) -> Option<Time> {
+    None
 }
 
 pub fn vacant(path: &Path) -> bool {
@@ -124,8 +186,12 @@ impl Walk {
 }
 
 pub fn read(path: &Path, limit: u64) -> Result<Vec<u8>> {
+    whole(regular_file(path)?, limit)
+}
+/// Open a file for reading only, without following a link on the way.
+pub(crate) fn regular_file(path: &Path) -> Result<File> {
     let (dir, name) = parent(path)?;
-    whole(regular(&dir, name)?, limit)
+    regular(&dir, name)
 }
 fn whole(file: File, limit: u64) -> Result<Vec<u8>> {
     ensure!(file.metadata()?.len() <= limit, "metadata file too large");
@@ -438,9 +504,14 @@ pub struct Entry {
     /// kind of folder says where its links may go, and only a pnpm install's
     /// leave the folder.
     pub link: Option<PathBuf>,
-    /// The same file appears more than once, always inside this manifest.
+    /// The same file appears more than once.
     pub shared: bool,
-    pub mtime: i64,
+    /// One of its other names is outside this folder. Only a pnpm install may
+    /// hold such a file, and its check says where that name is.
+    pub outside: bool,
+    /// How much a file holds.
+    pub size: u64,
+    pub mtime: Time,
     pub identity: Identity,
     pub digest: String,
 }
@@ -455,12 +526,18 @@ pub struct Manifest {
     pub digest: String,
     /// What its files hold.
     pub length: u64,
+    /// What the check of a folder that passed couldn't tell, in plain words.
+    pub note: Option<&'static str>,
 }
 impl Manifest {
     /// Whether this is the folder that a scan recorded. Versions up to 0.2.0
     /// recorded the contents instead.
     pub fn matches(&self, recorded: &str) -> bool {
         !recorded.is_empty() && (recorded == self.outline || recorded == self.digest)
+    }
+    /// Whether every name of every file in the folder is in it too.
+    pub fn whole(&self) -> bool {
+        !self.entries.iter().any(|e| e.outside)
     }
 }
 /// Starts every outline, so it can't be mistaken for a record of contents.
@@ -483,9 +560,9 @@ pub(crate) fn read_through(
         m.ino() == expected.ino()
             && m.dev() == expected.dev()
             && m.len() == expected.len()
-            && m.mtime() == expected.mtime()
-            && m.mtime_nsec() == expected.mtime_nsec()
-            && m.nlink() == expected.nlink()
+            && written(m) == written(expected)
+            // Another checkout can link to the same file of a store meanwhile.
+            && (m.nlink() == expected.nlink() || m.nlink().min(expected.nlink()) > 1)
             && m.uid() == uid()
     };
     ensure!(same(&file.metadata()?), "file replaced before hashing");
@@ -507,23 +584,66 @@ pub(crate) fn read_through(
     Ok(())
 }
 
-/// Detect edits across review and staging without opening ignored files.
-/// Git rewrites the worktree's .git pointer and touches its root on move.
-pub(crate) fn stamp_entry(hash: &mut blake3::Hasher, rel: &Path, m: &Metadata) {
-    if rel.as_os_str().is_empty() || rel == Path::new(".git") {
-        return;
+/// What the files of a worktree look like, to detect edits across review and
+/// staging without opening ignored files.
+#[derive(Default)]
+pub(crate) struct CheckoutStamp {
+    hash: blake3::Hasher,
+    /// Each file that pnpm's store may have too, by its volume and number.
+    linked: BTreeMap<(u64, u64), Linked>,
+}
+struct Linked {
+    /// How many of its names the worktree has, and how many there are.
+    here: u64,
+    names: u64,
+    changed: (i64, i64),
+}
+impl CheckoutStamp {
+    /// Git rewrites the worktree's .git pointer and touches its root on move.
+    pub(crate) fn add(&mut self, rel: &Path, m: &Metadata) {
+        if rel.as_os_str().is_empty() || rel == Path::new(".git") {
+            return;
+        }
+        let name = rel.as_os_str().as_encoded_bytes();
+        self.hash.update(name).update(&[0]);
+        let mut changed = (m.ctime(), m.ctime_nsec());
+        if stored(rel, m) {
+            let new = Linked {
+                here: 0,
+                names: m.nlink(),
+                changed,
+            };
+            self.linked.entry((m.dev(), m.ino())).or_insert(new).here += 1;
+            changed = (0, 0);
+        }
+        self.numbers(&[
+            m.dev(),
+            m.ino(),
+            m.len(),
+            m.mtime() as u64,
+            m.mtime_nsec() as u64,
+            changed.0 as u64,
+            changed.1 as u64,
+        ]);
     }
-    hash.update(rel.as_os_str().as_encoded_bytes()).update(&[0]);
-    for n in [
-        m.dev(),
-        m.ino(),
-        m.len(),
-        m.mtime() as u64,
-        m.mtime_nsec() as u64,
-        m.ctime() as u64,
-        m.ctime_nsec() as u64,
-    ] {
-        hash.update(&n.to_le_bytes());
+    fn numbers(&mut self, all: &[u64]) {
+        for n in all {
+            self.hash.update(&n.to_le_bytes());
+        }
+    }
+    /// The stamp of all of them. Nothing outside the worktree moves the change
+    /// time of a file that has all of its names here, so that counts as for any
+    /// other file. This also returns the last one of those.
+    pub(crate) fn end(mut self) -> (String, u64) {
+        let mut latest = 0;
+        for ((dev, ino), file) in std::mem::take(&mut self.linked) {
+            if file.here == file.names {
+                let (secs, nanos) = file.changed;
+                self.numbers(&[dev, ino, secs as u64, nanos as u64]);
+                latest = latest.max(secs.max(0) as u64);
+            }
+        }
+        (self.hash.finalize().to_hex().to_string(), latest)
     }
 }
 
@@ -532,7 +652,7 @@ pub(crate) fn stamp_entry(hash: &mut blake3::Hasher, rel: &Path, m: &Metadata) {
 /// stamp to a worktree with one that didn't pass, and one that someone added
 /// since, or changed in any way, gives another stamp.
 pub(crate) fn checkout_stamp(root: &Path) -> Result<String> {
-    let mut hash = blake3::Hasher::new();
+    let mut stamp = CheckoutStamp::default();
     let volume = identity(root)?.dev;
     for item in walkdir::WalkDir::new(root)
         .min_depth(1)
@@ -550,9 +670,9 @@ pub(crate) fn checkout_stamp(root: &Path) -> Result<String> {
             "Cannot verify {}",
             rel.display()
         );
-        stamp_entry(&mut hash, rel, &meta);
+        stamp.add(rel, &meta);
     }
-    Ok(hash.finalize().to_hex().to_string())
+    Ok(stamp.end().0)
 }
 
 /// Record a folder without reading its files.
@@ -598,7 +718,7 @@ pub fn contents(root: &Path, e: &Entry) -> Result<String> {
     let file = regular(&dir, name)?;
     let m = file.metadata()?;
     ensure!(
-        Identity::from(&m) == e.identity && m.mtime() == e.mtime,
+        Identity::from(&m) == e.identity && written(&m) == e.mtime,
         "file replaced before hashing"
     );
     file_digest(file, &m)
@@ -621,6 +741,7 @@ impl Walked {
             entries: self.entries,
             outline: self.outline,
             digest,
+            note: None,
         }
     }
     /// Read every file.
@@ -649,18 +770,23 @@ fn listed(checkout: bool, rel: &Path, m: &Metadata) -> (i64, i64) {
 ///
 /// Writing to a file moves its change time, and no program can set that time
 /// back. A folder's own change time moves when it is renamed, which staging
-/// does, so only its listing time counts.
+/// does, so only its listing time counts. A file with a name `outside` the
+/// folder gets a new change time with each link that anyone makes to it or
+/// deletes, so its write time has to do. Nothing in it is lost when it goes
+/// from here.
 pub(crate) fn trace(
     hash: &mut blake3::Hasher,
     checkout: bool,
     rel: &Path,
     m: &Metadata,
     target: Option<&PathBuf>,
+    outside: bool,
 ) -> Result<()> {
-    let (size, changed) = if m.is_dir() {
-        (0, (0, 0))
+    let size = if m.is_dir() { 0 } else { m.len() };
+    let changed = if m.is_dir() || outside {
+        (0, 0)
     } else {
-        (m.len(), (m.ctime(), m.ctime_nsec()))
+        (m.ctime(), m.ctime_nsec())
     };
     let time = listed(checkout, rel, m);
     hash.update(&serde_json::to_vec(&(
@@ -729,24 +855,31 @@ fn walk(
         } else if m.is_file() && m.nlink() > 1 {
             *shared.entry(m.ino()).or_insert(m.nlink()) -= 1;
         }
-        trace(&mut outline, checkout, rel, &m, target.as_ref())?;
         // Opening each file costs more than the rest, so it comes last.
         entries.push(Entry {
             relative: rel.into(),
             directory: m.is_dir(),
             link: target,
             shared: m.is_file() && m.nlink() > 1,
-            mtime: m.mtime(),
+            outside: false,
+            size: m.len(),
+            mtime: written(&m),
             identity: (&m).into(),
             digest,
         });
         found.push(m);
     }
-    // Every other name for the same file must be in this folder too.
-    ensure!(
-        shared.values().all(|missing| *missing == 0),
-        "unsafe entry in manifest"
-    );
+    for (e, m) in entries.iter_mut().zip(&found) {
+        e.outside = e.shared && shared.get(&m.ino()).is_none_or(|missing| *missing != 0);
+        trace(
+            &mut outline,
+            checkout,
+            &e.relative,
+            m,
+            e.link.as_ref(),
+            e.outside,
+        )?;
+    }
     Ok(Walked {
         root: root.into(),
         checkout,
@@ -909,7 +1042,8 @@ impl Spot<'_> {
         // The types differ between systems.
         #[allow(clippy::unnecessary_cast)]
         let (dev, ino) = (m.st_dev as u64, m.st_ino as u64);
-        Ok(Identity { dev, ino })
+        let born = None;
+        Ok(Identity { dev, ino, born })
     }
     pub(crate) fn digest(&self) -> Result<String> {
         let file = regular(&self.dir, self.name)?;
@@ -930,7 +1064,7 @@ impl Spot<'_> {
         let private = Permissions::from_mode(0o700);
         let mut made = tempfile::Builder::new();
         let made = made.permissions(private).tempdir_in(scratch)?;
-        let which = identity(made.path())?;
+        let which = identity(made.path())?.numbers();
         note(&which)?;
         let (own, name) = parent(made.path())?;
         match at::renameat_with(&own, name, &self.dir, self.name, RenameFlags::NOREPLACE) {

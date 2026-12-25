@@ -1,7 +1,7 @@
 //! A path is a hint for discovery. Every candidate also needs repository
 //! evidence. A layout we can’t verify needs a separate choice in the browser.
 use crate::{
-    disk::{self, Entry, Manifest},
+    disk::{self, Entry, Manifest, Time},
     git::{self, Tree},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -10,9 +10,10 @@ use serde_json::{Map, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
+    sync::Mutex,
 };
 
-mod pnpm;
+pub(crate) mod pnpm;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "snake_case")]
@@ -23,8 +24,31 @@ pub enum Kind {
     Npm,
     Browsers,
     Swift,
+    /// One that only a newer Botmop knows. An entry about it stays in the
+    /// history as it is, and nothing acts on it.
+    #[serde(untagged)]
+    #[value(skip)]
+    Newer(Name),
+}
+/// What a newer Botmop calls a type of folder that this one doesn't know.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Name(&'static str);
+impl<'de> Deserialize<'de> for Name {
+    fn deserialize<D: serde::Deserializer<'de>>(from: D) -> std::result::Result<Self, D::Error> {
+        // There are only ever a few, and each is kept once.
+        static KNOWN: Mutex<BTreeSet<&'static str>> = Mutex::new(BTreeSet::new());
+        let name = String::deserialize(from)?;
+        let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+        if !known.contains(name.as_str()) {
+            known.insert(name.clone().leak());
+        }
+        Ok(Self(known.get(name.as_str()).unwrap()))
+    }
 }
 impl Kind {
+    pub fn known(self) -> bool {
+        !matches!(self, Self::Newer(_))
+    }
     pub fn label(self) -> &'static str {
         match self {
             Self::Build => "Site build",
@@ -33,6 +57,7 @@ impl Kind {
             Self::Npm => "npm install",
             Self::Browsers => "Browsers",
             Self::Swift => "Swift build",
+            Self::Newer(_) => "Newer type",
         }
     }
     pub fn download(self) -> bool {
@@ -146,6 +171,7 @@ fn package(output: &Path, kind: Kind) -> Option<&Path> {
         Kind::Build | Kind::Npm | Kind::Swift => 1,
         Kind::Vite | Kind::Vitest => 2,
         Kind::Browsers => 3,
+        Kind::Newer(_) => return None,
     };
     output.ancestors().nth(up)
 }
@@ -208,8 +234,9 @@ pub(crate) fn assess(t: &Tree, rel: &Path, kind: Kind) -> Result<(Manifest, Opti
         );
     }
     // Cleanup reads every file before it deletes one. A scan doesn't.
-    let m = disk::outline(&root)?;
+    let mut m = disk::outline(&root)?;
     ensure!(m.entries.iter().any(|e| !e.directory), "empty");
+    ensure!(pnpm.is_some() || m.whole(), "unsafe_entry");
     // No build or install makes a repository, so one here is somebody's own,
     // however old it is. SwiftPM does keep some, and its check knows which.
     let own = |e: &Entry| git::repository(&root.join(&e.relative));
@@ -230,7 +257,13 @@ pub(crate) fn assess(t: &Tree, rel: &Path, kind: Kind) -> Result<(Manifest, Opti
         kind == Kind::Swift || !m.entries.iter().any(|e| suspect(&e.relative) && !own(e)),
         "sensitive_file"
     );
-    let review = contents(t, pkg, &root, kind, &meta, &m, pnpm.as_ref())?;
+    let review = match &pnpm {
+        Some(install) => {
+            m.note = install.check(t, pkg, &root, &meta, &m)?;
+            None
+        }
+        None => contents(t, pkg, &root, kind, &meta, &m)?,
+    };
     Ok((m, review))
 }
 /// A file named like a sample of the settings that a package reads. It can go
@@ -247,24 +280,19 @@ fn contents(
     kind: Kind,
     meta: &Value,
     m: &Manifest,
-    pnpm: Option<&pnpm::Install>,
 ) -> Result<Option<Review>> {
     ensure!(
         kind.links() || !m.entries.iter().any(|e| e.link.is_some() || e.shared),
         "unsafe_entry"
     );
-    // pnpm links a project's packages from the workspace's install, and its
-    // check says where each link may go. Every other link stays inside, except
-    // one that a project keeps in the install's `.cache`.
+    // Every link stays inside, except one that a project keeps in an install's
+    // `.cache`. A pnpm install's own check says where its links may go.
     let inside = |e: &Entry| {
         let to = e.link.as_ref();
         to.is_none_or(|to| disk::resolve(&e.relative, to).is_some())
             || kind == Kind::Npm && disk::shortcut(&e.relative)
     };
-    ensure!(
-        pnpm.is_some() || m.entries.iter().all(inside),
-        "unsafe_entry"
-    );
+    ensure!(m.entries.iter().all(inside), "unsafe_entry");
     match kind {
         Kind::Build => return build(t, pkg, root, meta, m),
         Kind::Vite => {
@@ -276,12 +304,10 @@ fn contents(
             declared(t, pkg, meta, &["vitest"])?;
             return vitest(root, m);
         }
-        Kind::Npm => match pnpm {
-            Some(install) => install.check(t, pkg, root, meta, m)?,
-            None => npm(t, pkg, root, meta, m)?,
-        },
+        Kind::Npm => npm(t, pkg, root, meta, m)?,
         Kind::Browsers => browsers(root, pkg, m)?,
         Kind::Swift => swift(t, pkg, root, m)?,
+        Kind::Newer(_) => bail!("unexpected_path"),
     }
     Ok(None)
 }
@@ -397,7 +423,7 @@ fn originals<'a>(
     root: &Path,
     m: &'a Manifest,
     mut unknown: Vec<&'a Entry>,
-    run: Option<(i64, i64)>,
+    run: Option<(Time, Time)>,
 ) -> Result<Vec<&'a Entry>> {
     // Index the tracked files by their path below a `public` folder. A build
     // can hold a hundred thousand pages, too many to compare with each file.
@@ -444,7 +470,14 @@ fn originals<'a>(
             ensure!(copied(e, sources), "unexpected_build_entry");
         }
     }
-    let built = |e: &Entry| run.is_some_and(|(start, end)| (start..=end).contains(&e.mtime));
+    // Removing or renaming a file changes its folder's time. A build still does
+    // that in the minute after its last write, as `vite_site` says.
+    let built = |e: &Entry| {
+        run.is_some_and(|(start, end)| {
+            let end = if e.directory { paused(end) } else { end };
+            (start..=end).contains(&e.mtime)
+        })
+    };
     let script = |e: &Entry| {
         let ext = e.relative.extension().and_then(|s| s.to_str());
         ext.is_some_and(|ext| ["js", "mjs"].iter().any(|s| ext.eq_ignore_ascii_case(s)))
@@ -612,6 +645,10 @@ fn vite_hash(stem: &str) -> Option<bool> {
 
 /// The longest pause between two writes of one build run, in seconds.
 const PAUSE: i64 = 60;
+/// The end of such a pause after this write.
+fn paused((seconds, nanoseconds): Time) -> Time {
+    (seconds.saturating_add(PAUSE), nanoseconds)
+}
 /// When the build run that wrote `record` began and ended: the stretch of
 /// writes around it with no pause longer than a minute. A build's own plugins
 /// and the steps after it keep writing once its record is on disk, so the
@@ -620,19 +657,19 @@ const PAUSE: i64 = 60;
 /// Only a file that was written is such a write. A folder's time also changes
 /// when a file in it is removed or renamed, which says nothing of a build
 /// still writing, so it can't join a later file to the run.
-fn run(m: &Manifest, record: i64) -> (i64, i64) {
+fn run(m: &Manifest, record: Time) -> (Time, Time) {
     let written = m.entries.iter().filter(|e| !e.directory);
-    let mut times: Vec<i64> = written.map(|e| e.mtime).collect();
+    let mut times: Vec<Time> = written.map(|e| e.mtime).collect();
     times.sort_unstable();
     let (mut start, mut end) = (record, record);
     for &time in times.iter().filter(|&&time| time > record) {
-        if time - end > PAUSE {
+        if time > paused(end) {
             break;
         }
         end = time;
     }
     for &time in times.iter().rev().filter(|&&time| time < record) {
-        if start - time > PAUSE {
+        if start > paused(time) {
             break;
         }
         start = time;
@@ -642,7 +679,7 @@ fn run(m: &Manifest, record: i64) -> (i64, i64) {
 /// Vite's own list of what a build wrote, kept when `build.manifest` is on.
 /// Returns when it was written, if every file it names is in the folder: each
 /// chunk's own file, its styles and the other files it loads.
-fn vite_record(root: &Path, m: &Manifest) -> Option<i64> {
+fn vite_record(root: &Path, m: &Manifest) -> Option<Time> {
     let at = Path::new(".vite/manifest.json");
     let file = |e: &&Entry| !e.directory && e.link.is_none();
     let entry = m.entries.iter().filter(file).find(|e| e.relative == at)?;
@@ -665,7 +702,7 @@ fn vite_record(root: &Path, m: &Manifest) -> Option<i64> {
 
 /// The files that need another explanation, and the build run that Vite's own
 /// list places them in, when the folder holds that list.
-type Unexplained<'a> = (Vec<&'a Entry>, Option<(i64, i64)>);
+type Unexplained<'a> = (Vec<&'a Entry>, Option<(Time, Time)>);
 /// Sort a Vite build's files into the ones its layout explains and the rest.
 fn vite_site<'a>(
     root: &Path,
@@ -752,7 +789,7 @@ fn vite_site<'a>(
     // part of the run, though it doesn't keep the run going.
     let run = vite_record(root, m).map(|record| run(m, record));
     if let Some(end) = run.map(|(_, end)| end).or(completed) {
-        let tidied = |e: &Entry| e.directory && run.is_some() && e.mtime - end <= PAUSE;
+        let tidied = |e: &Entry| e.directory && run.is_some() && e.mtime <= paused(end);
         let later = |e: &Entry| e.mtime > end && !tidied(e);
         ensure!(!m.entries.iter().any(later), "later_writes");
     }
@@ -774,7 +811,7 @@ fn vitepress_site<'a>(
     let shell = String::from_utf8(disk::read(&root.join("404.html"), 16 * 1024 * 1024)?)?;
     let mut bundle = false;
     let mut unknown = vec![];
-    let mut end = 0;
+    let mut end = (0, 0);
     for e in m.entries.iter().skip(1) {
         let p = e.relative.to_str().unwrap();
         let name = e.relative.file_name().unwrap().to_str().unwrap();
@@ -1047,7 +1084,7 @@ fn caches<'a>(
                 .collect(),
             ..Manifest::default()
         };
-        if let Some(review) = contents(t, pkg, &path, kind, meta, &part, None)? {
+        if let Some(review) = contents(t, pkg, &path, kind, meta, &part)? {
             // Selecting the install must never approve the cache inside it.
             bail!(review.code)
         }
@@ -1120,10 +1157,7 @@ fn npm(t: &Tree, pkg: &Path, root: &Path, meta: &Value, m: &Manifest) -> Result<
         if sample(e) {
             let package = Path::new("node_modules").join(e.relative.parent().unwrap());
             ensure!(listed(&package), "sensitive_file");
-            // Several files share the install's last second.
-            let record = pnpm::written(&root.join(".package-lock.json"))?;
-            let written = pnpm::written(&root.join(&e.relative))?;
-            ensure!(written <= record, "later_writes");
+            ensure!(e.mtime <= end, "later_writes");
         }
         if e.directory || caches.iter().any(|dir| e.relative.starts_with(dir)) {
             continue;

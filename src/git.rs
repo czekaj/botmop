@@ -42,6 +42,12 @@ fn command(dir: &Path) -> Command {
             "core.untrackedCache=false",
             "-c",
             "core.splitIndex=false",
+            // A project can have Git compare less of what it noted about each
+            // file. An edit that keeps the size and time then looks like none.
+            "-c",
+            "core.checkStat=default",
+            "-c",
+            "core.trustctime=true",
             "-c",
             "submodule.recurse=false",
             "-c",
@@ -100,18 +106,26 @@ fn excludes_file(dir: &Path) -> Result<OsString> {
 }
 /// Snapshot the refs once. An unfetched origin still rules out local main.
 pub fn tips(repo: &Path) -> Result<String> {
+    tips_by(repo, None)
+}
+fn tips_by(repo: &Path, until: Option<Instant>) -> Result<String> {
+    let run = |repo: &Path, args: &[&str]| run_by(repo, args, until);
     let format = "--format=%(refname) %(objectname) %(symref)";
     let mut listed = run(
         repo,
         &["for-each-ref", format, "refs/heads", "refs/remotes"],
     )?;
     // for-each-ref silently omits a dangling symbolic ref.
-    if let Ok(target) = run(repo, &["symbolic-ref", "-q", "refs/remotes/origin/HEAD"]) {
-        ensure!(
+    match run(repo, &["symbolic-ref", "-q", "refs/remotes/origin/HEAD"]) {
+        Ok(target) => ensure!(
             origin_head(&listed)
                 .is_some_and(|name| target.trim() == format!("refs/remotes/origin/{name}")),
             "Missing or changed origin default branch"
-        );
+        ),
+        // Git had no time to answer, so there may well be one.
+        Err(e) if until.is_some_and(|until| until <= Instant::now()) => return Err(e),
+        // Most projects without an origin have none.
+        Err(_) => {}
     }
     if !listed
         .lines()
@@ -168,6 +182,23 @@ fn origin_head(listed: &str) -> Option<&str> {
 }
 pub(crate) fn run(dir: &Path, args: &[&str]) -> Result<String> {
     finish(command(dir), dir, args)
+}
+/// The same, only until then when there is a limit.
+fn run_by(dir: &Path, args: &[&str], until: Option<Instant>) -> Result<String> {
+    let mut c = command(dir);
+    c.arg("--literal-pathspecs").args(args);
+    let printed = printed_by(c, until);
+    let printed =
+        printed.with_context(|| format!("git {} failed in {}", args[0], dir.display()))?;
+    Ok(String::from_utf8(printed)?)
+}
+fn printed_by(mut c: Command, until: Option<Instant>) -> Result<Vec<u8>> {
+    let Some(until) = until else {
+        let r = c.output().context("could not start Git")?;
+        ensure!(r.status.success(), "git failed");
+        return Ok(r.stdout);
+    };
+    within(c, until)
 }
 /// Match the user's Git status for interactive checkout removal. Folder
 /// cleanup and scheduled removal still require the project's own rules.
@@ -564,7 +595,10 @@ fn owner(path: &Path, admin: &Path) -> Result<Owner> {
 }
 
 fn records(repo: &Path) -> Result<Vec<String>> {
-    let raw = run(repo, &["worktree", "list", "--porcelain", "-z"])?;
+    records_by(repo, None)
+}
+fn records_by(repo: &Path, until: Option<Instant>) -> Result<Vec<String>> {
+    let raw = run_by(repo, &["worktree", "list", "--porcelain", "-z"], until)?;
     let mut records = raw.split("\0\0").filter(|s| !s.is_empty());
     let main = records.next().context("no primary checkout")?;
     ensure!(
@@ -580,19 +614,49 @@ pub fn list(repo: &Path) -> Result<impl Iterator<Item = Result<Tree>> + '_> {
 }
 /// Inspect only the worktrees whose path matches.
 fn matching(repo: &Path, test: impl Fn(&Path) -> bool) -> Result<Vec<Tree>> {
-    let path = |r: &str| {
-        Some(PathBuf::from(
-            r.split('\0').next()?.strip_prefix("worktree ")?,
-        ))
-    };
+    let path = |r: &str| field(r, "worktree ").map(PathBuf::from);
     Ok(records(repo)?
         .iter()
         .filter(|r| path(r).is_some_and(|p| test(&p)))
         .filter_map(|r| parse(repo, r).ok())
         .collect())
 }
+fn field<'a>(record: &'a str, key: &str) -> Option<&'a str> {
+    record.split('\0').find_map(|line| line.strip_prefix(key))
+}
+/// The commit and branch of each worktree of a project, by its path.
+pub struct Heads(BTreeMap<PathBuf, (String, Option<String>)>);
+impl Heads {
+    pub fn read(repo: &Path) -> Result<Self> {
+        Self::read_by(repo, None)
+    }
+    fn read_by(repo: &Path, until: Option<Instant>) -> Result<Self> {
+        let read = |record: &String| {
+            let head = field(record, "HEAD ")?.to_owned();
+            let branch = field(record, "branch refs/heads/").map(str::to_owned);
+            Some((field(record, "worktree ")?.into(), (head, branch)))
+        };
+        let records = records_by(repo, until)?;
+        Ok(Self(records.iter().filter_map(read).collect()))
+    }
+    /// The same worktree on the commit and branch it has here.
+    pub fn tree(&self, tree: &Tree) -> Option<Tree> {
+        let (head, branch) = self.0.get(&tree.path)?.clone();
+        Some(Tree {
+            head,
+            branch,
+            ..tree.clone()
+        })
+    }
+}
+/// Where the worktrees and branches of a project were at one time.
+pub struct Listing {
+    repo: PathBuf,
+    heads: Heads,
+    tips: String,
+}
 fn parse(repo: &Path, record: &str) -> Result<Tree> {
-    let field = |key: &str| record.split('\0').find_map(|line| line.strip_prefix(key));
+    let field = |key: &str| field(record, key);
     let path = PathBuf::from(field("worktree ").context("missing worktree path")?);
     ensure!(
         disk::valid_path(&path) && path != repo && !repo.starts_with(&path),
@@ -612,7 +676,7 @@ fn parse(repo: &Path, record: &str) -> Result<Tree> {
         "foreign or relative Git registration"
     );
     let admin_id = disk::identity(&admin)?;
-    let repo_id = disk::identity(&common)?;
+    let repo_id = disk::identity(&common)?.numbers();
     let back = String::from_utf8(disk::read(&admin.join("gitdir"), 8192)?)?;
     ensure!(
         Path::new(back.trim_end_matches('\n')) == path.join(".git") && primary(&path)? == repo,
@@ -658,12 +722,21 @@ impl Tree {
         format!("W{}", crate::id(self.admin.as_os_str().as_encoded_bytes()))
     }
     /// Tells the worktree apart from any other, also after it moved. Another
-    /// one at the same path has the same `id`, but not this.
+    /// one at the same path has the same `id`, but not this. Linux can give
+    /// the next one the same folder numbers, and then only `same` tells.
     pub fn itself(&self) -> Result<String> {
         Ok(crate::id(&serde_json::to_vec(&(
-            &self.admin_id,
-            &self.root_id,
+            self.admin_id.numbers(),
+            self.root_id.numbers(),
         ))?))
+    }
+    /// As versions up to 0.3.20 noted it, for digests that outlast an update.
+    pub fn numbered(&self) -> Self {
+        Self {
+            admin_id: self.admin_id.numbers(),
+            root_id: self.root_id.numbers(),
+            ..self.clone()
+        }
     }
     /// Whether this is the same worktree, also after a commit or on another
     /// branch.
@@ -1086,15 +1159,37 @@ type Comparison = (usize, usize, Option<Landed>);
 
 /// A single private file for interactive scans. Only the comparison of two
 /// immutable commits is reusable. Re-read branch names and remote copies.
-#[derive(Default)]
 pub struct Comparisons {
     refs: Mutex<BTreeMap<PathBuf, Refs>>,
     previous: BTreeMap<String, Comparison>,
     seen: Mutex<BTreeMap<String, Comparison>>,
+    /// How long Git may take to list a project's branches, and then to count
+    /// and name one worktree's commits.
+    patience: Duration,
+}
+impl Default for Comparisons {
+    fn default() -> Self {
+        Self {
+            refs: Mutex::default(),
+            previous: BTreeMap::new(),
+            seen: Mutex::default(),
+            patience: Self::PATIENCE,
+        }
+    }
 }
 
 impl Comparisons {
     const FILE: &str = "comparisons.json";
+    /// Counting takes a few seconds in the largest projects, and longer on a
+    /// busy disk. Git that takes longer than this is stuck, such as on a
+    /// network drive that is gone.
+    pub const PATIENCE: Duration = Duration::from_secs(60);
+
+    /// Give up on Git after another time than usual.
+    pub fn patient(mut self, patience: Duration) -> Self {
+        self.patience = patience;
+        self
+    }
 
     pub fn load(dir: &Path) -> Self {
         let previous = disk::read(&dir.join(Self::FILE), 1024 * 1024)
@@ -1117,6 +1212,29 @@ impl Comparisons {
         }
     }
 
+    /// List a project's worktrees and branches as they are now. `renew` makes
+    /// the next answers go by it.
+    ///
+    /// The worktrees come first. A commit that is made between the two
+    /// listings is then on its branch in the second one, and the branch
+    /// decides.
+    pub fn list(&self, repo: &Path) -> Result<Listing> {
+        let until = Some(Instant::now() + self.patience);
+        Ok(Listing {
+            repo: repo.into(),
+            heads: Heads::read_by(repo, until)?,
+            tips: tips_by(repo, until)?,
+        })
+    }
+    /// Go by this listing from now on.
+    pub fn renew(&self, new: Listing) -> Result<Heads> {
+        self.refs
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Git scan interrupted"))?
+            .insert(new.repo, Arc::new(OnceLock::from(Some(new.tips))));
+        Ok(new.heads)
+    }
+
     pub fn history(&self, tree: &Tree) -> Result<Option<History>> {
         // Resolve a repository once per scan, outside the map lock so
         // unrelated repositories can still be read in parallel.
@@ -1128,7 +1246,7 @@ impl Comparisons {
             .or_default()
             .clone();
         let listed = refs
-            .get_or_init(|| tips(&tree.repo).ok())
+            .get_or_init(|| tips_by(&tree.repo, Some(Instant::now() + self.patience)).ok())
             .as_deref()
             .context("Cannot read Git branches")?;
         tree.compare(listed, Some(self))
@@ -1178,12 +1296,16 @@ impl Tree {
                 );
                 (cache, blake3::hash(key.as_bytes()).to_hex().to_string())
             });
-        let (ahead, behind, landed) = match cached
-            .as_ref()
-            .and_then(|(cache, key)| cache.previous.get(key))
-        {
-            Some(&answer) => answer,
-            None => self.compare_commits(&tip)?,
+        // A final check has no limit, so a slow disk never decides whether a
+        // worktree can go.
+        let until = cache.map(|cache| Instant::now() + cache.patience);
+        let known = cached.as_ref().and_then(|(cache, key)| {
+            let seen = cache.seen.lock().ok()?.get(key).copied();
+            seen.or_else(|| cache.previous.get(key).copied())
+        });
+        let (ahead, behind, landed) = match known {
+            Some(answer) => answer,
+            None => self.compare_commits(&tip, until)?,
         };
         if let Some((cache, key)) = cached
             && (ahead == 0 || landed.is_some())
@@ -1194,7 +1316,7 @@ impl Tree {
         let commits = if ahead == 0 {
             vec![]
         } else {
-            self.commits(&tip)?
+            self.commits(&tip, until)?
         };
         let held = match landed {
             Some(Landed::Missing) => self.held(&tip, listed),
@@ -1212,12 +1334,10 @@ impl Tree {
             held,
         }))
     }
-    fn compare_commits(&self, tip: &str) -> Result<Comparison> {
+    fn compare_commits(&self, tip: &str, until: Option<Instant>) -> Result<Comparison> {
         let range = format!("{tip}...{}", self.head);
-        let counts = run(
-            &self.repo,
-            &["rev-list", "--left-right", "--count", &range, "--"],
-        )?;
+        let count = ["rev-list", "--left-right", "--count", &range, "--"];
+        let counts = run_by(&self.repo, &count, until)?;
         let (behind, ahead) = counts
             .trim()
             .split_once('\t')
@@ -1231,18 +1351,16 @@ impl Tree {
         Ok((ahead, behind, landed))
     }
 
-    fn commits(&self, tip: &str) -> Result<Vec<Commit>> {
+    fn commits(&self, tip: &str, until: Option<Instant>) -> Result<Vec<Commit>> {
         // A project's own settings could make Git start a signature checker.
-        let log = command(&self.repo)
-            .args(["--literal-pathspecs", "log", "-z", "--no-show-signature"])
+        let mut log = command(&self.repo);
+        log.args(["--literal-pathspecs", "log", "-z", "--no-show-signature"])
             .arg(format!("--max-count={}", History::LISTED))
             .arg("--format=%h%x1f%ct%x1f%s")
             .arg(format!("{tip}..{}", self.head))
-            .arg("--")
-            .output()
-            .context("could not start Git")?;
-        ensure!(log.status.success(), "git log failed");
-        let log = String::from_utf8_lossy(&log.stdout);
+            .arg("--");
+        let log = printed_by(log, until).context("git log failed")?;
+        let log = String::from_utf8_lossy(&log);
         let commits: Vec<Commit> = log
             .split_terminator('\0')
             .filter_map(|record| {
@@ -1295,11 +1413,30 @@ impl Tree {
         let mut only = command(&self.repo);
         only.args(["rev-list", "--count", "--stdin", &self.head]);
         only.arg(format!("^{base}")).arg("--");
-        let commits = known.iter().filter_map(|line| line.split(' ').nth(1));
-        let others: String = commits.map(|commit| format!("^{commit}\n")).collect();
+        let named = known.iter().filter_map(|line| {
+            let mut words = line.strip_prefix("refs/remotes/")?.split(' ');
+            Some((words.next()?, words.next()?, words.next()?))
+        });
+        let mut named: Vec<_> = named.collect();
+        let others = named.iter().map(|(_, commit, _)| format!("^{commit}\n"));
+        let others: String = others.collect();
         let only = fed(only, others.into_bytes(), until).ok()?;
         let only: usize = String::from_utf8_lossy(&only).trim().parse().ok()?;
-        (only > 0).then_some(Held::Here(only))
+        if only > 0 {
+            return Some(Held::Here(only));
+        }
+        // The listed branches hold every commit, so one of them holds the
+        // newest. A fetch removed or moved it since. Its listed commit still
+        // tells which one it was.
+        named.retain(|(_, _, other)| other.is_empty());
+        named.sort_by_key(|(_, commit, _)| *commit != self.head);
+        let holds = |commit: &str| {
+            let mut c = command(&self.repo);
+            c.args(["merge-base", "--is-ancestor", &self.head, commit]);
+            commit == self.head || within(c, until).is_ok()
+        };
+        let (name, ..) = named.iter().find(|(_, commit, _)| holds(commit))?;
+        Some(Held::Remote(crate::safe(name)))
     }
     /// Where this worktree's own commits stand on `base`. Like `history`,
     /// this only reads and stays out of the worktree. Nothing when it can't
@@ -1585,13 +1722,17 @@ impl Tree {
                 name.args(["patch-id", "--stable"]).stdin(out);
                 within(name, until)
             });
-        // Stop the first program when the second one gave up, and wait for it
-        // either way.
-        if ids.is_err() {
-            let _ = patch.kill();
-        }
+        // Stop the first program when the second one gave up. As in `answer`,
+        // nobody waits for it then.
+        let ids = match ids {
+            Ok(ids) => ids,
+            Err(e) => {
+                let _ = patch.kill();
+                std::thread::spawn(move || patch.wait());
+                return Err(e);
+            }
+        };
         let printed = patch.wait()?.success();
-        let ids = ids?;
         ensure!(printed, "git could not print the patch");
         Ok(String::from_utf8_lossy(&ids)
             .lines()
@@ -1803,11 +1944,15 @@ fn answer(mut child: std::process::Child, until: Instant) -> Result<Vec<u8>> {
         let _ = tx.send(out.read_to_end(&mut printed).map(|_| printed));
     });
     let printed = rx.recv_timeout(until.saturating_duration_since(Instant::now()));
-    if printed.is_err() {
+    let Ok(printed) = printed else {
         let _ = child.kill();
-    }
+        // A program that waits for a disk can't end before that answers, so
+        // nobody waits for it here.
+        std::thread::spawn(move || child.wait());
+        anyhow::bail!("Git took too long");
+    };
     let ended = child.wait()?;
-    let printed = printed.context("Git took too long")??;
+    let printed = printed?;
     ensure!(ended.success(), "git failed");
     Ok(printed)
 }

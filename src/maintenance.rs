@@ -133,7 +133,8 @@ fn commit_delta(j: &mut Journal, i: usize, before: u64, now: u64) -> Result<()> 
         .map(|after| after as i64 - before as i64);
     j.mark(i, Phase::Removed, now)
 }
-fn check_target(j: &mut Journal, target: &Target, p: &dyn Host, now: u64) -> Result<()> {
+/// Returns the target as this look found it.
+fn check_target(j: &mut Journal, target: &Target, p: &dyn Host, now: u64) -> Result<Target> {
     let t = &target.tree;
     ensure!(j.data.held(t).is_none(), "paused or protected");
     ensure!(t.refresh()? == *t, "worktree changed");
@@ -143,9 +144,12 @@ fn check_target(j: &mut Journal, target: &Target, p: &dyn Host, now: u64) -> Res
     );
     t.check()?;
     let found = j.apart(|_| inventory::assess(t, &target.rel, target.kind, target.bytes))?;
-    ensure!(found?.0 == *target, "target changed");
+    let (found, _) = found?;
+    ensure!(found == *target, "target changed");
+    target.informed(&found)?;
     let a = check_idle(j, p, t, &target.path())?;
-    no_chat_since(&a.chats, &t.path, &t.path, now)
+    no_chat_since(&a.chats, &t.path, &t.path, now)?;
+    Ok(found)
 }
 fn clean_one(
     j: &mut Journal,
@@ -155,7 +159,7 @@ fn clean_one(
     now: u64,
     stopping: &dyn Fn() -> bool,
 ) -> Result<Option<String>> {
-    check_target(j, target, p, now)?;
+    let found = check_target(j, target, p, now)?;
     let t = &target.tree;
     let original = target.path();
     // Read every file while the folder is still in place. One that can't be
@@ -192,8 +196,10 @@ fn clean_one(
         remade: None,
         awake: None,
         wanted: false,
+        version: None,
         left: None,
         bytes: None,
+        unsure: found.unsure().then_some(found.rel).into_iter().collect(),
     })?;
     let [before, after] = disk::move_unique(
         &original,
@@ -399,7 +405,15 @@ fn clean_all(
                     } else {
                         ("Removed", Fate::Removed)
                     };
-                    messages.push(format!("{id}  {what} {}", t.path().display()));
+                    // The Trash still has all of its files.
+                    let gone = j
+                        .data
+                        .receipts
+                        .last()
+                        .filter(|_| method == Method::Permanent);
+                    let unsure = gone.and_then(|r| unconfirmed(&r.unsure));
+                    let unsure = unsure.map_or(String::new(), |text| format!(" · {text}"));
+                    messages.push(format!("{id}  {what} {}{unsure}", t.path().display()));
                     turn.end(fate);
                 }
                 // Stopped before this folder moved, so it counts as left.
@@ -456,9 +470,11 @@ pub fn queue(
         j.data.queue.retain(|x| x.target.path() != target.path());
         j.data.queue.push(Pending {
             method,
+            unsure: target.unsure(),
             target,
             days,
             created: now,
+            version: Some(crate::journal::VERSION.into()),
         });
     }
     j.save()
@@ -467,9 +483,15 @@ fn queued(j: &mut Journal, p: &dyn Host, now: u64, out: &mut Run) -> Result<()> 
     let log = &mut out.log;
     let mut ready: BTreeMap<(u64, Method), Vec<Pending>> = BTreeMap::new();
     let mut again = vec![];
-    for item in j.data.queue.clone() {
+    for mut item in j.data.queue.clone() {
+        item.target.note = item.unsure.then_some(crate::artifact::pnpm::UNSURE);
         let t = &item.target;
         let path = t.path();
+        let waits = (item.created..item.created + DAY).contains(&now);
+        if waits && item.known().is_err() {
+            again.push(item);
+            continue;
+        }
         let check = |state: &State| -> Result<String> {
             ensure!(now >= item.created && now - item.created < DAY, "expired");
             ensure!(t.tree.refresh()? == t.tree, "worktree changed");
@@ -490,6 +512,7 @@ fn queued(j: &mut Journal, p: &dyn Host, now: u64, out: &mut Run) -> Result<()> 
                 .iter()
                 .find(|o| o.target.as_ref() == Some(t))
                 .context("folder changed since approval")?;
+            output.target.iter().try_for_each(|now| t.informed(now))?;
             Ok(output.reason.clone())
         };
         let found = j.apart(check)?;
@@ -790,6 +813,8 @@ struct Ready {
     /// What the check saw of its files, to compare with the next look.
     seen: String,
     generated: BTreeMap<PathBuf, String>,
+    /// Those of them that can hold a file that pnpm's store couldn't confirm.
+    unsure: Vec<PathBuf>,
     bytes: Option<u64>,
     size: Size,
     /// When something last used it.
@@ -801,7 +826,7 @@ fn stage_checkout(
     rule: &Rule,
     ready: Ready,
     ctx: &Contexts<'_>,
-) -> Result<String> {
+) -> Result<usize> {
     j.on(None, |j| stage_this(j, t, rule, ready, ctx))
 }
 /// Read every file in full and look for the merge. Both take a while, and
@@ -835,12 +860,13 @@ fn stage_this(
     rule: &Rule,
     ready: Ready,
     ctx: &Contexts<'_>,
-) -> Result<String> {
+) -> Result<usize> {
     let now = ctx.now;
     let Ready {
         proof,
         seen,
         generated,
+        unsure,
         bytes,
         ..
     } = ready;
@@ -892,6 +918,7 @@ fn stage_this(
         now,
     )?;
     j.data.receipts[i].bytes = bytes;
+    j.data.receipts[i].unsure = unsure;
     j.save()?;
     let id = j.data.receipts[i].id.clone();
     let current = git::lookup(&t.repo, &j.stage(&id))?;
@@ -918,7 +945,7 @@ fn stage_this(
     let at = ctx.processes.now(now);
     j.data.receipts[i].awake = Some(ctx.processes.awake(at));
     j.mark(i, Phase::Staged, at)?;
-    Ok(id)
+    Ok(i)
 }
 
 /// An interactive removal never enters the scheduled queue. If interrupted,
@@ -1143,8 +1170,10 @@ fn move_checkout(j: &mut Journal, t: &Tree, mut retirement: Retirement, now: u64
         remade: None,
         awake: None,
         wanted: false,
+        version: None,
         left: None,
         bytes: None,
+        unsure: vec![],
     })?;
     git::run(&t.repo, &["update-ref", &name, &t.head, ""])?;
     reference(t, &name)?;
@@ -1377,11 +1406,21 @@ fn removable(row: &inventory::Row) -> Result<()> {
     }
     Ok(())
 }
-/// The build and package folders here that passed their check.
-fn verified(row: inventory::Row) -> BTreeMap<PathBuf, String> {
+/// The build and package folders here that passed their check, and the installs
+/// among them that can hold a file that pnpm's store couldn't confirm.
+fn verified(row: inventory::Row) -> (BTreeMap<PathBuf, String>, Vec<PathBuf>) {
     let ready = row.outputs.into_iter().filter(|o| o.reason == "ready");
-    let targets = ready.filter_map(|o| o.target);
-    targets.map(|t| (t.rel, t.digest)).collect()
+    let targets: Vec<_> = ready.filter_map(|o| o.target).collect();
+    let unsure = targets.iter().filter(|t| t.unsure());
+    let unsure = unsure.map(|t| t.rel.clone()).collect();
+    let all = targets.into_iter().map(|t| (t.rel, t.digest));
+    (all.collect(), unsure)
+}
+/// The line for a worktree that is in its undo hour from now on.
+fn staged(r: &Receipt) -> String {
+    let (id, path) = (&r.id, r.tree.path.display());
+    let unsure = unconfirmed(&r.unsure).map_or(String::new(), |text| format!(" · {text}"));
+    format!("{id}  Staged {path}{unsure} · undo with botmop restore {id}")
 }
 fn run_rule(
     j: &mut Journal,
@@ -1447,8 +1486,9 @@ fn run_rule(
                         "{key}-{}",
                         crate::id(item.path.as_os_str().as_encoded_bytes())
                     );
-                    let fingerprint =
-                        crate::id(&serde_json::to_vec(&(target.approved(), row.usage.latest))?);
+                    let noted = target.numbered();
+                    let noted = serde_json::to_vec(&(noted.approved(), row.usage.latest))?;
+                    let fingerprint = crate::id(&noted);
                     keys.insert(path_key.clone());
                     if observe(&mut j.data.watches, path_key, &fingerprint, now, wait)
                         && row.usage.latest <= now.saturating_sub(wait)
@@ -1493,6 +1533,7 @@ fn run_rule(
                 }
             };
             let mut generated = BTreeMap::new();
+            let mut unsure = vec![];
             let mut bytes = None;
             let mut size = Size::default();
             let mut latest = 0;
@@ -1512,14 +1553,15 @@ fn run_rule(
                 }
                 bytes = Some(row.usage.estimate());
                 size = Size::from(&row.usage);
-                generated = verified(row);
+                (generated, unsure) = verified(row);
             }
             let look = |_: &State| -> Result<(String, Proof)> {
                 let digest = read_files(t, t.owner, &generated, rule, Reading::Full)?.digest;
                 Ok((digest, merge_proof(t, rule, ctx.provider, now, None)?))
             };
             let (digest, proof) = j.apart(look)??;
-            let mut seen = serde_json::to_vec(&(t, &proof.evidence, &digest, &generated))?;
+            let noted = (t.numbered(), &proof.evidence, &digest, &generated);
+            let mut seen = serde_json::to_vec(&noted)?;
             if let Some(at) = activity.chats.used(&t.path) {
                 seen.extend(at.to_le_bytes());
             }
@@ -1556,16 +1598,14 @@ fn run_rule(
                     proof,
                     seen: digest,
                     generated,
+                    unsure,
                     bytes,
                     size,
                     latest,
                 };
                 j.settle()?;
-                let id = stage_checkout(j, t, rule, ready, ctx)?;
-                log.push(format!(
-                    "{id}  Staged {} · undo with botmop restore {id}",
-                    t.path.display()
-                ));
+                let i = stage_checkout(j, t, rule, ready, ctx)?;
+                log.push(staged(&j.data.receipts[i]));
             }
         }
     }
@@ -1739,6 +1779,9 @@ pub fn check(j: &mut Journal, p: &dyn Host, provider: &dyn Provider, now: u64) -
     for i in 0..j.data.receipts.len() {
         j.make_way()?;
         let r = &j.data.receipts[i];
+        if r.known().is_err() {
+            continue;
+        }
         // Restoring a copy needs the commit too.
         if disk::vacant(&copies::folder(&j.dir, &r.id))
             && let Err(e) = expire_reference(r, now)
@@ -1993,12 +2036,10 @@ pub fn discard(j: &mut Journal, id: &str, p: &dyn Host, now: u64) -> Result<()> 
         }
         // Another worktree in that place isn't the one that this was about.
         let there = r.in_place() || (r.output.is_some() && r.untouched(&j.dir));
-        let phase = if there {
-            Phase::Restored
-        } else {
-            Phase::Removed
+        return match there {
+            true => returned(j, i, now),
+            false => j.mark(i, Phase::Removed, now),
         };
-        return j.mark(i, phase, now);
     }
     if asked {
         j.save()?;
@@ -2043,13 +2084,13 @@ fn discard_left(j: &mut Journal, i: usize, p: &dyn Host, now: u64) -> Result<()>
     };
     progress::step(Doing::Compare);
     let rest = disk::manifest(&staged).with_context(refused)?;
-    // Only a pnpm install holds links that leave it, and its check said where
-    // each one went when the folder was chosen.
+    // Only a pnpm install holds links that leave it, and files that its store
+    // has too. Its check said where each one went when the folder was chosen.
     let inside = |e: &disk::Entry| {
         let to = e.link.as_ref();
         to.is_none_or(|to| disk::resolve(&e.relative, to).is_some())
     };
-    if target.kind != Kind::Npm && !rest.entries.iter().all(inside) {
+    if target.kind != Kind::Npm && !(rest.whole() && rest.entries.iter().all(inside)) {
         bail!(refused())
     }
     let before = disk::settled(&j.dir)?;
@@ -2059,11 +2100,13 @@ fn discard_left(j: &mut Journal, i: usize, p: &dyn Host, now: u64) -> Result<()>
     disk::discard(&staged, &rest, &mut || j.make_way())?;
     commit_delta(j, i, before, now)
 }
+/// Find what a person asks to bring back or to finish.
 fn position(j: &Journal, id: &str) -> Result<usize> {
     let mut receipts = j.data.receipts.iter();
-    receipts
-        .position(|r| r.id == id)
-        .context("receipt not found")
+    let i = receipts.position(|r| r.id == id);
+    let i = i.context("receipt not found")?;
+    j.data.receipts[i].known()?;
+    Ok(i)
 }
 /// What came back, and what couldn't.
 #[derive(Debug, Default, PartialEq)]
@@ -2078,6 +2121,9 @@ pub struct Back {
     pub lost: Vec<PathBuf>,
     /// Other caches may have begun to go too.
     pub caches: bool,
+    /// The installs that went, or had begun to, that can have held a file that
+    /// pnpm's store couldn't confirm.
+    pub unsure: Vec<PathBuf>,
 }
 /// Put something back where it was, because a person asks for it. Botmop keeps
 /// it from then on. A whole worktree gets the local files that Botmop copied
@@ -2123,6 +2169,7 @@ pub fn restore(j: &mut Journal, id: &str, now: u64) -> Result<Back> {
     if back.branch.is_none() {
         (back.lost, back.caches) = lost(&r);
     }
+    back.unsure.clone_from(&j.data.receipts[i].unsure);
     Ok(back)
 }
 /// The build and package folders that a cleanup had begun to delete, once what
@@ -2161,6 +2208,17 @@ pub fn begun(lost: &[PathBuf], caches: bool) -> Option<String> {
     }
     (!lost.is_empty()).then(|| policy::list(&lost))
 }
+/// Say which installs can hold a file that pnpm's store couldn't confirm, if
+/// there are any. Such a file may be someone's own.
+pub fn unconfirmed(installs: &[PathBuf]) -> Option<String> {
+    let all = begun(installs, false)?;
+    Some(format!("pnpm's store couldn't confirm every file in {all}"))
+}
+/// The same about installs that are gone.
+pub fn missing(installs: &[PathBuf]) -> Option<String> {
+    let text = unconfirmed(installs)?;
+    Some(format!("{text}, so files you added there don't come back"))
+}
 /// The branch of a worktree that Botmop makes again.
 fn recovered(id: &str) -> String {
     format!("botmop/recover-{id}")
@@ -2183,7 +2241,7 @@ enum Came {
     /// With so many local files from the copy.
     Now(usize),
     /// It was there already, in this worktree.
-    Before(Tree),
+    Before(Box<Tree>),
 }
 fn put_in_place(j: &mut Journal, i: usize, now: u64) -> Result<Came> {
     j.usable()?;
@@ -2200,6 +2258,16 @@ fn put_in_place(j: &mut Journal, i: usize, now: u64) -> Result<Came> {
         Err(e) => Fate::stays(e),
     });
     result
+}
+/// Note that something is back in its place.
+fn returned(j: &mut Journal, i: usize, now: u64) -> Result<()> {
+    let r = &mut j.data.receipts[i];
+    if !r.unsure.is_empty() {
+        // Only an install that went is still worth a note.
+        let (gone, again) = (lost(r).0, r.remade.is_some());
+        r.unsure.retain(|rel| again || gone.contains(rel));
+    }
+    j.mark(i, Phase::Restored, now)
 }
 fn recover(j: &mut Journal, i: usize, r: &Receipt, now: u64) -> Result<Came> {
     let id = &r.id;
@@ -2225,7 +2293,7 @@ fn recover(j: &mut Journal, i: usize, r: &Receipt, now: u64) -> Result<Came> {
         return local_files(j, id, &r.tree, from).map(Came::Now);
     }
     if r.phase == Phase::Restored {
-        return still_back(r).map(Came::Before);
+        return still_back(r).map(|there| Came::Before(there.into()));
     }
     bring_back(j, i, now)?;
     if !kept {
@@ -2248,7 +2316,7 @@ fn recover(j: &mut Journal, i: usize, r: &Receipt, now: u64) -> Result<Came> {
         copies::renew(&j.dir, id, now)?;
     }
     if j.data.receipts[i].pending() {
-        j.mark(i, Phase::Restored, now)?;
+        returned(j, i, now)?;
     }
     Ok(Came::Now(files))
 }
@@ -2335,7 +2403,7 @@ fn bring_back(j: &mut Journal, i: usize, now: u64) -> Result<()> {
         if !unasked(&r) {
             j.data.pins.insert(r.tree.id());
         }
-        return j.mark(i, Phase::Restored, now);
+        return returned(j, i, now);
     }
     // Git may have made the worktree again before Botmop could note that.
     if r.output.is_none()
@@ -2560,5 +2628,5 @@ fn back(
         // long it takes until all of them are back or a person decides.
         return j.save();
     }
-    j.mark(i, Phase::Restored, now)
+    returned(j, i, now)
 }

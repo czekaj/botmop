@@ -144,12 +144,14 @@ impl Wizard {
     }
 }
 
+/// The lines of a review, and when to look again while some can still change.
+pub(super) type Body<'a> = &'a mut dyn FnMut() -> (Vec<String>, Option<Duration>);
 pub(super) fn review(
     ui: &mut Ui,
     title: &str,
     phrase: &str,
     summary: &str,
-    body: &[String],
+    body: Body,
     // The steps of the cleanup this review ends, when it ends one.
     steps: Option<&[&str]>,
 ) -> Result<Decision<()>> {
@@ -159,7 +161,8 @@ pub(super) fn review(
     let mut last = 0;
     let mut invalid = false;
     loop {
-        let key = ui.key(|f, r, t| {
+        let (body, wait) = body();
+        let key = ui.turn(wait, &mut |f, r, t| {
             let head = match steps {
                 Some(steps) => tabs(t, steps, steps.len() - 1),
                 None => Line::from(span("Review", t.muted)),
@@ -221,6 +224,9 @@ pub(super) fn review(
                 ],
             )
         })?;
+        let Some(key) = key else {
+            continue;
+        };
         if !matches!(key, Key::Char(_)) && move_by(key, &mut offset, last + 1, 6) {
             continue;
         }
@@ -253,8 +259,9 @@ impl Wizard {
         summary: &str,
         body: &[String],
     ) -> Result<bool> {
+        let mut body = || (body.to_vec(), None);
         Ok(matches!(
-            review(&mut self.ui, title, phrase, summary, body, None)?,
+            review(&mut self.ui, title, phrase, summary, &mut body, None)?,
             Next(())
         ))
     }

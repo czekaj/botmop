@@ -4,6 +4,10 @@ A useful contribution can be as small as a reproducible case where a cache was h
 
 For potential data loss, use the [private reporting instructions](SECURITY.md).
 
+## Questions
+
+Ask in a [GitHub issue](https://github.com/czekaj/botmop/issues/new). If it is about a worktree, include what `botmop explain <ID>` prints for it, with examples in place of private paths and names.
+
 ## Local development
 
 **Botmop deletes folders. Run it and its tests only in a container, never on your own computer.** Use any Docker-compatible tool, such as OrbStack or Docker Desktop.
@@ -67,11 +71,15 @@ The check runs a Wrangler dry run. The local server serves only `site/`.
 
 Check both install methods and both demo outcomes with a keyboard and on a narrow screen. Keep the demo on sample data. The site bundles its fonts and artwork and needs no build step.
 
+## Versions
+
+Until version 1.0: when the middle number goes up (0.3.20 to 0.4.0), a command, an option or a JSON field may have a new name or be gone, and the changelog says which. When only the last number goes up (0.3.20 to 0.3.21), every command, option and JSON field keeps its name and stays.
+
 ## Releasing a version
 
 Every pull request into `main` ships a release. Include the version change in the same PR. Leave the merge to the maintainer.
 
-1. Increase the patch version in `Cargo.toml` by one. For a minor or major release, increase that number by one and reset the smaller numbers to zero.
+1. Increase the patch version in `Cargo.toml` by one. For a minor or major release, increase that number by one and reset the smaller numbers to zero. [Versions](#versions) says what a patch release may not change.
 2. Run `cargo check` and commit the updated `Cargo.lock`.
 3. Add a `## X.Y.Z` section to `CHANGELOG.md` with the changes users will see.
 
@@ -80,6 +88,12 @@ The Release check compares the version with the base branch, reads the release n
 After the merge, GitHub repeats the checks, tags the commit and publishes the downloads with their checksums. It then updates the formula in [czekaj/homebrew-tap](https://github.com/czekaj/homebrew-tap) and installs the new version from there. To change the formula, edit `scripts/formula.sh`, because each release replaces the published copy. If only that last step fails, run the **Release** workflow by hand on `main`.
 
 The Apple silicon download isn't run before a release for now. GitHub has few Apple silicon Macs and cancels a job that waits 15 minutes for one, which stopped a release until someone ran the job again. An Intel Mac checks that download's signature and that it is built for Apple silicon.
+
+## Dependency updates
+
+On the first day of each month, Dependabot opens up to three pull requests: one for the Rust packages, one for the GitHub Actions and one for the npm tools that build the [sample projects](tests/real). The maintainer adds the version and changelog to each, because its merge ships a release too. New npm versions change what the test container downloads, so they merge only after the maintainer approves them.
+
+`rust-version` in `Cargo.toml` is the oldest Rust that Botmop supports. A check compiles Botmop with it. When an update needs a newer one, raise that number and say so in the changelog.
 
 ## Adding an output format
 

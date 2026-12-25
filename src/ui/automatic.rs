@@ -14,7 +14,7 @@ use botmop::{
     git::{Owner, Tree},
     inventory::Row,
     job::{Job, Kind},
-    journal::{self, Auto, Journal, Project, Receipt, Waiting},
+    journal::{self, Auto, Journal, Phase, Project, Receipt, Waiting},
     maintenance::{self, Back, Goes, Looked, Step},
     policy::{self, DAY},
     progress::{self as work, Progress, Size, State},
@@ -1591,9 +1591,17 @@ impl On {
             table(f, inside(body, 1, 0), t, Some(self.index), lines);
         }
         if history {
-            let text = summary(waiting);
+            let chosen = aside.iter().chain(&removed).nth(self.index);
+            let unsure = chosen.and_then(|r| match r.phase {
+                Phase::Removed => maintenance::missing(&r.unsure),
+                _ => maintenance::unconfirmed(&r.unsure),
+            });
+            let (text, style) = match unsure {
+                Some(text) => (safe(&text), t.wait),
+                None => (summary(waiting), t.muted),
+            };
             let y = area.height.saturating_sub(2 + gap);
-            f.render_widget(span(fit(&text, area.width.into()), t.muted), row(area, y));
+            f.render_widget(span(fit(&text, area.width.into()), style), row(area, y));
         } else if let Some(w) = waiting.get(self.index)
             && gap > 0
         {

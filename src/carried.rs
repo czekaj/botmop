@@ -54,7 +54,7 @@ fn recorded(mut found: Manifest) -> Result<Manifest> {
     let seen: Vec<_> = found
         .entries
         .iter()
-        .map(|e| (&e.relative, &e.identity, e.mtime, &e.link, &e.digest))
+        .map(|e| (&e.relative, &e.identity, e.mtime.0, &e.link, &e.digest))
         .collect();
     found.digest = crate::id(&serde_json::to_vec(&seen)?);
     Ok(found)
@@ -107,13 +107,15 @@ pub fn ignored(
             );
             let link = m.is_symlink().then(|| disk::read_link(e.path()));
             let link = link.transpose()?;
-            disk::trace(&mut outline, false, rel, &m, link.as_ref())?;
+            disk::trace(&mut outline, false, rel, &m, link.as_ref(), false)?;
             found.entries.push(Entry {
                 relative: rel.into(),
                 directory: m.is_dir(),
                 link,
                 shared: false,
-                mtime: m.mtime(),
+                outside: false,
+                size: m.len(),
+                mtime: disk::written(&m),
                 digest: String::new(),
                 identity: (&m).into(),
             });
@@ -173,13 +175,15 @@ pub fn finder(
             }
             progress::expect(text.len() as u64);
             progress::read(text.len() as u64);
-            disk::trace(&mut outline, false, rel, &m, None)?;
+            disk::trace(&mut outline, false, rel, &m, None, false)?;
             left.push(Entry {
                 relative: rel.into(),
                 directory: false,
                 link: None,
                 shared: false,
-                mtime: m.mtime(),
+                outside: false,
+                size: m.len(),
+                mtime: disk::written(&m),
                 digest: blake3::hash(&text).to_hex().to_string(),
                 identity: (&m).into(),
             });
@@ -244,7 +248,9 @@ fn entry(t: &Tree, rel: &Path) -> Option<Entry> {
         directory: m.is_dir(),
         link,
         shared: false,
-        mtime: m.mtime(),
+        outside: false,
+        size: m.len(),
+        mtime: disk::written(&m),
         identity: (&m).into(),
         digest,
     })

@@ -113,7 +113,7 @@ On first use, press Space to clear **Save as my default** if you want to choose 
 
 Read the full paths, then type `TRASH` or `CLEAN` as shown. The review expires after 15 minutes. Botmop rechecks each folder before moving it.
 
-The review flags unmerged commits and any Git checks still running. The cleanup removes only the listed folders.
+The review names each worktree with unmerged commits, each one Git is still checking and each one whose commits Botmop couldn’t read. It opens right away, reads the commits as they are now and fills in the answers as Git gives them. Until then, a warning from the scan stays, with a note that Botmop is checking for newer commits. When Git can’t say what is new since the scan, the review names the worktrees that this goes for. Git gets a minute to list a project’s branches and another to count a worktree’s commits. The cleanup removes only the listed folders.
 
 The list shows how far each folder is and what became of it. Press `q` or Ctrl-C to stop a cleanup. Botmop finishes a folder it has already moved and leaves the others as they were.
 
@@ -141,7 +141,7 @@ The plan lists the largest eligible folders on one volume until the estimate rea
 
 ## Installs
 
-The cleanup screen says how many [npm and pnpm packages and Playwright browsers](safety.md#supported-outputs) it found and how much space they hold. Press `i` to check them. The ones that pass join the list, selected, and replace the caches inside them. If you had unselected one of those caches, your choices stay as they are: the install joins unselected beside them, because cleaning it removes the cache too. Selecting it takes them along. Playwright browsers inside npm packages that join this way get a row of their own.
+The cleanup screen says how many [npm and pnpm packages and Playwright browsers](safety.md#supported-outputs) it found and how much space they hold. Press `i` to check them. The ones that pass join the list, selected, and replace the caches inside them. If you had unselected one of those caches, your choices stay as they are: the install joins unselected beside them, because cleaning it removes the cache too. Selecting it takes them along. Unselect an install, and the folders it replaced come back as you had them. Playwright browsers inside npm packages that join this way get a row of their own.
 
 To check and select them from the start, add `--downloads`.
 

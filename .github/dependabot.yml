@@ -1,0 +1,54 @@
+# Updates arrive once a month, in one pull request for each kind. Each merge
+# publishes a release, so the maintainer adds the version and the changelog.
+# CONTRIBUTING.md describes this.
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: monthly
+    # Also the packages that Botmop's own packages use.
+    allow:
+      - dependency-type: all
+    groups:
+      rust-packages:
+        patterns: ["*"]
+    commit-message:
+      prefix: build
+      include: scope
+    # Each release changes Cargo.lock. Without this, each one would also make
+    # Dependabot push again, and every push starts all checks and a review.
+    rebase-strategy: disabled
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      github-actions:
+        patterns: ["*"]
+    commit-message:
+      prefix: build
+      include: scope
+    rebase-strategy: disabled
+
+  # The tools that build the sample projects in the test container. The
+  # maintainer approves these versions before they merge.
+  - package-ecosystem: npm
+    directories:
+      - /tests/real/app
+      - /tests/real/docs
+      - /tests/real/offline
+      - /tests/real/pnpm
+    schedule:
+      interval: monthly
+    # Not a tool, only something to install. The pnpm tests name its version.
+    ignore:
+      - dependency-name: vue
+    groups:
+      sample-projects:
+        patterns: ["*"]
+    commit-message:
+      prefix: build
+      include: scope
+    rebase-strategy: disabled

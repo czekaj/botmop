@@ -76,6 +76,18 @@ struct Item {
     group: Option<u32>,
     content: Content,
 }
+/// A worktree's folder and the one Git has for it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct Folders {
+    root: disk::Identity,
+    admin: disk::Identity,
+}
+impl Folders {
+    fn of(t: &Tree) -> Self {
+        let (root, admin) = (t.root_id.clone(), t.admin_id.clone());
+        Self { root, admin }
+    }
+}
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Saved {
     /// When it was made, or when a restore last began to use it. `UNDECIDED` from
@@ -87,6 +99,13 @@ pub struct Saved {
     /// The worktree that a restore made from the commit, which gets the files.
     #[serde(default)]
     restored: Option<String>,
+    /// The folders of those two. They also say when each was made, which
+    /// tells apart two worktrees that got the same numbers one after another.
+    /// Versions up to 0.3.20 didn't note them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    worktree_at: Option<Folders>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    restored_at: Option<Folders>,
     /// Folders that a restore which stopped partway made, whose own settings
     /// would refuse new files. The restore that finishes gives them those.
     #[serde(default)]
@@ -99,6 +118,12 @@ impl Saved {
     /// Whether this waits for a person, without any time limit.
     pub fn undecided(&self) -> bool {
         self.at == UNDECIDED
+    }
+    /// Whether the files are of this worktree.
+    fn from(&self, t: &Tree) -> Result<bool> {
+        let there = Folders::of(t);
+        let same = self.worktree_at.as_ref().is_none_or(|at| *at == there);
+        Ok(same && self.worktree == t.itself()?)
     }
     /// Whether a restore named the worktree that gets the files.
     pub fn handed(&self) -> bool {
@@ -155,7 +180,7 @@ pub fn of(dir: &Path, r: &Receipt) -> Result<Option<Saved>> {
     let Some(saved) = load(dir, &r.id)? else {
         return Ok(None);
     };
-    Ok((saved.worktree == r.tree.itself()?).then_some(saved))
+    Ok(saved.from(&r.tree)?.then_some(saved))
 }
 /// Whether a worktree came back without all of its local files. Their copy goes
 /// once they're all back, so one that is there or can't be read says so.
@@ -312,7 +337,7 @@ fn copy(
     // this worktree still has. Any other copy may be the last one.
     if let Some(left) = load(dir, id)? {
         ensure!(
-            left.worktree == worktree,
+            left.from(t)?,
             "{} has a copy from another worktree. Move it somewhere else first",
             to.display()
         );
@@ -370,7 +395,9 @@ fn copy(
     let mut saved = Saved {
         at: now,
         worktree,
+        worktree_at: Some(Folders::of(t)),
         restored: None,
+        restored_at: None,
         made: vec![],
         around,
         items,
@@ -511,7 +538,16 @@ fn fits(saved: &Saved, limit: u64) -> Result<()> {
     let biggest = disk::Identity {
         dev: u64::MAX,
         ino: u64::MAX,
+        born: None,
     };
+    let at = disk::Identity {
+        born: Some((i64::MIN, i64::MIN)),
+        ..biggest.clone()
+    };
+    grown.restored_at = Some(Folders {
+        root: at.clone(),
+        admin: at,
+    });
     let folders = saved
         .items
         .iter()
@@ -534,6 +570,7 @@ fn fits(saved: &Saved, limit: u64) -> Result<()> {
 pub fn hand_to(dir: &Path, id: &str, removed: &Tree, to: &Tree, now: u64) -> Result<()> {
     let (mut saved, recipient) = recipient(dir, id, removed, to)?;
     (saved.at, saved.restored) = (now, Some(recipient));
+    saved.restored_at = Some(Folders::of(to));
     keep(&folder(dir, id), RECORD, &saved)
 }
 /// As `hand_to`, for a worktree that Botmop just made in its private storage.
@@ -541,24 +578,20 @@ pub fn hand_to(dir: &Path, id: &str, removed: &Tree, to: &Tree, now: u64) -> Res
 /// one that someone moved or deleted.
 pub fn hand_to_new(dir: &Path, id: &str, removed: &Tree, to: &Tree, now: u64) -> Result<()> {
     let mut saved = load(dir, id)?.context("the copy is gone")?;
-    ensure!(
-        saved.worktree == removed.itself()?,
-        "the copy is of another worktree"
-    );
+    ensure!(saved.from(removed)?, "the copy is of another worktree");
     (saved.at, saved.restored) = (now, Some(to.itself()?));
+    saved.restored_at = Some(Folders::of(to));
     keep(&folder(dir, id), RECORD, &saved)
 }
 /// The copy and the name `hand_to` gives it, when that worktree may get it.
 /// Nothing changes.
 pub fn recipient(dir: &Path, id: &str, removed: &Tree, to: &Tree) -> Result<(Saved, String)> {
     let saved = load(dir, id)?.context("the copy is gone")?;
+    ensure!(saved.from(removed)?, "the copy is of another worktree");
+    let (recipient, there) = (to.itself()?, Folders::of(to));
+    let same = saved.restored_at.as_ref().is_none_or(|at| *at == there);
     ensure!(
-        saved.worktree == removed.itself()?,
-        "the copy is of another worktree"
-    );
-    let recipient = to.itself()?;
-    ensure!(
-        saved.restored.as_ref().is_none_or(|was| *was == recipient),
+        same && saved.restored.as_ref().is_none_or(|was| *was == recipient),
         "{} isn't the worktree Botmop restored. Its local files are in {}",
         to.path.display(),
         folder(dir, id).display()
@@ -823,7 +856,9 @@ pub fn remove(dir: &Path, id: &str) -> Result<()> {
     if disk::vacant(&folder) {
         return Ok(());
     }
-    disk::discard(&folder, &disk::manifest(&folder)?, &mut || Ok(()))
+    let copy = disk::manifest(&folder)?;
+    ensure!(copy.whole(), "unsafe entry in manifest");
+    disk::discard(&folder, &copy, &mut || Ok(()))
 }
 /// Delete the copies that are past the limit. One for a cleanup that hasn't
 /// finished stays until a person decides what to do about it.
@@ -858,7 +893,8 @@ pub(crate) fn expire_one(
         Ok(Some(saved)) => r.tree.itself().map_or(true, |o| o == saved.worktree),
         _ => true,
     };
-    if !old || receipts.iter().any(|r| r.id == id && r.pending() && own(r)) {
+    let open = |r: &Receipt| r.pending() || r.known().is_err();
+    if !old || receipts.iter().any(|r| r.id == id && open(r) && own(r)) {
         return None;
     }
     Some(match remove(dir, id) {
@@ -883,16 +919,27 @@ mod tests {
             at: 0,
             worktree: crate::id(b"removed"),
             restored: None,
+            worktree_at: None,
+            restored_at: None,
             made: vec![],
             around: vec![],
             items: (0..20).map(folder).collect(),
         };
+        let made = |n: u64| disk::Identity {
+            dev: n,
+            ino: n,
+            born: Some((i64::MIN, i64::MIN)),
+        };
         let grown = |n: u64| Saved {
             restored: Some(crate::id(b"restored")),
+            restored_at: Some(Folders {
+                root: made(n),
+                admin: made(n),
+            }),
             made: (saved.items.iter())
                 .map(|i| Made {
                     path: i.path.clone(),
-                    folder: disk::Identity { dev: n, ino: n },
+                    folder: made(n).numbers(),
                 })
                 .collect(),
             ..saved.clone()
@@ -937,6 +984,8 @@ mod tests {
             at: 0,
             worktree: crate::id(b"removed"),
             restored: Some(crate::id(b"restored")),
+            worktree_at: None,
+            restored_at: None,
             made: vec![],
             around: vec![],
             items: items.map(item).into(),

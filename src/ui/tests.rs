@@ -290,6 +290,7 @@ fn shared_space_counts_only_when_every_copy_is_selected() {
             kind: Kind::Build,
             digest: String::new(),
             review: None,
+            note: None,
             parent_id: Default::default(),
             root_id: Default::default(),
             bytes: output.usage.estimate(),
@@ -750,6 +751,7 @@ fn folder(row: &Row, path: &str, kind: Kind, bytes: u64, reason: &str) -> Output
         kind,
         digest: String::new(),
         review: None,
+        note: None,
         parent_id: Default::default(),
         root_id: Default::default(),
         bytes,
@@ -946,8 +948,8 @@ fn the_review_names_unmerged_work_before_the_folders() {
         (first.tree.id(), line.to_owned()),
         ("W-not-chosen".to_owned(), "another worktree".to_owned()),
     ]);
-    let (phrase, lines) = cleanup::outline(&ready, &[], &unmerged, Method::Permanent, false);
-    assert_eq!(phrase, "CLEAN");
+    let lines = cleanup::outline(&ready, &[], &unmerged, Method::Permanent, false);
+    assert_eq!(cleanup::phrase(Method::Permanent), "CLEAN");
     // Each worktree is named once, ahead of everything else, and only when
     // one of its folders is in the cleanup.
     assert_eq!(lines[0], "Branch checks at review time");
@@ -961,7 +963,8 @@ fn the_review_names_unmerged_work_before_the_folders() {
 
     // With the work merged, the review starts with the folders.
     let none = Default::default();
-    let (phrase, lines) = cleanup::outline(&ready[2..], &ready[..1], &none, Method::Trash, true);
+    let lines = cleanup::outline(&ready[2..], &ready[..1], &none, Method::Trash, true);
+    let phrase = cleanup::phrase(Method::Trash);
     assert_eq!((phrase, lines[0].as_str()), ("TRASH", "Can clean now"));
     assert!(!lines.iter().any(|l| l.contains("Branch checks")));
     assert!(
@@ -1097,14 +1100,6 @@ fn installs_are_offered_on_the_cleanup_screen_and_join_it_when_asked_for() {
         !after.contains("Vite cache") && !after.contains(" i installs"),
         "{after}"
     );
-
-    // The person unselected the cache, and the install would remove it after
-    // all. So their choices stay as they are: the install joins unselected,
-    // beside the folders inside it, and its row says why.
-    let mut kept = cleanup::Folders::new(&targets, &[], row.offers(), true);
-    let cache = |item: &&mut cleanup::Item| item.target.rel.ends_with(".vite");
-    kept.items.iter_mut().find(cache).unwrap().selected = false;
-    kept.add(vec![passed.target.clone().map(Ok)]);
     let state = |kept: &cleanup::Folders| -> Vec<_> {
         let row = |item: &cleanup::Item| (item.target.rel.clone(), item.selected);
         kept.items.iter().map(row).collect()
@@ -1113,6 +1108,45 @@ fn installs_are_offered_on_the_cleanup_screen_and_join_it_when_asked_for() {
         let row = |(rel, selected): &(&str, bool)| (std::path::PathBuf::from(rel), *selected);
         rows.iter().map(row).collect()
     };
+    // Unselecting it brings the cache back, still selected. Selecting it
+    // again takes the cache along again, and the total has it once.
+    both.index = 1;
+    both.toggle();
+    let apart = rows(&[
+        ("dist", true),
+        ("node_modules", false),
+        ("node_modules/.vite", true),
+    ]);
+    assert_eq!((state(&both), both.index), (apart, 1));
+    let view = draw(&both, 100);
+    for text in [
+        "5.00 MB selected   ·   2 of 3 folders",
+        "Vite cache",
+        "↻ Reinstalling may require downloads and scripts.",
+    ] {
+        assert!(view.contains(text), "lost {text} in {view}");
+    }
+    assert!(!view.contains("not selected"), "{view}");
+    both.toggle();
+    let together = rows(&[("dist", true), ("node_modules", true)]);
+    assert_eq!((state(&both), both.index), (together, 1));
+    assert!(draw(&both, 100).contains("85.0 MB selected   ·   2 of 2 folders"));
+
+    // What its check couldn't tell comes first.
+    let mut noted = passed.target.clone().unwrap();
+    noted.note = Some("The store couldn't confirm every file. Reinstalling may need downloads.");
+    let picker = cleanup::Folders::new(&[noted], &[], vec![], false);
+    let view = draw(&picker, 100);
+    let words = "↻ The store couldn't confirm every file. Reinstalling may need downloads.";
+    assert!(view.contains(words), "{view}");
+
+    // The person unselected the cache, and the install would remove it after
+    // all. So their choices stay as they are: the install joins unselected,
+    // beside the folders inside it, and its row says why.
+    let mut kept = cleanup::Folders::new(&targets, &[], row.offers(), true);
+    let cache = |item: &&mut cleanup::Item| item.target.rel.ends_with(".vite");
+    kept.items.iter_mut().find(cache).unwrap().selected = false;
+    kept.add(vec![passed.target.clone().map(Ok)]);
     let beside = rows(&[
         ("dist", true),
         ("node_modules/.vite", false),
@@ -1153,6 +1187,23 @@ fn installs_are_offered_on_the_cleanup_screen_and_join_it_when_asked_for() {
         !chosen.contains("not selected") && !chosen.contains("Vite cache"),
         "{chosen}"
     );
+    // Unselecting it brings the cache back the way they had left it. The
+    // install is unselected because they said so, so the note stays away.
+    kept.toggle();
+    let back = rows(&[
+        ("dist", true),
+        ("node_modules", false),
+        ("node_modules/.vite", false),
+    ]);
+    assert_eq!((state(&kept), kept.index), (back, 1));
+    let view = draw(&kept, 100);
+    for text in [
+        "3.00 MB selected   ·   1 of 3 folders",
+        "□ Holds a folder you unselected. Selecting this removes that folder too.",
+    ] {
+        assert!(view.contains(text), "lost {text} in {view}");
+    }
+    assert!(!view.contains("1 not selected"), "{view}");
     // Selecting every row does the same.
     let mut every = cleanup::Folders::new(&targets, &[], row.offers(), true);
     every.items.iter_mut().find(cache).unwrap().selected = false;
@@ -1166,6 +1217,14 @@ fn installs_are_offered_on_the_cleanup_screen_and_join_it_when_asked_for() {
         rows(&[("dist", true), ("node_modules", true)])
     );
     assert_eq!(every.index, 1);
+    // Unselecting every row unselects the ones that come back too.
+    every.all(false);
+    let none = rows(&[
+        ("dist", false),
+        ("node_modules", false),
+        ("node_modules/.vite", false),
+    ]);
+    assert_eq!((state(&every), every.index), (none, 1));
 
     // A check that was stopped leaves the install on offer.
     folders.add(vec![None]);
@@ -1223,6 +1282,14 @@ fn an_install_inside_another_is_counted_and_chosen_once() {
         let target = folder(&row, path, kind, bytes, "ready").target;
         target.map(Ok)
     };
+    let state = |kept: &cleanup::Folders| -> Vec<_> {
+        let row = |item: &cleanup::Item| (item.target.rel.clone(), item.selected);
+        kept.items.iter().map(row).collect()
+    };
+    let rows = |rows: &[(&str, bool)]| -> Vec<_> {
+        let row = |(rel, selected): &(&str, bool)| (std::path::PathBuf::from(rel), *selected);
+        rows.iter().map(row).collect()
+    };
     let packages = || passed("node_modules", Kind::Npm, 132_000_000);
     let inner = || passed(browsers, Kind::Browsers, 50_000_000);
 
@@ -1234,6 +1301,29 @@ fn an_install_inside_another_is_counted_and_chosen_once() {
         assert!(view.contains(text), "lost {text} in {view}");
     }
     assert!(!view.contains("Browsers"), "{view}");
+    // Without the packages, the browsers are on offer again.
+    both.index = 1;
+    both.toggle();
+    let apart = rows(&[("dist", true), ("node_modules", false)]);
+    assert_eq!(state(&both), apart);
+    let view = draw(&both);
+    for text in [
+        "3.00 MB selected   ·   1 of 2 folders",
+        "↻ 1 install  ·  up to 50.0 MB",
+        " i installs",
+    ] {
+        assert!(view.contains(text), "lost {text} in {view}");
+    }
+    // They join in a row of their own, which goes and comes back with the
+    // packages.
+    both.add(vec![inner()]);
+    let apart = rows(&[("dist", true), ("node_modules", false), (browsers, true)]);
+    assert_eq!(state(&both), apart);
+    both.toggle();
+    assert!(draw(&both).contains("135 MB selected   ·   2 of 2 folders"));
+    both.toggle();
+    assert_eq!((state(&both), both.index), (apart, 1));
+    assert!(draw(&both).contains("53.0 MB selected   ·   2 of 3 folders"));
 
     // The packages fail: the browsers still stand by themselves.
     let mut child = new();
@@ -1287,14 +1377,6 @@ fn an_install_inside_another_is_counted_and_chosen_once() {
         kept.items.iter_mut().find(cache).unwrap().selected = false;
         kept
     };
-    let state = |kept: &cleanup::Folders| -> Vec<_> {
-        let row = |item: &cleanup::Item| (item.target.rel.clone(), item.selected);
-        kept.items.iter().map(row).collect()
-    };
-    let rows = |rows: &[(&str, bool)]| -> Vec<_> {
-        let row = |(rel, selected): &(&str, bool)| (std::path::PathBuf::from(rel), *selected);
-        rows.iter().map(row).collect()
-    };
     let mut apart = kept();
     apart.add(vec![packages(), inner()]);
     assert_eq!(
@@ -1318,6 +1400,18 @@ fn an_install_inside_another_is_counted_and_chosen_once() {
         state(&apart),
         rows(&[("dist", true), ("node_modules", true)])
     );
+    // Unselecting them brings both back, each the way it was.
+    apart.toggle();
+    assert_eq!(
+        state(&apart),
+        rows(&[
+            ("dist", true),
+            ("node_modules", false),
+            ("node_modules/.vite", false),
+            (browsers, true),
+        ])
+    );
+    assert!(draw(&apart).contains("53.0 MB selected   ·   2 of 4 folders"));
     // Browsers whose check was stopped stay on offer beside unselected
     // packages, and go with the packages once those are selected.
     let mut stopped = kept();

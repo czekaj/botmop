@@ -690,7 +690,7 @@ pub(crate) fn worktree(
     if let Err(e) = checked {
         reasons.push(policy::code(&e));
     }
-    let mut hash = blake3::Hasher::new();
+    let mut stamp = disk::CheckoutStamp::default();
     let uid = disk::uid();
     let mut owned = true;
     // The folders Botmop cleans that the walk is inside, and those of them
@@ -742,14 +742,18 @@ pub(crate) fn worktree(
         }
         let changed = if m.is_dir() {
             state.changed(&m)
+        } else if disk::stored(rel, &m) {
+            m.mtime().max(0) as u64
         } else {
             disk::latest(&m)
         };
         latest = latest.max(changed);
         owned &= m.uid() == uid;
-        disk::stamp_entry(&mut hash, rel, &m);
+        stamp.add(rel, &m);
         visit(p, rel, &m, changed);
     }
+    let (stamp, changed) = stamp.end();
+    latest = latest.max(changed);
     // Where the walk's own reasons end, among the worktree's.
     let walked = reasons.len();
     for name in ["HEAD", "index", "logs/HEAD", "gitdir"] {
@@ -789,12 +793,7 @@ pub(crate) fn worktree(
         }
     }
     reasons.dedup();
-    Ok((
-        reasons,
-        latest,
-        whole.then(|| hash.finalize().to_hex().to_string()),
-        checked,
-    ))
+    Ok((reasons, latest, whole.then_some(stamp), checked))
 }
 /// What the walk already found out about the folders it had to check, so a
 /// scan doesn't check them a second time.
@@ -1001,8 +1000,9 @@ fn assessed(
             tree: t.clone(),
             rel: rel.to_owned(),
             kind,
+            note: m.note,
             digest: m.outline,
-            parent_id: disk::identity(root.parent().unwrap())?,
+            parent_id: disk::identity(root.parent().unwrap())?.numbers(),
             root_id: disk::identity(&root)?,
             bytes,
             copies: Copies::default(),
@@ -1097,6 +1097,7 @@ mod tests {
             bytes: 10,
             digest: String::new(),
             review: Some("Extra file".into()),
+            note: None,
             root_id: Default::default(),
             parent_id: Default::default(),
             copies: review.usage.copies.clone(),

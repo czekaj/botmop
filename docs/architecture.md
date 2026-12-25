@@ -48,9 +48,9 @@ GitHub PR or local merge ─── merged rule only ─────────�
 
 ## Live results
 
-The browser combines disk measurements with Git comparisons as they arrive. Each repository gets one snapshot of its branch tips per scan. The browser can reuse comparisons from `comparisons.json` when the version, repository and both commits match. The file stores counts and merge results. It cannot authorize a deletion.
+The browser combines disk measurements with Git comparisons as they arrive. Each repository gets one snapshot of its branch tips per scan, and a new one when a cleanup review opens. For that one Botmop lists the worktrees first and the branches second, so a commit made in between still counts. The browser can reuse comparisons from `comparisons.json` when the version, repository and both commits match. The file stores counts and merge results. It cannot authorize a deletion.
 
-The list and [Projects chart](../src/ui/projects.rs) use the same state for each worktree. Shared blocks count once in the smallest group that contains all copies. Reviewing a batch freezes the selection while background checks continue.
+The list and [Projects chart](../src/ui/projects.rs) use the same state for each worktree. Shared blocks count once in the smallest group that contains all copies. Reviewing a batch freezes the selection while background checks continue, and the review shows each answer as it arrives. A Git command that takes longer than a minute there is stopped, so a repository on a disk that stopped answering is named as unread and the others still get their turn. The checks before a removal have no such limit.
 
 ## Progress
 
@@ -62,9 +62,11 @@ The record also carries the wish to stop. The work looks for it before each item
 
 ## From preview to removal
 
-The read-only scan uses local data. It checks several worktrees at a time and reports each one when its check ends, so the browser can list them before the scan is over. An approved folder is tied to the checkout, relative path, parent and directory identities, and an outline of the folder. The outline is a BLAKE3 hash of every entry’s name, inode, mode, size and times, including the change time that no program can set back. Building the outline uses metadata. Cleanup does, once before it moves the folder and once after, and the two readings have to agree. Rules identify the repository and worktree root by device and inode. A changed fingerprint restarts observation.
+The read-only scan uses local data. It checks several worktrees at a time and reports each one when its check ends, so the browser can list them before the scan is over. An approved folder is tied to the checkout, relative path, parent and directory identities, and an outline of the folder. The outline is a BLAKE3 hash of every entry’s name, inode, mode, size and times, including the change time that no program can set back. A file that also has a name outside the folder goes without its change time, because every new link to it moves that time. pnpm shares such files between checkouts on most Linux disks. Building the outline uses metadata. Cleanup does, once before it moves the folder and once after, and the two readings have to agree. Rules identify the repository and worktree root by device and inode. Linux can give a deleted folder’s inode number to the next one, so there Botmop also notes when a worktree’s folders and a cleaned folder were made, where the disk says so. A new folder with an old number then doesn’t pass for the one it replaced. A changed fingerprint restarts observation.
 
 Only one process can write the journal at a time. It syncs a temporary snapshot, replaces the journal atomically and syncs the directory. Recording intent before each move lets later commands detect interruptions without repeating a deletion.
+
+Each entry names the Botmop version that wrote it. An older Botmop can meet an entry about a folder type that it doesn’t know. It leaves that entry and any copy as they are, says which version wrote it, and goes on with the rest.
 
 **An undo doesn’t wait for a cleanup to end.** Three locks in the state directory make that safe. The system frees each one when its process ends, also after a crash.
 

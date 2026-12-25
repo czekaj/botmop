@@ -84,6 +84,10 @@ For folders, choose [macOS Trash or permanent deletion](docs/first-run.md#choose
 
 An agent can read `botmop scan --repo . --json` and explain where the space went. Botmop makes the cleanup decisions with repeatable checks. For example, if a build changes a file in `dist` after approval, Botmop skips that folder.
 
+## Questions
+
+Ask in a [GitHub issue](https://github.com/czekaj/botmop/issues/new). If it is about a worktree, include what `botmop explain <ID>` prints for it, with examples in place of private paths and names.
+
 ## Documentation
 
 - [Automatic cleanup](docs/automation.md)

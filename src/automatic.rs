@@ -1,7 +1,7 @@
 //! Automatic cleanup, as the screens and the commands both use it: what is
 //! written down about it, the list before a yes, and turning it on and off.
 use crate::commands::{ALLOW, scripts_allowed};
-use crate::console::{bytes, days, human_path, project};
+use crate::console::{bytes, days, human_path, name, project};
 use anyhow::{Context, Result, ensure};
 use botmop::{
     caller,
@@ -677,6 +677,20 @@ pub fn deletion(facts: &Facts, aside: &[&Receipt]) -> String {
             "{n} couldn't go back yet. The next run tries again."
         )),
     }
+    // Someone may want to look there while nothing is deleted.
+    let unsure = staged.iter().filter(|r| !r.unsure.is_empty());
+    let mut names: Vec<_> = unsure.map(|r| name(&r.tree)).collect();
+    if names.len() > 3 {
+        let more = names.len() - 2;
+        names.truncate(2);
+        names.push(format!("{more} more"));
+    }
+    if !names.is_empty() {
+        lines.push(format!(
+            "pnpm's store couldn't confirm every package file in {}.",
+            list(&names)
+        ));
+    }
     lines.join(" ")
 }
 /// Whether the run that is at work now deletes some of these.
@@ -696,23 +710,26 @@ pub fn came_back(name: &str, back: &Back, late: bool) -> String {
     if back.before {
         return format!("{name} is already back. Botmop keeps it from now on.");
     }
+    let unsure = maintenance::missing(&back.unsure);
+    let unsure = unsure.map_or(String::new(), |text| format!(" {text}."));
     if let Some(branch) = &back.branch {
         let again = "Install and build again.";
         return match late {
             true => format!(
-                "Too late for {name} as it was, because the cleanup had just deleted it. Botmop made it again from its last commit{files}, on branch {branch}. {again}"
+                "Too late for {name} as it was, because the cleanup had just deleted it. Botmop made it again from its last commit{files}, on branch {branch}. {again}{unsure}"
             ),
             false => format!(
-                "Brought back {name} from its last commit{files}, on branch {branch}. {again} Botmop keeps it from now on."
+                "Brought back {name} from its last commit{files}, on branch {branch}. {again} Botmop keeps it from now on.{unsure}"
             ),
         };
     }
     if let Some(lost) = maintenance::begun(&back.lost, back.caches) {
         return format!(
-            "Brought back {name}{files}, but the cleanup had begun to delete {lost}. Install and build again. Botmop keeps it from now on."
+            "Brought back {name}{files}, but the cleanup had begun to delete {lost}. Install and build again. Botmop keeps it from now on.{unsure}"
         );
     }
-    format!("Brought back {name}{files}. Botmop keeps it from now on.")
+    // A restore that goes on with local files doesn't know what went before.
+    format!("Brought back {name}{files}. Botmop keeps it from now on.{unsure}")
 }
 /// When `left` worktrees have their turn that a person stopped before that.
 pub fn rest(facts: &Facts, left: usize) -> Option<String> {
