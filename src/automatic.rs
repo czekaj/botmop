@@ -527,7 +527,8 @@ pub struct Off {
     pub held: Vec<String>,
     /// The line for cron, which only the person can delete.
     pub cron: Option<String>,
-    /// What it did about old hooks.
+    /// Builds and packages that are gone from what went back, and what it did
+    /// about old hooks.
     pub notes: Vec<String>,
 }
 impl Off {
@@ -578,17 +579,21 @@ pub fn turn_off(w: &World) -> Result<Off> {
     };
     let before = aside(&j);
     let cron = Job::load(&w.dir).filter(|job| job.kind == Kind::Cron);
-    let mut log = job::turn_off(&mut j, (w.now)(), &w.system)?;
+    let log = job::turn_off(&mut j, (w.now)(), &w.system)?;
     let left = aside(&j);
     // A worktree can also be back without all of its local files.
     let stays = ["  Held", "  Stopped partway"];
-    log.retain(|line| stays.iter().any(|word| line.contains(word)));
+    let stays = |line: &String| stays.iter().any(|word| line.contains(word));
+    let (held, mut notes): (Vec<_>, Vec<_>) = log.into_iter().partition(stays);
+    // One that went back can still miss builds and packages.
+    notes.retain(|line| line.contains(maintenance::BEGUN));
+    notes.extend(drop_hooks(w, &mut j));
     Ok(Off {
         back: before.saturating_sub(left),
         left,
-        held: log,
+        held,
         cron: cron.filter(|_| job::idle(&j.data)).map(|job| job.cron()),
-        notes: drop_hooks(w, &mut j),
+        notes,
     })
 }
 /// Whether an earlier setup left hooks that no rule needs.

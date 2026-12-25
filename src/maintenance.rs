@@ -21,7 +21,7 @@ use crate::{
     provider::Provider,
 };
 use anyhow::{Context, Result, bail, ensure};
-pub use auto::{Goes, Looked, Step, first, goes_on, hand_over, preview, put_back, turn_off};
+pub use auto::{BEGUN, Goes, Looked, Step, first, goes_on, hand_over, preview, put_back, turn_off};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
@@ -1883,13 +1883,16 @@ pub fn check(j: &mut Journal, p: &dyn Host, provider: &dyn Provider, now: u64) -
 }
 
 /// Whether a rule had begun to delete a worktree and stopped. Only builds,
-/// packages and files with a copy can be gone, so it can go back.
+/// packages and files with a copy can be gone, so it can go back. It can also
+/// be back in its place already, if Botmop stopped before it noted that.
 fn partway(dir: &Path, r: &Receipt) -> bool {
     let grant = r.retirement.as_ref().and_then(|r| r.grant.as_ref());
-    r.phase == Phase::Removing && grant.is_some() && !disk::vacant(&dir.join(&r.id))
+    let back = || r.tree.refresh().is_ok_and(|t| t.same(&r.tree));
+    let there = || !disk::vacant(&dir.join(&r.id)) || back();
+    r.phase == Phase::Removing && grant.is_some() && there()
 }
 /// Put such a worktree back and say so. Its rule counts the quiet days from the
-/// start again, and nothing keeps it for good.
+/// start again. Nothing keeps it for good once its local files are all back.
 fn give_back(j: &mut Journal, i: usize, why: Option<&anyhow::Error>, now: u64) -> Result<String> {
     let said = auto::undo(j, i, why, now);
     j.usable()?;

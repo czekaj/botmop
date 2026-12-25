@@ -896,9 +896,11 @@ impl Spot<'_> {
     fn stat(&self) -> rustix::io::Result<at::Stat> {
         at::statat(&self.dir, self.name, AtFlags::SYMLINK_NOFOLLOW)
     }
-    /// Which folder is there and its settings. Not a link to one, and not one
-    /// of another user.
-    fn folder(&self) -> Result<(Identity, u32, u32)> {
+    pub(crate) fn vacant(&self) -> bool {
+        self.stat().err() == Some(rustix::io::Errno::NOENT)
+    }
+    /// Which folder is there. Not a link to one, and not one of another user.
+    pub(crate) fn identity(&self) -> Result<Identity> {
         let m = self.stat()?;
         ensure!(
             at::FileType::from_raw_mode(m.st_mode).is_dir() && m.st_uid == uid(),
@@ -906,21 +908,8 @@ impl Spot<'_> {
         );
         // The types differ between systems.
         #[allow(clippy::unnecessary_cast)]
-        let (dev, ino, mode) = (m.st_dev as u64, m.st_ino as u64, m.st_mode as u32);
-        Ok((Identity { dev, ino }, mode & 0o7777, m.st_gid))
-    }
-    pub(crate) fn vacant(&self) -> bool {
-        self.stat().err() == Some(rustix::io::Errno::NOENT)
-    }
-    pub(crate) fn identity(&self) -> Result<Identity> {
-        Ok(self.folder()?.0)
-    }
-    /// The folder there, if only this user can open it, as in one that
-    /// `new_folder` just made.
-    pub(crate) fn private(&self) -> Result<Identity> {
-        let (which, mode, _) = self.folder()?;
-        ensure!(mode & 0o777 == 0o700, "others can open it");
-        Ok(which)
+        let (dev, ino) = (m.st_dev as u64, m.st_ino as u64);
+        Ok(Identity { dev, ino })
     }
     pub(crate) fn digest(&self) -> Result<String> {
         let file = regular(&self.dir, self.name)?;
@@ -931,13 +920,25 @@ impl Spot<'_> {
         link(&self.dir, self.name)
     }
     /// Make a folder that only this user can open. None when something else
-    /// made it first.
-    pub(crate) fn new_folder(&self) -> Result<Option<Identity>> {
-        match at::mkdirat(&self.dir, self.name, Mode::RWXU) {
-            Ok(()) => Ok(Some(self.identity()?)),
-            Err(rustix::io::Errno::EXIST) => Ok(None),
-            Err(e) => Err(e.into()),
+    /// made one here first. It's made in `scratch`, a private folder on the
+    /// same volume, and `note` hears which one it is before it's here.
+    pub(crate) fn new_folder(
+        &self,
+        scratch: &Path,
+        note: &mut dyn FnMut(&Identity) -> Result<()>,
+    ) -> Result<Option<Identity>> {
+        let private = Permissions::from_mode(0o700);
+        let mut made = tempfile::Builder::new();
+        let made = made.permissions(private).tempdir_in(scratch)?;
+        let which = identity(made.path())?;
+        note(&which)?;
+        let (own, name) = parent(made.path())?;
+        match at::renameat_with(&own, name, &self.dir, self.name, RenameFlags::NOREPLACE) {
+            Err(rustix::io::Errno::EXIST) => return Ok(None),
+            moved => moved?,
         }
+        let _ = made.keep();
+        Ok(Some(which))
     }
     pub(crate) fn new_link(&self, to: &Path) -> Result<()> {
         Ok(at::symlinkat(to, &self.dir, self.name)?)
@@ -962,60 +963,36 @@ impl Spot<'_> {
     /// place keeps its own. True once the disk has them, which `flush` then
     /// makes sure of.
     pub(crate) fn set_mode(&self, made: &Identity, mode: u32, group: Option<u32>) -> Result<bool> {
-        let open = match open_at(&self.dir, self.name) {
-            Ok(open) => open,
-            // A folder this user may write to but not read. The disk can't be
-            // told to keep what changed.
-            Err(e) if denied(&e) => {
-                ensure!(self.identity()? == *made, "another folder took its place");
-                let kept = group.is_some_and(|g| {
-                    let (group, flags) = (at::Gid::from_raw(g), AtFlags::SYMLINK_NOFOLLOW);
-                    at::chownat(&self.dir, self.name, None, Some(group), flags).is_ok()
-                });
-                self.chmod(shared(kept, mode))?;
-                return Ok(false);
-            }
-            Err(e) => return Err(e),
-        };
+        let open = reach(&self.dir, self.name)?;
         let m = open.metadata()?;
         ensure!(
             m.uid() == uid() && Identity::from(&m) == *made,
             "another folder took its place"
         );
-        let mode = shared(regroup(&open, group), mode);
-        open.set_permissions(Permissions::from_mode(mode))?;
+        allow(&open, shared(regroup(&open, group), mode))?;
         // It's still open, so this works also when the settings keep this user
         // from reading it.
-        at::fsync(&open)?;
-        Ok(true)
+        match at::fsync(&open) {
+            // Linux can't do that for a folder this user could never read.
+            Err(rustix::io::Errno::BADF) => Ok(false),
+            done => Ok(done.map(|()| true)?),
+        }
     }
     /// Take away any access to a folder that it didn't give before, and nothing
     /// else. This user keeps all of theirs, and another group gets none.
     pub(crate) fn narrow(&self, mode: u32, group: u32) -> Result<()> {
-        let (_, now, gid) = self.folder()?;
-        let gave = mode | 0o700;
-        let gave = if gid == group {
+        let open = reach(&self.dir, self.name)?;
+        let m = open.metadata()?;
+        ensure!(m.uid() == uid(), "the folder has another owner");
+        let (now, gave) = (m.mode() & 0o7777, mode | 0o700);
+        let gave = if m.gid() == group {
             gave
         } else {
             shared(false, gave)
         };
         let to = now & !(0o777 & !gave);
         if to != now {
-            self.chmod(to)?;
-        }
-        Ok(())
-    }
-    /// Change the settings of what is here. A link stays as it is, and so does
-    /// what it points to.
-    fn chmod(&self, mode: u32) -> Result<()> {
-        let name = std::ffi::CString::new(self.name.as_encoded_bytes())?;
-        let dir = std::os::fd::AsRawFd::as_raw_fd(&self.dir);
-        // SAFETY: the descriptor stays open and the name is NUL terminated for
-        // the whole call, which keeps neither.
-        let rc =
-            unsafe { libc::fchmodat(dir, name.as_ptr(), mode as _, libc::AT_SYMLINK_NOFOLLOW) };
-        if rc != 0 {
-            return Err(std::io::Error::last_os_error().into());
+            allow(&open, to)?;
         }
         Ok(())
     }
@@ -1054,7 +1031,28 @@ pub(crate) fn sync_soon(file: &File) -> Result<()> {
 }
 /// Give something restored the group it had. False when this user can't.
 fn regroup(open: &File, group: Option<u32>) -> bool {
-    group.is_some_and(|g| at::fchown(open, None, Some(at::Gid::from_raw(g))).is_ok())
+    let to = |g| Some(at::Gid::from_raw(g));
+    group.is_some_and(|g| match at::fchown(open, None, to(g)) {
+        Err(rustix::io::Errno::BADF) => at::chown(by_handle(open), None, to(g)).is_ok(),
+        done => done.is_ok(),
+    })
+}
+/// Change the settings of a folder that is held open, whatever is in its place
+/// by now.
+fn allow(open: &File, mode: u32) -> Result<()> {
+    let mode = Mode::from_raw_mode(mode as _);
+    match at::fchmod(open, mode) {
+        Err(rustix::io::Errno::BADF) => Ok(at::chmod(by_handle(open), mode)?),
+        done => Ok(done?),
+    }
+}
+/// Linux changes no settings through a handle that `reach` got for a folder
+/// this user may not read. It does through this name, which leads to what the
+/// handle holds and nowhere else. A newer call can do without it, but not on
+/// every Linux that Botmop runs on.
+fn by_handle(open: &File) -> PathBuf {
+    let fd = std::os::fd::AsRawFd::as_raw_fd(open);
+    format!("/proc/self/fd/{fd}").into()
 }
 /// Without its own group, no group may get what that one had. Its members
 /// then count as others, so others get only what both had.
@@ -1288,6 +1286,26 @@ mod tests {
         // It never gives more.
         narrow(0o777, gid);
         assert_eq!(access(), 0o700);
+
+        // The same for one that this user may not read.
+        let unread = |mode| fs::set_permissions(&folder, Permissions::from_mode(mode)).unwrap();
+        unread(0o311);
+        narrow(0o701, gid);
+        assert_eq!(access(), 0o301);
+        let config = above.at(Path::new("config")).unwrap();
+        let own = config.identity().unwrap();
+        config.set_mode(&own, 0o750, Some(gid)).unwrap();
+        assert_eq!(access(), 0o750);
+        unread(0o300);
+        config.set_mode(&own, 0o755, Some(u32::MAX - 7)).unwrap();
+        assert_eq!(access(), 0o705);
+        // Another folder in its place keeps its own.
+        let other = Identity {
+            ino: own.ino + 1,
+            ..own
+        };
+        assert!(config.set_mode(&other, 0o777, None).is_err());
+        assert_eq!(access(), 0o705);
     }
     #[test]
     #[allow(clippy::disallowed_methods)]

@@ -1771,7 +1771,8 @@ fn execute(cli: Cli) -> Result<()> {
                 for pin in &state.pins {
                     println!("Pinned  {pin}");
                 }
-                for path in state.sessions.keys() {
+                let open = state.sessions.iter().filter(|(_, open)| !open.is_empty());
+                for (path, _) in open {
                     // A worktree that no longer exists has nothing to clear.
                     if let Ok(t) = git::primary(path).and_then(|repo| git::lookup(&repo, path))
                         && state.active(&t)

@@ -50,14 +50,10 @@ struct Made {
 /// One line in the log of a restore. The record names every file in the copy, so
 /// writing it again for each new folder would take longer with each of them.
 #[derive(Debug, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum Note {
-    /// It's about to make this folder.
-    Making(PathBuf),
-    /// It made that one, which is this.
-    Made(disk::Identity),
-    /// Something else made that one first.
-    Other,
+struct Note {
+    path: PathBuf,
+    /// The folder about to go there. None once it couldn't.
+    folder: Option<disk::Identity>,
 }
 /// The worktree, or a folder Git has that holds what the copy has, with the
 /// access it gave. Git makes these again with its own settings.
@@ -598,7 +594,7 @@ fn replay(
     };
     still()?;
     let held = Held::open(root, into)?;
-    fold(dir, id, &mut saved, &held)?;
+    fold(dir, id, &mut saved)?;
     // Before any file is back, nobody may get further into the worktree than
     // the folders around the files let them before.
     for a in &saved.around {
@@ -656,7 +652,7 @@ fn replay(
         remove(dir, id)?;
     } else {
         // The next restore does this too, if it can't be done now.
-        fold(dir, id, &mut saved, &held).ok();
+        fold(dir, id, &mut saved).ok();
     }
     ended.map(|_| pass.back)
 }
@@ -705,17 +701,19 @@ impl Pass {
             };
             let same = match content {
                 Content::Folder if missing => {
-                    // Before it's made, so that a restore which stops right
-                    // after that still knows the folder as Botmop's.
-                    log.making(path)?;
-                    let made = place.new_folder()?;
-                    log.made(made.as_ref())?;
-                    match made {
-                        Some(folder) => own(folder),
-                        // Another program made it first. Then it has to be a
-                        // folder, and it stays as it is.
-                        None => self.other += usize::from(place.identity().is_err()),
+                    // The log has the folder before it's in its place, so a
+                    // restore that stops right after that still knows it as
+                    // Botmop's, and never takes another one for it.
+                    let made = place.new_folder(copy, &mut |which| log.add(path, Some(which)));
+                    if let Ok(Some(folder)) = made {
+                        own(folder);
+                        continue;
                     }
+                    log.add(path, None)?;
+                    made?;
+                    // Another program made it first. Then it has to be a
+                    // folder, and it stays as it is.
+                    self.other += usize::from(place.identity().is_err());
                     continue;
                 }
                 // That has to be a folder, and not a link to one. One that an
@@ -760,63 +758,37 @@ impl Log {
         let copy = copy.to_path_buf();
         Self { copy, file: None }
     }
-    /// The disk has this before the folder is there.
-    fn making(&mut self, path: &Path) -> Result<()> {
+    fn add(&mut self, path: &Path, folder: Option<&disk::Identity>) -> Result<()> {
         if self.file.is_none() {
             self.file = Some(disk::add_to(&self.copy.join(LOG))?);
             disk::sync_folder(&self.copy)?;
         }
-        self.add(&Note::Making(path.into()))?;
-        disk::sync_soon(self.file.as_ref().context("the log isn't open")?)
-    }
-    /// If this line is lost, the folder's owner and settings still tell.
-    fn made(&mut self, folder: Option<&disk::Identity>) -> Result<()> {
-        self.add(&folder.map_or(Note::Other, |f| Note::Made(f.clone())))
-    }
-    fn add(&mut self, note: &Note) -> Result<()> {
-        let mut line = serde_json::to_vec(note)?;
+        let (path, folder) = (path.into(), folder.cloned());
+        let mut line = serde_json::to_vec(&Note { path, folder })?;
         line.push(b'\n');
         let file = self.file.as_mut().context("the log isn't open")?;
-        Ok(file.write_all(&line)?)
+        file.write_all(&line)?;
+        disk::sync_soon(file)
     }
 }
 /// Bring the log of a restore that stopped into the record, once for all of its
 /// folders. The log goes when the record has them.
-fn fold(dir: &Path, id: &str, saved: &mut Saved, held: &Held) -> Result<()> {
+fn fold(dir: &Path, id: &str, saved: &mut Saved) -> Result<()> {
     let to = folder(dir, id);
     let log = to.join(LOG);
     if disk::vacant(&log) {
         return Ok(());
     }
-    let mut made = BTreeMap::new();
-    let mut last = None;
-    // A line that was cut off, or that the disk lost, says nothing. A folder
-    // without its note keeps the private settings it was made with.
-    let text = disk::read(&log, 2 * RECORD_LIMIT)?;
-    for line in text.split(|b| *b == b'\n') {
-        match (serde_json::from_slice(line), last.take()) {
-            (Ok(Note::Making(path)), _) => {
-                made.insert(path.clone(), None);
-                last = Some(path);
-            }
-            (Ok(Note::Made(folder)), Some(path)) => {
-                made.insert(path, Some(folder));
-            }
-            (Ok(Note::Other), Some(path)) => {
-                made.remove(&path);
-            }
-            _ => {}
-        }
-    }
     // One entry for each place, also when it was made again.
     let mut all: BTreeMap<_, _> = saved.made.drain(..).map(|m| (m.path, m.folder)).collect();
-    for (path, folder) in made {
-        // Botmop stopped before it could note which folder it made. It's the
-        // one there, if it still is as Botmop makes them.
-        let folder = folder.or_else(|| held.at(&path).ok()?.private().ok());
-        if let Some(folder) = folder {
-            all.insert(path, folder);
-        }
+    // A line that was cut off says nothing. Its folder never got to its place.
+    let text = disk::read(&log, 2 * RECORD_LIMIT)?;
+    let lines = text.split(|b| *b == b'\n');
+    for Note { path, folder } in lines.filter_map(|line| serde_json::from_slice(line).ok()) {
+        match folder {
+            Some(folder) => all.insert(path, folder),
+            None => all.remove(&path),
+        };
     }
     let entry = |(path, folder)| Made { path, folder };
     saved.made = all.into_iter().map(entry).collect();
@@ -877,7 +849,6 @@ pub(crate) fn expire_one(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn a_record_has_to_fit_once_restores_add_to_it() {
@@ -995,34 +966,63 @@ mod tests {
     #[test]
     #[allow(clippy::disallowed_methods)]
     fn a_folder_made_just_before_a_stop_gets_its_settings() {
-        // Botmop stopped after it made the folder and before it noted which one
-        // that is. Someone can have put another one there since, or a file.
-        for (left, expected) in [(0o700, 0o750), (0o755, 0o755)] {
-            let (_tmp, dir, root) = copy();
-            let mut log = Log::new(&folder(&dir, ID));
-            log.making(Path::new("data")).unwrap();
-            // The line about it was cut off too.
-            let cut = br#"{"made":{"dev":1,"#;
-            log.file.as_mut().unwrap().write_all(cut).unwrap();
-            let data = root.join("data");
-            disk::private_folder(&data).unwrap();
-            fs::set_permissions(&data, fs::Permissions::from_mode(left)).unwrap();
+        let (_tmp, dir, root) = copy();
+        let to = folder(&dir, ID);
+        let held = Held::open(&root, &disk::identity(&root).unwrap()).unwrap();
+        let mut log = Log::new(&to);
+        let data = Path::new("data");
+        let note = &mut |which: &_| {
+            // The log has it before it's in its place.
+            assert!(disk::vacant(&root.join(data)));
+            log.add(data, Some(which))
+        };
+        let made = held.at(data).unwrap().new_folder(&to, note).unwrap();
+        assert_eq!(made, Some(disk::identity(&root.join(data)).unwrap()));
+        assert_eq!(mode(&root.join(data)), 0o700);
+        // Botmop stopped there, in the middle of its next line.
+        let cut = br#"{"path":"data/empty","folder":{"dev":1,"#;
+        log.file.as_mut().unwrap().write_all(cut).unwrap();
 
-            assert_eq!(put_back(&dir, ID, &root).unwrap(), 3);
-            assert_eq!(mode(&data), expected);
-            assert!(data.join("app.sqlite").is_file());
-            assert!(disk::vacant(&folder(&dir, ID)));
-        }
+        assert_eq!(put_back(&dir, ID, &root).unwrap(), 3);
+        assert_eq!(mode(&root.join(data)), 0o750);
+        assert_eq!(mode(&root.join("data/empty")), 0o755);
+        assert!(root.join("data/app.sqlite").is_file());
+        assert!(disk::vacant(&to));
     }
+    /// Another program makes the folder, as private as Botmop makes its own.
     #[test]
     #[allow(clippy::disallowed_methods)]
-    fn a_folder_that_something_else_made_first_keeps_its_settings() {
+    fn a_folder_that_something_else_made_keeps_its_settings() {
+        // Botmop stopped after it noted its own folder and before that one was
+        // in its place.
         let (_tmp, dir, root) = copy();
-        let mut log = Log::new(&folder(&dir, ID));
-        log.making(Path::new("data")).unwrap();
-        log.made(None).unwrap();
+        let to = folder(&dir, ID);
+        let waiting = to.join("waiting");
+        disk::private_folder(&waiting).unwrap();
+        let mut log = Log::new(&to);
+        let which = disk::identity(&waiting).unwrap();
+        log.add(Path::new("data"), Some(&which)).unwrap();
         disk::private_folder(&root.join("data")).unwrap();
         put_back(&dir, ID, &root).unwrap();
         assert_eq!(mode(&root.join("data")), 0o700);
+        assert_eq!(mode(&root.join("data/empty")), 0o755);
+        assert!(root.join("data/app.sqlite").is_file());
+        assert!(disk::vacant(&to));
+
+        // Or it was there just before Botmop's own.
+        let (_tmp, dir, root) = copy();
+        let to = folder(&dir, ID);
+        let held = Held::open(&root, &disk::identity(&root).unwrap()).unwrap();
+        let data = held.at(Path::new("data")).unwrap();
+        let mut first = None;
+        let note = &mut |_: &_| {
+            disk::private_folder(&root.join("data"))?;
+            first = Some(disk::identity(&root.join("data"))?);
+            Ok(())
+        };
+        assert_eq!(data.new_folder(&to, note).unwrap(), None);
+        assert_eq!(data.identity().unwrap(), first.unwrap());
+        // Nothing is left of Botmop's own.
+        assert_eq!(fs::read_dir(&to).unwrap().count(), 2);
     }
 }

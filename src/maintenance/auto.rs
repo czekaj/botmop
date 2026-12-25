@@ -827,6 +827,9 @@ pub(super) fn failed(
     out.log.push(undo(j, i, Some(e), now));
     Ok(())
 }
+/// What a line says about a worktree that went back without some of its builds
+/// or packages.
+pub const BEGUN: &str = "The removal had begun to delete";
 /// Put it back and say so, with the build folders that a removal had begun to
 /// delete. One that can't go back stays aside, and this says what to do.
 pub(super) fn undo(j: &mut Journal, i: usize, why: Option<&anyhow::Error>, now: u64) -> String {
@@ -850,28 +853,33 @@ pub(super) fn undo(j: &mut Journal, i: usize, why: Option<&anyhow::Error>, now: 
     if *phase == Phase::Restored {
         let (folders, caches) = lost(&r);
         if let Some(folders) = begun(&folders, caches) {
-            said += &format!(" · The removal had begun to delete {folders}");
+            said += &format!(" · {BEGUN} {folders}, so install and build again");
         }
     }
     said
 }
 /// Put a worktree that the setting took back in its place. Someone who brings
-/// one back also keeps it from then on. This doesn't, so the setting can take
-/// it again later.
+/// one back also keeps it from then on. This doesn't, so the setting or its rule
+/// can take it again later.
 pub fn put_back(j: &mut Journal, i: usize, now: u64) -> Result<()> {
     let tree = j.data.receipts[i].tree.id();
     let kept = j.data.pins.contains(&tree);
     let result = put_in_place(j, i, now);
-    // It can be back without all of its local files. The next check goes on.
-    let back = j.data.receipts[i].phase == Phase::Restored;
-    if back && !kept && j.data.pins.remove(&tree) {
+    let r = &j.data.receipts[i];
+    let back = r.phase == Phase::Restored;
+    // It can be back without all of its local files. The next check goes on
+    // with one that the setting took. Any other stays kept, because only this
+    // worktree may get the rest, and botmop restore does that.
+    let waits = !r.auto() && copies::unfinished(&j.dir, r);
+    if back && !waits && !kept && j.data.pins.remove(&tree) {
         j.save()?;
     }
     result.map(drop)
 }
 /// Put back what older rules had taken, before the setting stands in for them.
 /// It decides about those worktrees from then on. Returns what couldn't go
-/// back. Without its rule, nothing deletes that any more.
+/// back, or not with everything. Without its rule, nothing deletes that any
+/// more.
 pub fn hand_over(j: &mut Journal, rules: &BTreeSet<String>, now: u64) -> Result<Vec<String>> {
     let mut held = vec![];
     for i in 0..j.data.receipts.len() {
@@ -881,7 +889,7 @@ pub fn hand_over(j: &mut Journal, rules: &BTreeSet<String>, now: u64) -> Result<
         if r.pending() && grant.is_some_and(|id| rules.contains(id)) {
             let line = undo(j, i, None, now);
             let r = &j.data.receipts[i];
-            if r.pending() || copies::unfinished(&j.dir, r) {
+            if r.pending() || copies::unfinished(&j.dir, r) || line.contains(BEGUN) {
                 held.push(line);
             }
         }
