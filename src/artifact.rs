@@ -471,7 +471,14 @@ fn originals<'a>(
             ensure!(copied(e, sources), "unexpected_build_entry");
         }
     }
-    let built = |e: &Entry| run.is_some_and(|(start, end)| (start..=end).contains(&e.mtime));
+    // Removing or renaming a file changes its folder's time. A build still does
+    // that in the minute after its last write, as `vite_site` says.
+    let built = |e: &Entry| {
+        run.is_some_and(|(start, end)| {
+            let end = if e.directory { paused(end) } else { end };
+            (start..=end).contains(&e.mtime)
+        })
+    };
     let script = |e: &Entry| {
         let ext = e.relative.extension().and_then(|s| s.to_str());
         ext.is_some_and(|ext| ["js", "mjs"].iter().any(|s| ext.eq_ignore_ascii_case(s)))

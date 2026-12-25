@@ -8106,6 +8106,73 @@ fn a_build_folder_is_trusted_when_one_build_run_wrote_all_of_it() {
     f.tree.check().unwrap();
 }
 #[test]
+fn a_folder_that_changed_just_after_the_build_is_still_the_builds() {
+    let f = Fixture::new();
+    f.site();
+    let list = r#"{"src/main.js":{"file":"assets/app-1234abcd.js"}}"#;
+    let record = f.put("dist/.vite/manifest.json", list);
+    let written = fs::metadata(&record).unwrap().modified().unwrap();
+    // A plugin writes a file with the build, in a folder no rule knows, and
+    // removes a temporary one from there half a minute later.
+    let output = f.put("dist/.plugin/output.txt", "output");
+    let folder = f.tree.path.join("dist/.plugin");
+    let empty = f.tree.path.join("dist/.empty");
+    fs::create_dir(&empty).unwrap();
+    dated(&output, written, 40);
+    dated(&empty, written, 40);
+    let nanosecond = Duration::from_nanos(1);
+    for (start, after, reason) in [
+        (written, 40, "ready"),
+        (written, 70, "ready"),
+        // Exactly a minute after the last file, and a moment more.
+        (written, 100, "ready"),
+        (written + nanosecond, 100, "later_writes"),
+        (written, 101, "later_writes"),
+        (written, 3_600, "later_writes"),
+    ] {
+        dated(&folder, start, after);
+        assert_eq!(f.reason("dist"), reason, "{after}");
+        // An empty one is no different.
+        dated(&folder, written, 40);
+        dated(&empty, start, after);
+        assert_eq!(f.reason("dist"), reason, "{after}");
+        dated(&empty, written, 40);
+    }
+    // A folder from before the build is not the build's.
+    dated(&folder, std::time::UNIX_EPOCH, 0);
+    assert_eq!(f.reason("dist"), "unexpected_build_entry");
+
+    // The minute is only for folders. A file from after the build still holds
+    // it, in that folder and in one the layout knows, and so does a script
+    // from the same minute.
+    dated(&folder, written, 70);
+    dated(&output, written, 0);
+    assert_eq!(f.reason("dist"), "later_writes");
+    dated(&folder, written, 30);
+    assert_eq!(f.reason("dist"), "ready");
+    for name in ["dist/.plugin/notes.txt", "dist/assets/notes.txt"] {
+        let notes = f.put(name, "notes");
+        let parent = notes.parent().unwrap();
+        dated(&notes, written, 61);
+        dated(parent, written, 30);
+        assert_eq!(f.reason("dist"), "later_writes", "{name}");
+        fs::remove_file(&notes).unwrap();
+        dated(parent, written, 30);
+        assert_eq!(f.reason("dist"), "ready", "{name}");
+    }
+    let script = f.put("dist/.plugin/worker.js", "run()");
+    dated(&script, written, 0);
+    dated(&folder, written, 30);
+    assert_eq!(f.reason("dist"), "unexpected_build_entry");
+    fs::remove_file(script).unwrap();
+
+    // Without Vite's list no run is known, and the folder stays unexplained.
+    dated(&folder, written, 30);
+    assert_eq!(f.reason("dist"), "ready");
+    fs::remove_dir_all(f.tree.path.join("dist/.vite")).unwrap();
+    assert_eq!(f.reason("dist"), "unexpected_build_entry");
+}
+#[test]
 fn one_build_run_excuses_neither_an_edited_copy_nor_a_later_run() {
     let mut f = Fixture::new();
     f.put("public/notes.txt", "original");
