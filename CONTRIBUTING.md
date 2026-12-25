@@ -85,6 +85,8 @@ The Apple silicon download isn't run before a release for now. GitHub has few Ap
 
 On the first day of each month, Dependabot opens up to three pull requests: one for the Rust packages, one for the GitHub Actions and one for the npm tools that build the [sample projects](tests/real). The maintainer adds the version and changelog to each, because its merge ships a release too. New npm versions change what the test container downloads, so the maintainer approves them before anyone runs the container with them.
 
+`rust-version` in `Cargo.toml` is the oldest Rust that Botmop supports. A check compiles Botmop with it. When an update needs a newer one, raise that number and say so in the changelog.
+
 ## Adding an output format
 
 1. Describe the producer, default path, expected contents, how to regenerate the data and what could be unique.

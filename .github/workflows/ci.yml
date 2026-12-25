@@ -69,3 +69,20 @@ jobs:
           target/release/botmop launchd | plutil -lint -
           cargo +stable test --locked --lib real_system -- --ignored
           cargo +stable test --locked --test safety real_system -- --ignored
+
+  # The jobs above use the newest Rust. Someone who installs Botmop with Cargo
+  # may have the oldest one that Cargo.toml allows.
+  oldest-rust:
+    name: Oldest supported Rust
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Compile with the Rust version in Cargo.toml
+        run: |
+          rust=$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)
+          echo "Cargo.toml allows Rust $rust and newer."
+          rustup toolchain install "$rust" --profile minimal --no-self-update
+          cargo "+$rust" check --locked
