@@ -340,8 +340,10 @@ pub(crate) fn listed(install: &Path) -> Result<Vec<Entry>> {
 /// The installs in this folder, which can be one, or a part of one that Git has
 /// the rest of.
 fn installs(t: &Tree, rel: &Path) -> Result<BTreeSet<PathBuf>> {
-    let mut found = BTreeSet::new();
-    let mut walk = walkdir::WalkDir::new(t.path.join(rel)).into_iter();
+    let around = rel.ancestors().find(|p| install(p));
+    let mut found: BTreeSet<_> = around.map(Path::to_owned).into_iter().collect();
+    let walk = walkdir::WalkDir::new(t.path.join(rel));
+    let mut walk = walk.follow_root_links(false).into_iter();
     while let Some(e) = walk.next() {
         let folder = e.ok().filter(|e| e.file_type().is_dir());
         let Some(folder) = folder.filter(|e| e.file_name() == "node_modules") else {
@@ -510,10 +512,11 @@ fn copy(
         gather(t, &top, &mut items, &mut |rel, m| {
             // Every package manager fills this folder again, except for what
             // someone changed or added in it. A link to another
-            // checkout's folder has none of this worktree's. Yarn puts each
+            // checkout's folder has none of this worktree's, but one inside an
+            // install can be part of what someone added. Yarn puts each
             // package it unplugs below a folder with the same name.
             let again = !unplugged(rel) && (rel.ends_with("node_modules") || rebuilt(rel));
-            if again && m.is_dir() {
+            if again && (m.is_dir() || rel.ancestors().skip(1).any(install)) {
                 skipped.push(rel.to_owned());
             }
             again

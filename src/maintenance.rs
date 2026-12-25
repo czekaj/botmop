@@ -965,8 +965,8 @@ pub struct Checkout {
     size: Size,
     /// What the page that asked said would be copied.
     promised: Vec<PathBuf>,
-    /// Whether it warned that something else may not be.
-    warned: bool,
+    /// The installs it warned about, because something else in them may not be.
+    warned: Vec<PathBuf>,
 }
 impl Checkout {
     /// Freeze the files and base already displayed. Opening the confirmation
@@ -984,7 +984,7 @@ impl Checkout {
             bytes: row.usage.estimate(),
             size: Size::from(&row.usage),
             promised: row.promised.clone(),
-            warned: row.left_out,
+            warned: row.left_out.clone(),
         })
     }
     /// For the list that a person watches.
@@ -1098,8 +1098,13 @@ fn remove_reviewed(j: &mut Journal, plan: Checkout, host: &dyn Host, now: u64) -
     let copied = copies::save(&dir, &id, t, &rebuilt, now, &mut || j.make_way())
         .context("Nothing was removed, because Botmop couldn't copy the files Git doesn't have")?;
     // Nothing brings back what the copy leaves out. Whoever agreed counts on what
-    // the page named, and has to have known about the rest. What the page compared
-    // the installs with can be gone by now, such as a download in a cache.
+    // the page named, and has to have known about the rest, for each install. What
+    // the page compared them with can be gone by now, such as a download in a cache.
+    let new = copied
+        .unsure
+        .iter()
+        .filter(|rel| !plan.warned.contains(rel));
+    let new: Vec<_> = new.cloned().collect();
     let stop = match copies::lacking(copied.saved.as_ref(), t, &plan.promised) {
         Err(e) => {
             Some(e.context("Nothing was removed, because Botmop couldn't check its copy of your files"))
@@ -1108,8 +1113,7 @@ fn remove_reviewed(j: &mut Journal, plan: Checkout, host: &dyn Host, now: u64) -
             "Nothing was removed, because Botmop can't copy your changes to {} any more. Copy them somewhere else, then start Botmop again",
             place.display()
         )),
-        Ok(None) if plan.warned => None,
-        Ok(None) => unconfirmed(&copied.unsure).map(|text| anyhow!(
+        Ok(None) => unconfirmed(&new).map(|text| anyhow!(
             "{text}, so nothing was removed. Start Botmop again to see what can be lost before you confirm"
         )),
     };

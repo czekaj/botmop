@@ -199,7 +199,7 @@ fn sample(reason: &str, owner: Owner) -> Row {
         filtered: 0,
         patches: vec![],
         promised: vec![],
-        left_out: false,
+        left_out: vec![],
         history: None,
     }
 }
@@ -1855,7 +1855,7 @@ fn the_removal_page_says_what_happens_to_packages_someone_changed() {
         );
     }
     // Nothing brings the others back, so no size may cut that line off.
-    rows[0].left_out = true;
+    rows[0].left_out = vec!["node_modules".into()];
     let others = [
         "Edits in node_modules may be gone for good.",
         "Your other edits in node_modules may not be copied and would be gone for good.",

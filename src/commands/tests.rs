@@ -663,9 +663,21 @@ fn one_that_is_back_without_a_local_file_is_not_called_set_aside() {
     c.at(4 * DAY + HOUR);
     turn_on(&c);
     let before = botmop::report::before(&c.state());
+    // Another check can have died in the middle of the removal, and then only
+    // where the worktree is changes.
+    let mut j = open(&c.world()).unwrap();
+    let phase = std::mem::replace(&mut j.data.receipts[0].phase, Phase::Removing);
+    let removing = botmop::report::before(&j.data);
+    j.data.receipts[0].phase = phase;
+    drop(j);
     c.cut_off();
     c.hourly();
     let text = botmop::report::changes(&before, &c.state());
+    assert_eq!(botmop::report::changes(&removing, &c.state()), text);
+    // It says so once.
+    let now = botmop::report::before(&c.state());
+    c.hourly();
+    assert_eq!(botmop::report::changes(&now, &c.state()), "");
     let title = "**Botmop put back 1 worktree without all of its files** · see `botmop status`";
     assert!(text.starts_with(title), "{text}");
     let line = "- `atlas / checkout` · `botmop restore R000001`";

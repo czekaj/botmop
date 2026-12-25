@@ -149,12 +149,12 @@ fn fit(text: &str) -> String {
     out + "Run `botmop history` to see the rest."
 }
 
-pub type Before = BTreeMap<String, Phase>;
+/// The phase of each receipt, and whether its worktree is back in part. That can
+/// change while the phase stays the same.
+pub type Before = BTreeMap<String, (Phase, bool)>;
 pub fn before(state: &State) -> Before {
-    state
-        .receipts
-        .iter()
-        .map(|r| (r.id.clone(), r.phase.clone()))
+    let all = state.receipts.iter();
+    all.map(|r| (r.id.clone(), (r.phase.clone(), r.partly_back())))
         .collect()
 }
 
@@ -181,7 +181,8 @@ pub fn changes(before: &Before, state: &State) -> String {
     let (mut staged, mut held) = (vec![], vec![]);
     let (mut freed, mut waiting, mut partly) = (vec![], vec![], vec![]);
     for r in &state.receipts {
-        if before.get(&r.id) == Some(&r.phase) {
+        let partly_back = r.partly_back();
+        if before.get(&r.id) == Some(&(r.phase.clone(), partly_back)) {
             continue;
         }
         let size = r.output.as_ref().map_or(0, |o| o.bytes);
@@ -201,7 +202,7 @@ pub fn changes(before: &Before, state: &State) -> String {
                 let unsure = unsure.map_or(String::new(), |s| format!(" · {s}"));
                 staged.push(format!("{line}{unsure} · `botmop restore {}`", r.id));
             }
-            _ if r.partly_back() => {
+            _ if partly_back => {
                 partly.push(format!("{line} · `botmop restore {}`", r.id));
             }
             Phase::Intent | Phase::Held | Phase::Removing => held.push(line),

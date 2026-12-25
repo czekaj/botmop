@@ -508,7 +508,7 @@ pub(super) fn patches_note(rows: &[&Row], kept: &str) -> Option<String> {
 /// What someone has to know when a removal can leave out some of their changes in
 /// `node_modules`. The whole line has to fit, because nothing brings them back.
 pub(super) fn left_out_note(rows: &[&Row], width: u16) -> Option<&'static str> {
-    if !rows.iter().any(|r| r.left_out) {
+    if rows.iter().all(|r| r.left_out.is_empty()) {
         return None;
     }
     let others = rows.iter().any(|r| !r.patches.is_empty());
@@ -568,7 +568,7 @@ impl Removal<'_> {
             .map(|(r, h)| {
                 // The note above can't say which of them it means. A long path
                 // would push this out of the window if it came after that.
-                let lost = r.left_out && rows.len() > 1;
+                let lost = !r.left_out.is_empty() && rows.len() > 1;
                 Line::from(vec![
                     span(if lost { "edits may be lost  ·  " } else { "" }, t.danger),
                     span(human_path(&r.tree.path), Style::default()),

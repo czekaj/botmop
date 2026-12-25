@@ -1758,14 +1758,20 @@ fn execute(cli: Cli) -> Result<()> {
                     );
                 }
                 if !kept.is_empty() {
+                    let limit = console::days(copies::limit(&dir)?);
+                    let open = kept.iter().filter(|(_, c)| c.undecided()).count();
                     println!(
-                        "Copies of local files  {}  ·  {}  ·  kept for {}",
+                        "Copies of local files  {}  ·  {}  ·  {}",
                         match kept.len() {
                             1 => "1 worktree".into(),
                             n => format!("{n} worktrees"),
                         },
                         console::bytes(kept.iter().map(|(_, c)| c.bytes()).sum()),
-                        console::days(copies::limit(&dir)?)
+                        match open {
+                            0 => format!("kept for {limit}"),
+                            n if n == kept.len() => "kept until you decide".into(),
+                            n => format!("kept for {limit}, {n} until you decide"),
+                        }
                     );
                 }
                 if let Some(channel) = Channel::load(&dir)? {
