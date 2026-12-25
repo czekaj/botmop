@@ -99,7 +99,8 @@ pub(super) fn most(some: usize, all: usize) -> bool {
 }
 
 /// What may be someone's own in this `node_modules`, from what is in it. Only a
-/// removal is worth `reading` the program that Electron downloaded.
+/// removal is worth `reading` the program that Electron downloaded, or every
+/// package that Bun wrote again.
 pub(crate) fn search(t: &Tree, install: &Path, found: &[Entry], reading: bool) -> Found {
     look(t, install, found, reading).unwrap_or_else(|| Found {
         own: vec![],
@@ -149,9 +150,12 @@ fn look(t: &Tree, install: &Path, found: &[Entry], reading: bool) -> Option<Foun
                 note(around.join(name), later);
             }
             let cache = cache().filter(|dir| bun && dir.is_dir());
-            let edits = cache.map(|cache| patched(&cache, &t.path.join(around), &packages));
-            for name in edits.into_iter().flatten() {
-                note(around.join(name), Later::Yes);
+            let folder = t.path.join(around);
+            // Only a removal is worth reading all of them.
+            let most = if reading { usize::MAX } else { 20 };
+            let edits = cache.map(|cache| patched(&cache, &folder, &packages, most));
+            for (name, later) in edits.into_iter().flatten() {
+                note(around.join(name), later);
             }
         }
     }
@@ -290,8 +294,13 @@ fn names(lock: &Path) -> Option<Names> {
 
 /// The packages that `bun patch` put there for someone to edit, and that are no
 /// longer like Bun's own copy of them. An edit can follow at once, and then its
-/// date says nothing.
-fn patched<'a>(cache: &Path, around: &Path, packages: &'a Map<String, Value>) -> Vec<&'a str> {
+/// date says nothing. This reads at most as many packages as it's told.
+fn patched<'a>(
+    cache: &Path,
+    around: &Path,
+    packages: &'a Map<String, Value>,
+    most: usize,
+) -> Vec<(&'a str, Later)> {
     // It can be behind a link, such as one to another disk.
     let Ok(cache) = cache.canonicalize() else {
         return vec![];
@@ -320,9 +329,16 @@ fn patched<'a>(cache: &Path, around: &Path, packages: &'a Map<String, Value>) ->
         let date = written(folder);
         (date == written(copy), Reverse(date))
     });
-    let prepared = prepared.into_iter().take(20);
-    let changed = prepared.filter(|(_, one, other)| differs(one, other).unwrap_or(false));
-    changed.map(|(name, ..)| name).collect()
+    let prepared = prepared.into_iter().take(most);
+    let changed = prepared.filter_map(|(name, one, other)| {
+        // One that can't be read may well have an edit.
+        let later = differs(&one, &other).map_or(Later::Perhaps, |differs| match differs {
+            true => Later::Yes,
+            false => Later::No,
+        });
+        (later != Later::No).then_some((name, later))
+    });
+    changed.collect()
 }
 /// Where Bun keeps the packages it downloaded.
 fn cache() -> Option<PathBuf> {
@@ -379,6 +395,7 @@ mod tests {
     fn an_edit_shows_when_every_package_differs_in_date_from_the_cache() {
         use std::{
             fs,
+            os::unix::fs::PermissionsExt,
             time::{Duration, UNIX_EPOCH},
         };
         let tmp = crate::disposable::folder().unwrap();
@@ -402,25 +419,28 @@ mod tests {
             }
             packages.insert(place, Value::Null);
         }
+        let patched = |cache: &Path, most| patched(cache, &project, &packages, most);
+        assert!(patched(&cache, 20).is_empty());
         // Someone can have moved the cache and left a link to it.
         let linked = tmp.join("linked");
         std::os::unix::fs::symlink(&cache, &linked).unwrap();
+        let p7 = project.join("node_modules/p7");
+        let changed = [("node_modules/p7", Later::Yes)];
         for (file, text) in [
             ("index.js", "theirs"),
             ("index.js", "edited"),
             ("mine.js", "mine"),
         ] {
-            fs::write(project.join("node_modules/p7").join(file), text).unwrap();
-            let own = ["node_modules/p7"];
-            let own = if text == "theirs" { &[][..] } else { &own };
+            fs::write(p7.join(file), text).unwrap();
+            let own = if text == "theirs" { &[][..] } else { &changed };
             for cache in [&cache, &linked] {
-                assert_eq!(patched(cache, &project, &packages), own, "{text}");
+                assert_eq!(patched(cache, 20), own, "{text}");
             }
         }
         // On a disk that keeps only the seconds, the install and the patch can
-        // be from the same one. When they aren't, packages that came later
-        // don't take the place of the patched one.
-        for (theirs, mine) in [(30, 30), (0, 1)] {
+        // be from the same one. Packages that came later don't take the place of
+        // one that differs in date, and a removal looks at all of them.
+        for (theirs, mine, most) in [(30, 30, 20), (0, 1, 20), (0, 0, 30)] {
             for k in 0..30 {
                 let (theirs, mine) = if k == 7 { (theirs, mine) } else { (k, k) };
                 for (folder, second) in [
@@ -433,11 +453,14 @@ mod tests {
                     file.set_modified(date).unwrap();
                 }
             }
-            assert_eq!(patched(&cache, &project, &packages), ["node_modules/p7"]);
+            assert_eq!(patched(&cache, most), changed);
         }
-        let own = project.join("node_modules/p7");
-        fs::remove_file(own.join("mine.js")).unwrap();
-        fs::write(own.join("index.js"), "theirs").unwrap();
-        assert!(patched(&cache, &project, &packages).is_empty());
+        fs::remove_file(p7.join("mine.js")).unwrap();
+        fs::write(p7.join("index.js"), "theirs").unwrap();
+        assert!(patched(&cache, 30).is_empty());
+        // Nobody can tell what is in this one.
+        let locked = fs::Permissions::from_mode(0o0);
+        fs::set_permissions(p7.join("index.js"), locked).unwrap();
+        assert_eq!(patched(&cache, 30), [("node_modules/p7", Later::Perhaps)]);
     }
 }
