@@ -682,7 +682,7 @@ impl Packages<'_> {
         if !self.indexes.contains_key(store) {
             self.indexes.insert(store.into(), Index::open(store));
         }
-        let index = self.indexes.get_mut(store)?.as_mut()?;
+        let index = self.indexes.get(store)?.as_ref()?;
         if !package.listed {
             return index.earlier(&package.id);
         }

@@ -14,6 +14,7 @@
 use crate::disk;
 use serde_json::{Map, Value};
 use std::{
+    cell::{self, OnceCell},
     collections::{BTreeMap, BTreeSet},
     fs::File,
     os::unix::fs::FileExt,
@@ -25,14 +26,23 @@ use std::{
 const NEWEST: u64 = 256 * 1024 * 1024;
 /// The most the list of one package's files may hold.
 const ROW: usize = 64 * 1024 * 1024;
+/// The most that the name of a row may hold. A package's name and version with
+/// the hash of its download take a few hundred bytes.
+const NAME: usize = 64 * 1024;
+/// The most memory that the names of all rows may take. Those of 100,000
+/// packages take about 15 MB.
+const NAMES: usize = 64 * 1024 * 1024;
 /// The most pages from the top of a table down to a row.
 const DEPTH: usize = 32;
 /// The most values inside each other in a row.
 const NESTED: usize = 64;
-/// The most memory that a row may take once it's unpacked, besides its texts. A
-/// few bytes can stand for a large object, and thousands of them for thousands.
-/// A package with 100,000 files takes about 100 MB.
+/// The most memory that the lists of one package's files may take once they're
+/// unpacked. A few bytes can stand for a large object, and thousands of them
+/// for thousands. A package with 100,000 files takes about 100 MB.
 const ROOM: usize = 256 * 1024 * 1024;
+/// The most that the lists of all packages may take, enough for an install of
+/// two million files.
+const LISTS: usize = 2 * 1024 * 1024 * 1024;
 /// What an object takes besides its names and values.
 const OBJECT: usize = 640;
 
@@ -64,8 +74,8 @@ impl Listing {
         let files = self.files.get(path).into_iter().flatten();
         files.map(|(_, hash)| hash.as_str())
     }
-    fn read(row: &[u8]) -> Option<Self> {
-        let row = Unpack::all(row)?;
+    fn read(row: &[u8], room: &mut usize) -> Option<Self> {
+        let row = Unpack::all(row, room)?;
         let mut found = Self::default();
         found.add(row["files"].as_object()?)?;
         let changes = row["sideEffects"].as_object();
@@ -104,9 +114,13 @@ pub(super) struct Index {
     rows: u32,
     /// Where the other names of those rows start, in an index that has some.
     aliases: Option<u32>,
-    /// The rows of each package, by its name and version.
-    packages: Option<BTreeMap<String, Vec<Vec<u8>>>>,
+    /// The rows of each package, by its name and version. Nothing when they
+    /// can't be read, so that no later package tries again.
+    packages: OnceCell<Option<Packages>>,
+    /// How much more memory its lists may take.
+    room: cell::Cell<usize>,
 }
+type Packages = BTreeMap<String, Vec<Vec<u8>>>;
 impl Index {
     /// The index in this version's folder of a store, such as `store/v11`.
     pub(super) fn open(store: &Path) -> Option<Self> {
@@ -116,7 +130,8 @@ impl Index {
             rows: *tables.get("package_index")?,
             aliases: tables.get("package_index_alias").copied(),
             pages,
-            packages: None,
+            packages: OnceCell::new(),
+            room: cell::Cell::new(LISTS),
         })
     }
     /// The files of a package such as `vue@3.5.22`, from the download with
@@ -126,30 +141,40 @@ impl Index {
         let row = self.pages.find(self.rows, key.as_bytes()).or_else(|| {
             let other = self.pages.find(self.aliases?, key.as_bytes())?;
             self.pages.find(self.rows, &other)
-        })?;
-        Listing::read(&row)
+        });
+        self.list([row])
     }
     /// The files of a package that no lockfile lists any more, so nothing
     /// says which download it came from. Any that the store has will do.
-    pub(super) fn earlier(&mut self, package: &str) -> Option<Listing> {
-        if self.packages.is_none() {
-            let mut packages: BTreeMap<String, Vec<Vec<u8>>> = BTreeMap::new();
-            for key in self.pages.keys(self.rows)? {
-                let name = std::str::from_utf8(&key).ok()?.split_once('\t')?.1;
-                packages.entry(name.into()).or_default().push(key);
-            }
-            self.packages = Some(packages);
-        }
+    pub(super) fn earlier(&self, package: &str) -> Option<Listing> {
+        let packages = self.packages.get_or_init(|| self.packages());
+        let keys = packages.as_ref()?.get(package)?;
+        self.list(keys.iter().map(|key| self.pages.find(self.rows, key)))
+    }
+    /// The files in all of these rows, unless one can't be read.
+    fn list(&self, rows: impl IntoIterator<Item = Option<Vec<u8>>>) -> Option<Listing> {
+        let most = ROOM.min(self.room.get());
+        let mut room = most;
         let mut all = Listing::default();
-        for key in self.packages.as_ref()?.get(package)? {
-            let found = Listing::read(&self.pages.find(self.rows, key)?)?;
+        let read = rows.into_iter().try_for_each(|row| {
+            let found = Listing::read(&row?, &mut room)?;
             for (path, files) in found.files {
                 all.files.entry(path).or_default().extend(files);
             }
             all.recorded |= found.recorded;
             all.unrecorded |= found.unrecorded;
+            Some(())
+        });
+        self.room.set(self.room.get() - (most - room));
+        read.map(|()| all)
+    }
+    fn packages(&self) -> Option<Packages> {
+        let mut packages = Packages::new();
+        for key in self.pages.keys(self.rows, NAMES)? {
+            let name = std::str::from_utf8(&key).ok()?.split_once('\t')?.1;
+            packages.entry(name.into()).or_default().push(key);
         }
-        Some(all)
+        Some(packages)
     }
 }
 
@@ -225,7 +250,7 @@ impl Pages {
         let (cells, _) = self.cells(&first, 100, 13)?;
         let mut found = BTreeMap::new();
         for cell in cells {
-            let row = self.whole(&cell, cell.length)?;
+            let row = self.whole(&cell, cell.length, NAME)?;
             let values = values(&row)?;
             let [kind, name, _, start, ..] = values[..] else {
                 return None;
@@ -268,6 +293,8 @@ impl Pages {
             (self.usable - 12) * 64 / 255 - 23
         };
         let mut cells = vec![];
+        // Each row has a place of its own on the page, so they all fit on it.
+        let mut room = self.usable;
         for i in 0..count {
             let mut rest = page.get(two(first + 2 * i)?..self.usable)?;
             let mut before = None;
@@ -285,6 +312,7 @@ impl Pages {
                 let here = least + (length - least) % (self.usable - 4);
                 if here <= most { here } else { least }
             };
+            room = room.checked_sub(here)?;
             cells.push(Cell {
                 before,
                 length,
@@ -298,10 +326,11 @@ impl Pages {
         }
         Some((cells, after))
     }
-    /// The first `length` bytes of a row, or a few more. No row has more than it
-    /// says itself, and its pages could go round for good.
-    fn whole(&self, cell: &Cell, length: usize) -> Option<Vec<u8>> {
-        if length > ROW.min(cell.length) {
+    /// The first `length` bytes of a row, or a few more, and none past the
+    /// `most` it may hold. No row has more than it says itself, and its pages
+    /// could go round for good.
+    fn whole(&self, cell: &Cell, length: usize, most: usize) -> Option<Vec<u8>> {
+        if length > most.min(cell.length) {
             return None;
         }
         let mut row = cell.start.to_vec();
@@ -317,7 +346,7 @@ impl Pages {
     /// The key of a row, its first value.
     fn key(&self, cell: &Cell) -> Option<Vec<u8>> {
         let (from, length, _) = columns(cell.start)?;
-        let row = self.whole(cell, from.checked_add(length)?)?;
+        let row = self.whole(cell, from.checked_add(length)?, NAME)?;
         Some(row.get(from..from + length)?.to_vec())
     }
     /// The value of the row with this key, in the table that starts here.
@@ -329,7 +358,7 @@ impl Pages {
             for cell in &cells {
                 let name = self.key(cell)?;
                 if key == name {
-                    let row = self.whole(cell, cell.length)?;
+                    let row = self.whole(cell, cell.length, ROW)?;
                     let (from, length, value) = columns(&row)?;
                     let from = from + length;
                     return Some(row.get(from..from.checked_add(value)?)?.to_vec());
@@ -343,8 +372,8 @@ impl Pages {
         }
         None
     }
-    /// Every key of the table that starts here.
-    fn keys(&self, table: u32) -> Option<Vec<Vec<u8>>> {
+    /// Every key of the table that starts here, if there's `room` for all.
+    fn keys(&self, table: u32, mut room: usize) -> Option<Vec<Vec<u8>>> {
         let mut keys = vec![];
         let (mut seen, mut ahead) = (BTreeSet::new(), vec![table]);
         while let Some(at) = ahead.pop() {
@@ -355,7 +384,9 @@ impl Pages {
             let page = self.page(at)?;
             let (cells, after) = self.cells(&page, 0, 10)?;
             for cell in &cells {
-                keys.push(self.key(cell)?);
+                let key = self.key(cell)?;
+                room = room.checked_sub(size_of::<Vec<u8>>() + key.len())?;
+                keys.push(key);
                 ahead.extend(cell.before);
             }
             ahead.extend(after);
@@ -476,14 +507,16 @@ struct Unpack<'a> {
     room: usize,
 }
 impl<'a> Unpack<'a> {
-    fn all(row: &'a [u8]) -> Option<Value> {
+    /// The value that a row holds. It takes its memory from `room`.
+    fn all(row: &'a [u8], room: &mut usize) -> Option<Value> {
         let mut unpack = Self {
             rest: row,
             shapes: BTreeMap::new(),
-            room: ROOM,
+            room: *room,
         };
-        let value = unpack.value(NESTED)?;
-        unpack.rest.is_empty().then_some(value)
+        let value = unpack.value(NESTED);
+        *room = unpack.room;
+        value.filter(|_| unpack.rest.is_empty())
     }
     fn spend(&mut self, memory: usize) -> Option<()> {
         self.room = self.room.checked_sub(memory)?;
@@ -502,6 +535,7 @@ impl<'a> Unpack<'a> {
         usize::try_from(self.number(n)?).ok()
     }
     fn text(&mut self, n: usize) -> Option<String> {
+        self.spend(n)?;
         String::from_utf8(self.take(n)?.into()).ok()
     }
     fn list(&mut self, n: usize, deeper: usize) -> Option<Value> {
@@ -631,7 +665,7 @@ mod tests {
     }
     fn read(store: &Path) -> BTreeMap<Vec<u8>, Vec<u8>> {
         let index = Index::open(store).unwrap();
-        let keys = index.pages.keys(index.rows).unwrap().into_iter();
+        let keys = index.pages.keys(index.rows, NAMES).unwrap().into_iter();
         keys.map(|key| {
             let row = index.pages.find(index.rows, &key).unwrap();
             (key, row)
@@ -718,14 +752,14 @@ mod tests {
             let mut bytes = good.clone();
             bytes[at] = !bytes[at];
             fs::write(&file, bytes).unwrap();
-            if let Some(mut index) = Index::open(&store.dir) {
+            if let Some(index) = Index::open(&store.dir) {
                 index.listed("sha512-41", "p41@1.0.0");
                 index.earlier("p7@1.0.0");
             }
         }
         for end in [0, 50, 100, 512, 700, good.len() - 600] {
             fs::write(&file, &good[..end]).unwrap();
-            if let Some(mut index) = Index::open(&store.dir) {
+            if let Some(index) = Index::open(&store.dir) {
                 assert!(index.earlier("p7@1.0.0").is_none(), "{end}");
             }
         }
@@ -768,7 +802,7 @@ mod tests {
                 let mut bytes = base.clone();
                 bytes[at] = !bytes[at];
                 fs::write(&file, bytes).unwrap();
-                if let Some(mut index) = Index::open(&store.dir) {
+                if let Some(index) = Index::open(&store.dir) {
                     index.listed("sha512-3", "p3@1.0.0");
                     index.earlier("p3@1.0.0");
                 }
@@ -807,9 +841,56 @@ mod tests {
         assert_eq!(*long, 0x81);
         *long = 0xbf;
         fs::write(&file, bytes).unwrap();
-        let mut index = Index::open(&store.dir).unwrap();
+        let index = Index::open(&store.dir).unwrap();
         assert!(index.listed(&sum, "p@1.0.0").is_none());
         assert!(index.earlier("p@1.0.0").is_none());
+    }
+    /// Many places on a page can lead to one long name, so a small file can stand
+    /// for more names than fit in memory.
+    #[test]
+    fn names_that_take_all_memory_give_no_answer() {
+        const PAGE: usize = 4096;
+        let good = |name: &str| {
+            let store = Store::new(PAGE as u32);
+            store.put(&format!("sha512-1\t{name}"), &row(5));
+            store.run("PRAGMA wal_checkpoint(TRUNCATE)");
+            let index = Index::open(&store.dir).unwrap();
+            let fits = name.len() < NAME;
+            assert_eq!(index.earlier(name).is_some(), fits);
+            assert_eq!(index.listed("sha512-1", name).is_some(), fits);
+            (store, index)
+        };
+        good(&"n".repeat(2 * 1024 * 1024));
+        for name in ["n".repeat(200), "n".repeat(60_000)] {
+            let (store, index) = good(&name);
+            // The page has one row. Now it says that it has it 1,500 times.
+            let file = store.dir.join("index.db");
+            let mut bytes = fs::read(&file).unwrap();
+            let page = &mut bytes[(index.rows as usize - 1) * PAGE..][..PAGE];
+            assert_eq!(page[3..5], [0, 1]);
+            page[3..5].copy_from_slice(&1500_u16.to_be_bytes());
+            for i in 1..1500 {
+                page.copy_within(8..10, 8 + 2 * i);
+            }
+            fs::write(&file, bytes).unwrap();
+            let index = Index::open(&store.dir).unwrap();
+            assert!(index.earlier(&name).is_none());
+            assert!(index.listed("sha512-1", &name).is_none());
+        }
+        // The names of many rows are limited together.
+        let store = Store::new(PAGE as u32);
+        for n in 0..100 {
+            store.put(&format!("sha512-{n}\tp@1.0.0"), &row(5));
+        }
+        let index = Index::open(&store.dir).unwrap();
+        let keys = |room| index.pages.keys(index.rows, room).map(|keys| keys.len());
+        assert_eq!(keys(100 * 50), Some(100));
+        assert_eq!(keys(100 * 30), None);
+        // So are the lists of many packages.
+        let list = |n: usize| index.listed(&format!("sha512-{n}"), "p@1.0.0").is_some();
+        assert!((0..100).all(list));
+        index.room.set(5000);
+        assert!(list(0) && !(0..10).all(list) && index.earlier("p@1.0.0").is_none());
     }
     /// A small row can stand for more than fits in memory, because each object of
     /// a known shape takes one byte and has all of its names.
@@ -827,7 +908,7 @@ mod tests {
                 }
                 row.extend(values);
             }
-            Listing::read(&row).map(|found| found.files.len())
+            Listing::read(&row, &mut { ROOM }).map(|found| found.files.len())
         };
         // As pnpm writes them, for more files than any package has.
         let names = b"\x94\xa9checkedAt\xa6digest\xa4mode\xa4size";
@@ -840,6 +921,11 @@ mod tests {
         names.extend([b'x'; 4096]);
         assert_eq!(list(&names, 100, b"\x05\x01"), Some(100));
         assert_eq!(list(&names, 100_000, b"\x05\x01"), None);
+        // The lists of all downloads of a package share that memory.
+        let mut room = 5000;
+        let mut read = || Listing::read(&row(5), &mut room).is_some();
+        assert!(read());
+        assert!((0..9).any(|_| !read()));
     }
     #[test]
     fn finds_a_package_by_its_download_or_by_its_name() {
@@ -853,7 +939,7 @@ mod tests {
         let before = |name: &str| store.dir.join(name).metadata().unwrap().modified().unwrap();
         let files = ["index.db", "index.db-wal", "index.db-shm"];
         let times = files.map(before);
-        let mut index = Index::open(&store.dir).unwrap();
+        let index = Index::open(&store.dir).unwrap();
         let sizes = |found: Option<Listing>| {
             let found = found.unwrap();
             let holds = |path: &str, size| found.holds(path, size, |_| false);
@@ -896,8 +982,12 @@ mod tests {
                 }
             }
             let found = read(&store);
-            assert!(found.values().all(|row| Listing::read(row).is_some()));
-            let mut index = Index::open(&store).unwrap();
+            assert!(
+                found
+                    .values()
+                    .all(|row| Listing::read(row, &mut { ROOM }).is_some())
+            );
+            let index = Index::open(&store).unwrap();
             let vue = index.earlier("vue@3.5.22").unwrap();
             assert!(vue.files.contains_key("dist/vue.cjs.js"), "{project}");
             assert!(!vue.unrecorded, "{project}");
@@ -913,7 +1003,7 @@ mod tests {
         let files = b"\xa5files\x81\xa5bin/x\x81\xa4size\x05";
         let list = |fields: u8, more: &[u8]| {
             let row = [&[0x80 | fields], files.as_slice(), more].concat();
-            Listing::read(&row).unwrap()
+            Listing::read(&row, &mut { ROOM }).unwrap()
         };
         let plain = list(1, b"");
         assert!(!plain.unrecorded && !plain.recorded);
@@ -930,7 +1020,7 @@ mod tests {
         // really has one is damaged.
         let size = |bytes: &[u8]| {
             let row = [b"\x81\xa5files\x81\xa1x\x81\xa4size\xcb".as_slice(), bytes].concat();
-            Listing::read(&row).map(|found| found.holds("x", 3, |_| false))
+            Listing::read(&row, &mut { ROOM }).map(|found| found.holds("x", 3, |_| false))
         };
         assert_eq!(size(&3_f64.to_be_bytes()), Some(true));
         for wrong in [3.7, -3.0, f64::NAN, f64::INFINITY] {
@@ -944,7 +1034,7 @@ mod tests {
             b"\x81\xa5files\xc0",
             b"\xc1",
         ] {
-            assert!(Listing::read(row).is_none());
+            assert!(Listing::read(row, &mut { ROOM }).is_none());
         }
     }
 }
