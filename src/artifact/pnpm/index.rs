@@ -293,10 +293,11 @@ impl Pages {
             (self.usable - 12) * 64 / 255 - 23
         };
         let mut cells = vec![];
-        // Each row has a place of its own on the page, so they all fit on it.
-        let mut room = self.usable;
+        // The head of the page and each row have a place of their own on it.
+        let mut places = vec![(0, first + 2 * count)];
         for i in 0..count {
-            let mut rest = page.get(two(first + 2 * i)?..self.usable)?;
+            let start = two(first + 2 * i)?;
+            let mut rest = page.get(start..self.usable)?;
             let mut before = None;
             if inner {
                 before = Some(number(rest, 0)?);
@@ -312,7 +313,8 @@ impl Pages {
                 let here = least + (length - least) % (self.usable - 4);
                 if here <= most { here } else { least }
             };
-            room = room.checked_sub(here)?;
+            let end = self.usable - rest.len() + here;
+            places.push((start, if here < length { end + 4 } else { end }));
             cells.push(Cell {
                 before,
                 length,
@@ -324,7 +326,9 @@ impl Pages {
                 },
             });
         }
-        Some((cells, after))
+        places.sort_unstable();
+        let apart = places.windows(2).all(|next| next[0].1 <= next[1].0);
+        apart.then_some((cells, after))
     }
     /// The first `length` bytes of a row, or a few more, and none past the
     /// `most` it may hold. No row has more than it says itself, and its pages
@@ -863,19 +867,22 @@ mod tests {
         good(&"n".repeat(2 * 1024 * 1024));
         for name in ["n".repeat(200), "n".repeat(60_000)] {
             let (store, index) = good(&name);
-            // The page has one row. Now it says that it has it 1,500 times.
+            // The page has one row. Now it says that it has it many times.
             let file = store.dir.join("index.db");
-            let mut bytes = fs::read(&file).unwrap();
-            let page = &mut bytes[(index.rows as usize - 1) * PAGE..][..PAGE];
-            assert_eq!(page[3..5], [0, 1]);
-            page[3..5].copy_from_slice(&1500_u16.to_be_bytes());
-            for i in 1..1500 {
-                page.copy_within(8..10, 8 + 2 * i);
+            let good = fs::read(&file).unwrap();
+            for times in [2, 1500] {
+                let mut bytes = good.clone();
+                let page = &mut bytes[(index.rows as usize - 1) * PAGE..][..PAGE];
+                assert_eq!(page[3..5], [0, 1]);
+                page[3..5].copy_from_slice(&(times as u16).to_be_bytes());
+                for i in 1..times {
+                    page.copy_within(8..10, 8 + 2 * i);
+                }
+                fs::write(&file, bytes).unwrap();
+                let index = Index::open(&store.dir).unwrap();
+                assert!(index.earlier(&name).is_none(), "{times}");
+                assert!(index.listed("sha512-1", &name).is_none(), "{times}");
             }
-            fs::write(&file, bytes).unwrap();
-            let index = Index::open(&store.dir).unwrap();
-            assert!(index.earlier(&name).is_none());
-            assert!(index.listed("sha512-1", &name).is_none());
         }
         // The names of many rows are limited together.
         let store = Store::new(PAGE as u32);
