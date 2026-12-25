@@ -1978,6 +1978,11 @@ pub fn discard(j: &mut Journal, id: &str, p: &dyn Host, now: u64) -> Result<()> 
         }
         // Another worktree in that place isn't the one that this was about.
         let there = r.in_place() || (r.output.is_some() && r.untouched(&j.dir));
+        if r.phase == Phase::Removing && there && copies::of(&j.dir, r)?.is_some() {
+            // Until now, the copy had no time limit. It gets the full time, and
+            // this worktree can still get the files.
+            copies::hand_to(&j.dir, id, &r.tree, &r.tree, now)?;
+        }
         let phase = if there {
             Phase::Restored
         } else {

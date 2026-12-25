@@ -1487,6 +1487,15 @@ fn discard(cli: &Cli, id: &str) -> Result<()> {
         println!("Nothing was moved. This only closes {id}.");
     } else if receipt.output.is_some() {
         println!("Botmop has no copy left to restore. Look for {id} in Trash if you need it.");
+    } else if receipt.in_place()
+        && let Some(kept) = copies::of(&dir, receipt)?
+    {
+        println!("The worktree is back in its folder, so this only closes {id}.");
+        println!(
+            "Botmop keeps the copy of {} until {}.",
+            console::local_files(&kept),
+            console::date(botmop::now() + copies::limit(&dir)? * DAY)
+        );
     } else {
         println!(
             "Nothing is left to delete. This closes {id}, so restore can look for its commit."
