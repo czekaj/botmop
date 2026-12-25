@@ -5336,8 +5336,8 @@ fn a_removal_that_stops_partway_names_the_command_when_its_place_is_taken() {
 /// the file is gone or a person decides.
 #[test]
 fn a_run_finishes_a_return_that_was_cut_off() {
-    let (none, leaves, person, closes, at_once, deletes) = (0, 1, 2, 3, 4, 5);
-    for conflict in [none, leaves, person, closes, at_once, deletes] {
+    let (none, leaves, person, closes, at_once, deletes, early) = (0, 1, 2, 3, 4, 5, 6);
+    for conflict in [none, leaves, person, closes, at_once, deletes, early] {
         let mut f = with_unverified(CLAUDE, true);
         let mut j = f.command_journal();
         j.data = f.j.data.clone();
@@ -5376,6 +5376,15 @@ fn a_run_finishes_a_return_that_was_cut_off() {
             f.put(local, "someone's");
         }
         f.j.data.session(&tree, "new".into(), false, now);
+        if conflict == early {
+            // Someone deletes it before Botmop could note anything more.
+            git(&f.tree.repo, &["worktree", "remove", "--force", to]);
+            f.j.data = journal::load(&f.j.dir).unwrap();
+            assert_eq!(f.j.data.receipts[0].phase, Phase::Removed);
+            check_at(&mut f, &Idle, 103 + 60 * 24);
+            assert!(copies::folder(&f.j.dir, "R000001").exists());
+            continue;
+        }
         if conflict == at_once {
             // Whoever closes it before the next run can still get the file.
             let now = f.now + 103 * HOUR;
@@ -5396,6 +5405,10 @@ fn a_run_finishes_a_return_that_was_cut_off() {
             assert_eq!(text(name), *name);
         }
         let copy = copies::folder(&f.j.dir, "R000001");
+        let undecided = |f: &Fixture| {
+            let saved = copies::load(&f.j.dir, "R000001").unwrap().unwrap();
+            saved.undecided()
+        };
         if conflict == none {
             assert!(log.contains("R000001  Put back "), "{log}");
             assert!(phase(&f) == Phase::Restored && text(local) == local);
@@ -5411,7 +5424,7 @@ fn a_run_finishes_a_return_that_was_cut_off() {
             assert!(log.contains("Run botmop restore R000001 again"), "{log}");
         }
         assert!(f.j.data.receipts.len() == 1 && phase(&f) == Phase::Removing);
-        assert!(text(local) == "someone's" && copy.exists());
+        assert!(text(local) == "someone's" && copy.exists() && undecided(&f));
         let out = botmop(&f, &["status"]).output().unwrap();
         let said = String::from_utf8(out.stdout).unwrap();
         for text in [
@@ -5431,7 +5444,7 @@ fn a_run_finishes_a_return_that_was_cut_off() {
             let now = f.now + (year + 1) * HOUR;
             let e = maintenance::restore(&mut f.j, "R000001", now).unwrap_err();
             assert!(format!("{e:#}").contains("are different"), "{e:#}");
-            assert_eq!(phase(&f), Phase::Restored);
+            assert!(phase(&f) == Phase::Restored && !undecided(&f));
             check_at(&mut f, &Idle, year + 29 * 24);
             assert!(copy.exists());
             check_at(&mut f, &Idle, year + 32 * 24);

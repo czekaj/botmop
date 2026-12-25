@@ -28,6 +28,9 @@ const LOG: &str = "made.log";
 /// The largest record that restore and expiry read.
 const RECORD_LIMIT: u64 = 256 * 1024 * 1024;
 const FILES: &str = "files";
+/// From when the time limit of a copy counts while nobody has decided about it,
+/// which is the start of the year 3000. Every version of Botmop keeps it then.
+pub const UNDECIDED: u64 = 32_503_680_000;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -75,7 +78,9 @@ struct Item {
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Saved {
-    /// When it was made, or when a restore last began to use it.
+    /// When it was made, or when a restore last began to use it. `UNDECIDED` from
+    /// when a rule puts the worktree back by itself until a person restores or
+    /// discards it.
     pub at: u64,
     /// Tells the worktree apart from any other, also after it moved.
     worktree: String,
@@ -91,6 +96,10 @@ pub struct Saved {
     items: Vec<Item>,
 }
 impl Saved {
+    /// Whether this waits for a person, without any time limit.
+    pub fn undecided(&self) -> bool {
+        self.at == UNDECIDED
+    }
     /// Whether a restore named the worktree that gets the files.
     pub fn handed(&self) -> bool {
         self.restored.is_some()
@@ -152,16 +161,6 @@ pub fn of(dir: &Path, r: &Receipt) -> Result<Option<Saved>> {
 /// once they're all back, so one that is there or can't be read says so.
 pub fn unfinished(dir: &Path, r: &Receipt) -> bool {
     r.phase == Phase::Restored && !matches!(of(dir, r), Ok(None))
-}
-/// Whether nobody has decided yet about files that couldn't all go back. A rule
-/// put their worktree back by itself, and someone moved or deleted it since. That
-/// ends the cleanup, but a copy like this has no time limit until a person
-/// restores or discards it.
-pub fn owed(r: &Receipt, saved: &Saved) -> bool {
-    let grant = r.retirement.as_ref().and_then(|r| r.grant.as_ref());
-    let alone = grant.is_some() && !r.auto() && !r.wanted;
-    let back = saved.handed() && saved.restored == r.tree.itself().ok();
-    r.phase == Phase::Removed && alone && back
 }
 /// The copies, each by its receipt's ID.
 #[derive(Default)]
@@ -843,27 +842,23 @@ pub(crate) fn expire_one(
     receipts: &[Receipt],
     now: u64,
 ) -> Option<String> {
-    let saved = match load(dir, id) {
-        Ok(saved) => saved,
+    let old = match load(dir, id) {
+        Ok(Some(saved)) => now.saturating_sub(saved.at) >= days * DAY,
+        // It was never finished, so its worktree was never removed.
+        Ok(None) => true,
         Err(e) => {
             return Some(format!(
                 "{id}  Cannot read the copy of its local files. {e}"
             ));
         }
     };
-    // One without a record was never finished, so its worktree was never removed.
-    let old = |saved: &Saved| now.saturating_sub(saved.at) >= days * DAY;
     // A cleanup that hasn't finished keeps its own copy, but not one that
     // another worktree left under the same number.
-    let needs = |r: &Receipt| match &saved {
-        Some(saved) => {
-            let own = r.tree.itself().map_or(true, |o| o == saved.worktree);
-            own && (r.pending() || owed(r, saved))
-        }
-        None => r.pending(),
+    let own = |r: &Receipt| match load(dir, id) {
+        Ok(Some(saved)) => r.tree.itself().map_or(true, |o| o == saved.worktree),
+        _ => true,
     };
-    let needed = receipts.iter().any(|r| r.id == id && needs(r));
-    if needed || !saved.as_ref().is_none_or(old) {
+    if !old || receipts.iter().any(|r| r.id == id && r.pending() && own(r)) {
         return None;
     }
     Some(match remove(dir, id) {

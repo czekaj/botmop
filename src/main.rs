@@ -1799,8 +1799,10 @@ fn execute(cli: Cli) -> Result<()> {
             for r in state.receipts.iter().rev() {
                 let read = copies::of(&dir, r);
                 // A restore that hasn't put back every local file isn't done.
-                let owed = matches!(&read, Ok(Some(kept)) if copies::owed(r, kept));
-                let unfinished = owed || copies::unfinished(&dir, r);
+                // Nor is one that waits for a decision about them.
+                let waits = matches!(&read, Ok(Some(kept)) if kept.undecided());
+                let waits = waits && r.phase == journal::Phase::Removed;
+                let unfinished = waits || copies::unfinished(&dir, r);
                 // The lines about automatic cleanup already name this one.
                 if on && r.auto() && r.phase == journal::Phase::Staged {
                     continue;
@@ -1847,7 +1849,7 @@ fn execute(cli: Cli) -> Result<()> {
                         None
                     }
                 };
-                if owed && let Some(kept) = &kept {
+                if waits && let Some(kept) = &kept {
                     println!(
                         "         {}  ·  not all of them went back  ·  kept until you decide",
                         console::local_files(kept)
