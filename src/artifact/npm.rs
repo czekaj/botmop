@@ -92,7 +92,7 @@ fn files<'a, 'e>(packages: &'a Map<String, Value>, found: &'e [Entry]) -> Vec<Fi
     // The files of a folder come one after the other.
     let mut last: Option<(&Path, Option<&'a str>)> = None;
     let file = |e: &'e Entry| {
-        if e.directory || nobodys(e) || electron::part(&e.relative) {
+        if e.directory || nobodys(e) || electron::part(&e.relative).is_some() {
             return None;
         }
         // A link can be a package itself, so only the folder says which one it's in.

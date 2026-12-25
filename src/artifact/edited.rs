@@ -175,13 +175,19 @@ fn look(t: &Tree, install: &Path, found: &[Entry], reading: bool) -> Option<Foun
         unsure = true;
     }
     changed.append(&mut beside);
-    let electron = install.join("electron");
-    match electron::program(&t.path.join(install), found, reading) {
-        Ok(Program::None | Program::Own) => {}
-        Ok(Program::Changed) => drop(changed.insert(electron, true)),
-        // Nothing says whose a file in there is. The program is a lot to copy, and
-        // hardly ever someone's own.
-        Ok(Program::Unknown) | Err(_) => unsure = true,
+    // pnpm's store confirms the files of a package that it only links to.
+    let programs = match manager {
+        Manager::Links => BTreeMap::new(),
+        _ => electron::programs(found),
+    };
+    for (place, files) in programs {
+        match electron::program(&t.path.join(install), place, &files, reading) {
+            Ok(Program::Own) => {}
+            Ok(Program::Changed) => drop(changed.insert(install.join(place), true)),
+            // Nothing says whose a file in there is. The program is a lot to copy,
+            // and hardly ever someone's own.
+            Ok(Program::Unknown) | Err(_) => unsure = true,
+        }
     }
     let own = changed.into_iter().map(|(place, sure)| Own { place, sure });
     let own: Vec<_> = own.collect();

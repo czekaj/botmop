@@ -22,20 +22,19 @@ use std::{
     sync::Mutex,
 };
 
-/// Where the program is.
-const PROGRAM: &str = "electron/dist";
-/// Which file in there to start.
-const START: &str = "electron/path.txt";
+/// Where the package has the program.
+const PROGRAM: &str = "dist";
+/// What says which file in there to start, and which one that can be.
+const START: &str = "path.txt";
+const STARTS: [&str; 2] = ["Electron.app/Contents/MacOS/Electron", "electron"];
 /// Why an install stays when there is no download to compare its Electron with.
 pub(crate) const MISSING: &str = "electron_download";
 /// The most a list of the files in a download may hold. One has 0.1 MB.
 const LIST: u64 = 16 * 1024 * 1024;
 
-/// What the program in an install is.
+/// What the program in an `electron` package is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Program {
-    /// There is none, because nobody started it yet.
-    None,
     /// The one from Electron's own download, and nothing else.
     Own,
     /// Something in it isn't from there, or is missing.
@@ -43,27 +42,46 @@ pub(super) enum Program {
     /// The download isn't there any more.
     Unknown,
 }
-/// Whether this is where Electron puts its program. Finder leaves a file of its own
-/// when someone looks at the folder.
-pub(super) fn part(rel: &Path) -> bool {
-    rel == Path::new(START) || rel.starts_with(PROGRAM) && !rel.ends_with(".DS_Store")
-}
-/// What the program in this `node_modules` is, from what is in there. Without
-/// `reading`, this goes by the names and sizes of the files, as a scan does.
-pub(super) fn program(root: &Path, found: &[Entry], reading: bool) -> Result<Program> {
-    match cache() {
-        Some(cache) => compare(&cache, root, found, reading),
-        None => compare(Path::new(""), root, found, reading),
+/// The package whose program this file is part of, by its place in `node_modules`.
+/// It can be inside another package, and Bun can keep each one in a folder of its
+/// own. Finder leaves a file there when someone looks at the folder.
+pub(super) fn part(rel: &Path) -> Option<&Path> {
+    if !rel.iter().any(|part| part == "electron") || rel.ends_with(".DS_Store") {
+        return None;
     }
+    let package = |p: &&Path| *p == Path::new("electron") || p.ends_with("node_modules/electron");
+    let holds = |p: &&Path| {
+        let below = rel.strip_prefix(p);
+        below.is_ok_and(|below| below == Path::new(START) || below.starts_with(PROGRAM))
+    };
+    rel.ancestors().filter(package).filter(holds).last()
 }
-fn compare(cache: &Path, root: &Path, found: &[Entry], reading: bool) -> Result<Program> {
-    let own = |e: &&Entry| !e.directory && part(&e.relative);
-    let files: Vec<_> = found.iter().filter(own).collect();
-    if files.is_empty() {
-        return Ok(Program::None);
+/// The packages in this `node_modules` whose program is there, each with the files
+/// of it. Electron has none until someone starts it.
+pub(super) fn programs(found: &[Entry]) -> BTreeMap<&Path, Vec<&Entry>> {
+    let mut all: BTreeMap<_, Vec<_>> = BTreeMap::new();
+    for e in found.iter().filter(|e| !e.directory) {
+        if let Some(package) = part(&e.relative) {
+            all.entry(package).or_default().push(e);
+        }
     }
+    all
+}
+/// What the program with these `files` is, in the package at `place` in this
+/// `node_modules`. Without `reading`, this goes by the names and sizes of the
+/// files. That is enough for the page that asks someone to confirm a removal, but
+/// not for anything that decides whether an install may go.
+pub(super) fn program(
+    root: &Path,
+    place: &Path,
+    files: &[&Entry],
+    reading: bool,
+) -> Result<Program> {
+    let cache = cache().unwrap_or_default();
+    let package = root.join(place);
+    let computer = computer(&package);
     let mut answer = Program::Unknown;
-    for (path, sum) in downloads(cache, &root.join("electron"))? {
+    for (path, sum) in downloads(&cache, &package)? {
         let Ok(mut zip) = disk::regular_file(&path) else {
             continue;
         };
@@ -73,12 +91,32 @@ fn compare(cache: &Path, root: &Path, found: &[Entry], reading: bool) -> Result<
         let Ok(list) = list(&mut zip) else {
             continue;
         };
-        if same(&list, root, &files, reading)? {
+        if same(&list, root, place, files, reading)? {
             return Ok(Program::Own);
         }
-        answer = Program::Changed;
+        // One for another kind of computer says nothing about this program.
+        let name = path.to_string_lossy().replace("-mas-", "-darwin-");
+        if computer.is_none_or(|kind| name.ends_with(kind)) {
+            answer = Program::Changed;
+        }
     }
     Ok(answer)
+}
+/// The kind of computer that a program is for, as the name of its download ends.
+/// None when nothing in it says so.
+fn computer(package: &Path) -> Option<&'static str> {
+    let mut head = [0; 20];
+    let start = |name| disk::regular_file(&package.join(PROGRAM).join(name)).ok();
+    let mut start = STARTS.into_iter().find_map(start)?;
+    start.read_exact(&mut head).ok()?;
+    match head {
+        [0xcf, 0xfa, 0xed, 0xfe, 0x0c, 0, 0, 1, ..] => Some("-darwin-arm64.zip"),
+        [0xcf, 0xfa, 0xed, 0xfe, 0x07, 0, 0, 1, ..] => Some("-darwin-x64.zip"),
+        [0x7f, b'E', b'L', b'F', .., 62, 0] => Some("-linux-x64.zip"),
+        [0x7f, b'E', b'L', b'F', .., 183, 0] => Some("-linux-arm64.zip"),
+        [0x7f, b'E', b'L', b'F', .., 40, 0] => Some("-linux-armv7l.zip"),
+        _ => None,
+    }
 }
 /// Where Electron keeps its downloads.
 fn cache() -> Option<PathBuf> {
@@ -211,19 +249,20 @@ fn long(from: &[u8], at: usize) -> u64 {
 fn same(
     list: &BTreeMap<PathBuf, Listed>,
     root: &Path,
+    place: &Path,
     files: &[&Entry],
     reading: bool,
 ) -> Result<bool> {
     // The package makes only one file itself, once it unpacked the rest.
-    let start = disk::read(&root.join(START), 1024).unwrap_or_default();
+    let (note, program) = (place.join(START), place.join(PROGRAM));
+    let start = disk::read(&root.join(&note), 1024).unwrap_or_default();
     let start = Path::new(std::ffi::OsStr::from_bytes(&start));
-    let known = ["Electron.app/Contents/MacOS/Electron", "electron"];
-    let known = known.iter().any(|name| start == Path::new(name));
+    let known = STARTS.iter().any(|name| start == Path::new(name));
     if !known || !list.contains_key(start) || files.len() != list.len() + 1 {
         return Ok(false);
     }
-    for e in files.iter().filter(|e| e.relative != Path::new(START)) {
-        let listed = list.get(e.relative.strip_prefix(PROGRAM)?);
+    for e in files.iter().filter(|e| e.relative != note) {
+        let listed = list.get(e.relative.strip_prefix(&program)?);
         let Some(listed) = listed.filter(|l| l.link == e.link.is_some() && l.size == e.size) else {
             return Ok(false);
         };

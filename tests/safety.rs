@@ -2078,13 +2078,14 @@ fn no_download(f: &Fixture) {
 #[test]
 fn a_removal_by_hand_brings_back_an_electron_that_someone_changed() {
     type Change = fn(&Fixture);
-    let cases: [(&str, bool, bool, Change); 4] = [
+    let cases: [(&str, bool, bool, Change); 5] = [
         ("Electron's own", false, false, |_| ()),
         ("an edit", true, false, |f| {
             edit(f, &format!("{APP}/Info.plist"))
         }),
         ("another library", true, false, other_library),
         ("no download", false, true, no_download),
+        ("another computer's download", false, true, other_computer),
     ];
     for (case, changed, unsure, change) in cases {
         let Some(mut f) = Fixture::real("electron", &["node_modules"]) else {
@@ -2104,6 +2105,97 @@ fn a_removal_by_hand_brings_back_an_electron_that_someone_changed() {
         assert!(!f.tree.path.join("node_modules/is-odd").exists());
     }
 }
+/// Have the program be for a Mac with another kind of processor. The download in
+/// the cache then says nothing about it.
+fn other_computer(f: &Fixture) {
+    let program = f.tree.path.join(APP).join("MacOS/Electron");
+    let date = program.metadata().unwrap().modified().unwrap();
+    let mut bytes = fs::read(&program).unwrap();
+    assert_eq!(bytes[..8], [0xcf, 0xfa, 0xed, 0xfe, 0x0c, 0, 0, 1]);
+    bytes[4] = 0x07;
+    fs::write(&program, bytes).unwrap();
+    let program = fs::File::options().write(true).open(program).unwrap();
+    program.set_modified(date).unwrap();
+}
+/// npm puts Electron inside the package that asks for another version than the
+/// rest, and Bun's isolated installs keep every package in a folder of its own.
+#[test]
+fn electron_is_compared_with_its_download_wherever_it_is() {
+    const INSIDE: &str = "node_modules/is-odd/node_modules/electron";
+    const BUN: &str = "node_modules/.bun/electron@45.8.2/node_modules/electron";
+    for (place, bun) in [(INSIDE, false), (BUN, true)] {
+        for changed in [false, true] {
+            let Some(mut f) = Fixture::real("electron", &["node_modules"]) else {
+                return;
+            };
+            let at = |rel: &str| f.tree.path.join(rel);
+            let electron = at(place);
+            fs::create_dir_all(electron.parent().unwrap()).unwrap();
+            fs::rename(at(ELECTRON), &electron).unwrap();
+            let record = at("node_modules/.package-lock.json");
+            if bun {
+                symlink(
+                    electron.strip_prefix(at("node_modules")).unwrap(),
+                    at(ELECTRON),
+                )
+                .unwrap();
+                let listed: serde_json::Value =
+                    serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+                let names = listed["packages"].as_object().unwrap().keys();
+                let names: Vec<_> = names
+                    .filter_map(|p| p.rsplit("node_modules/").next())
+                    .collect();
+                fs::write(at("bun.lock"), names.join("\n")).unwrap();
+                fs::remove_file(record).unwrap();
+                fs::remove_file(at("package-lock.json")).unwrap();
+            } else {
+                let command = at("node_modules/is-odd/node_modules/.bin");
+                fs::create_dir(&command).unwrap();
+                for link in fs::read_dir(at("node_modules/.bin")).unwrap() {
+                    let link = link.unwrap().path();
+                    if fs::read_link(&link).unwrap().starts_with("../electron") {
+                        fs::rename(&link, command.join(link.file_name().unwrap())).unwrap();
+                    }
+                }
+                for lock in [record, at("package-lock.json")] {
+                    let mut text = fs::read_to_string(&lock).unwrap();
+                    // Electron can have packages of its own as well.
+                    for end in ["\"", "/"] {
+                        let was = format!("\"{ELECTRON}{end}");
+                        text = text.replace(&was, &format!("\"{place}{end}"));
+                    }
+                    assert!(text.contains(place));
+                    kept_time(&lock, &text);
+                }
+            }
+            git(&f.tree.path, &["add", "."]);
+            git(&f.tree.path, &["commit", "-m", "Move Electron"]);
+            f.tree = f.tree.refresh().unwrap();
+            let library = f
+                .tree
+                .path
+                .join(place)
+                .join("dist/Electron.app/Contents")
+                .join(FFMPEG);
+            if changed {
+                kept_time(&library, "plays other formats");
+            }
+            let case = format!("{place}, changed: {changed}");
+            if !bun {
+                let reason = if changed { "changed_package" } else { "ready" };
+                assert_eq!(f.install_reason("node_modules"), reason, "{case}");
+            }
+            let named: &[PathBuf] = if changed { &["electron".into()] } else { &[] };
+            assert_eq!(f.inspect().patches, named, "{case}");
+            let back = there_and_back(&mut f);
+            assert!(back.unsure.is_empty(), "{case}");
+            let packages: &[PathBuf] = if changed { &[place.into()] } else { &[] };
+            assert_eq!(back.packages, packages, "{case}");
+            assert_eq!(library.exists(), changed, "{case}");
+            assert_eq!(f.tree.path.join("node_modules").exists(), changed, "{case}");
+        }
+    }
+}
 /// Electron offers this library with other formats as a download of its own, and
 /// its files have the same date as those of the program.
 fn other_library(f: &Fixture) {
@@ -2115,7 +2207,7 @@ fn other_library(f: &Fixture) {
 #[test]
 fn a_change_in_electron_or_beside_it_keeps_the_worktree() {
     type Change = fn(&Fixture);
-    let cases: [(&str, &str, Change); 16] = [
+    let cases: [(&str, &str, Change); 17] = [
         ("the program's settings", "changed_package", |f| {
             edit(f, &format!("{APP}/Info.plist"));
         }),
@@ -2139,6 +2231,11 @@ fn a_change_in_electron_or_beside_it_keeps_the_worktree() {
             },
         ),
         ("no download", "electron_download", no_download),
+        (
+            "another computer's download",
+            "electron_download",
+            other_computer,
+        ),
         ("another version's program", "changed_package", |f| {
             let version = f.tree.path.join(ELECTRON).join("dist/version");
             let date = version.metadata().unwrap().modified().unwrap();

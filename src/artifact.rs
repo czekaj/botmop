@@ -1175,11 +1175,6 @@ fn installed(t: &Tree, pkg: &Path, root: &Path, meta: &Value, m: &Manifest) -> R
         .context("missing_install_record")?
         .mtime;
     let caches = caches(t, pkg, root, meta, m)?;
-    match electron::program(root, &m.entries, true)? {
-        electron::Program::None | electron::Program::Own => {}
-        electron::Program::Changed => bail!(CHANGED),
-        electron::Program::Unknown => bail!(electron::MISSING),
-    }
     let listed = |p: &Path| p.to_str().is_some_and(|p| pkgs.contains_key(p));
     for e in m.entries.iter().skip(1) {
         // A package names its folders as it likes, such as `Log` for the code
@@ -1198,7 +1193,7 @@ fn installed(t: &Tree, pkg: &Path, root: &Path, meta: &Value, m: &Manifest) -> R
             continue;
         }
         if let Some(target) = &e.link {
-            if !electron::part(&e.relative) && !disk::shortcut(&e.relative) {
+            if electron::part(&e.relative).is_none() && !disk::shortcut(&e.relative) {
                 command(e, target, pkgs).context("unsafe_entry")?;
             }
             continue;
@@ -1207,7 +1202,7 @@ fn installed(t: &Tree, pkg: &Path, root: &Path, meta: &Value, m: &Manifest) -> R
             continue;
         }
         ensure!(
-            electron::part(&e.relative) || e.mtime <= end,
+            electron::part(&e.relative).is_some() || e.mtime <= end,
             "later_writes"
         );
         if e.relative == Path::new(".package-lock.json") {
@@ -1215,6 +1210,15 @@ fn installed(t: &Tree, pkg: &Path, root: &Path, meta: &Value, m: &Manifest) -> R
         }
         let key = Path::new("node_modules").join(&e.relative);
         ensure!(key.ancestors().any(listed), "unknown_package");
+    }
+    // This reads the whole program, so it's only for an install that can go. A
+    // scan needs it as well, because automatic cleanup goes by what one says.
+    for (place, files) in electron::programs(&m.entries) {
+        match electron::program(root, place, &files, true)? {
+            electron::Program::Own => {}
+            electron::Program::Changed => bail!(CHANGED),
+            electron::Program::Unknown => bail!(electron::MISSING),
+        }
     }
     Ok(())
 }
