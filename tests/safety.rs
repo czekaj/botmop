@@ -5336,8 +5336,8 @@ fn a_removal_that_stops_partway_names_the_command_when_its_place_is_taken() {
 /// the file is gone or a person decides.
 #[test]
 fn a_run_finishes_a_return_that_was_cut_off() {
-    let (none, leaves, person, closes, at_once) = (0, 1, 2, 3, 4);
-    for conflict in [none, leaves, person, closes, at_once] {
+    let (none, leaves, person, closes, at_once, deletes) = (0, 1, 2, 3, 4, 5);
+    for conflict in [none, leaves, person, closes, at_once, deletes] {
         let mut f = with_unverified(CLAUDE, true);
         let mut j = f.command_journal();
         j.data = f.j.data.clone();
@@ -5446,6 +5446,35 @@ fn a_run_finishes_a_return_that_was_cut_off() {
             check_at(&mut f, &Idle, closed + 29 * 24);
             assert!(copy.exists());
             check_at(&mut f, &Idle, closed + 31 * 24);
+            assert!(!copy.exists());
+            continue;
+        }
+        if conflict == deletes {
+            // That ends the cleanup. Nobody has decided about the copy yet, and
+            // no check ran for longer than the time limit.
+            let path = place.to_str().unwrap();
+            git(&f.tree.repo, &["worktree", "remove", "--force", path]);
+            f.j.data = journal::load(&f.j.dir).unwrap();
+            assert_eq!(phase(&f), Phase::Removed);
+            for days in [60, 400] {
+                check_at(&mut f, &Idle, year + days * 24);
+                assert!(copy.exists(), "{days}");
+            }
+            let out = botmop(&f, &["status"]).output().unwrap();
+            let said = String::from_utf8(out.stdout).unwrap();
+            for text in [
+                "not all of them went back  ·  kept until you decide",
+                "Get them with botmop restore R000001",
+                "Delete the copy with botmop discard R000001",
+            ] {
+                assert!(said.contains(text), "{text}: {said}");
+            }
+            // The worktree that Botmop makes again gets all of them.
+            let now = f.now + (year + 401 * 24) * HOUR;
+            maintenance::restore(&mut f.j, "R000001", now).unwrap();
+            for name in UNVERIFIED {
+                assert_eq!(text(name), name);
+            }
             assert!(!copy.exists());
             continue;
         }

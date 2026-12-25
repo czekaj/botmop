@@ -1975,14 +1975,16 @@ pub fn discard(j: &mut Journal, id: &str, p: &dyn Host, now: u64) -> Result<()> 
     if !leftover(&j.dir, r)? {
         if r.phase == Phase::Intent && r.in_place() {
             unneeded_copy(&j.dir, r, now);
+        } else if let Ok(Some(_)) = copies::of(&j.dir, r) {
+            // Until now, the copy had no time limit. It gets the full time, and
+            // a worktree that is back can still get the files.
+            match r.in_place() {
+                true => copies::hand_to(&j.dir, id, &r.tree, &r.tree, now)?,
+                false => copies::renew(&j.dir, id, now)?,
+            }
         }
         // Another worktree in that place isn't the one that this was about.
         let there = r.in_place() || (r.output.is_some() && r.untouched(&j.dir));
-        if r.phase == Phase::Removing && there && copies::of(&j.dir, r)?.is_some() {
-            // Until now, the copy had no time limit. It gets the full time, and
-            // this worktree can still get the files.
-            copies::hand_to(&j.dir, id, &r.tree, &r.tree, now)?;
-        }
         let phase = if there {
             Phase::Restored
         } else {
@@ -2315,7 +2317,9 @@ fn bring_back(j: &mut Journal, i: usize, now: u64) -> Result<()> {
                 original.display()
             );
         }
-        j.data.pins.insert(r.tree.id());
+        if !unasked(&r) {
+            j.data.pins.insert(r.tree.id());
+        }
         return j.mark(i, Phase::Restored, now);
     }
     // Git may have made the worktree again before Botmop could note that.
@@ -2443,7 +2447,7 @@ fn bring_back(j: &mut Journal, i: usize, now: u64) -> Result<()> {
                 format!("Git didn't finish the worktree in {at}. Remove it with git worktree remove --force --force '{quoted}', then run botmop restore {id} again")
             })?;
             if files_gone && copies::of(&j.dir, &j.data.receipts[i])?.is_some() {
-                copies::hand_to(&j.dir, id, &r.tree, &made, now)?;
+                copies::hand_to_new(&j.dir, id, &r.tree, &made, now)?;
             }
             // Its keep mark comes first here too, and goes with it.
             if j.data.pins.insert(made.id()) {

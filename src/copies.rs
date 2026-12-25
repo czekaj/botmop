@@ -153,6 +153,16 @@ pub fn of(dir: &Path, r: &Receipt) -> Result<Option<Saved>> {
 pub fn unfinished(dir: &Path, r: &Receipt) -> bool {
     r.phase == Phase::Restored && !matches!(of(dir, r), Ok(None))
 }
+/// Whether nobody has decided yet about files that couldn't all go back. A rule
+/// put their worktree back by itself, and someone moved or deleted it since. That
+/// ends the cleanup, but a copy like this has no time limit until a person
+/// restores or discards it.
+pub fn owed(r: &Receipt, saved: &Saved) -> bool {
+    let grant = r.retirement.as_ref().and_then(|r| r.grant.as_ref());
+    let alone = grant.is_some() && !r.auto() && !r.wanted;
+    let back = saved.handed() && saved.restored == r.tree.itself().ok();
+    r.phase == Phase::Removed && alone && back
+}
 /// The copies, each by its receipt's ID.
 #[derive(Default)]
 pub struct Listing {
@@ -527,6 +537,18 @@ pub fn hand_to(dir: &Path, id: &str, removed: &Tree, to: &Tree, now: u64) -> Res
     (saved.at, saved.restored) = (now, Some(recipient));
     keep(&folder(dir, id), RECORD, &saved)
 }
+/// As `hand_to`, for a worktree that Botmop just made in its private storage.
+/// Nobody else can have put that one there, so it can stand in for an earlier
+/// one that someone moved or deleted.
+pub fn hand_to_new(dir: &Path, id: &str, removed: &Tree, to: &Tree, now: u64) -> Result<()> {
+    let mut saved = load(dir, id)?.context("the copy is gone")?;
+    ensure!(
+        saved.worktree == removed.itself()?,
+        "the copy is of another worktree"
+    );
+    (saved.at, saved.restored) = (now, Some(to.itself()?));
+    keep(&folder(dir, id), RECORD, &saved)
+}
 /// The copy and the name `hand_to` gives it, when that worktree may get it.
 /// Nothing changes.
 pub fn recipient(dir: &Path, id: &str, removed: &Tree, to: &Tree) -> Result<(Saved, String)> {
@@ -821,23 +843,27 @@ pub(crate) fn expire_one(
     receipts: &[Receipt],
     now: u64,
 ) -> Option<String> {
-    let old = match load(dir, id) {
-        Ok(Some(saved)) => now.saturating_sub(saved.at) >= days * DAY,
-        // It was never finished, so its worktree was never removed.
-        Ok(None) => true,
+    let saved = match load(dir, id) {
+        Ok(saved) => saved,
         Err(e) => {
             return Some(format!(
                 "{id}  Cannot read the copy of its local files. {e}"
             ));
         }
     };
+    // One without a record was never finished, so its worktree was never removed.
+    let old = |saved: &Saved| now.saturating_sub(saved.at) >= days * DAY;
     // A cleanup that hasn't finished keeps its own copy, but not one that
     // another worktree left under the same number.
-    let own = |r: &Receipt| match load(dir, id) {
-        Ok(Some(saved)) => r.tree.itself().map_or(true, |o| o == saved.worktree),
-        _ => true,
+    let needs = |r: &Receipt| match &saved {
+        Some(saved) => {
+            let own = r.tree.itself().map_or(true, |o| o == saved.worktree);
+            own && (r.pending() || owed(r, saved))
+        }
+        None => r.pending(),
     };
-    if !old || receipts.iter().any(|r| r.id == id && r.pending() && own(r)) {
+    let needed = receipts.iter().any(|r| r.id == id && needs(r));
+    if needed || !saved.as_ref().is_none_or(old) {
         return None;
     }
     Some(match remove(dir, id) {
