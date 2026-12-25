@@ -742,6 +742,8 @@ pub(crate) fn worktree(
         }
         let changed = if m.is_dir() {
             state.changed(&m)
+        } else if disk::stored(rel, &m) {
+            m.mtime().max(0) as u64
         } else {
             disk::latest(&m)
         };

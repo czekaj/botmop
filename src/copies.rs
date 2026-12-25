@@ -837,7 +837,9 @@ pub fn remove(dir: &Path, id: &str) -> Result<()> {
     if disk::vacant(&folder) {
         return Ok(());
     }
-    disk::discard(&folder, &disk::manifest(&folder)?, &mut || Ok(()))
+    let copy = disk::manifest(&folder)?;
+    ensure!(copy.whole(), "unsafe entry in manifest");
+    disk::discard(&folder, &copy, &mut || Ok(()))
 }
 /// Delete the copies that are past the limit. One for a cleanup that hasn't
 /// finished stays until a person decides what to do about it.

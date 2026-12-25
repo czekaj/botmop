@@ -236,6 +236,7 @@ pub(crate) fn assess(t: &Tree, rel: &Path, kind: Kind) -> Result<(Manifest, Opti
     // Cleanup reads every file before it deletes one. A scan doesn't.
     let mut m = disk::outline(&root)?;
     ensure!(m.entries.iter().any(|e| !e.directory), "empty");
+    ensure!(pnpm.is_some() || m.whole(), "unsafe_entry");
     // No build or install makes a repository, so one here is somebody's own,
     // however old it is. SwiftPM does keep some, and its check knows which.
     let own = |e: &Entry| git::repository(&root.join(&e.relative));

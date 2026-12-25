@@ -90,6 +90,12 @@ pub fn written(m: &Metadata) -> Time {
 pub fn latest(m: &Metadata) -> u64 {
     m.mtime().max(m.ctime()).max(0) as u64
 }
+/// Whether a file of a worktree can be one that pnpm's store has too. Each
+/// checkout that installs it then moves its change time, which says nothing
+/// about this worktree. Its write time still does.
+pub(crate) fn stored(rel: &Path, m: &Metadata) -> bool {
+    m.is_file() && m.nlink() > 1 && rel.iter().any(|part| part == "node_modules")
+}
 
 pub fn identity(path: &Path) -> Result<Identity> {
     let m = fs::symlink_metadata(path)?;
@@ -496,8 +502,11 @@ pub struct Entry {
     /// kind of folder says where its links may go, and only a pnpm install's
     /// leave the folder.
     pub link: Option<PathBuf>,
-    /// The same file appears more than once, always inside this manifest.
+    /// The same file appears more than once.
     pub shared: bool,
+    /// One of its other names is outside this folder. Only a pnpm install may
+    /// hold such a file, and its check says where that name is.
+    pub outside: bool,
     /// How much a file holds.
     pub size: u64,
     pub mtime: Time,
@@ -524,6 +533,10 @@ impl Manifest {
     pub fn matches(&self, recorded: &str) -> bool {
         !recorded.is_empty() && (recorded == self.outline || recorded == self.digest)
     }
+    /// Whether every name of every file in the folder is in it too.
+    pub fn whole(&self) -> bool {
+        !self.entries.iter().any(|e| e.outside)
+    }
 }
 /// Starts every outline, so it can't be mistaken for a record of contents.
 const OUTLINE: &str = "outline-";
@@ -546,7 +559,8 @@ pub(crate) fn read_through(
             && m.dev() == expected.dev()
             && m.len() == expected.len()
             && written(m) == written(expected)
-            && m.nlink() == expected.nlink()
+            // Another checkout can link to the same file of a store meanwhile.
+            && (m.nlink() == expected.nlink() || m.nlink().min(expected.nlink()) > 1)
             && m.uid() == uid()
     };
     ensure!(same(&file.metadata()?), "file replaced before hashing");
@@ -575,14 +589,18 @@ pub(crate) fn stamp_entry(hash: &mut blake3::Hasher, rel: &Path, m: &Metadata) {
         return;
     }
     hash.update(rel.as_os_str().as_encoded_bytes()).update(&[0]);
+    let changed = match stored(rel, m) {
+        true => (0, 0),
+        false => (m.ctime(), m.ctime_nsec()),
+    };
     for n in [
         m.dev(),
         m.ino(),
         m.len(),
         m.mtime() as u64,
         m.mtime_nsec() as u64,
-        m.ctime() as u64,
-        m.ctime_nsec() as u64,
+        changed.0 as u64,
+        changed.1 as u64,
     ] {
         hash.update(&n.to_le_bytes());
     }
@@ -711,18 +729,23 @@ fn listed(checkout: bool, rel: &Path, m: &Metadata) -> (i64, i64) {
 ///
 /// Writing to a file moves its change time, and no program can set that time
 /// back. A folder's own change time moves when it is renamed, which staging
-/// does, so only its listing time counts.
+/// does, so only its listing time counts. A file with a name `outside` the
+/// folder gets a new change time with each link that anyone makes to it or
+/// deletes, so its write time has to do. Nothing in it is lost when it goes
+/// from here.
 pub(crate) fn trace(
     hash: &mut blake3::Hasher,
     checkout: bool,
     rel: &Path,
     m: &Metadata,
     target: Option<&PathBuf>,
+    outside: bool,
 ) -> Result<()> {
-    let (size, changed) = if m.is_dir() {
-        (0, (0, 0))
+    let size = if m.is_dir() { 0 } else { m.len() };
+    let changed = if m.is_dir() || outside {
+        (0, 0)
     } else {
-        (m.len(), (m.ctime(), m.ctime_nsec()))
+        (m.ctime(), m.ctime_nsec())
     };
     let time = listed(checkout, rel, m);
     hash.update(&serde_json::to_vec(&(
@@ -791,13 +814,13 @@ fn walk(
         } else if m.is_file() && m.nlink() > 1 {
             *shared.entry(m.ino()).or_insert(m.nlink()) -= 1;
         }
-        trace(&mut outline, checkout, rel, &m, target.as_ref())?;
         // Opening each file costs more than the rest, so it comes last.
         entries.push(Entry {
             relative: rel.into(),
             directory: m.is_dir(),
             link: target,
             shared: m.is_file() && m.nlink() > 1,
+            outside: false,
             size: m.len(),
             mtime: written(&m),
             identity: (&m).into(),
@@ -805,11 +828,17 @@ fn walk(
         });
         found.push(m);
     }
-    // Every other name for the same file must be in this folder too.
-    ensure!(
-        shared.values().all(|missing| *missing == 0),
-        "unsafe entry in manifest"
-    );
+    for (e, m) in entries.iter_mut().zip(&found) {
+        e.outside = e.shared && shared.get(&m.ino()).is_none_or(|missing| *missing != 0);
+        trace(
+            &mut outline,
+            checkout,
+            &e.relative,
+            m,
+            e.link.as_ref(),
+            e.outside,
+        )?;
+    }
     Ok(Walked {
         root: root.into(),
         checkout,

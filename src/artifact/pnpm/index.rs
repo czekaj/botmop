@@ -1,5 +1,5 @@
 //! pnpm's index of its store lists every file of each package it unpacked,
-//! with its size. It is an SQLite database, `index.db`, that any pnpm on the
+//! with its size and the hash of its contents. It is an SQLite database, `index.db`, that any pnpm on the
 //! computer may be writing to.
 //!
 //! SQLite can't open such a database without either taking a lock and making
@@ -33,9 +33,9 @@ const NESTED: usize = 64;
 /// The files that pnpm unpacked for a package.
 #[derive(Debug, Default)]
 pub(super) struct Listing {
-    /// Each file by its path in the package, with the sizes it can have: as
-    /// downloaded, and as the package's own scripts left it.
-    sizes: BTreeMap<String, BTreeSet<u64>>,
+    /// Each file by its path in the package, with the sizes and hashes it can
+    /// have: as downloaded, and as the package's own scripts left it.
+    files: BTreeMap<String, BTreeSet<(u64, String)>>,
     /// pnpm recorded what scripts or a patch changed in the package.
     pub(super) recorded: bool,
     /// The package runs scripts when it is installed, and pnpm recorded no
@@ -45,14 +45,19 @@ pub(super) struct Listing {
 impl Listing {
     /// Whether the package has this file, with this size.
     pub(super) fn holds(&self, path: &str, size: u64) -> bool {
-        let has = |sizes: &BTreeSet<u64>| sizes.contains(&size);
-        self.sizes.get(path).is_some_and(has)
+        let has = |files: &BTreeSet<(u64, String)>| files.iter().any(|(n, _)| *n == size);
+        self.files.get(path).is_some_and(has)
             // Two names that differ only in case are one file on most Macs,
             // with the first one's name and the last one's contents.
             || self
-                .sizes
+                .files
                 .iter()
-                .any(|(name, sizes)| has(sizes) && name.eq_ignore_ascii_case(path))
+                .any(|(name, files)| has(files) && name.eq_ignore_ascii_case(path))
+    }
+    /// The hashes that this file can have.
+    pub(super) fn hashes(&self, path: &str) -> impl Iterator<Item = &str> {
+        let files = self.files.get(path).into_iter().flatten();
+        files.map(|(_, hash)| hash.as_str())
     }
     fn read(row: &[u8]) -> Option<Self> {
         let row = Unpack::all(row)?;
@@ -70,7 +75,7 @@ impl Listing {
             .iter()
             .any(|name| scripts[name].is_string());
         let native = |name: &String| name == "binding.gyp" || name.starts_with(".hooks/");
-        let builds = row["requiresBuild"] == true || runs || found.sizes.keys().any(native);
+        let builds = row["requiresBuild"] == true || runs || found.files.keys().any(native);
         found.recorded = changes.is_some_and(|changes| !changes.is_empty());
         found.unrecorded = builds && !found.recorded;
         Some(found)
@@ -78,8 +83,9 @@ impl Listing {
     fn add(&mut self, files: &Map<String, Value>) -> Option<()> {
         for (path, file) in files {
             let size = file["size"].as_f64().filter(|n| *n >= 0.0)?;
-            let sizes = self.sizes.entry(path.clone()).or_default();
-            sizes.insert(size as u64);
+            let hash = file["digest"].as_str().unwrap_or_default();
+            let files = self.files.entry(path.clone()).or_default();
+            files.insert((size as u64, hash.into()));
         }
         Some(())
     }
@@ -131,8 +137,8 @@ impl Index {
         let mut all = Listing::default();
         for key in self.packages.as_ref()?.get(package)? {
             let found = Listing::read(&self.pages.find(self.rows, key)?)?;
-            for (path, sizes) in found.sizes {
-                all.sizes.entry(path).or_default().extend(sizes);
+            for (path, files) in found.files {
+                all.files.entry(path).or_default().extend(files);
             }
             all.recorded |= found.recorded;
             all.unrecorded |= found.unrecorded;
@@ -725,6 +731,7 @@ mod tests {
             assert!(found.holds("README.md", 256) && found.holds("readme.md", 256));
             assert!(!found.holds("README.md", 5) && !found.holds("notes.txt", 5));
             assert!(!found.recorded && !found.unrecorded);
+            assert!(found.hashes("README.md").eq(["cd"]) && found.hashes("x").next().is_none());
             [5, 6].map(|size| found.holds("index.js", size))
         };
         assert_eq!(sizes(index.listed("sha512-A", "vue@3.5.22")), [true, false]);
@@ -762,7 +769,7 @@ mod tests {
             assert!(found.values().all(|row| Listing::read(row).is_some()));
             let mut index = Index::open(&store).unwrap();
             let vue = index.earlier("vue@3.5.22").unwrap();
-            assert!(vue.sizes.contains_key("dist/vue.cjs.js"), "{project}");
+            assert!(vue.files.contains_key("dist/vue.cjs.js"), "{project}");
             assert!(!vue.unrecorded, "{project}");
             // SQLite may tidy up as it reads, so it comes last.
             let db = Connection::open(store.join("index.db")).unwrap();

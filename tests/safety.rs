@@ -248,6 +248,16 @@ impl Fixture {
         assert_ne!(text, here, "the install keeps its store somewhere else");
         rewrite(&record, &here);
     }
+    /// Have the install use a store outside the worktree, as pnpm does with the
+    /// one in the home folder. Its files stay the same ones as the store's,
+    /// under two names each, as pnpm makes them on most Linux computers.
+    fn store_at_home(&self) -> PathBuf {
+        let own = self.tree.path.join("node_modules/.pnpm-store");
+        let home = self.tree.repo.parent().unwrap().join("home");
+        fs::rename(&own, &home).unwrap();
+        self.store_moved(&own, &home);
+        home
+    }
     /// Keep timestamps, because some checks compare them.
     fn copy(&self, from: &Path, rel: &Path) {
         let parent = self.tree.path.join(rel).parent().unwrap().to_owned();
@@ -624,6 +634,14 @@ fn vite_checks_the_index() {
 }
 /// Clean `dist`, but lose sight of open files right after it moves.
 fn interrupted() -> Fixture {
+    let mut f = Fixture::new();
+    f.site();
+    let t = f.target();
+    interrupt(&mut f, t);
+    f
+}
+/// The same for any folder.
+fn interrupt(f: &mut Fixture, t: Target) {
     struct Race(Cell<u8>);
     impl Host for Race {
         fn snapshot(&self) -> Activity {
@@ -633,13 +651,9 @@ fn interrupted() -> Fixture {
             a
         }
     }
-    let mut f = Fixture::new();
-    f.site();
-    let t = f.target();
     let host = Race(Cell::new(0));
     maintenance::clean(&mut f.j, &[t], Method::Permanent, 3, &host, f.now).unwrap();
     assert_eq!(f.j.data.receipts[0].phase, Phase::Held);
-    f
 }
 #[test]
 fn interrupted_output_restores_without_overwrite() {
@@ -1805,9 +1819,14 @@ fn edited(file: &Path, content: &str, check: impl FnOnce()) {
 /// install and its project's, and its branch stays.
 #[test]
 fn a_rule_removes_a_finished_agent_worktree_with_its_pnpm_installs() {
-    let Some(mut f) = Fixture::pnpm() else {
-        return;
-    };
+    for home in [false, true] {
+        let Some(f) = Fixture::pnpm() else {
+            return;
+        };
+        finished_pnpm_worktree_goes(f, home);
+    }
+}
+fn finished_pnpm_worktree_goes(mut f: Fixture, home: bool) {
     let path = f.tree.repo.join(".claude/worktrees/pnpm");
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     let from = f.tree.path.clone();
@@ -1815,6 +1834,7 @@ fn a_rule_removes_a_finished_agent_worktree_with_its_pnpm_installs() {
     git(&f.tree.repo, &["worktree", "move", old, new]);
     f.tree = git::lookup(&f.tree.repo, &path).unwrap();
     f.store_moved(&from, &path);
+    let store = home.then(|| f.store_at_home());
     assert_eq!(pnpm_installs(&f), both("ready"));
     f.enroll(merged_into_main(Some(3)));
     f.j.data.session(&f.tree, "one".into(), true, f.now);
@@ -1824,14 +1844,121 @@ fn a_rule_removes_a_finished_agent_worktree_with_its_pnpm_installs() {
         failed: AtomicBool::new(false),
     };
     for hour in CHECKS {
+        // Another checkout installs the same packages meanwhile.
+        if let Some(store) = &store {
+            linked_elsewhere(store, &format!("checkout-{hour}"));
+        }
         maintenance::run(&mut f.j, &Idle, &provider, f.now + hour * HOUR).unwrap();
     }
     assert_eq!(f.j.data.receipts[0].phase, Phase::Removed);
     assert!(!f.tree.path.exists());
+    assert!(store.is_none_or(|store| store.join("v11/index.db").is_file()));
     git(
         &f.tree.repo,
         &["rev-parse", "--verify", "refs/heads/agent/fix"],
     );
+}
+/// Give every file of a store another name, as one more install does.
+fn linked_elsewhere(store: &Path, name: &str) {
+    let other = store.with_file_name(name);
+    fs::create_dir(&other).unwrap();
+    let mut n = 0;
+    for folder in fs::read_dir(store.join("v11/files")).unwrap() {
+        for file in fs::read_dir(folder.unwrap().path()).unwrap() {
+            fs::hard_link(file.unwrap().path(), other.join(n.to_string())).unwrap();
+            n += 1;
+        }
+    }
+    assert!(n > 100, "{n}");
+}
+/// On most Linux computers the files of an install are the ones in pnpm's
+/// store, under another name. Cleaning deletes only that name, and the size
+/// says how little it frees.
+#[test]
+fn a_pnpm_install_linked_to_the_home_store_goes_and_the_store_stays() {
+    let Some(mut f) = Fixture::pnpm() else {
+        return;
+    };
+    let top = "node_modules";
+    let home = f.store_at_home();
+    let target = |f: &Fixture| -> Target {
+        let mut outputs = f.downloads().outputs.into_iter();
+        let one = outputs.find(|o| o.path == Path::new(top)).unwrap();
+        one.target.unwrap_or_else(|| panic!("{}", one.reason))
+    };
+    let found = target(&f);
+    assert_eq!(pnpm_installs(&f), both("ready"));
+    let note = "Frees little, because its files stay in pnpm's store.";
+    assert_eq!(found.note, Some(note));
+    // Only the files that the store doesn't have count.
+    let (mut own, mut linked) = ((0, 0), (0, 0));
+    for e in disk::manifest(&f.tree.path.join(top)).unwrap().entries {
+        let m = f.tree.path.join(top).join(&e.relative);
+        let m = m.symlink_metadata().unwrap();
+        if m.is_file() {
+            let sum = if m.nlink() > 1 { &mut linked } else { &mut own };
+            *sum = (sum.0 + 1, sum.1 + m.blocks() * 512);
+        }
+    }
+    assert!(linked.0 > 500 && linked.1 > 10_000_000, "{linked:?}");
+    assert_eq!(found.bytes, own.1, "{own:?}");
+    // Another checkout that installs the same packages changes nothing here,
+    // also not for someone who is about to remove the whole worktree.
+    let seen = |f: &Fixture| (f.inspect().stamp.unwrap(), f.inspect().usage.latest);
+    let before = seen(&f);
+    linked_elsewhere(&home, "other");
+    assert!(target(&f) == found);
+    assert_eq!(seen(&f), before);
+
+    // A file with a name anywhere else keeps the install.
+    let index = "node_modules/.pnpm/vue@3.5.22/node_modules/vue/index.js";
+    let index = f.tree.path.join(index);
+    let aside = f.tree.repo.join("aside");
+    fs::rename(&index, &aside).unwrap();
+    let mine = f.tree.repo.join("mine.js");
+    shell("cp", &[Path::new("-a"), &aside, &mine]);
+    fs::hard_link(&mine, &index).unwrap();
+    assert_eq!(f.install_reason(top), "shared_store");
+    fs::remove_file(&index).unwrap();
+    fs::rename(&aside, &index).unwrap();
+    assert_eq!(f.install_reason(top), "ready");
+    for file in ["node_modules/.modules.yaml", "node_modules/.bin/vite"] {
+        let file = f.tree.path.join(file);
+        if file.exists() {
+            fs::hard_link(&file, &aside).unwrap();
+            assert_eq!(f.install_reason(top), "unsafe_entry");
+            fs::remove_file(&aside).unwrap();
+        }
+    }
+    // Without the store's list nothing shows that they are its files.
+    let list = home.join("v11/index.db");
+    fs::rename(&list, &aside).unwrap();
+    assert_eq!(f.install_reason(top), "shared_store");
+    fs::rename(&aside, &list).unwrap();
+
+    // It goes, also when the cleanup stopped partway and someone finishes it.
+    let kept = || disk::manifest(&home).unwrap().digest;
+    let before = kept();
+    let found = target(&f);
+    interrupt(&mut f, found);
+    maintenance::restore(&mut f.j, "R000001", f.now).unwrap();
+    f.j.data.pins.clear();
+    assert_eq!(pnpm_installs(&f), both("ready"));
+    let found = target(&f);
+    maintenance::clean(&mut f.j, &[found], Method::Permanent, 3, &Idle, f.now).unwrap();
+    assert_eq!(f.j.data.receipts[1].phase, Phase::Removed);
+    assert!(!f.tree.path.join(top).exists());
+    assert_eq!(kept(), before);
+
+    let Some(mut f) = Fixture::pnpm() else {
+        return;
+    };
+    let home = f.store_at_home();
+    let found = target(&f);
+    interrupt(&mut f, found);
+    maintenance::discard(&mut f.j, "R000001", &Idle, f.now).unwrap();
+    assert_eq!(f.j.data.receipts[0].phase, Phase::Removed);
+    assert!(home.join("v11/index.db").is_file());
 }
 /// A pnpm install with anything that pnpm didn't leave there keeps the
 /// worktree, and the check says why.
@@ -1995,7 +2122,7 @@ fn a_file_that_the_pnpm_store_does_not_list_keeps_the_install() {
     };
     let ready = ("ready".to_string(), None);
     let changed = ("changed_package".to_string(), None);
-    let unsure = Some("pnpm's store couldn't confirm every file.");
+    let unsure = Some("pnpm's store couldn't confirm every file. Reinstalling may need downloads.");
     // Someone's own file with an old date, and a listed one of another size.
     let refused = || {
         for (file, text) in [("notes.txt", "mine"), ("dist/mine/index.js", "mine")] {

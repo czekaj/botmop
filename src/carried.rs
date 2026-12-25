@@ -98,12 +98,13 @@ pub fn ignored(
             );
             let link = m.is_symlink().then(|| disk::read_link(e.path()));
             let link = link.transpose()?;
-            disk::trace(&mut outline, false, rel, &m, link.as_ref())?;
+            disk::trace(&mut outline, false, rel, &m, link.as_ref(), false)?;
             found.entries.push(Entry {
                 relative: rel.into(),
                 directory: m.is_dir(),
                 link,
                 shared: false,
+                outside: false,
                 size: m.len(),
                 mtime: disk::written(&m),
                 digest: String::new(),
@@ -169,6 +170,7 @@ fn entry(t: &Tree, rel: &Path) -> Option<Entry> {
         directory: m.is_dir(),
         link,
         shared: false,
+        outside: false,
         size: m.len(),
         mtime: disk::written(&m),
         identity: (&m).into(),

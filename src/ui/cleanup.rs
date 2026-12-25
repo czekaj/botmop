@@ -402,7 +402,7 @@ impl Folders {
         } else if self.beside(item) {
             "□ Holds a folder you unselected. Selecting this removes that folder too."
         } else if let Some(note) = target.note {
-            noted = format!("↻ {note} Reinstalling may need downloads.");
+            noted = format!("↻ {note}");
             &noted
         } else if target.kind.download() {
             "↻ Reinstalling may require downloads and scripts."

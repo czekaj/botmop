@@ -2024,13 +2024,13 @@ fn discard_left(j: &mut Journal, i: usize, p: &dyn Host, now: u64) -> Result<()>
     };
     progress::step(Doing::Compare);
     let rest = disk::manifest(&staged).with_context(refused)?;
-    // Only a pnpm install holds links that leave it, and its check said where
-    // each one went when the folder was chosen.
+    // Only a pnpm install holds links that leave it, and files that its store
+    // has too. Its check said where each one went when the folder was chosen.
     let inside = |e: &disk::Entry| {
         let to = e.link.as_ref();
         to.is_none_or(|to| disk::resolve(&e.relative, to).is_some())
     };
-    if target.kind != Kind::Npm && !rest.entries.iter().all(inside) {
+    if target.kind != Kind::Npm && !(rest.whole() && rest.entries.iter().all(inside)) {
         bail!(refused())
     }
     let before = disk::settled(&j.dir)?;

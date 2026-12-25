@@ -17,6 +17,11 @@
 //! pnpm can also keep every package in one store that several checkouts
 //! share, such as one in the main checkout. Then the install holds only
 //! links into that store, and only the links go when it is cleaned.
+//!
+//! Where a disk can't copy a file without using more space, as on most Linux
+//! computers, pnpm gives each file of its store another name in the install.
+//! Only that name goes when the install is cleaned, and the store keeps the
+//! file.
 use super::{caches, hex, json, leftover, sample, typescript};
 use crate::{
     disk::{self, Entry, Manifest},
@@ -26,7 +31,7 @@ use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    os::unix::fs::FileExt,
+    os::unix::fs::{FileExt, MetadataExt},
     path::{Component, Path, PathBuf},
 };
 
@@ -42,7 +47,9 @@ const SHARED: &str = "shared_store";
 const CHANGED: &str = "changed_package";
 /// What to say when the store couldn't answer for every file. It may be gone,
 /// or from another version of pnpm, or pnpm may have tidied it up.
-const UNSURE: &str = "pnpm's store couldn't confirm every file.";
+const UNSURE: &str = "pnpm's store couldn't confirm every file. Reinstalling may need downloads.";
+/// What to say about an install whose files are the store's own.
+const STORED: &str = "Frees little, because its files stay in pnpm's store.";
 /// The most a lockfile may hold. A large workspace's is a few megabytes.
 const LOCKFILE: u64 = 64 * 1024 * 1024;
 /// The folder where pnpm records the scripts it ran across the workspace.
@@ -141,6 +148,8 @@ impl Install {
             listings: BTreeMap::new(),
             sure: true,
         };
+        // The files with another name elsewhere that the store has as well.
+        let mut stored = 0;
         // The project's own part of both lockfiles.
         let below = pkg.strip_prefix(&self.workspace)?;
         let importer = if own {
@@ -244,9 +253,19 @@ impl Install {
             ensure!(!timed || e.mtime <= end, "later_writes");
             if let Some((package, store)) = inside {
                 packages.compare(&store, &package, &place, e.size)?;
+                if e.outside {
+                    ensure!(packages.stored(&store, &package, &place, e), SHARED);
+                    stored += 1;
+                }
             }
         }
-        Ok((!packages.sure).then_some(UNSURE))
+        // Any other file with a name elsewhere, wherever it is in the install.
+        let outside = m.entries.iter().filter(|e| e.outside).count();
+        ensure!(outside == stored, "unsafe_entry");
+        Ok(match packages.sure {
+            false => Some(UNSURE),
+            true => (stored > 0).then_some(STORED),
+        })
     }
 }
 
@@ -617,6 +636,24 @@ impl Packages<'_> {
         ensure!(listing.is_none_or(open), CHANGED);
         self.sure = false;
         Ok(())
+    }
+    /// Whether a package's file is one that the store keeps under the hash of
+    /// its contents. Deleting its name here then leaves the store's.
+    fn stored(&self, store: &Path, package: &Package, place: &Path, e: &Entry) -> bool {
+        let listing = self.listings.get(&package.at).and_then(Option::as_ref);
+        let rel = place.strip_prefix(&package.at).ok().and_then(Path::to_str);
+        let (Some(listing), Some(rel)) = (listing, rel) else {
+            return false;
+        };
+        let mut hashes = listing.hashes(rel).filter(|hash| hex(hash, 128));
+        hashes.any(|hash| {
+            let (folder, name) = hash.split_at(2);
+            let kept = store.join("files").join(folder);
+            [name.to_string(), format!("{name}-exec")]
+                .iter()
+                .filter_map(|name| kept.join(name).symlink_metadata().ok())
+                .any(|m| m.is_file() && (m.dev(), m.ino()) == (e.identity.dev, e.identity.ino))
+        })
     }
     fn listing(&mut self, store: &Path, package: &Package) -> Option<Listing> {
         if !self.indexes.contains_key(store) {

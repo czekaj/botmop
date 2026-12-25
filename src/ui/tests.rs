@@ -1134,7 +1134,7 @@ fn installs_are_offered_on_the_cleanup_screen_and_join_it_when_asked_for() {
 
     // What its check couldn't tell comes first.
     let mut noted = passed.target.clone().unwrap();
-    noted.note = Some("The store couldn't confirm every file.");
+    noted.note = Some("The store couldn't confirm every file. Reinstalling may need downloads.");
     let picker = cleanup::Folders::new(&[noted], &[], vec![], false);
     let view = draw(&picker, 100);
     let words = "↻ The store couldn't confirm every file. Reinstalling may need downloads.";
