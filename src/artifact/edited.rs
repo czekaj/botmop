@@ -364,9 +364,10 @@ fn patched<'a>(
         (later != Later::No).then_some((name, later))
     });
     let mut changed: Vec<_> = changed.collect();
-    if changed.len() == most {
-        // There can be more. A removal that finds most of an install like this
-        // copies none of them, so nobody may promise that yet.
+    if changed.len() * 2 > most {
+        // That is more than half of what it looked at, and there can be more. A
+        // removal that finds most of an install like this copies none of them,
+        // so nobody may promise that yet.
         for (_, later) in &mut changed {
             *later = Later::Perhaps;
         }
@@ -510,7 +511,7 @@ mod tests {
             }
             assert_eq!(patched(&cache, most), changed);
         }
-        // When it stops at its limit with nothing but changes, there can be more.
+        // When it stops at its limit with mostly changes, there can be more.
         let date = fs::File::options()
             .write(true)
             .open(p7.join("package.json"));
