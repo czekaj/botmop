@@ -254,6 +254,12 @@ pub(crate) fn patch(rel: &Path) -> Option<PathBuf> {
     (package.iter().count() == 1 + usize::from(scoped)).then_some(package)
 }
 
+/// Whether this is where Yarn unpacks a package that someone asked for with
+/// `yarn unplug`, to look at it or edit it. Yarn otherwise reads packages from
+/// their archives, and leaves one it unpacked as it is.
+fn unplugged(rel: &Path) -> bool {
+    rel.ancestors().any(|p| p.ends_with(".yarn/unplugged"))
+}
 /// Where `pnpm patch` put packages in this folder, which is an install or can
 /// hold some.
 fn patches(t: &Tree, rel: &Path) -> Vec<PathBuf> {
@@ -385,8 +391,9 @@ fn copy(
         gather(t, &top, &mut items, &mut |rel, m| {
             // Every package manager fills this folder again, except for the
             // packages that someone is patching in it. A link to another
-            // checkout's folder has none of this worktree's.
-            let again = rel.ends_with("node_modules") || rebuilt(rel);
+            // checkout's folder has none of this worktree's. Yarn puts each
+            // package it unplugs below a folder with the same name.
+            let again = !unplugged(rel) && (rel.ends_with("node_modules") || rebuilt(rel));
             if again && m.is_dir() {
                 let patches = patches(t, rel);
                 patched.extend((!patches.is_empty()).then(|| (rel.to_owned(), patches)));

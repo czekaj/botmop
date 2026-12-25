@@ -2140,6 +2140,46 @@ fn a_pnpm_patch_comes_back_with_a_removed_worktree() {
     assert_eq!(names("cache/app"), ["node_modules"]);
     assert_eq!(names("cache/app/node_modules"), [".pnpm_patches"]);
 }
+/// `yarn unplug` unpacks a package so that people can edit it. Yarn puts it below
+/// a folder named `node_modules`, which isn't an install.
+#[test]
+fn a_package_that_yarn_unplugged_comes_back_with_a_removed_worktree() {
+    const ODD: &str = ".yarn/unplugged/is-odd-npm-3.0.1-93c3c3f41b";
+    let mut f = Fixture::new();
+    let exclude = f.tree.repo.join(".git/info/exclude");
+    fs::write(exclude, ".yarn/\nnode_modules/\n").unwrap();
+    let kept = [
+        (format!("{ODD}/.ready"), ""),
+        (format!("{ODD}/node_modules/is-odd/index.js"), "my fix"),
+        // A package can bring others along, with a build of their own.
+        (
+            format!("{ODD}/node_modules/is-odd/node_modules/dep/dist/a.js"),
+            "and this",
+        ),
+        (".yarn/install-state.gz".into(), "state"),
+    ];
+    for (path, text) in &kept {
+        f.put(path, text);
+    }
+    // An ordinary install still isn't copied, also in another project here.
+    for install in ["node_modules", "docs/node_modules", ".yarn/node_modules"] {
+        f.put(&format!("{install}/is-odd/index.js"), "installed again");
+    }
+    let base = ["update-ref", "refs/remotes/origin/main", "agent/fix"];
+    git(&f.tree.repo, &base);
+    let plan = f.review().unwrap();
+    let id = maintenance::remove_checkout(&mut f.j, plan, &Idle, f.now).unwrap();
+    assert!(disk::vacant(&f.tree.path));
+    let back = maintenance::restore(&mut f.j, &id, f.now).unwrap();
+    assert_eq!(back.files, kept.len());
+    for (path, text) in &kept {
+        let now = fs::read_to_string(f.tree.path.join(path)).unwrap();
+        assert_eq!(now, *text, "{path}");
+    }
+    for install in ["node_modules", "docs/node_modules", ".yarn/node_modules"] {
+        assert!(!f.tree.path.join(install).exists(), "{install}");
+    }
+}
 /// Nobody watches a scheduled run, so a worktree with a patch in it stays.
 #[test]
 fn a_run_keeps_a_worktree_with_a_pnpm_patch() {

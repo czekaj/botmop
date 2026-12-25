@@ -14,7 +14,7 @@ Before Botmop removes a whole worktree, it copies the files in it that Git doesn
 
 | Copied | Not copied |
 | --- | --- |
-| Ignored files, folders and symbolic links, with their permissions, and packages you are [patching with pnpm](#pnpm-patches) | The rest of `node_modules`, with any file of your own in it, and sockets and pipes, which hold no data |
+| Ignored files, folders and symbolic links, with their permissions, packages you are [patching with pnpm](#pnpm-patches), and packages that `yarn unplug` unpacked in `.yarn/unplugged` | The rest of `node_modules`, with any file of your own in it, and sockets and pipes, which hold no data |
 | A build folder that Botmop [doesn’t recognize](#supported-outputs) | Builds and caches that pass Botmop’s checks |
 | Where a link points, but not what is there | Folders that their tool marks as a cache with [`CACHEDIR.TAG`](https://bford.info/cachedir/), such as Cargo’s `target` |
 
