@@ -2233,6 +2233,7 @@ fn a_pnpm_patch_comes_back_with_a_removed_worktree() {
 
     let back = maintenance::restore(&mut f.j, &id, f.now).unwrap();
     assert_eq!(back.files, edited.len());
+    assert!(back.packages.is_empty());
     for (path, text) in edited {
         let now = fs::read_to_string(f.tree.path.join(path)).unwrap();
         assert_eq!(now, text, "{path}");
@@ -2279,6 +2280,7 @@ fn a_package_that_yarn_unplugged_comes_back_with_a_removed_worktree() {
     assert!(disk::vacant(&f.tree.path));
     let back = maintenance::restore(&mut f.j, &id, f.now).unwrap();
     assert_eq!(back.files, kept.len());
+    assert!(back.packages.is_empty());
     for (path, text) in &kept {
         let now = fs::read_to_string(f.tree.path.join(path)).unwrap();
         assert_eq!(now, *text, "{path}");
@@ -2316,7 +2318,10 @@ fn a_package_that_someone_changed_in_a_bun_or_yarn_install_comes_back() {
         let id = maintenance::remove_checkout(&mut f.j, plan, &Idle, f.now).unwrap();
         assert!(disk::vacant(&f.tree.path));
         let back = maintenance::restore(&mut f.j, &id, f.now).unwrap();
-        // The next install brings the rest.
+        // The next install brings the rest, and Yarn's undoes the edit.
+        assert_eq!(back.packages, [PathBuf::from(folder)]);
+        let said = format!("Save any changes in {folder} first, because an install can undo them");
+        assert_eq!(maintenance::undone(&back.packages), Some(said));
         let files = ["LICENSE", "README.md", "index.js", "package.json"];
         assert_eq!(back.files, files.len(), "{project}");
         for name in files {
@@ -2421,6 +2426,67 @@ fn a_package_that_the_lockfile_does_not_have_comes_back() {
         there_and_back(&mut f);
         let back = |name: &str| f.tree.path.join("node_modules").join(name).exists();
         assert!(back("odd/package.json") && !back("is-odd") && !back("alias"));
+    }
+}
+/// When the whole install looks changed, that isn't someone's work. Copying it
+/// could take as much space as the install.
+#[test]
+fn an_install_that_differs_as_a_whole_is_not_copied() {
+    const RECORD: &str = "node_modules/.package-lock.json";
+    let name = |k: usize| format!("p{k}");
+    let npm = |listed: usize| {
+        let packages =
+            (0..listed).map(|k| (format!("node_modules/{}", name(k)), serde_json::json!({})));
+        serde_json::json!({ "packages": packages.collect::<serde_json::Map<_, _>>() }).to_string()
+    };
+    let pnpm: String = (0..30).map(|k| format!("  p{k}@1.0.0:\n")).collect();
+    let pnpm = format!("lockfileVersion: '9.0'\npackages:\n{pnpm}");
+    // Each as it came, and with an edit in one package and a folder beside them.
+    for (case, own, unsure) in [
+        ("npm, copied with new dates", false, false),
+        ("npm, copied with new dates", true, false),
+        ("npm, with a record from another install", false, true),
+        ("pnpm with the packages themselves", false, true),
+        ("pnpm with the packages themselves", true, true),
+    ] {
+        let mut f = Fixture::new();
+        let exclude = f.tree.repo.join(".git/info/exclude");
+        fs::write(exclude, "pnpm-lock.yaml\nnode_modules/\n").unwrap();
+        for k in 0..30 {
+            for file in ["package.json", "index.js"] {
+                f.put(&format!("node_modules/{}/{file}", name(k)), "{}");
+            }
+        }
+        if case.starts_with("pnpm") {
+            f.put("pnpm-lock.yaml", &pnpm);
+            f.put("node_modules/.pnpm/lock.yaml", &pnpm);
+            let linker = r#"{ "layoutVersion": 5, "nodeLinker": "hoisted" }"#;
+            f.put("node_modules/.modules.yaml", linker);
+            // The store had this file since an earlier install.
+            age(&f.tree.path.join("node_modules/p3/index.js"));
+        } else {
+            let listed = if unsure { 2 } else { 30 };
+            age(&f.put(RECORD, &npm(listed)));
+        }
+        let mut named = vec![];
+        if own {
+            let file = f.put("node_modules/p7/index.js", "mine");
+            let date = file.metadata().unwrap().modified().unwrap();
+            let file = fs::File::options().write(true).open(file).unwrap();
+            file.set_modified(date + Duration::from_secs(60)).unwrap();
+            f.put("node_modules/stub/index.js", "mine");
+            named = vec![PathBuf::from("p7"), "stub".into()];
+        }
+        assert_eq!(f.inspect().patches, named, "{case}");
+        let back = there_and_back(&mut f);
+        let modules = Path::new("node_modules");
+        let places: Vec<_> = named.iter().map(|name| modules.join(name)).collect();
+        assert_eq!(back.packages, places, "{case}");
+        let there = |path: &str| fs::read(f.tree.path.join("node_modules").join(path)).ok();
+        assert_eq!(there("p7/index.js"), own.then(|| b"mine".into()), "{case}");
+        assert_eq!(there("stub/index.js").is_some(), own, "{case}");
+        assert!(there("p0/index.js").is_none(), "{case}");
+        assert_eq!(!back.unsure.is_empty(), unsure, "{case}");
     }
 }
 /// Nobody watches a scheduled run, so a worktree with a patch in it stays.

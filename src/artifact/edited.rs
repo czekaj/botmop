@@ -8,6 +8,7 @@
 use super::{
     json,
     npm::{self, Later},
+    pnpm,
 };
 use crate::{
     disk::{self, Entry},
@@ -15,6 +16,7 @@ use crate::{
 };
 use serde_json::{Map, Value};
 use std::{
+    cmp::Reverse,
     collections::{BTreeMap, BTreeSet, HashSet},
     env,
     path::{Path, PathBuf},
@@ -36,15 +38,23 @@ impl Own {
         parts.drain(..after.map_or(0, |at| at + 1)).for_each(drop);
         parts.into_iter().collect()
     }
-    /// Electron downloads its whole program the first time it starts. That is a
-    /// lot to copy, and hardly ever someone's own.
-    pub fn electron(&self) -> bool {
-        self.place.ends_with("node_modules/electron")
-    }
+}
+/// What a search through an install found.
+#[derive(Default)]
+pub(crate) struct Found {
+    /// What a copy should have.
+    pub own: Vec<Own>,
+    /// Something else in there can be someone's own as well, and nothing says
+    /// what.
+    pub unsure: bool,
 }
 
 enum Manager {
-    Pnpm,
+    /// pnpm, with links to the packages. Their files are for its store to
+    /// confirm.
+    Links,
+    /// pnpm with `nodeLinker: hoisted`, which puts the packages themselves there.
+    Hoisted,
     Npm,
     /// Bun or Yarn, which keep no list of the packages in there.
     Unlisted,
@@ -56,7 +66,11 @@ fn filled<'a>(t: &Tree, install: &'a Path) -> Option<(&'a Path, Manager)> {
         let dir = t.path.join(project);
         let has = |name: &str| dir.join(name).is_file();
         let manager = if has("node_modules/.modules.yaml") {
-            Manager::Pnpm
+            if hoisted(&dir) {
+                Manager::Hoisted
+            } else {
+                Manager::Links
+            }
         } else if has("node_modules/.package-lock.json") {
             Manager::Npm
         } else if ["bun.lock", "bun.lockb", "yarn.lock"].into_iter().any(has) {
@@ -68,73 +82,129 @@ fn filled<'a>(t: &Tree, install: &'a Path) -> Option<(&'a Path, Manager)> {
     })
 }
 
-/// What may be someone's own in this `node_modules`, from what is in it. None
-/// when nothing says which packages belong there.
-pub(crate) fn own(t: &Tree, install: &Path, found: &[Entry]) -> Option<Vec<Own>> {
+/// Whether pnpm put the packages themselves in there.
+fn hoisted(project: &Path) -> bool {
+    let record = project.join("node_modules/.modules.yaml");
+    let text = disk::read(&record, 64 * 1024 * 1024).unwrap_or_default();
+    // Some versions write it as JSON.
+    let mut text = String::from_utf8_lossy(&text).into_owned();
+    text.retain(|c| !"\"' ".contains(c));
+    text.contains("nodeLinker:hoisted")
+}
+/// Nobody changes this many packages, and most of an install with them. It was
+/// something else, such as a lockfile from another install.
+pub(super) fn most(some: usize, all: usize) -> bool {
+    some > 20 && some * 2 > all
+}
+
+/// What may be someone's own in this `node_modules`, from what is in it.
+pub(crate) fn search(t: &Tree, install: &Path, found: &[Entry]) -> Found {
+    look(t, install, found).unwrap_or_else(|| Found {
+        own: vec![],
+        // Nothing says which packages belong there.
+        unsure: npm::beside(found, |_| false).next().is_some(),
+    })
+}
+fn look(t: &Tree, install: &Path, found: &[Entry]) -> Option<Found> {
     let around = install.parent()?;
     let (project, manager) = filled(t, install)?;
+    let dir = t.path.join(project);
+    let there = described(found);
+    let all = there.len();
     let mut packages = Map::new();
-    let mut own = BTreeMap::new();
+    let mut changed = BTreeMap::new();
+    let mut unsure = false;
+    let mut note = |place: PathBuf, later| {
+        let sure = later == Later::Yes && !writes(&t.path.join(&place));
+        changed.insert(place, sure);
+    };
     match manager {
-        // There are only links to the packages. Their files are for pnpm's store
-        // to confirm.
-        Manager::Pnpm => (),
+        Manager::Links => (),
         Manager::Npm => {
             let (listed, end) = npm::listed(t, project, around).ok()?;
             packages = listed;
-            for (name, sure) in npm::changed(&packages, end, found) {
-                own.insert(around.join(name), sure);
+            changed = (npm::changed(&packages, end, found).into_iter())
+                .map(|(name, sure)| (around.join(name), sure))
+                .collect();
+        }
+        Manager::Hoisted => {
+            // The files have their dates from pnpm's store, so only the end of the
+            // install says something about them.
+            let end = pnpm::end(&dir.join("node_modules")).ok()?;
+            unsure = all > 0;
+            (packages, _) = asked(there, &dir.join("pnpm-lock.yaml"));
+            for (name, later) in npm::after(&packages, npm::nanoseconds(end), found) {
+                note(around.join(name), later);
             }
         }
         Manager::Unlisted => {
-            packages = described(found);
-            let dir = t.path.join(project);
-            if let Some(listed) = names(&dir) {
-                let mut known = packages.clone();
-                known.retain(|place, _| listed.has(place));
-                // Otherwise the lockfile isn't the one of this install.
-                if known.len() * 2 >= packages.len() {
-                    packages = known;
-                }
-            }
+            let bun = bun(&dir);
+            let lock = if bun { "bun.lock" } else { "yarn.lock" };
+            let fits;
+            (packages, fits) = asked(there, &dir.join(lock));
+            unsure = !fits;
             for (name, later) in npm::late(&packages, &BTreeSet::new(), found) {
-                let place = around.join(name);
-                let sure = later == Later::Yes && !writes(&t.path.join(&place));
-                own.insert(place, sure);
+                note(around.join(name), later);
             }
-            let edits = if bun(&dir) {
-                patched(&t.path.join(around), &packages)
-            } else {
-                vec![]
-            };
-            for name in edits {
-                let place = around.join(name);
-                let sure = !writes(&t.path.join(&place));
-                own.insert(place, sure);
+            let cache = cache().filter(|dir| bun && dir.is_dir());
+            let edits = cache.map(|cache| patched(&cache, &t.path.join(around), &packages));
+            for name in edits.into_iter().flatten() {
+                note(around.join(name), Later::Yes);
             }
         }
     }
     let packaged = |rel: &Path| npm::package(&packages, &Path::new("node_modules").join(rel));
+    let mut beside = BTreeMap::new();
     for e in npm::beside(found, |rel| packaged(rel).is_some()) {
         let mut parts = e.relative.iter();
         let mut place = install.join(parts.next()?);
         let scope = e.relative.as_os_str().as_encoded_bytes()[0] == b'@';
         place.extend(parts.next().filter(|_| scope));
-        own.insert(place, true);
+        beside.insert(place, true);
     }
+    if most(beside.len(), all) {
+        // The list is from another install, and so is its date.
+        beside.clear();
+        changed.clear();
+        unsure = true;
+    }
+    if most(changed.len(), all) {
+        changed.clear();
+        unsure = true;
+    }
+    changed.append(&mut beside);
+    // Electron downloads its whole program the first time it starts. That is a lot
+    // to copy, and hardly ever someone's own.
+    let before = changed.len();
+    changed.retain(|place, _| !place.ends_with("node_modules/electron"));
+    unsure |= changed.len() < before;
+    let own = changed.into_iter().map(|(place, sure)| Own { place, sure });
+    let own: Vec<_> = own.collect();
     // A build can put packages in a folder of its own, as Next.js does to run
     // without the rest. That isn't an install, and the next build makes it again.
     let member = || {
         let about = t.path.join(around).join("package.json");
         project == around || t.tracked(&about).is_ok()
     };
-    if !own.is_empty() && !member() {
-        own.clear();
+    if (unsure || !own.is_empty()) && !member() {
+        return Some(Found::default());
     }
-    let own = own.into_iter().map(|(place, sure)| Own { place, sure });
-    Some(own.collect())
+    Some(Found { own, unsure })
 }
 
+/// The packages of an install that its lockfile asks for, and true. When the
+/// lockfile is from another install, that is all of them, and false.
+fn asked(there: Map<String, Value>, lock: &Path) -> (Map<String, Value>, bool) {
+    let Some(listed) = names(lock) else {
+        return (there, true);
+    };
+    let mut known = there.clone();
+    known.retain(|place, _| listed.has(place));
+    if known.len() * 2 < there.len() {
+        return (there, false);
+    }
+    (known, true)
+}
 /// Every package by its folder, as npm's record has them.
 fn described(found: &[Entry]) -> Map<String, Value> {
     let files = found.iter().filter(|e| !e.directory && e.link.is_none());
@@ -149,7 +219,7 @@ fn described(found: &[Entry]) -> Map<String, Value> {
         .collect()
 }
 /// Whether this is the folder of a package, such as `node_modules/@vue/shared`.
-fn package(folder: &Path) -> bool {
+pub(crate) fn package(folder: &Path) -> bool {
     let Some(mut around) = folder.parent() else {
         return false;
     };
@@ -190,19 +260,16 @@ impl Names {
         name.starts_with('.') || name.contains("node_modules/") || self.0.contains(name)
     }
 }
-/// The names of the packages that the project's lockfile asks for. None when it
-/// can't be read, as with the one that Bun wrote before 1.2.
-fn names(project: &Path) -> Option<Names> {
-    let lock = if bun(project) {
-        "bun.lock"
-    } else {
-        "yarn.lock"
-    };
-    let text = disk::read(&project.join(lock), 64 * 1024 * 1024).ok()?;
+/// The names of the packages that a lockfile asks for. None when it can't be
+/// read, as with the one that Bun wrote before 1.2.
+fn names(lock: &Path) -> Option<Names> {
+    let text = disk::read(lock, 64 * 1024 * 1024).ok()?;
     let part = |c: char| c.is_ascii_alphanumeric() || "@/._-~".contains(c);
     let text = String::from_utf8_lossy(&text);
     // Such as `@vue/shared` or `@vue/shared@3.5.22`.
     let name = |word: &str| {
+        // pnpm 8 begins each of them with a slash.
+        let word = word.trim_start_matches('/');
         let end = word.get(1..).and_then(|rest| rest.find('@'));
         word[..end.map_or(word.len(), |at| at + 1)].to_owned()
     };
@@ -213,10 +280,7 @@ fn names(project: &Path) -> Option<Names> {
 /// The packages that `bun patch` put there for someone to edit, and that are no
 /// longer like Bun's own copy of them. An edit can follow at once, and then its
 /// date says nothing.
-fn patched<'a>(around: &Path, packages: &'a Map<String, Value>) -> Vec<&'a str> {
-    let Some(cache) = cache().filter(|dir| dir.is_dir()) else {
-        return vec![];
-    };
+fn patched<'a>(cache: &Path, around: &Path, packages: &'a Map<String, Value>) -> Vec<&'a str> {
     // Every other package has the date of the copy it comes from.
     let written = |dir: &Path| {
         let about = dir.join("package.json").symlink_metadata();
@@ -230,13 +294,12 @@ fn patched<'a>(around: &Path, packages: &'a Map<String, Value>) -> Vec<&'a str> 
         let own = written(&copy).is_some_and(|date| written(&folder) != Some(date));
         own.then_some((place.as_str(), folder, copy))
     };
-    let prepared: Vec<_> = packages.keys().filter_map(prepared).collect();
-    // Bun can also be set to write every package again. Nobody edits this many,
-    // and reading them all would take a while.
-    if prepared.len() > 20 {
-        return vec![];
-    }
-    let prepared = prepared.into_iter();
+    let mut prepared: Vec<_> = packages.keys().filter_map(prepared).collect();
+    // Bun writes every package again when it can't share the files of its cache,
+    // as on another disk. Reading them all would take a while, and one that
+    // someone patched came last.
+    prepared.sort_by_cached_key(|(_, folder, _)| Reverse(written(folder)));
+    let prepared = prepared.into_iter().take(20);
     let changed = prepared.filter(|(_, one, other)| differs(one, other).unwrap_or(false));
     changed.map(|(name, ..)| name).collect()
 }
@@ -279,4 +342,39 @@ fn differs(one: &Path, other: &Path) -> Option<bool> {
         }
     }
     Some(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Bun can have written every package again, and not only the one that
+    /// someone patched.
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn an_edit_shows_when_every_package_differs_in_date_from_the_cache() {
+        use std::{fs, time::Duration};
+        let tmp = crate::disposable::folder().unwrap();
+        let (cache, project) = (tmp.path().join("cache"), tmp.path().join("project"));
+        let mut packages = Map::new();
+        for k in 0..30 {
+            let place = format!("node_modules/p{k}");
+            for (folder, later) in [
+                (cache.join(format!("p{k}@1.0.0@@@1")), 0),
+                (project.join(&place), if k == 7 { 60 } else { 10 }),
+            ] {
+                fs::create_dir_all(&folder).unwrap();
+                let about = folder.join("package.json");
+                fs::write(&about, r#"{"version":"1.0.0"}"#).unwrap();
+                let date = about.metadata().unwrap().modified().unwrap();
+                let file = fs::File::options().write(true).open(&about).unwrap();
+                file.set_modified(date + Duration::from_secs(later))
+                    .unwrap();
+            }
+            packages.insert(place, Value::Null);
+        }
+        assert!(patched(&cache, &project, &packages).is_empty());
+        fs::write(project.join("node_modules/p7/mine.js"), "mine").unwrap();
+        assert_eq!(patched(&cache, &project, &packages), ["node_modules/p7"]);
+    }
 }

@@ -6,7 +6,7 @@
 //! the rest of its package in time came from somewhere else. That stays true
 //! after another install, which moves the date of npm's record forward and
 //! leaves the packages that were there as they are.
-use super::{Entry, Manifest, Map, Result, Time, Tree, Value, disk, json};
+use super::{Entry, Manifest, Map, Result, Time, Tree, Value, disk, edited, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
@@ -118,7 +118,7 @@ fn slowly(files: &mut [File]) {
     }
     files.sort_by_key(|f| f.from);
 }
-fn nanoseconds((seconds, nanoseconds): Time) -> i128 {
+pub(super) fn nanoseconds((seconds, nanoseconds): Time) -> i128 {
     i128::from(seconds) * SECOND + i128::from(nanoseconds)
 }
 /// When writing began after each pause, with how long the pause was.
@@ -258,10 +258,28 @@ pub(super) fn changed<'a>(
     let mut changed: BTreeMap<_, _> = late
         .map(|(name, later)| (name, later == Later::Yes))
         .collect();
-    for f in files(packages, found).iter().filter(|f| f.to > end) {
-        changed.insert(f.package, !scripted.contains(f.package));
+    let after = after(packages, end, found);
+    // A copy of the whole folder can give every file a new date, also the record.
+    // The dates in each package still say what came later.
+    if !edited::most(after.len(), packages.len()) {
+        changed.extend(
+            after
+                .iter()
+                .map(|(name, _)| (*name, !scripted.contains(name))),
+        );
     }
     changed
+}
+/// The packages with a file from after the end of the install.
+pub(super) fn after<'a>(
+    packages: &'a Map<String, Value>,
+    end: i128,
+    found: &[Entry],
+) -> Vec<(&'a str, Later)> {
+    let files = files(packages, found).into_iter();
+    let names = files.filter(|f| f.to > end).map(|f| f.package);
+    let names: BTreeSet<_> = names.collect();
+    names.into_iter().map(|name| (name, Later::Yes)).collect()
 }
 
 #[cfg(test)]

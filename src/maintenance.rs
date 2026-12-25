@@ -2116,6 +2116,9 @@ fn position(j: &Journal, id: &str) -> Result<usize> {
 pub struct Back {
     /// How many local files came from the copy.
     pub files: usize,
+    /// The ones in an install, by their packages. The next install can undo what
+    /// someone changed there.
+    pub packages: Vec<PathBuf>,
     /// It was back already.
     pub before: bool,
     /// The branch that it's on, when it had to be made again from its commit.
@@ -2142,6 +2145,8 @@ pub fn restore(j: &mut Journal, id: &str, now: u64) -> Result<Back> {
         }
         j.save()?;
     }
+    // The copy goes once everything is back.
+    let copy = copies::of(&j.dir, &r).ok().flatten();
     let came = put_in_place(j, i, now);
     if came.is_err() && j.data.receipts[i].pending() {
         // The person hears why, so nothing tries it again by itself.
@@ -2161,8 +2166,10 @@ pub fn restore(j: &mut Journal, id: &str, now: u64) -> Result<Back> {
             });
         }
     };
+    let copy = copy.filter(|_| files > 0);
     let mut back = Back {
         files,
+        packages: copy.map_or(vec![], |copy| copy.packages()),
         ..Back::default()
     };
     if r.phase == Phase::Removed {
@@ -2222,6 +2229,13 @@ pub fn missing(installs: &[PathBuf]) -> Option<String> {
     let text = unconfirmed(installs)?;
     Some(format!(
         "{text}, so files you added or changed there don't come back"
+    ))
+}
+/// Say which packages came back that the next install can put back as they were.
+pub fn undone(packages: &[PathBuf]) -> Option<String> {
+    let all = begun(packages, false)?;
+    Some(format!(
+        "Save any changes in {all} first, because an install can undo them"
     ))
 }
 /// The branch of a worktree that Botmop makes again.

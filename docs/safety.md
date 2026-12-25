@@ -22,19 +22,23 @@ Before Botmop removes a whole worktree, it copies the files in it that Git doesn
 
 <a id="pnpm-patches"></a>**A package you are patching with pnpm comes back.** `pnpm patch` puts a copy to edit in `node_modules/.pnpm_patches`, and your edits are nowhere else until you run `pnpm patch-commit`. When you remove the worktree yourself, Botmop copies that folder, and the page that asks you to confirm names the package, or says how many there are. After `botmop restore`, run `pnpm install` and go on with `pnpm patch-commit`. pnpm leaves the folder in place after that, so Botmop keeps a finished patch too. Cleaning only the install, a rule and automatic cleanup all stop at that folder, so the install and its worktree stay.
 
-<a id="your-changes"></a>**What you changed or added in `node_modules` comes back too.** The next install brings the packages, but not your edits in them. So Botmop copies each package that you changed in an npm, Yarn or Bun install, and each folder or file that you put beside the packages of any install. The page that asks you to confirm names them, or says how many there are. Sometimes Botmop can’t tell your edit from a file that the package manager or the package’s own install script wrote late. Then it copies that package too and doesn’t name it. How it finds them:
+<a id="your-changes"></a>**What you changed or added in `node_modules` comes back too.** The next install brings the packages, but not your edits in them. So Botmop copies each package that you changed in an npm, Yarn or Bun install, or in a pnpm install with `nodeLinker: hoisted`, and each folder or file that you put beside the packages of any install. The page that asks you to confirm names them, or says how many there are. Sometimes Botmop can’t tell your edit from a file that the package manager or the package’s own install script wrote late. Then it copies that package too and doesn’t name it. How it finds them:
 
 - **In every npm, Yarn and Bun install** it [goes by dates](#npm-dates): a file from three seconds or more after the rest of its package may be yours.
-- **After `bun patch`** it compares the package with Bun’s own copy, where `bun patch --commit` looks as well. That shows an edit from the same second too, as long as Bun’s cache still has the package.
+- **After `bun patch`** it compares the package with Bun’s own copy, where `bun patch --commit` looks as well. That shows an edit from the same second too, as long as Bun’s cache still has the package. Bun files a package from a private registry under another name, so there Botmop goes by dates alone.
+- **With pnpm’s `nodeLinker: hoisted`** a file that is newer than the end of the last install may be yours. Botmop can’t see an edit from before that, so it says that it couldn’t confirm every file.
 - **A package that the install record or the lockfile doesn’t list** is yours, whatever its date.
 
-After `botmop restore`, install the packages again and carry on:
+**When more than half of a large install looks changed, that isn’t your work.** Another tool can have filled the folder, for example. Botmop then copies none of those packages and says that it couldn’t confirm every file.
+
+`botmop restore` names the packages that came back. Save your changes somewhere else before you install again:
 
 | Install | What the next install does with your changes |
 | --- | --- |
-| npm | `npm install` keeps them. `npm ci` deletes everything in `node_modules` first |
+| npm | `npm install` keeps a package you changed, and deletes what you put beside the packages. `npm ci` deletes everything in `node_modules` first |
 | Bun | `bun install` keeps them, and `bun patch --commit` saves them as a patch |
-| Yarn | `yarn install` puts the original package back, so save your changes elsewhere before you run it |
+| Yarn | `yarn install` puts the original package back, and deletes what you put beside the packages |
+| pnpm | `pnpm install` keeps what you put beside the links. With `nodeLinker: hoisted` it puts the original package back, and deletes a package you added |
 
 These don’t come back: an edit that got its old date back, a package you replaced as a whole, and a file in a folder whose name starts with a dot, where tools keep their caches. A build can put packages in a folder of its own, as Next.js does in `.next/standalone`. Botmop doesn’t look for changes there. It doesn’t copy the `electron` package either, because Electron downloads its whole program into it. When a file there is newer than the rest, or Botmop can’t tell what made an install, it says after the removal that it [couldn’t confirm every file](#unconfirmed-files).
 

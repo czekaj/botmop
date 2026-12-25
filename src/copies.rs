@@ -139,6 +139,21 @@ impl Saved {
         let held = |i: &&Item| !matches!(i.content, Content::Folder);
         self.items.iter().filter(held).count()
     }
+    /// The packages in an install that it has, and what someone put beside them.
+    /// Most package managers undo such changes with the next install.
+    pub fn packages(&self) -> Vec<PathBuf> {
+        let held = self.items.iter();
+        let held = held.filter(|i| !matches!(i.content, Content::Folder));
+        let files = held.map(|i| i.path.as_path());
+        // pnpm and Yarn leave these as they are.
+        let files = files.filter(|p| !unplugged(p) && !p.iter().any(|part| part == PATCHES));
+        let all: BTreeSet<_> = files
+            .filter_map(|p| p.ancestors().find(|p| edited::package(p)))
+            .collect();
+        let inside = |p: &Path| p.ancestors().skip(1).any(|around| all.contains(around));
+        let all = all.iter().filter(|p| !inside(p));
+        all.map(|p| p.to_path_buf()).collect()
+    }
     /// Folders, which a copy can hold without any file in them.
     pub fn folders(&self) -> usize {
         let folder = |i: &&Item| matches!(i.content, Content::Folder);
@@ -284,8 +299,8 @@ fn patches(t: &Tree, rel: &Path) -> Result<Vec<PathBuf>> {
                 entries.push(Entry::of(below, &e.metadata()?));
             }
         }
-        let own = edited::own(t, rel, &entries).into_iter().flatten();
-        found.extend(own.filter(|own| !own.electron()).map(|own| own.place));
+        let own = edited::search(t, rel, &entries).own.into_iter();
+        found.extend(own.map(|own| own.place));
     }
     Ok(found)
 }

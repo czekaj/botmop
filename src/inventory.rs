@@ -877,9 +877,9 @@ fn examine(
             }
         })?;
     for (install, found) in installs {
-        let own = edited::own(t, &install, &found).into_iter().flatten();
+        let own = edited::search(t, &install, &found).own.into_iter();
         // A guess is copied, but isn't news.
-        let own = own.filter(|own| own.sure && !own.electron());
+        let own = own.filter(|own| own.sure);
         patches.extend(own.map(|own| own.name()));
     }
     usage.latest = latest;

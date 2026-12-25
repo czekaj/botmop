@@ -59,6 +59,13 @@ const TASK_RUNS: &str = ".pnpm-task-run-state-v1";
 /// The most a record of one run may hold. Each script it ran takes a line.
 const TASK_RUN: u64 = 1024 * 1024;
 
+/// When the install in this `node_modules` ended. pnpm writes its record and the
+/// copy of the lockfile then, and nothing else after them.
+pub(super) fn end(modules: &Path) -> Result<disk::Time> {
+    let written = |file| modules.join(file).symlink_metadata();
+    let end = disk::written(&written(".modules.yaml")?);
+    Ok(end.max(disk::written(&written(".pnpm/lock.yaml")?)))
+}
 /// The pnpm install that a `node_modules` folder belongs to.
 pub(super) struct Install {
     /// The project with the lockfile, whose `node_modules` holds the packages.
@@ -144,12 +151,7 @@ impl Install {
         let home = Path::new(record["storeDir"].as_str().unwrap_or_default());
         let home = Some(home).filter(|p| p.is_absolute());
         let home = home.and_then(|p| p.canonicalize().ok()).unwrap_or_default();
-        // pnpm writes its record and the copy of the lockfile as the install
-        // ends. It writes nothing else after them.
-        let written = |file| modules.join(file).symlink_metadata();
-        let end = disk::written(&written(".modules.yaml")?);
-        let end = end.max(disk::written(&written(".pnpm/lock.yaml")?));
-        Ok((packages, home, end))
+        Ok((packages, home, end(&modules)?))
     }
     /// Whether a package in this `node_modules` has a file that the store
     /// can't confirm: one it doesn't list, one written after the install or

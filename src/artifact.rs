@@ -290,11 +290,7 @@ pub(crate) fn unconfirmed(t: &Tree, install: &Path) -> bool {
         if modules.join(".modules.yaml").is_file() {
             return pnpm::Install::unconfirmed(t, &modules, &found);
         }
-        Ok(match edited::own(t, install, &found) {
-            Some(own) => own.iter().any(edited::Own::electron),
-            // Botmop doesn't know what put the packages there.
-            None => npm::beside(&found, |_| false).next().is_some(),
-        })
+        Ok(edited::search(t, install, &found).unsure)
     };
     look().unwrap_or(true)
 }
