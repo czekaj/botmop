@@ -24,7 +24,7 @@ Before Botmop removes a whole worktree, it copies the files in it that Git doesn
 
 <a id="your-changes"></a>**What you changed or added in `node_modules` comes back too.** The next install brings the packages, but not your edits in them. So Botmop copies each package that you changed in an npm, Yarn or Bun install, or in a pnpm install with `nodeLinker: hoisted`, and each folder or file that you put beside the packages of any install. The page that asks you to confirm names them, or says how many there are. Sometimes Botmop can’t tell your edit from a file that the package manager or the package’s own install script wrote late. Then it copies that package too and doesn’t name it. How it finds them:
 
-- **In every npm, Yarn and Bun install** it [goes by dates](#npm-dates): a file from three seconds or more after the rest of its package may be yours.
+- **In every npm, Yarn and Bun install** it [goes by dates](#npm-dates): a file or link from three seconds or more after the rest of its package may be yours.
 - **After `bun patch`** it compares the package with Bun’s own copy, where `bun patch --commit` looks as well. That shows an edit from the same second too, as long as Bun’s cache still has the package. Bun files a package from a private registry under another name, so there Botmop goes by dates alone.
 - **With pnpm’s `nodeLinker: hoisted`** a file that is newer than the end of the last install may be yours. Botmop can’t see an edit from before that, so it says that it couldn’t confirm every file.
 - **A package that the install record or the lockfile doesn’t list** is yours, whatever its date.

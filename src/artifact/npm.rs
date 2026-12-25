@@ -79,13 +79,20 @@ pub(super) fn beside(
         !e.directory && e.link.is_none() && !tools && !nobodys(e) && !packaged(&e.relative)
     })
 }
-/// Every file that is in a package, by when it was finished. Electron's program
-/// has a check of its own.
+/// Whether an install made this link, from its place in a package. It has another
+/// package or a command of one behind it. The packages themselves come without
+/// links, so any other is somebody's own.
+pub(super) fn linked(e: &Entry, below: &Path) -> bool {
+    let packaged = |p: &Path| p == Path::new("") || p.iter().any(|part| part == "node_modules");
+    e.link.is_some() && packaged(below)
+}
+/// Every file and link that is in a package, by when it was finished. Electron's
+/// program has a check of its own.
 fn files<'a, 'e>(packages: &'a Map<String, Value>, found: &'e [Entry]) -> Vec<File<'a>> {
     // The files of a folder come one after the other.
     let mut last: Option<(&Path, Option<&'a str>)> = None;
     let file = |e: &'e Entry| {
-        if e.directory || e.link.is_some() || nobodys(e) || electron::part(&e.relative) {
+        if e.directory || nobodys(e) || electron::part(&e.relative) {
             return None;
         }
         let folder = e.relative.parent()?;
@@ -94,6 +101,9 @@ fn files<'a, 'e>(packages: &'a Map<String, Value>, found: &'e [Entry]) -> Vec<Fi
         let (_, package) =
             *last.insert(known.unwrap_or_else(|| (folder, package(packages, &place))));
         let package = package?;
+        if linked(e, place.strip_prefix(package).ok()?) {
+            return None;
+        }
         let to = nanoseconds(e.mtime);
         Some(File {
             package,

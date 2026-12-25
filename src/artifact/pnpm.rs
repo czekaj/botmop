@@ -22,7 +22,7 @@
 //! computers, pnpm gives each file of its store another name in the install.
 //! Only that name goes when the install is cleaned, and the store keeps the
 //! file.
-use super::{CHANGED, caches, hex, json, leftover, sample, typescript};
+use super::{CHANGED, caches, hex, json, leftover, npm, sample, typescript};
 use crate::{
     disk::{self, Entry, Manifest},
     git::Tree,
@@ -178,12 +178,15 @@ impl Install {
                 _ => continue,
             };
             let place = modules.join(&e.relative);
-            // A link leads to another package, and a package's scripts can
-            // leave files beside it.
-            if e.link.is_some() || !place.starts_with(&package.at) {
+            // A package's scripts can leave files beside it.
+            let Ok(below) = place.strip_prefix(&package.at) else {
+                continue;
+            };
+            if npm::linked(e, below) {
                 continue;
             }
-            if e.mtime > end || packages.compare(&store, &package, &place, e.size).is_err() {
+            let mut known = || packages.compare(&store, &package, &place, e.size).is_ok();
+            if e.link.is_some() || e.mtime > end || !known() {
                 return Ok(true);
             }
         }

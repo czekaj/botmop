@@ -323,16 +323,19 @@ fn cache() -> Option<PathBuf> {
 /// Whether two copies of a package have other files. None when one can't be
 /// read.
 fn differs(one: &Path, other: &Path) -> Option<bool> {
-    let files = |dir: &Path| -> Option<BTreeMap<PathBuf, u64>> {
+    // Each with its size, and where it leads if it's a link.
+    let files = |dir: &Path| -> Option<BTreeMap<PathBuf, (u64, Option<PathBuf>)>> {
         let walk = walkdir::WalkDir::new(dir).into_iter();
         // Another package can be inside this one's folder in an install.
         let walk = walk.filter_entry(|e| e.file_name() != "node_modules");
         let mut files = BTreeMap::new();
         for e in walk {
             let e = e.ok()?;
-            if e.file_type().is_file() && e.file_name() != ".DS_Store" {
+            if !e.file_type().is_dir() && e.file_name() != ".DS_Store" {
                 let place = e.path().strip_prefix(dir).ok()?;
-                files.insert(place.into(), e.metadata().ok()?.len());
+                let link = e.path_is_symlink().then(|| e.path().read_link());
+                let about = (e.metadata().ok()?.len(), link.transpose().ok()?);
+                files.insert(place.into(), about);
             }
         }
         Some(files)
@@ -341,7 +344,7 @@ fn differs(one: &Path, other: &Path) -> Option<bool> {
     if files(one)? != theirs {
         return Some(true);
     }
-    for name in theirs.keys() {
+    for (name, _) in theirs.iter().filter(|(_, (_, link))| link.is_none()) {
         if disk::digest(&one.join(name)).ok()? != disk::digest(&other.join(name)).ok()? {
             return Some(true);
         }

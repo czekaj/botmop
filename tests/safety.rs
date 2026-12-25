@@ -2196,7 +2196,7 @@ fn a_change_in_electron_or_beside_it_keeps_the_worktree() {
 fn a_removal_by_hand_brings_back_what_someone_changed_in_an_npm_install() {
     type Change = fn(&Fixture);
     const EDIT: &str = "vue/index.js";
-    let cases: [(&str, &[&str], &str, Change); 10] = [
+    let cases: [(&str, &[&str], &str, Change); 11] = [
         ("as npm left it", &[], "", |_| ()),
         ("a tool's cache and Finder's file", &[], "", |f| {
             f.put("node_modules/.cache/tool/data", "cached");
@@ -2223,6 +2223,9 @@ fn a_removal_by_hand_brings_back_what_someone_changed_in_an_npm_install() {
             file.set_modified(date + Duration::from_secs(5)).unwrap();
             installed_again(f);
         }),
+        ("a link", &["vue"], "vue/mine.js", |f| {
+            symlink("index.js", f.tree.path.join("node_modules/vue/mine.js")).unwrap();
+        }),
         ("a folder", &["stub"], "stub/index.js", |f| {
             age(&f.put("node_modules/stub/index.js", "mine"));
         }),
@@ -2244,9 +2247,15 @@ fn a_removal_by_hand_brings_back_what_someone_changed_in_an_npm_install() {
         let named: Vec<_> = named.iter().map(PathBuf::from).collect();
         assert_eq!(f.inspect().patches, named, "{case}");
         let modules = f.tree.path.join("node_modules");
-        let before = fs::read(modules.join(own)).ok();
+        let read = || {
+            (
+                fs::read(modules.join(own)).ok(),
+                fs::read_link(modules.join(own)).ok(),
+            )
+        };
+        let before = read();
         let back = there_and_back(&mut f);
-        assert_eq!(fs::read(modules.join(own)).ok(), before, "{case}");
+        assert_eq!(read(), before, "{case}");
         // The next install brings everything else.
         assert_eq!(modules.exists(), !own.is_empty(), "{case}");
         assert!(!modules.join("vite").exists(), "{case}");
@@ -2691,7 +2700,7 @@ fn a_patch_behind_a_link_to_another_checkout_stays_there() {
 fn a_removal_by_hand_says_which_install_can_have_had_someones_own_file() {
     const VUE: &str = "node_modules/.pnpm/vue@3.5.22/node_modules/vue";
     type Change = fn(&Fixture);
-    let cases: [(&str, bool, Change); 8] = [
+    let cases: [(&str, bool, Change); 9] = [
         ("as pnpm left it", false, |_| ()),
         ("a folder of their own, which comes back", false, |f| {
             age(&f.put("node_modules/stub/index.js", "mine"));
@@ -2712,6 +2721,9 @@ fn a_removal_by_hand_says_which_install_can_have_had_someones_own_file() {
         }),
         ("a file that the store doesn't list", true, |f| {
             age(&f.put(&format!("{VUE}/mine.js"), "mine"));
+        }),
+        ("a link in a package", true, |f| {
+            symlink("index.js", f.tree.path.join(VUE).join("mine.js")).unwrap();
         }),
         ("a longer file, with a cache before it", true, |f| {
             f.put("node_modules/.cache/tool/data", "cached");
