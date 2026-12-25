@@ -24,16 +24,43 @@ pub fn uid() -> u32 {
     rustix::process::geteuid().as_raw()
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+/// Which file or folder something is, whatever its name.
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
 pub struct Identity {
     pub dev: u64,
     pub ino: u64,
+    /// When it was made, for a folder on Linux, which can give the numbers of
+    /// a deleted folder to the next one. Nothing where the disk doesn't say,
+    /// and in what versions up to 0.3.20 noted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub born: Option<Time>,
+}
+/// The numbers decide where either side doesn't know when it was made.
+impl PartialEq for Identity {
+    fn eq(&self, other: &Self) -> bool {
+        let made = self.born.zip(other.born);
+        self.dev == other.dev && self.ino == other.ino && made.is_none_or(|(a, b)| a == b)
+    }
+}
+impl Eq for Identity {}
+impl Identity {
+    /// Only the numbers, as every earlier version noted them. Digests that
+    /// have to stay the same after an update use these. So does a folder that
+    /// people keep using: in a container, the first change to one that came
+    /// with the image makes it again with the same number.
+    pub fn numbers(&self) -> Self {
+        Self {
+            born: None,
+            ..*self
+        }
+    }
 }
 impl From<&Metadata> for Identity {
     fn from(m: &Metadata) -> Self {
         Self {
             dev: m.dev(),
             ino: m.ino(),
+            born: None,
         }
     }
 }
@@ -70,7 +97,26 @@ pub fn identity(path: &Path) -> Result<Identity> {
         m.is_dir() && m.uid() == uid() && path.canonicalize()? == path,
         "directory changed or has a different owner"
     );
-    Ok((&m).into())
+    Ok(Identity {
+        born: born(path, &m),
+        ..(&m).into()
+    })
+}
+/// When a folder was made. The standard library can't say so in the programs
+/// that Botmop publishes for Linux, so this asks the system itself.
+#[cfg(target_os = "linux")]
+fn born(path: &Path, m: &Metadata) -> Option<Time> {
+    let asked = at::StatxFlags::INO | at::StatxFlags::BTIME;
+    let found = at::statx(at::CWD, path, AtFlags::SYMLINK_NOFOLLOW, asked).ok()?;
+    let given = at::StatxFlags::from_bits_retain(found.stx_mask).contains(asked);
+    let time = (found.stx_btime.tv_sec, found.stx_btime.tv_nsec.into());
+    (given && found.stx_ino == m.ino()).then_some(time)
+}
+/// Other systems don't give a number again, and on macOS an older write time
+/// also moves this one back.
+#[cfg(not(target_os = "linux"))]
+fn born(_: &Path, _: &Metadata) -> Option<Time> {
+    None
 }
 
 pub fn vacant(path: &Path) -> bool {
@@ -916,7 +962,8 @@ impl Spot<'_> {
         // The types differ between systems.
         #[allow(clippy::unnecessary_cast)]
         let (dev, ino) = (m.st_dev as u64, m.st_ino as u64);
-        Ok(Identity { dev, ino })
+        let born = None;
+        Ok(Identity { dev, ino, born })
     }
     pub(crate) fn digest(&self) -> Result<String> {
         let file = regular(&self.dir, self.name)?;
@@ -937,7 +984,7 @@ impl Spot<'_> {
         let private = Permissions::from_mode(0o700);
         let mut made = tempfile::Builder::new();
         let made = made.permissions(private).tempdir_in(scratch)?;
-        let which = identity(made.path())?;
+        let which = identity(made.path())?.numbers();
         note(&which)?;
         let (own, name) = parent(made.path())?;
         match at::renameat_with(&own, name, &self.dir, self.name, RenameFlags::NOREPLACE) {

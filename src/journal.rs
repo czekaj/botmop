@@ -51,6 +51,14 @@ impl Target {
     pub fn path(&self) -> PathBuf {
         self.tree.path.join(&self.rel)
     }
+    /// As versions up to 0.3.20 noted it, for digests that outlast an update.
+    pub fn numbered(&self) -> Self {
+        Self {
+            tree: self.tree.numbered(),
+            root_id: self.root_id.numbers(),
+            ..self.clone()
+        }
+    }
     /// What has to stay the same until cleanup. The size estimate doesn't:
     /// on APFS, cleaning one copy of a file changes the estimate for others.
     pub fn approved(&self) -> impl PartialEq + Serialize {
@@ -171,7 +179,7 @@ pub struct Project {
 impl Project {
     pub fn find(repo: &Path) -> Result<Self> {
         Ok(Self {
-            repo_id: disk::identity(&repo.join(".git"))?,
+            repo_id: disk::identity(&repo.join(".git"))?.numbers(),
             base: git::main_branch(repo)?,
             repo: repo.into(),
             remote: None,

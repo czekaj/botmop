@@ -1436,8 +1436,9 @@ fn run_rule(
                         "{key}-{}",
                         crate::id(item.path.as_os_str().as_encoded_bytes())
                     );
-                    let fingerprint =
-                        crate::id(&serde_json::to_vec(&(target.approved(), row.usage.latest))?);
+                    let noted = target.numbered();
+                    let noted = serde_json::to_vec(&(noted.approved(), row.usage.latest))?;
+                    let fingerprint = crate::id(&noted);
                     keys.insert(path_key.clone());
                     if observe(&mut j.data.watches, path_key, &fingerprint, now, wait)
                         && row.usage.latest <= now.saturating_sub(wait)
@@ -1508,7 +1509,8 @@ fn run_rule(
                 Ok((digest, merge_proof(t, rule, ctx.provider, now, None)?))
             };
             let (digest, proof) = j.apart(look)??;
-            let mut seen = serde_json::to_vec(&(t, &proof.evidence, &digest, &generated))?;
+            let noted = (t.numbered(), &proof.evidence, &digest, &generated);
+            let mut seen = serde_json::to_vec(&noted)?;
             if let Some(at) = activity.chats.used(&t.path) {
                 seen.extend(at.to_le_bytes());
             }
@@ -2151,7 +2153,7 @@ enum Came {
     /// With so many local files from the copy.
     Now(usize),
     /// It was there already, in this worktree.
-    Before(Tree),
+    Before(Box<Tree>),
 }
 fn put_in_place(j: &mut Journal, i: usize, now: u64) -> Result<Came> {
     j.usable()?;
@@ -2191,7 +2193,7 @@ fn recover(j: &mut Journal, i: usize, r: &Receipt, now: u64) -> Result<Came> {
         return local_files(j, id, &r.tree, now).map(Came::Now);
     }
     if r.phase == Phase::Restored {
-        return still_back(r).map(Came::Before);
+        return still_back(r).map(|there| Came::Before(there.into()));
     }
     bring_back(j, i, now)?;
     if !kept {

@@ -666,7 +666,7 @@ fn parse(repo: &Path, record: &str) -> Result<Tree> {
         "foreign or relative Git registration"
     );
     let admin_id = disk::identity(&admin)?;
-    let repo_id = disk::identity(&common)?;
+    let repo_id = disk::identity(&common)?.numbers();
     let back = String::from_utf8(disk::read(&admin.join("gitdir"), 8192)?)?;
     ensure!(
         Path::new(back.trim_end_matches('\n')) == path.join(".git") && primary(&path)? == repo,
@@ -712,12 +712,21 @@ impl Tree {
         format!("W{}", crate::id(self.admin.as_os_str().as_encoded_bytes()))
     }
     /// Tells the worktree apart from any other, also after it moved. Another
-    /// one at the same path has the same `id`, but not this.
+    /// one at the same path has the same `id`, but not this. Linux can give
+    /// the next one the same folder numbers, and then only `same` tells.
     pub fn itself(&self) -> Result<String> {
         Ok(crate::id(&serde_json::to_vec(&(
-            &self.admin_id,
-            &self.root_id,
+            self.admin_id.numbers(),
+            self.root_id.numbers(),
         ))?))
+    }
+    /// As versions up to 0.3.20 noted it, for digests that outlast an update.
+    pub fn numbered(&self) -> Self {
+        Self {
+            admin_id: self.admin_id.numbers(),
+            root_id: self.root_id.numbers(),
+            ..self.clone()
+        }
     }
     /// Whether this is the same worktree, also after a commit or on another
     /// branch.

@@ -1002,7 +1002,7 @@ fn assessed(
             rel: rel.to_owned(),
             kind,
             digest: m.outline,
-            parent_id: disk::identity(root.parent().unwrap())?,
+            parent_id: disk::identity(root.parent().unwrap())?.numbers(),
             root_id: disk::identity(&root)?,
             bytes,
             copies: Copies::default(),

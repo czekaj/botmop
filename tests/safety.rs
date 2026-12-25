@@ -1107,20 +1107,9 @@ fn npm_accepts_its_own_links_and_caches_but_nothing_else() {
         file.set_modified(SystemTime::now() + Duration::from_secs(5))
             .unwrap();
         assert_eq!(reason(), "later_writes");
-        // Even in the same second.
-        let path = root.join(".package-lock.json");
-        let ended = path.metadata().unwrap().modified().unwrap();
-        let since = ended.duration_since(std::time::UNIX_EPOCH).unwrap();
-        let start = ended - Duration::from_nanos(since.subsec_nanos().into());
-        let record = fs::File::options().write(true).open(&path).unwrap();
-        record.set_modified(start).unwrap();
-        file.set_modified(start + Duration::from_nanos(1)).unwrap();
-        assert_eq!(reason(), "later_writes");
-        file.set_modified(start).unwrap();
-        assert_eq!(reason(), "ready");
-        record.set_modified(ended).unwrap();
         age(&shipped);
-        assert_eq!(reason(), "ready");
+        // Even in the same second.
+        around_the_end(&shipped, &root.join(".package-lock.json"), &reason);
         fs::remove_file(shipped).unwrap();
         // A folder inside a package isn't one the install lists, even with a
         // package file of its own.
@@ -8577,9 +8566,6 @@ fn a_folder_put_in_its_place_between_restores_keeps_its_settings() {
 #[test]
 fn a_restore_that_stopped_after_git_made_the_worktree_finishes() {
     let mut f = with_local_files();
-    // Linux can give the numbers of deleted folders to the next ones. While
-    // these are open it can't, so no worktree below passes for the removed one.
-    let _numbers = [&f.tree.path, &f.tree.admin].map(|p| fs::File::open(p).unwrap());
     let plan = f.review().unwrap();
     let id = maintenance::remove_checkout(&mut f.j, plan, &Idle, f.now).unwrap();
     let path = f.tree.path.to_str().unwrap().to_owned();
@@ -8687,14 +8673,10 @@ fn a_restore_names_the_worktree_before_it_leaves_staging() {
     copies::hand_to(&f.j.dir, &id, &f.tree, &made, f.now).unwrap();
     git(&f.tree.repo, &["worktree", "move", "--", staged, path]);
 
-    // Someone moves it away and makes another from the same branch. Moved,
-    // not deleted, so that Linux can't give the new folders the old numbers.
-    let away = format!("{path}-moved");
-    git(&f.tree.repo, &["worktree", "move", "--", path, &away]);
-    git(
-        &f.tree.repo,
-        &["worktree", "add", "--force", "--", path, &branch],
-    );
+    // Someone deletes it and makes another from the same branch. Linux can
+    // give the new folders the old ones' numbers.
+    git(&f.tree.repo, &["worktree", "remove", "--force", path]);
+    git(&f.tree.repo, &["worktree", "add", "--", path, &branch]);
     let e = maintenance::restore(&mut f.j, &id, f.now).unwrap_err();
     assert!(
         format!("{e:#}").contains("isn't the worktree Botmop restored"),
@@ -8705,6 +8687,126 @@ fn a_restore_names_the_worktree_before_it_leaves_staging() {
     // Nor does it keep the schedule away from that one.
     let other = git::lookup(&f.tree.repo, &f.tree.path).unwrap();
     assert!(!f.j.data.pins.contains(&other.id()));
+}
+/// Linux can give the folders of a new worktree the numbers of deleted ones.
+/// Which disk does that, and when, is up to Linux, so this writes the numbers of
+/// the new folders into Botmop's notes about the old ones.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_new_folder_with_the_numbers_of_a_deleted_one_is_another_folder() {
+    let reused = |old: &disk::Identity, new: &disk::Identity| {
+        assert!(old.born.is_some() && old.born != new.born);
+        disk::Identity {
+            born: old.born,
+            ..new.clone()
+        }
+    };
+    let record = |f: &Fixture, id: &str| copies::folder(&f.j.dir, id).join("record.json");
+    let read = |at: &Path| -> serde_json::Value {
+        serde_json::from_str(&fs::read_to_string(at).unwrap()).unwrap()
+    };
+    let gone = |known: bool| {
+        let mut f = with_local_files();
+        let plan = f.review().unwrap();
+        let id = maintenance::remove_checkout(&mut f.j, plan, &Idle, f.now).unwrap();
+        let noted = &mut f.j.data.receipts[0].tree;
+        if !known {
+            // Versions up to 0.3.20 didn't note when the folders were made.
+            *noted = noted.numbered();
+            let mut saved = read(&record(&f, &id));
+            assert!(saved["worktree_at"]["root"]["born"].is_array());
+            saved.as_object_mut().unwrap().remove("worktree_at");
+            fs::write(record(&f, &id), saved.to_string()).unwrap();
+        }
+        (f, id)
+    };
+    let env = |f: &Fixture| fs::read_to_string(f.tree.path.join(".env")).ok();
+    let place = |f: &Fixture| f.tree.path.to_str().unwrap().to_owned();
+
+    // Notes of an earlier version still bring everything back.
+    for known in [true, false] {
+        let (mut f, id) = gone(known);
+        maintenance::restore(&mut f.j, &id, f.now).unwrap();
+        assert_eq!(env(&f).as_deref(), Some("TOKEN=hunter2"));
+        assert!(maintenance::restore(&mut f.j, &id, f.now).unwrap().before);
+        assert!(!copies::folder(&f.j.dir, &id).exists());
+    }
+
+    // Someone made a worktree of their own where the removed one was.
+    let (mut f, id) = gone(true);
+    let add = ["worktree", "add", "-b", "other", "--", &place(&f), "main"];
+    git(&f.tree.repo, &add);
+    let new = git::lookup(&f.tree.repo, &f.tree.path).unwrap();
+    let mut old = f.j.data.receipts[0].tree.clone();
+    old.root_id = reused(&old.root_id, &new.root_id);
+    old.admin_id = reused(&old.admin_id, &new.admin_id);
+    assert!(old.itself().unwrap() == new.itself().unwrap() && !old.same(&new));
+    f.j.data.receipts[0].tree = old;
+    let e = maintenance::restore(&mut f.j, &id, f.now).unwrap_err();
+    assert!(format!("{e:#}").contains("Something else is at"), "{e:#}");
+    assert_eq!(f.j.data.receipts[0].phase, Phase::Removed);
+    assert_eq!(env(&f), None);
+    assert!(copies::folder(&f.j.dir, &id).join("files/.env").is_file());
+
+    // Botmop made the worktree again, named it as the one that gets the files
+    // and was stopped. Someone deleted that one and made another.
+    for known in [true, false] {
+        let (mut f, id) = gone(true);
+        let branch = format!("botmop/recover-{id}");
+        let from = format!("refs/botmop/recovery/{id}");
+        let (path, other) = (place(&f), f.tree.path.with_file_name("aside"));
+        let add = ["worktree", "add", "-b", &branch, "--", &path, &from];
+        git(&f.tree.repo, &add);
+        let made = git::lookup(&f.tree.repo, &f.tree.path).unwrap();
+        copies::hand_to(&f.j.dir, &id, &f.tree, &made, f.now).unwrap();
+        // The first one stays somewhere else, so the numbers do differ.
+        let move_away = ["worktree", "move", "--", &path, other.to_str().unwrap()];
+        git(&f.tree.repo, &move_away);
+        git(
+            &f.tree.repo,
+            &["worktree", "add", "--force", "--", &path, &branch],
+        );
+        let new = git::lookup(&f.tree.repo, &f.tree.path).unwrap();
+        let mut saved = read(&record(&f, &id));
+        saved["restored"] = new.itself().unwrap().into();
+        saved["restored_at"] = serde_json::json!({
+            "root": reused(&made.root_id, &new.root_id),
+            "admin": reused(&made.admin_id, &new.admin_id),
+        });
+        if !known {
+            saved.as_object_mut().unwrap().remove("restored_at");
+        }
+        fs::write(record(&f, &id), saved.to_string()).unwrap();
+        let restored = maintenance::restore(&mut f.j, &id, f.now);
+        if known {
+            let e = format!("{:#}", restored.unwrap_err());
+            assert!(e.contains("isn't the worktree Botmop restored"), "{e}");
+            assert_eq!(env(&f), None);
+            assert!(copies::folder(&f.j.dir, &id).join("files/.env").is_file());
+        } else {
+            // Without a note of when it was made, the numbers decide as before.
+            assert_eq!(restored.unwrap().files, 3);
+            assert_eq!(env(&f).as_deref(), Some("TOKEN=hunter2"));
+        }
+    }
+
+    // A build made a folder again that an undo had brought back.
+    let mut f = Fixture::new();
+    f.site();
+    let t = f.target();
+    let bin = Bin(f.tree.repo.clone());
+    maintenance::clean(&mut f.j, &[t], Method::Trash, 3, &bin, f.now).unwrap();
+    maintenance::restore(&mut f.j, "R000001", f.now).unwrap();
+    let dist = f.tree.path.join("dist");
+    fs::rename(&dist, f.tree.repo.join("replaced")).unwrap();
+    f.site();
+    let output = f.j.data.receipts[0].output.as_mut().unwrap();
+    output.root_id = reused(&output.root_id, &disk::identity(&dist).unwrap());
+    let e = maintenance::restore(&mut f.j, "R000001", f.now).unwrap_err();
+    assert!(
+        e.to_string().contains("dist is another folder now"),
+        "{e:#}"
+    );
 }
 #[test]
 fn a_restore_gives_the_copy_its_full_time_again() {
@@ -12029,9 +12131,8 @@ fn undoing_again_keeps_the_same_worktree_and_no_other() {
         assert!(j.data.pins.is_empty());
         e
     };
-    // A build made the folder again since. The old one is still somewhere else,
-    // because Linux can give the number of a deleted folder to the next one.
-    fs::rename(f.tree.path.join("dist"), f.tree.repo.join("replaced")).unwrap();
+    // A build made the folder again since.
+    fs::remove_dir_all(f.tree.path.join("dist")).unwrap();
     f.site();
     let e = refused(&mut f.j);
     assert!(e.contains("dist is another folder now"), "{e}");
