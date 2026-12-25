@@ -3108,8 +3108,9 @@ fn a_package_that_bun_has_no_copy_of_comes_back_with_its_older_lockfile() {
             return;
         };
         let packages = Packages::new("older");
-        // Bun still has a copy of the one that someone edited.
-        let edited = all - 1;
+        // Bun still has a copy of the one that someone edited. The page begins with
+        // the newest of those.
+        let edited = others;
         packages.install(&mut f, all, |k| k == edited);
         git(&f.tree.path, &["mv", "bun.lock", "bun.lockb"]);
         fs::write(f.tree.path.join("bun.lockb"), b"#!/usr/bin/env bun\n\0\xff").unwrap();
