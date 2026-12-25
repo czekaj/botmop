@@ -1,7 +1,7 @@
 use crate::{
     activity::Activity,
     artifact::{self, Kind, Review},
-    carried,
+    carried, copies,
     disk::{self, Copies, Manifest, Usage},
     git::{self, History, Tree},
     journal::{State, Target},
@@ -83,6 +83,11 @@ pub struct Row {
     /// `--kind` or `--path` left them out.
     #[serde(skip)]
     pub filtered: usize,
+    /// The packages that someone is patching with pnpm, such as `vue@3.5.22`.
+    /// Their edits are in `node_modules`, where nobody would look for them
+    /// before removing the worktree.
+    #[serde(skip)]
+    pub patches: Vec<PathBuf>,
     /// Its commits, compared with the main branch. A scan leaves this out:
     /// `Report::read_commits` fills it in for a report that names them.
     #[serde(rename = "commits", skip_serializing_if = "Option::is_none")]
@@ -181,6 +186,7 @@ impl Row {
             other_bytes: 0,
             other_folders: vec![],
             filtered: 0,
+            patches: vec![],
             history: None,
         }
     }
@@ -823,8 +829,12 @@ fn examine(
     let mut sizes: BTreeMap<PathBuf, u64> = BTreeMap::new();
     let mut groups: BTreeMap<PathBuf, (Kind, Usage)> = BTreeMap::new();
     let mut stack: Vec<(PathBuf, Kind)> = vec![];
+    let mut patches = vec![];
     let (reasons, latest, stamp, mut checked) =
         worktree(t, options, state, activity, stop, |p, rel, m, changed| {
+            if m.is_dir() {
+                patches.extend(copies::patch(rel));
+            }
             if let Some(kind) = enter(&mut stack, rel, m.is_dir()) {
                 groups.insert(rel.into(), (kind, Usage::default()));
             }
@@ -966,6 +976,7 @@ fn examine(
         other_bytes,
         other_folders,
         filtered,
+        patches,
         history: None,
     })
 }

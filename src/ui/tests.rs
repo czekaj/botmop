@@ -197,6 +197,7 @@ fn sample(reason: &str, owner: Owner) -> Row {
         other_bytes: 0,
         other_folders: vec![],
         filtered: 0,
+        patches: vec![],
         history: None,
     }
 }
@@ -1789,6 +1790,51 @@ fn finished_batch_respects_the_live_filter_omissions_and_open_card() {
     assert_eq!(list.finished(&rows)[0].0.id, "squash");
 }
 
+/// Nobody expects anything in `node_modules` to come back, so the page that
+/// asks says what happens to a package someone is patching there.
+#[test]
+fn the_removal_page_says_what_happens_to_a_pnpm_patch() {
+    let mut rows = [sample("ready", Owner::Git), sample("ready", Owner::Git)];
+    let history = history(0, 3);
+    let notes = ["Some chats couldn't be read".to_string()];
+    let page = |rows: &[Row], width, height| {
+        let rows: Vec<_> = rows.iter().map(|r| (r, &history)).collect();
+        let page = browser::Removal {
+            rows: &rows,
+            kept: "30 days",
+            notes: &notes,
+        };
+        let theme = Theme::palette(false, true, false);
+        render(width, height, |f| {
+            page.draw(f, f.area(), theme, &mut 0);
+        })
+    };
+    let sizes = [(48, 12), (80, 19), (112, 30)];
+    for (width, height) in sizes {
+        let view = page(&rows, width, height);
+        assert!(!view.contains("patch"), "{view}");
+        assert!(view.contains(&notes[0]), "{view}");
+    }
+    rows[1].patches = vec!["@vue/shared@3.5.22".into()];
+    let one = "Keeps your pnpm patch of @vue/shared@3.5.22 for 30 days too.";
+    for (width, height) in sizes {
+        let view = page(&rows, width, height);
+        // The name stays even where the line is cut.
+        let shown = one.chars().take(usize::from(width) - 1);
+        assert!(view.contains(&shown.collect::<String>()), "{view}");
+        for label in ["Remove 2 worktrees", &notes[0], "/site", "y remove"] {
+            assert!(view.contains(label), "{width}×{height} lost {label}");
+        }
+    }
+    rows[0].patches = vec!["vue@3.5.22".into()];
+    for (width, height) in sizes {
+        let view = page(&rows, width, height);
+        assert!(
+            view.contains("Keeps your 2 pnpm patches for 30 days too."),
+            "{view}"
+        );
+    }
+}
 #[test]
 fn responsive_browser_uses_the_window_and_keeps_primary_actions() {
     let theme = Theme::palette(true, true, false);

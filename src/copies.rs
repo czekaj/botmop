@@ -28,6 +28,9 @@ const LOG: &str = "made.log";
 /// The largest record that restore and expiry read.
 const RECORD_LIMIT: u64 = 256 * 1024 * 1024;
 const FILES: &str = "files";
+/// Where `pnpm patch` puts a package to edit, inside `node_modules`. The edits
+/// are nowhere else until someone saves the patch.
+const PATCHES: &str = ".pnpm_patches";
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -239,6 +242,18 @@ pub fn rebuilt(t: &Tree, rel: &Path) -> bool {
             || Kind::at(rel).is_some_and(|kind| artifact::verify(t, rel, kind).is_ok()))
 }
 
+/// The package that `pnpm patch` put in this folder for someone to edit, such as
+/// `vue@3.5.22` or `@vue/shared@3.5.22`.
+pub(crate) fn patch(rel: &Path) -> Option<PathBuf> {
+    let mut parts = rel.iter().skip_while(|p| *p != "node_modules").skip(1);
+    if parts.next()? != PATCHES {
+        return None;
+    }
+    let package: PathBuf = parts.collect();
+    let scoped = package.to_str()?.starts_with('@');
+    (package.iter().count() == 1 + usize::from(scoped)).then_some(package)
+}
+
 /// The folders that say they are a cache, among files that a rule takes along.
 /// A copy leaves these out, so the tag has to be the recorded one, not one
 /// that a program just wrote. Nothing makes a log or a test report in one
@@ -342,45 +357,28 @@ fn copy(
     }
     remove(dir, id)?;
     let mut items = vec![];
+    let mut installs = vec![];
     for top in t.untracked()? {
-        let mut walk = walkdir::WalkDir::new(t.path.join(top))
-            .follow_root_links(false)
-            .sort_by_file_name()
-            .into_iter();
-        while let Some(e) = walk.next() {
-            let e = e?;
-            let (rel, m) = (e.path().strip_prefix(&t.path)?, e.metadata()?);
-            // Every package manager fills this folder again. A socket or a pipe
-            // that a stopped server left behind holds nothing.
-            let holds = m.is_dir() || m.is_file() || m.is_symlink();
-            if !holds || rel.ends_with("node_modules") || rebuilt(rel) {
-                if m.is_dir() {
-                    walk.skip_current_dir();
-                }
-                continue;
+        gather(t, &top, &mut items, &mut |rel, m| {
+            // Every package manager fills this folder again, except for the
+            // packages that someone is patching in it. A link to another
+            // checkout's folder has none of this worktree's.
+            if !rel.ends_with("node_modules") {
+                return rebuilt(rel);
             }
-            ensure!(
-                disk::valid_path(rel) && m.dev() == t.root_id.dev && m.uid() == disk::uid(),
-                "Cannot copy {}",
-                rel.display()
-            );
-            let content = if m.is_dir() {
-                Content::Folder
-            } else if m.is_symlink() {
-                Content::Link(disk::read_link(e.path())?)
-            } else {
-                Content::File {
-                    bytes: m.len(),
-                    digest: String::new(),
-                }
-            };
-            items.push(Item {
-                path: rel.into(),
-                mode: m.mode() & 0o7777,
-                group: Some(m.gid()),
-                content,
-            });
-        }
+            if m.is_dir() && !disk::vacant(&t.path.join(rel).join(PATCHES)) {
+                installs.push(rel.to_owned());
+            }
+            true
+        })?;
+    }
+    // Nothing makes any part of a patch again. A restore needs the folder that
+    // holds the patches too, because Git doesn't have that one.
+    for install in installs {
+        let patches = install.join(PATCHES);
+        gather(t, &install, &mut items, &mut |rel, _| {
+            rel != install && !rel.starts_with(&patches)
+        })?;
     }
     let around = around(t, &items)?;
     let mut saved = Saved {
@@ -448,6 +446,53 @@ fn copy(
         );
     }
     Ok(Some(saved))
+}
+/// Add a file or a folder of the worktree with everything in it, except for what
+/// `skip` leaves out.
+fn gather(
+    t: &Tree,
+    top: &Path,
+    items: &mut Vec<Item>,
+    skip: &mut dyn FnMut(&Path, &fs::Metadata) -> bool,
+) -> Result<()> {
+    let mut walk = walkdir::WalkDir::new(t.path.join(top))
+        .follow_root_links(false)
+        .sort_by_file_name()
+        .into_iter();
+    while let Some(e) = walk.next() {
+        let e = e?;
+        let (rel, m) = (e.path().strip_prefix(&t.path)?, e.metadata()?);
+        // A socket or a pipe that a stopped server left behind holds nothing.
+        let holds = m.is_dir() || m.is_file() || m.is_symlink();
+        if !holds || skip(rel, &m) {
+            if m.is_dir() {
+                walk.skip_current_dir();
+            }
+            continue;
+        }
+        ensure!(
+            disk::valid_path(rel) && m.dev() == t.root_id.dev && m.uid() == disk::uid(),
+            "Cannot copy {}",
+            rel.display()
+        );
+        let content = if m.is_dir() {
+            Content::Folder
+        } else if m.is_symlink() {
+            Content::Link(disk::read_link(e.path())?)
+        } else {
+            Content::File {
+                bytes: m.len(),
+                digest: String::new(),
+            }
+        };
+        items.push(Item {
+            path: rel.into(),
+            mode: m.mode() & 0o7777,
+            group: Some(m.gid()),
+            content,
+        });
+    }
+    Ok(())
 }
 /// The worktree and each folder above an item that the copy doesn't have.
 fn around(t: &Tree, items: &[Item]) -> Result<Vec<Around>> {

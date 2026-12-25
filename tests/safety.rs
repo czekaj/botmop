@@ -1911,6 +1911,110 @@ fn a_run_says_which_install_the_pnpm_store_could_not_confirm() {
     // The history goes on saying so.
     assert_eq!(f.j.data.receipts[1].unsure, unsure);
 }
+/// Until someone saves a `pnpm patch`, their edits are only in `node_modules`.
+/// They come back with a worktree that a person removed. Nothing else in there
+/// does, because the next install brings it.
+#[test]
+fn a_pnpm_patch_comes_back_with_a_removed_worktree() {
+    let Some(mut f) = Fixture::pnpm() else {
+        return;
+    };
+    let web = "packages/web/node_modules/.pnpm_patches/is-odd@3.0.1/index.js";
+    let edited = [
+        ("node_modules/.pnpm_patches/state.json", "{}"),
+        ("node_modules/.pnpm_patches/vue@3.5.22/index.js", "my fix"),
+        (
+            "node_modules/.pnpm_patches/@vue/shared@3.5.22/index.js",
+            "mine too",
+        ),
+        // A package can bring others along, and people patch those as well.
+        (
+            "node_modules/.pnpm_patches/vue@3.5.22/node_modules/dep/index.js",
+            "and this",
+        ),
+        // Nor does a tag make anything in a patch a cache.
+        (
+            "node_modules/.pnpm_patches/vue@3.5.22/dist/CACHEDIR.TAG",
+            "Signature: 8a477f597d28d172789f06886806bc55",
+        ),
+        (web, "in one project"),
+    ];
+    for (path, text) in edited {
+        age(&f.put(path, text));
+    }
+    // Only pnpm's own folder of patches counts.
+    f.put("node_modules/.pnpm_patches-old/vue@3.5.22/index.js", "");
+    f.put(
+        "node_modules/.pnpm/mine/node_modules/.pnpm_patches/a@1/b",
+        "",
+    );
+    let base = ["update-ref", "refs/remotes/origin/main", "agent/fix"];
+    git(&f.tree.repo, &base);
+    // Cleaning the install alone would lose them, so it stays.
+    assert_eq!(f.install_reason("node_modules"), "unknown_package");
+
+    // The page that asks names each package.
+    let mut patches = f.inspect().patches;
+    patches.sort();
+    let named = ["@vue/shared@3.5.22", "is-odd@3.0.1", "vue@3.5.22"];
+    assert_eq!(patches, named.map(PathBuf::from));
+    let plan = f.review().unwrap();
+    let id = maintenance::remove_checkout(&mut f.j, plan, &Idle, f.now).unwrap();
+    assert!(disk::vacant(&f.tree.path));
+    let saved = copies::load(&f.j.dir, &id).unwrap().unwrap();
+    assert_eq!(saved.files(), edited.len());
+
+    let back = maintenance::restore(&mut f.j, &id, f.now).unwrap();
+    assert_eq!(back.files, edited.len());
+    for (path, text) in edited {
+        let now = fs::read_to_string(f.tree.path.join(path)).unwrap();
+        assert_eq!(now, text, "{path}");
+    }
+    let names = |dir: &str| {
+        let all = fs::read_dir(f.tree.path.join(dir)).unwrap();
+        all.map(|e| e.unwrap().file_name()).collect::<Vec<_>>()
+    };
+    assert_eq!(names("node_modules"), [".pnpm_patches"]);
+    assert_eq!(names("packages/web/node_modules"), [".pnpm_patches"]);
+}
+/// Nobody watches a scheduled run, so a worktree with a patch in it stays.
+#[test]
+fn a_run_keeps_a_worktree_with_a_pnpm_patch() {
+    let Some(f) = Fixture::pnpm() else {
+        return;
+    };
+    let (mut f, _) = finished_pnpm_worktree(f, false);
+    let patch = f.put("node_modules/.pnpm_patches/vue@3.5.22/index.js", "my fix");
+    age(&patch);
+    let provider = Local {
+        merged: f.now,
+        failed: AtomicBool::new(false),
+    };
+    for hour in CHECKS {
+        maintenance::run(&mut f.j, &Idle, &provider, f.now + hour * HOUR).unwrap();
+    }
+    assert!(f.j.data.receipts.is_empty());
+    assert_eq!(fs::read_to_string(&patch).unwrap(), "my fix");
+}
+/// A `node_modules` that is only a link has nothing of this worktree's, so
+/// the patches it leads to stay where they are, and no copy has them.
+#[test]
+fn a_patch_behind_a_link_to_another_checkout_stays_there() {
+    let mut f = Fixture::new();
+    let theirs = f.tree.repo.join("node_modules");
+    let patch = theirs.join(".pnpm_patches/vue@3.5.22/index.js");
+    fs::create_dir_all(patch.parent().unwrap()).unwrap();
+    fs::write(&patch, "theirs").unwrap();
+    symlink(&theirs, f.tree.path.join("node_modules")).unwrap();
+    fs::write(f.tree.repo.join(".git/info/exclude"), "node_modules\n").unwrap();
+    let base = ["update-ref", "refs/remotes/origin/main", "agent/fix"];
+    git(&f.tree.repo, &base);
+    assert!(f.inspect().patches.is_empty());
+    let plan = f.review().unwrap();
+    let id = maintenance::remove_checkout(&mut f.j, plan, &Idle, f.now).unwrap();
+    assert!(copies::load(&f.j.dir, &id).unwrap().is_none());
+    assert_eq!(fs::read_to_string(&patch).unwrap(), "theirs");
+}
 /// pnpm's store may have a file of `node_modules` under another name, and each
 /// checkout that installs it then moves its change time. A file that has all
 /// its names in the worktree still shows an edit that kept its size and date.

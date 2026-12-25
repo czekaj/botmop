@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.22
+
+- Get a package you are patching back when you remove its worktree. `pnpm patch` keeps your edits in `node_modules` until you save them, and Botmop used to delete them with the packages. It now [copies them](https://github.com/czekaj/botmop/blob/main/docs/safety.md#pnpm-patches) like your other local files, says so before you confirm, and `botmop restore` brings them back.
+
 ## 0.3.21
 
 - Open the cleanup review even when one project’s disk has stopped answering. Botmop gives each Git command there a minute, names the worktrees whose commits it couldn’t read, and shows its answers for all the others.

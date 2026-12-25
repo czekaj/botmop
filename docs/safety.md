@@ -14,11 +14,13 @@ Before Botmop removes a whole worktree, it copies the files in it that Git doesn
 
 | Copied | Not copied |
 | --- | --- |
-| Ignored files, folders and symbolic links, with their permissions | `node_modules`, and sockets and pipes, which hold no data |
+| Ignored files, folders and symbolic links, with their permissions, and packages you are [patching with pnpm](#pnpm-patches) | The rest of `node_modules`, with any file of your own in it, and sockets and pipes, which hold no data |
 | A build folder that Botmop [doesn’t recognize](#supported-outputs) | Builds and caches that pass Botmop’s checks |
 | Where a link points, but not what is there | Folders that their tool marks as a cache with [`CACHEDIR.TAG`](https://bford.info/cachedir/), such as Cargo’s `target` |
 
 **If Botmop can’t make the copy and read it back, it doesn’t remove the worktree.** The error names the file.
+
+<a id="pnpm-patches"></a>**A package you are patching with pnpm comes back.** `pnpm patch` puts a copy to edit in `node_modules/.pnpm_patches`, and your edits are nowhere else until you run `pnpm patch-commit`. When you remove the worktree yourself, Botmop copies that folder, and the page that asks you to confirm names the package, or says how many there are. After `botmop restore`, run `pnpm install` and go on with `pnpm patch-commit`. pnpm leaves the folder in place after that, so Botmop keeps a finished patch too. Cleaning only the install, a rule and automatic cleanup all stop at that folder, so the install and its worktree stay.
 
 `botmop restore` deletes the copy once every file is back and saved to disk. Botmop deletes any other copy 30 days after the removal or the last restore, at the next scheduled run or whole-worktree removal. Choose another time, see how much space the copies use, or delete one now.
 
