@@ -505,6 +505,23 @@ pub(super) fn patches_note(rows: &[&Row], kept: &str) -> Option<String> {
         ),
     })
 }
+/// What someone has to know when a removal can leave out some of their changes in
+/// `node_modules`. The whole line has to fit, because nothing brings them back.
+pub(super) fn left_out_note(rows: &[&Row], width: u16) -> Option<&'static str> {
+    if !rows.iter().any(|r| r.left_out) {
+        return None;
+    }
+    let others = rows.iter().any(|r| !r.patches.is_empty());
+    Some(match (width, others) {
+        (78.., true) => {
+            "Your other edits in node_modules may not be copied and would be gone for good."
+        }
+        (78.., false) => "Your edits in node_modules may not be copied and would be gone for good.",
+        (49.., true) => "Other edits in node_modules may be gone for good.",
+        (44.., _) => "Edits in node_modules may be gone for good.",
+        _ => "Edits in node_modules may be lost.",
+    })
+}
 /// The page that asks before whole worktrees go.
 pub(super) struct Removal<'a> {
     pub(super) rows: &'a [(&'a Row, &'a History)],
@@ -527,8 +544,9 @@ impl Removal<'_> {
         let (goes, stays) = review_notes(area.width, kept);
         let found: Vec<_> = rows.iter().map(|(row, _)| *row).collect();
         let patches = patches_note(&found, kept).map(|text| (text, t.muted));
+        let left_out = left_out_note(&found, area.width).map(|text| (text.into(), t.danger));
         let notes = notes.iter().map(|text| (text.clone(), t.wait));
-        let more: Vec<_> = patches.into_iter().chain(notes).collect();
+        let more: Vec<_> = patches.into_iter().chain(left_out).chain(notes).collect();
         let tall = area.height >= 16;
         let [_, intro, content, _] = Layout::vertical([
             Length(if tall { 3 } else { 2 }),
@@ -548,13 +566,18 @@ impl Removal<'_> {
         let lines = rows
             .iter()
             .map(|(r, h)| {
-                Line::from(vec![
+                let mut line = vec![
                     span(human_path(&r.tree.path), Style::default()),
                     span(
                         format!("  ·  {}  ·  {}", safe(&h.base), bytes(r.usage.estimate())),
                         t.muted,
                     ),
-                ])
+                ];
+                // The note above can't say which of them it means.
+                if r.left_out && rows.len() > 1 {
+                    line.push(span("  ·  edits may be lost", t.danger));
+                }
+                Line::from(line)
             })
             .collect();
         let last = scroll(f, content, t, lines, offset);

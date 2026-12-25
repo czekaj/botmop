@@ -48,6 +48,9 @@ pub(crate) struct Found {
     /// Something else in there can be someone's own as well, and nothing says
     /// what.
     pub unsure: bool,
+    /// What someone changed in there may be missing from the copy. A page that
+    /// asks to confirm a removal has to say so.
+    pub left_out: bool,
 }
 
 enum Manager {
@@ -106,6 +109,7 @@ pub(crate) fn search(t: &Tree, install: &Path, found: &[Entry], reading: bool) -
         own: vec![],
         // Nothing says which packages belong there.
         unsure: npm::beside(found, |_| false).next().is_some(),
+        left_out: false,
     })
 }
 fn look(t: &Tree, install: &Path, found: &[Entry], reading: bool) -> Option<Found> {
@@ -117,7 +121,7 @@ fn look(t: &Tree, install: &Path, found: &[Entry], reading: bool) -> Option<Foun
     let mut packages = Map::new();
     let mut changed = BTreeMap::new();
     let mut compared = BTreeMap::new();
-    let mut unsure = false;
+    let (mut unsure, mut left_out) = (false, false);
     let note = |name: &str, later| {
         let place = around.join(name);
         let sure = later == Later::Yes && !writes(&t.path.join(&place));
@@ -156,10 +160,15 @@ fn look(t: &Tree, install: &Path, found: &[Entry], reading: bool) -> Option<Foun
             let cache = cache().filter(|dir| bun && dir.is_dir());
             let folder = t.path.join(around);
             // Only a removal is worth reading all of them.
-            let most = if reading { usize::MAX } else { 20 };
-            let edits = cache.map(|cache| patched(&cache, &folder, &packages, most));
-            compared = (edits.into_iter().flatten())
+            let limit = if reading { usize::MAX } else { 20 };
+            let edits = cache.map(|cache| patched(&cache, &folder, &packages, limit));
+            let (edits, unread) = edits.unwrap_or_default();
+            // The copy has none of them when most of the install differs. Nobody
+            // may promise one while the unread ones can still make it that many.
+            left_out = most(edits.len() + unread, all);
+            compared = (edits.into_iter())
                 .map(|(name, later)| note(name, later))
+                .map(|(place, sure)| (place, sure && !left_out))
                 .collect();
         }
     }
@@ -177,10 +186,11 @@ fn look(t: &Tree, install: &Path, found: &[Entry], reading: bool) -> Option<Foun
         beside.clear();
         changed.clear();
         compared.clear();
-        unsure = true;
+        (unsure, left_out) = (true, true);
     }
     let (mut changed, whole) = both(changed, compared, all);
     unsure |= !whole;
+    left_out |= !whole;
     changed.append(&mut beside);
     // pnpm's store confirms the files of a package that it only links to.
     let programs = match manager {
@@ -193,7 +203,7 @@ fn look(t: &Tree, install: &Path, found: &[Entry], reading: bool) -> Option<Foun
             Ok(Program::Changed) => drop(changed.insert(install.join(place), true)),
             // Nothing says whose a file in there is. The program is a lot to copy,
             // and hardly ever someone's own.
-            Ok(Program::Unknown) | Err(_) => unsure = true,
+            Ok(Program::Unknown) | Err(_) => (unsure, left_out) = (true, true),
         }
     }
     let own = changed.into_iter().map(|(place, sure)| Own { place, sure });
@@ -204,10 +214,14 @@ fn look(t: &Tree, install: &Path, found: &[Entry], reading: bool) -> Option<Foun
         let about = t.path.join(around).join("package.json");
         project == around || t.tracked(&about).is_ok()
     };
-    if (unsure || !own.is_empty()) && !member() {
+    if (unsure || left_out || !own.is_empty()) && !member() {
         return Some(Found::default());
     }
-    Some(Found { own, unsure })
+    Some(Found {
+        own,
+        unsure,
+        left_out,
+    })
 }
 
 /// Put together the packages that their dates gave away and those that differ
@@ -319,16 +333,17 @@ fn names(lock: &Path) -> Option<Names> {
 
 /// The packages that `bun patch` put there for someone to edit, and that are no
 /// longer like Bun's own copy of them. An edit can follow at once, and then its
-/// date says nothing. This reads at most as many packages as it's told.
+/// date says nothing. This reads no more packages than the limit, and says how
+/// many are left.
 fn patched<'a>(
     cache: &Path,
     around: &Path,
     packages: &'a Map<String, Value>,
-    most: usize,
-) -> Vec<(&'a str, Later)> {
+    limit: usize,
+) -> (Vec<(&'a str, Later)>, usize) {
     // It can be behind a link, such as one to another disk.
     let Ok(cache) = cache.canonicalize() else {
-        return vec![];
+        return (vec![], 0);
     };
     // Every other package has the date of the copy it comes from.
     let written = |dir: &Path| {
@@ -354,7 +369,8 @@ fn patched<'a>(
         let date = written(folder);
         (date == written(copy), Reverse(date))
     });
-    let prepared = prepared.into_iter().take(most);
+    let unread = prepared.len().saturating_sub(limit);
+    let prepared = prepared.into_iter().take(limit);
     let changed = prepared.filter_map(|(name, one, other)| {
         // One that can't be read may well have an edit.
         let later = differs(&one, &other).map_or(Later::Perhaps, |differs| match differs {
@@ -363,16 +379,7 @@ fn patched<'a>(
         });
         (later != Later::No).then_some((name, later))
     });
-    let mut changed: Vec<_> = changed.collect();
-    if changed.len() * 2 > most {
-        // That is more than half of what it looked at, and there can be more. A
-        // removal that finds most of an install like this copies none of them,
-        // so nobody may promise that yet.
-        for (_, later) in &mut changed {
-            *later = Later::Perhaps;
-        }
-    }
-    changed
+    (changed.collect(), unread)
 }
 /// Where Bun keeps the packages it downloaded.
 fn cache() -> Option<PathBuf> {
@@ -475,8 +482,8 @@ mod tests {
             }
             packages.insert(place, Value::Null);
         }
-        let patched = |cache: &Path, most| patched(cache, &project, &packages, most);
-        assert!(patched(&cache, 20).is_empty());
+        let patched = |cache: &Path, limit| patched(cache, &project, &packages, limit);
+        assert_eq!(patched(&cache, 20), (vec![], 10));
         // Someone can have moved the cache and left a link to it.
         let linked = tmp.join("linked");
         std::os::unix::fs::symlink(&cache, &linked).unwrap();
@@ -490,13 +497,13 @@ mod tests {
             fs::write(p7.join(file), text).unwrap();
             let own = if text == "theirs" { &[][..] } else { &changed };
             for cache in [&cache, &linked] {
-                assert_eq!(patched(cache, 20), own, "{text}");
+                assert_eq!(patched(cache, 20), (own.to_vec(), 10), "{text}");
             }
         }
         // On a disk that keeps only the seconds, the install and the patch can
         // be from the same one. Packages that came later don't take the place of
         // one that differs in date, and a removal looks at all of them.
-        for (theirs, mine, most) in [(30, 30, 20), (0, 1, 20), (0, 0, 30)] {
+        for (theirs, mine, limit) in [(30, 30, 20), (0, 1, 20), (0, 0, 30)] {
             for k in 0..30 {
                 let (theirs, mine) = if k == 7 { (theirs, mine) } else { (k, k) };
                 for (folder, second) in [
@@ -509,23 +516,15 @@ mod tests {
                     file.set_modified(date).unwrap();
                 }
             }
-            assert_eq!(patched(&cache, most), changed);
+            assert_eq!(patched(&cache, limit), (changed.to_vec(), 30 - limit));
         }
-        // When it stops at its limit with mostly changes, there can be more.
-        let date = fs::File::options()
-            .write(true)
-            .open(p7.join("package.json"));
-        let last = UNIX_EPOCH + Duration::from_secs(1_800_000_099);
-        date.unwrap().set_modified(last).unwrap();
-        let perhaps = [("node_modules/p7", Later::Perhaps)];
-        assert_eq!(patched(&cache, 1), perhaps);
-        assert_eq!(patched(&cache, 2), changed);
         fs::remove_file(p7.join("mine.js")).unwrap();
         fs::write(p7.join("index.js"), "theirs").unwrap();
-        assert!(patched(&cache, 30).is_empty());
+        assert_eq!(patched(&cache, 30), (vec![], 0));
         // Nobody can tell what is in this one.
         let locked = fs::Permissions::from_mode(0o0);
         fs::set_permissions(p7.join("index.js"), locked).unwrap();
-        assert_eq!(patched(&cache, 30), perhaps);
+        let perhaps = vec![("node_modules/p7", Later::Perhaps)];
+        assert_eq!(patched(&cache, 30), (perhaps, 0));
     }
 }

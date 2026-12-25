@@ -89,6 +89,12 @@ pub struct Row {
     /// the worktree.
     #[serde(skip)]
     pub patches: Vec<PathBuf>,
+    /// Where each of those is. A removal has to copy them all.
+    #[serde(skip)]
+    pub promised: Vec<PathBuf>,
+    /// Whether a removal can leave out something else that they changed in there.
+    #[serde(skip)]
+    pub left_out: bool,
     /// Its commits, compared with the main branch. A scan leaves this out:
     /// `Report::read_commits` fills it in for a report that names them.
     #[serde(rename = "commits", skip_serializing_if = "Option::is_none")]
@@ -188,6 +194,8 @@ impl Row {
             other_folders: vec![],
             filtered: 0,
             patches: vec![],
+            promised: vec![],
+            left_out: false,
             history: None,
         }
     }
@@ -830,13 +838,15 @@ fn examine(
     let mut sizes: BTreeMap<PathBuf, u64> = BTreeMap::new();
     let mut groups: BTreeMap<PathBuf, (Kind, Usage)> = BTreeMap::new();
     let mut stack: Vec<(PathBuf, Kind)> = vec![];
-    let mut patches = vec![];
+    let (mut patches, mut promised) = (vec![], vec![]);
+    let mut left_out = false;
     // What is in each install.
     let mut installs: Vec<(PathBuf, Vec<Entry>)> = vec![];
     let (reasons, latest, stamp, mut checked) =
         worktree(t, options, state, activity, stop, |p, rel, m, changed| {
-            if m.is_dir() {
-                patches.extend(copies::patch(rel));
+            if let Some(name) = copies::patch(rel).filter(|_| m.is_dir()) {
+                patches.push(name);
+                promised.push(rel.into());
             }
             if let Some(kind) = enter(&mut stack, rel, m.is_dir()) {
                 if kind == Kind::Npm {
@@ -877,10 +887,13 @@ fn examine(
             }
         })?;
     for (install, found) in installs {
-        let own = edited::search(t, &install, &found, false).own.into_iter();
+        let found = edited::search(t, &install, &found, false);
+        left_out |= found.left_out;
         // A guess is copied, but isn't news.
-        let own = own.filter(|own| own.sure);
-        patches.extend(own.map(|own| own.name()));
+        for own in found.own.into_iter().filter(|own| own.sure) {
+            patches.push(own.name());
+            promised.push(own.place);
+        }
     }
     usage.latest = latest;
     let mut outputs = vec![];
@@ -995,6 +1008,8 @@ fn examine(
         other_folders,
         filtered,
         patches,
+        promised,
+        left_out,
         history: None,
     })
 }

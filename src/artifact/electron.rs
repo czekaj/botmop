@@ -70,7 +70,8 @@ pub(super) fn programs(found: &[Entry]) -> BTreeMap<&Path, Vec<&Entry>> {
 /// What the program with these `files` is, in the package at `place` in this
 /// `node_modules`. Without `reading`, this goes by the names and sizes of the
 /// files. That is enough for the page that asks someone to confirm a removal, but
-/// not for anything that decides whether an install may go.
+/// not for anything that decides whether an install may go. The download always
+/// has to be the right one, because the copy has nothing without it.
 pub(super) fn program(
     root: &Path,
     place: &Path,
@@ -82,10 +83,15 @@ pub(super) fn program(
     let computer = computer(&package);
     let mut answer = Program::Unknown;
     for (path, sum) in downloads(&cache, &package)? {
+        // One for another kind of computer says nothing about this program.
+        let name = path.to_string_lossy().replace("-mas-", "-darwin-");
+        if computer.is_some_and(|kind| !name.ends_with(kind)) {
+            continue;
+        }
         let Ok(mut zip) = disk::regular_file(&path) else {
             continue;
         };
-        if reading && !matches(&zip, &sum)? {
+        if !matches(&zip, &sum)? {
             continue;
         }
         let Ok(list) = list(&mut zip) else {
@@ -94,11 +100,7 @@ pub(super) fn program(
         if same(&list, root, place, files, reading)? {
             return Ok(Program::Own);
         }
-        // One for another kind of computer says nothing about this program.
-        let name = path.to_string_lossy().replace("-mas-", "-darwin-");
-        if computer.is_none_or(|kind| name.ends_with(kind)) {
-            answer = Program::Changed;
-        }
+        answer = Program::Changed;
     }
     Ok(answer)
 }

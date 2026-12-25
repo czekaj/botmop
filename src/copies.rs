@@ -371,6 +371,29 @@ pub fn complete(saved: Option<&Saved>, found: &Manifest, caches: &BTreeSet<PathB
     Ok(())
 }
 
+/// The first of these places in the worktree that the copy doesn't have as a
+/// whole.
+pub(crate) fn lacking<'a>(
+    saved: Option<&Saved>,
+    t: &Tree,
+    places: &'a [PathBuf],
+) -> Result<Option<&'a Path>> {
+    let items = saved.iter().flat_map(|s| &s.items);
+    let copied: BTreeSet<_> = items.map(|i| i.path.as_path()).collect();
+    for place in places {
+        for e in walkdir::WalkDir::new(t.path.join(place)) {
+            let e = e?;
+            let kind = e.file_type();
+            // A socket or a pipe holds nothing, so the copy leaves it out.
+            let holds = kind.is_dir() || kind.is_file() || kind.is_symlink();
+            if holds && !copied.contains(e.path().strip_prefix(&t.path)?) {
+                return Ok(Some(place));
+            }
+        }
+    }
+    Ok(None)
+}
+
 /// Copy what Git doesn't have and nothing can rebuild. Nothing may be removed
 /// before this succeeds. Returns None when there is nothing to keep. `way` comes
 /// before each file and can end this. Whatever ends it, nothing was removed, so

@@ -2153,62 +2153,132 @@ fn a_finished_worktree_goes_with_the_program_that_electron_downloaded() {
         assert!(f.j.data.receipts[0].unsure.is_empty());
     }
 }
-/// The download can go from Electron's cache while the worktree is set aside. Then
-/// nothing confirms the program any more, so all of it stays.
+/// A download of Electron that only one test uses, in a folder of its own in the
+/// cache. It goes when the test ends, however that ends.
+struct Download(PathBuf);
+impl Download {
+    /// Copy the one that this worktree's Electron is from. The date of a file in
+    /// there differs, which says nothing, so each has a checksum of its own.
+    fn of(f: &Fixture) -> Self {
+        use sha2::{Digest, Sha256};
+        let read = |name: &str| -> BTreeMap<String, serde_json::Value> {
+            let text = fs::read(f.tree.path.join(ELECTRON).join(name)).unwrap();
+            serde_json::from_slice(&text).unwrap()
+        };
+        let version = read("package.json")["version"].as_str().unwrap().to_owned();
+        let name = format!("electron-v{version}-darwin-arm64.zip");
+        let cache = std::env::home_dir().unwrap().join(".cache/electron");
+        let folders = fs::read_dir(&cache).unwrap().map(|e| e.unwrap().path());
+        let zip = { folders }.map(|dir| dir.join(&name)).find(|p| p.is_file());
+        let mut bytes = fs::read(zip.unwrap()).unwrap();
+        static NEXT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(1);
+        let next = NEXT.fetch_add(1, Relaxed);
+        bytes[10] ^= next;
+        let own = Self(cache.join(format!("test-{}-{next}", std::process::id())));
+        fs::create_dir(&own.0).unwrap();
+        fs::write(own.0.join(&name), &bytes).unwrap();
+        let sum = Sha256::digest(&bytes);
+        let sum: String = sum.iter().map(|b| format!("{b:02x}")).collect();
+        let mut sums = read("checksums.json");
+        *sums.get_mut(&name).unwrap() = sum.into();
+        let sums = serde_json::to_string_pretty(&sums).unwrap();
+        kept_time(&f.tree.path.join(ELECTRON).join("checksums.json"), &sums);
+        own
+    }
+    fn goes(&self) {
+        fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+impl Drop for Download {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).ok();
+    }
+}
+/// The download can go from Electron's cache while the worktree is set aside, or
+/// while Botmop copies the local files. Then nothing confirms the program any
+/// more, so all of it stays.
 #[test]
-fn a_worktree_whose_electron_download_goes_during_its_undo_hour_stays() {
-    use sha2::{Digest, Sha256};
+fn a_worktree_whose_electron_download_goes_before_it_does_stays() {
+    for late in [false, true] {
+        let Some(mut f) = Fixture::real("electron", &["node_modules"]) else {
+            return;
+        };
+        move_to_agent(&mut f);
+        let download = Download::of(&f);
+        assert_eq!(f.install_reason("node_modules"), "ready");
+        finish(&mut f);
+        let provider = Local {
+            merged: f.now,
+            failed: AtomicBool::new(false),
+        };
+        for hour in &CHECKS[..3] {
+            let at = f.now + hour * HOUR;
+            maintenance::run(&mut f.j, &Idle, &provider, at).unwrap();
+        }
+        assert_eq!(f.j.data.receipts[0].phase, Phase::Staged);
+        if !late {
+            download.goes();
+        }
+        // The third look is the one right before the install would go.
+        let host = During {
+            looks: Cell::new(0),
+            at: if late { 3 } else { 0 },
+            act: || download.goes(),
+        };
+        let at = f.now + CHECKS[3] * HOUR;
+        let log = maintenance::run(&mut f.j, &host, &provider, at).unwrap();
+        let line = log.iter().find(|line| line.starts_with("R000001"));
+        let line = line.unwrap_or_else(|| panic!("{log:?}"));
+        assert!(
+            line.contains("Electron's download isn't in its cache"),
+            "{line}"
+        );
+        // Once the removal has begun, Botmop puts the worktree back by itself.
+        let phase = f.j.data.receipts[0].phase.clone();
+        if late {
+            assert_eq!(phase, Phase::Restored, "{line}");
+        } else {
+            assert_eq!(phase, Phase::Held, "{line}");
+            assert!(line.contains("botmop restore R000001"), "{line}");
+            maintenance::restore(&mut f.j, "R000001", at).unwrap();
+        }
+        assert!(f.tree.path.join(APP).join("Info.plist").is_file());
+        assert!(f.tree.path.join("node_modules/is-odd").is_dir());
+    }
+}
+/// The page named what someone changed, and then its copy of the original went.
+/// Whoever agreed counts on the change coming back, so nothing may go.
+#[test]
+fn a_removal_by_hand_stops_when_it_cannot_copy_what_the_page_named() {
     let Some(mut f) = Fixture::real("electron", &["node_modules"]) else {
         return;
     };
-    move_to_agent(&mut f);
-    // Other tests use the real download, so this one has its own. It differs in
-    // the date of a file, which says nothing.
-    let cache = std::env::home_dir().unwrap().join(".cache/electron");
-    let folders = fs::read_dir(&cache).unwrap().map(|e| e.unwrap().path());
-    let zips = folders.flat_map(|dir| fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()));
-    let zip = { zips }.find(|p| p.extension().is_some_and(|kind| kind == "zip"));
-    let zip = zip.unwrap();
-    let mut bytes = fs::read(&zip).unwrap();
-    bytes[10] ^= 1;
-    let name = zip.file_name().unwrap().to_str().unwrap();
-    let own = cache.join("undo-hour");
-    fs::create_dir(&own).unwrap();
-    fs::write(own.join(name), &bytes).unwrap();
-    let sum: String = Sha256::digest(&bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
-    let sums = f.tree.path.join(ELECTRON).join("checksums.json");
-    let text = fs::read_to_string(&sums).unwrap();
-    let mut all: BTreeMap<String, String> = serde_json::from_str(&text).unwrap();
-    *all.get_mut(name).unwrap() = sum;
-    kept_time(&sums, &serde_json::to_string_pretty(&all).unwrap());
-    assert_eq!(f.install_reason("node_modules"), "ready");
-    finish(&mut f);
-    let provider = Local {
-        merged: f.now,
-        failed: AtomicBool::new(false),
-    };
-    for hour in &CHECKS[..3] {
-        let at = f.now + hour * HOUR;
-        maintenance::run(&mut f.j, &Idle, &provider, at).unwrap();
+    let download = Download::of(&f);
+    other_library(&f);
+    let base = ["update-ref", "refs/remotes/origin/main", "agent/fix"];
+    git(&f.tree.repo, &base);
+    let row = f.inspect();
+    assert_eq!(row.patches, [PathBuf::from("electron")]);
+    assert_eq!(row.promised, [PathBuf::from(ELECTRON)]);
+    assert!(!row.left_out);
+    let plan = f.review().unwrap();
+    download.goes();
+    let e = maintenance::remove_checkout(&mut f.j, plan, &Idle, f.now).unwrap_err();
+    let said = format!("{e:#}");
+    for text in ["Nothing was removed", ELECTRON, "somewhere else"] {
+        assert!(said.contains(text), "{said}");
     }
-    assert_eq!(f.j.data.receipts[0].phase, Phase::Staged);
-    fs::remove_dir_all(&own).unwrap();
-    let at = f.now + CHECKS[3] * HOUR;
-    let log = maintenance::run(&mut f.j, &Idle, &provider, at).unwrap();
-    let line = log.iter().find(|line| line.starts_with("R000001  Held"));
-    let line = line.unwrap_or_else(|| panic!("{log:?}"));
-    for text in [
-        "Electron's download isn't in its cache",
-        "botmop restore R000001",
-    ] {
-        assert!(line.contains(text), "{line}");
-    }
-    assert_eq!(f.j.data.receipts[0].phase, Phase::Held);
-    maintenance::restore(&mut f.j, "R000001", at).unwrap();
-    assert!(f.tree.path.join(APP).join("Info.plist").is_file());
+    let library = f.tree.path.join(APP).join(FFMPEG);
+    let library = fs::read_to_string(library).unwrap();
+    assert_eq!(library, "plays other formats");
+    assert!(f.tree.path.join("node_modules/is-odd").is_dir());
+    assert!(f.j.data.receipts.is_empty());
+    assert!(copies::load(&f.j.dir, "R000001").unwrap().is_none());
+    // The page doesn't promise it again. Whoever agrees now knows that.
+    let row = f.inspect();
+    assert!(row.patches.is_empty() && row.left_out);
+    let back = there_and_back(&mut f);
+    assert!(!back.unsure.is_empty() && back.packages.is_empty());
 }
 /// Give Electron another checksum for its download, which then isn't in the cache.
 fn no_download(f: &Fixture) {
@@ -2223,13 +2293,18 @@ fn no_download(f: &Fixture) {
 #[test]
 fn a_removal_by_hand_brings_back_an_electron_that_someone_changed() {
     type Change = fn(&Fixture);
-    let cases: [(&str, bool, bool, Change); 5] = [
+    let cases: [(&str, bool, bool, Change); 6] = [
         ("Electron's own", false, false, |_| ()),
         ("an edit", true, false, |f| {
             edit(f, &format!("{APP}/Info.plist"))
         }),
         ("another library", true, false, other_library),
         ("no download", false, true, no_download),
+        // The one that is there isn't the one that the package asks for.
+        ("another library and a damaged download", false, true, |f| {
+            other_library(f);
+            no_download(f);
+        }),
         ("another computer's download", false, true, other_computer),
     ];
     for (case, changed, unsure, change) in cases {
@@ -2238,7 +2313,10 @@ fn a_removal_by_hand_brings_back_an_electron_that_someone_changed() {
         };
         change(&f);
         let named: &[PathBuf] = if changed { &["electron".into()] } else { &[] };
-        assert_eq!(f.inspect().patches, named, "{case}");
+        let row = f.inspect();
+        assert_eq!(row.patches, named, "{case}");
+        // The page says so when the copy would have nothing of it.
+        assert_eq!(row.left_out, unsure, "{case}");
         let read = |f: &Fixture, name: &str| fs::read(f.tree.path.join(APP).join(name)).ok();
         let before = [read(&f, "Info.plist"), read(&f, FFMPEG)];
         let back = there_and_back(&mut f);
@@ -2774,6 +2852,79 @@ fn an_edit_right_after_bun_patch_comes_back_too() {
         there_and_back(&mut f);
         let after = fs::read(f.tree.path.join(index)).ok();
         assert_eq!(after, own.then_some(before), "{case}");
+    }
+}
+/// Bun writes every package again on another disk, and the page compares only
+/// some of them. The copy has none of them when most of the install turns out to
+/// differ, so the page names none until it knows, and says that edits can go.
+#[test]
+fn the_page_promises_no_bun_package_that_the_copy_can_leave_out() {
+    /// Packages in Bun's cache that only this test uses.
+    struct Packages(PathBuf, String);
+    impl Packages {
+        fn copy(&self, k: usize) -> PathBuf {
+            self.0.join(format!("{}{k}@1.0.0@@@1", self.1))
+        }
+    }
+    impl Drop for Packages {
+        fn drop(&mut self) {
+            (0..50).for_each(|k| drop(fs::remove_dir_all(self.copy(k))));
+        }
+    }
+    // How many the page can look at first, how many of those and of the rest
+    // someone or something changed, and what comes of it.
+    for (all, first, rest, named, left_out, copied) in [
+        (50, 5, 25, 0, true, 0),
+        (50, 5, 0, 0, true, 5),
+        (50, 0, 0, 0, true, 0),
+        // It has looked at enough of these to know.
+        (25, 5, 0, 5, false, 5),
+        (20, 20, 0, 20, false, 20),
+    ] {
+        let case = format!("{first} and {rest} of {all}");
+        let Some(mut f) = Fixture::real("bun", &[]) else {
+            return;
+        };
+        let cache = std::env::home_dir().unwrap().join(".bun/install/cache");
+        let packages = Packages(cache, format!("test-{}-", std::process::id()));
+        let place = |k: usize| format!("node_modules/{}{k}", packages.1);
+        let mut listed = serde_json::Map::new();
+        for k in 0..all {
+            let name = format!("{}{k}", packages.1);
+            listed.insert(name.clone(), serde_json::json!([format!("{name}@1.0.0")]));
+            // The page begins with the newest ones.
+            let changed = if k < 20 { k < first } else { k < 20 + rest };
+            let date = std::time::UNIX_EPOCH + Duration::from_secs(2_000_000 - k as u64);
+            for (folder, date, text) in [
+                (packages.copy(k), std::time::UNIX_EPOCH, "theirs"),
+                (
+                    f.tree.path.join(place(k)),
+                    date,
+                    if changed { "edited" } else { "theirs" },
+                ),
+            ] {
+                fs::create_dir_all(&folder).unwrap();
+                for (file, text) in [
+                    ("package.json", r#"{"version":"1.0.0"}"#),
+                    ("index.js", text),
+                ] {
+                    fs::write(folder.join(file), text).unwrap();
+                    let file = fs::File::options().write(true).open(folder.join(file));
+                    file.unwrap().set_modified(date).unwrap();
+                }
+            }
+        }
+        let lock = serde_json::json!({ "packages": listed }).to_string();
+        fs::write(f.tree.path.join("bun.lock"), lock).unwrap();
+        git(&f.tree.path, &["commit", "-am", "Other packages"]);
+        f.tree = f.tree.refresh().unwrap();
+        let row = f.inspect();
+        assert_eq!(row.patches.len(), named, "{case}");
+        assert_eq!(row.left_out, left_out, "{case}");
+        let back = there_and_back(&mut f);
+        assert_eq!(back.packages.len(), copied, "{case}");
+        // Botmop also says so afterwards when it left some out.
+        assert_eq!(!back.unsure.is_empty(), first + rest > copied, "{case}");
     }
 }
 /// A package's own script can write files late as well. Botmop copies those too,

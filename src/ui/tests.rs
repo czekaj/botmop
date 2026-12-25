@@ -198,6 +198,8 @@ fn sample(reason: &str, owner: Owner) -> Row {
         other_folders: vec![],
         filtered: 0,
         patches: vec![],
+        promised: vec![],
+        left_out: false,
         history: None,
     }
 }
@@ -1852,6 +1854,32 @@ fn the_removal_page_says_what_happens_to_packages_someone_changed() {
             "{view}"
         );
     }
+    // Nothing brings the others back, so no size may cut that line off.
+    rows[0].left_out = true;
+    let others = [
+        "Edits in node_modules may be gone for good.",
+        "Your other edits in node_modules may not be copied and would be gone for good.",
+        "Your other edits in node_modules may not be copied and would be gone for good.",
+    ];
+    for ((width, height), text) in sizes.into_iter().zip(others) {
+        let view = page(&rows, width, height);
+        for label in [text, "Keeps your changes to 2", &notes[0], "/site"] {
+            assert!(
+                view.contains(label),
+                "{width}×{height} lost {label}: {view}"
+            );
+        }
+    }
+    let view = page(&rows, 112, 30);
+    assert_eq!(view.matches("edits may be lost").count(), 1, "{view}");
+    for row in &mut rows {
+        row.patches.clear();
+    }
+    let view = page(&rows, 80, 19);
+    let text = "Your edits in node_modules may not be copied and would be gone for good.";
+    assert!(view.contains(text), "{view}");
+    let view = page(&rows[..1], 112, 30);
+    assert!(!view.contains("edits may be lost"), "{view}");
 }
 #[test]
 fn responsive_browser_uses_the_window_and_keeps_primary_actions() {

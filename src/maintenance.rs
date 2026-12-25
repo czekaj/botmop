@@ -960,6 +960,8 @@ pub struct Checkout {
     digest: String,
     bytes: u64,
     size: Size,
+    /// What the page that asked said would be copied.
+    promised: Vec<PathBuf>,
 }
 impl Checkout {
     /// Freeze the files and base already displayed. Opening the confirmation
@@ -976,6 +978,7 @@ impl Checkout {
             digest: row.stamp.clone()?,
             bytes: row.usage.estimate(),
             size: Size::from(&row.usage),
+            promised: row.promised.clone(),
         })
     }
     /// For the list that a person watches.
@@ -1098,8 +1101,20 @@ fn remove_reviewed(j: &mut Journal, plan: Checkout, host: &dyn Host, now: u64) -
     // match the review once more at the end.
     let (dir, id) = (j.dir.clone(), j.new_id());
     let rebuilt = |rel: &Path| copies::rebuilt(t, rel);
-    copies::save(&dir, &id, t, &rebuilt, now, &mut || j.make_way())
+    let saved = copies::save(&dir, &id, t, &rebuilt, now, &mut || j.make_way())
         .context("Nothing was removed, because Botmop couldn't copy the files Git doesn't have")?;
+    // Whoever agreed to the page counts on these. What it compared them with can
+    // be gone by now, such as a download in a cache.
+    let lacking = copies::lacking(saved.as_ref(), t, &plan.promised);
+    if !matches!(lacking, Ok(None)) {
+        copies::remove(&dir, &id).ok();
+    }
+    if let Some(place) = lacking? {
+        bail!(
+            "Nothing was removed, because Botmop can't copy your changes to {} any more. Copy them somewhere else, then start Botmop again",
+            place.display()
+        )
+    }
     if let Some(code) = j.data.held(t) {
         bail!("{}", policy::describe(code))
     }
@@ -1300,6 +1315,9 @@ fn purge_this(j: &mut Journal, i: usize, ctx: &Contexts<'_>) -> Result<()> {
         ensure!(frozen.matches(digest), "generated_files_changed");
         check_unused(j, ctx.processes, &r, &current, ended, ctx.now)?;
         merged()?;
+        // Copying and deleting the rest took a while, and only the download can
+        // bring Electron's program back.
+        j.apart(|_| artifact::still_confirmed(&folder))??;
         disk::discard(&folder, &frozen, &mut || j.make_way())?;
     }
     let Extras { carried, ignored } = extras;
