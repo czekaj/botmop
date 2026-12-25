@@ -4,7 +4,7 @@ use crate::removal::Method;
 use crate::{
     activity::Activity,
     arrival::Arrival,
-    artifact::Kind,
+    artifact::{self, Kind},
     carried,
     chats::Chats,
     clock::Awake,
@@ -1050,16 +1050,26 @@ fn remove_reviewed(j: &mut Journal, plan: Checkout, host: &dyn Host, now: u64) -
         let seen = host.snapshot();
         progress::go_on()?;
         let stop = AtomicBool::new(false);
-        inventory::worktree(t, &options, state, &seen, &stop, |_, _, _, _| {})
+        let mut installs = vec![];
+        let note = |_: &Path, rel: &Path, _: &_, _| {
+            if rel.ends_with("node_modules/.modules.yaml") {
+                installs.extend(rel.parent().map(Path::to_path_buf));
+            }
+        };
+        let (reasons, _, stamp, _) = inventory::worktree(t, &options, state, &seen, &stop, note)?;
+        if let Some(reason) = reasons.first() {
+            bail!("{}", policy::describe(reason))
+        }
+        ensure!(
+            stamp.as_ref() == Some(&plan.digest),
+            "Files changed since review"
+        );
+        // The installs go whatever is in them, and no copy has their packages.
+        installs.retain(|rel| artifact::unconfirmed(t, &t.path.join(rel)));
+        progress::go_on()?;
+        Ok(installs)
     };
-    let (reasons, _, stamp, _) = j.apart(look)??;
-    if let Some(reason) = reasons.first() {
-        bail!("{}", policy::describe(reason))
-    }
-    ensure!(
-        stamp.as_ref() == Some(&plan.digest),
-        "Files changed since review"
-    );
+    let unsure = j.apart(look)??;
     progress::step(Doing::Merge);
     let history = t.history()?.context("No base branch available")?;
     ensure!(
@@ -1101,6 +1111,7 @@ fn remove_reviewed(j: &mut Journal, plan: Checkout, host: &dyn Host, now: u64) -
         },
         now,
     )?;
+    j.data.receipts[i].unsure = unsure;
     let id = j.data.receipts[i].id.clone();
     j.mark(i, Phase::Held, now)?;
     let staged = j.stage(&id);
@@ -2194,7 +2205,9 @@ pub fn unconfirmed(installs: &[PathBuf]) -> Option<String> {
 /// The same about installs that are gone.
 pub fn missing(installs: &[PathBuf]) -> Option<String> {
     let text = unconfirmed(installs)?;
-    Some(format!("{text}, so files you added there don't come back"))
+    Some(format!(
+        "{text}, so files you added or changed there don't come back"
+    ))
 }
 /// The branch of a worktree that Botmop makes again.
 fn recovered(id: &str) -> String {

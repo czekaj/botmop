@@ -403,7 +403,7 @@ fn it_names_the_packages_that_the_store_could_not_confirm() {
     s.shows(&["pnpm's store couldn't confirm every file in node_modules, so"]);
     s.press("u");
     s.says(
-        "Botmop keeps it from now on. pnpm's store couldn't confirm every file in node_modules, so files you added there don't come back.",
+        "Botmop keeps it from now on. pnpm's store couldn't confirm every file in node_modules, so files you added or changed there don't come back.",
     );
 }
 

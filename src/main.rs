@@ -668,6 +668,8 @@ fn remove(plans: Vec<maintenance::Checkout>, at: u64, motion: bool) -> Result<()
                     if let Some(kept) = copies::load(&j.dir, &id)? {
                         said.push(format!("Kept {} for {days}", console::local_files(&kept)));
                     }
+                    let gone = j.data.receipts.iter().find(|r| r.id == id);
+                    said.extend(gone.and_then(|r| maintenance::missing(&r.unsure)));
                 }
                 Err(e) if e.to_string() == progress::STOPPED => break,
                 Err(e) => {

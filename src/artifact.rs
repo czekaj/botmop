@@ -266,6 +266,11 @@ pub(crate) fn assess(t: &Tree, rel: &Path, kind: Kind) -> Result<(Manifest, Opti
     };
     Ok((m, review))
 }
+/// Whether a pnpm install can hold a file of somebody's own in one of its
+/// packages. It can when Botmop doesn't know how to read the install.
+pub(crate) fn unconfirmed(t: &Tree, modules: &Path) -> bool {
+    pnpm::Install::unconfirmed(t, modules).unwrap_or(true)
+}
 /// A file named like a sample of the settings that a package reads. It can go
 /// with an install only when it is right in the folder of one of its packages.
 fn sample(e: &Entry) -> bool {

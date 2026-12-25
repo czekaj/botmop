@@ -2015,6 +2015,70 @@ fn a_patch_behind_a_link_to_another_checkout_stays_there() {
     assert!(copies::load(&f.j.dir, &id).unwrap().is_none());
     assert_eq!(fs::read_to_string(&patch).unwrap(), "theirs");
 }
+/// A person can remove a worktree whatever is in its install. When a package in
+/// it can have a file of their own, the history and a restore say so.
+#[test]
+fn a_removal_by_hand_says_which_install_can_have_had_someones_own_file() {
+    const VUE: &str = "node_modules/.pnpm/vue@3.5.22/node_modules/vue";
+    type Change = fn(&Fixture);
+    let cases: [(&str, bool, Change); 7] = [
+        ("as pnpm left it", false, |_| ()),
+        (
+            "a tool's cache and a finished patch beside it",
+            false,
+            |f| {
+                f.put("node_modules/.cache/tool/data", "cached");
+                f.put("node_modules/.pnpm_patches/vue@3.5.22/index.js", "");
+            },
+        ),
+        ("the project asks for other packages by now", false, |f| {
+            let lock = f.tree.path.join("pnpm-lock.yaml");
+            let text = fs::read_to_string(&lock).unwrap();
+            fs::write(&lock, text.replace("3.5.22", "3.5.23")).unwrap();
+            git(&f.tree.path, &["commit", "-am", "Update vue"]);
+        }),
+        ("a file that the store doesn't list", true, |f| {
+            age(&f.put(&format!("{VUE}/mine.js"), "mine"));
+        }),
+        ("a longer file, with a cache before it", true, |f| {
+            f.put("node_modules/.cache/tool/data", "cached");
+            let file = f.tree.path.join(VUE).join("index.js");
+            let text = fs::read_to_string(&file).unwrap();
+            kept_time(&file, &format!("{text}// mine"));
+        }),
+        ("an edit of the same size after the install", true, |f| {
+            let file = f.tree.path.join(VUE).join("index.js");
+            let text = fs::read_to_string(&file).unwrap();
+            fs::write(&file, text.replacen('v', "V", 1)).unwrap();
+        }),
+        ("no store to ask", true, |f| {
+            fs::remove_dir_all(f.tree.path.join("node_modules/.pnpm-store")).unwrap();
+        }),
+    ];
+    let install = [PathBuf::from("node_modules")];
+    for (case, own, change) in cases {
+        let Some(mut f) = Fixture::pnpm() else {
+            return;
+        };
+        change(&f);
+        f.tree = f.tree.refresh().unwrap();
+        let base = ["update-ref", "refs/remotes/origin/main", "agent/fix"];
+        git(&f.tree.repo, &base);
+        let plan = f.review().unwrap();
+        let id = maintenance::remove_checkout(&mut f.j, plan, &Idle, f.now).unwrap();
+        let unsure = if own { &install[..] } else { &[] };
+        assert_eq!(f.j.data.receipts[0].unsure, unsure, "{case}");
+        // The history has it on disk, and a restore says it as well.
+        let saved = journal::load(&f.j.dir).unwrap();
+        assert_eq!(saved.receipts[0].unsure, unsure, "{case}");
+        let back = maintenance::restore(&mut f.j, &id, f.now);
+        let back = back.unwrap_or_else(|e| panic!("{case}: {e:#}"));
+        assert_eq!(back.unsure, unsure, "{case}");
+        let said = maintenance::missing(&back.unsure);
+        let text = "pnpm's store couldn't confirm every file in node_modules, so files you added or changed there don't come back";
+        assert_eq!(said.as_deref(), own.then_some(text), "{case}");
+    }
+}
 /// pnpm's store may have a file of `node_modules` under another name, and each
 /// checkout that installs it then moves its change time. A file that has all
 /// its names in the worktree still shows an edit that kept its size and date.
