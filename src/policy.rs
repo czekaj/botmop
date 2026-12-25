@@ -209,6 +209,8 @@ mod tests {
             "default_days",
             // A folder of Codex.
             "archived_sessions",
+            // The setting for where Electron keeps its downloads.
+            "electron_config_cache",
             // Tables in the index of pnpm's store.
             "package_index",
             "package_index_alias",
