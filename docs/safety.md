@@ -112,12 +112,12 @@ Botmop checks ignored, untracked directories in registered Git worktrees. Each p
 - **Something changed** after review, such as the checkout, folder, parent directory, permissions, contents or PR.
 - **Staging failed.** Botmop needs private storage on the same volume. It won’t copy files across devices and delete the originals.
 
-<a id="finder-files"></a>**Finder’s `.DS_Store` doesn’t keep a finished worktree.** Finder writes this file when someone opens a folder, and it only stores how the folder looks. When Git ignores it, it goes with the worktree, and Botmop [copies it first](#local-files) like other local files. One in a build or install that passes Botmop’s checks, or in a folder that its tool marks as a cache, goes without a copy, as the rest of that folder does. It has to be a regular file of at most 16 MiB that starts with Finder’s signature. Botmop treats a link, or another file with that name, like any other ignored file: it keeps the worktree, unless a rule or automatic cleanup [copies it first](rules.md#copy-other-ignored-files).
+<a id="finder-files"></a>**Finder’s `.DS_Store` doesn’t keep a finished worktree.** Finder writes this file when someone opens a folder, and it only stores how the folder looks. When Git ignores it, it goes with the worktree. Botmop copies it first, unless it is in a folder that [goes without a copy](#local-files), such as a build that passes Botmop’s checks. To count as Finder’s, it has to be a regular file of at most 16 MiB that starts with Finder’s signature. Anything else with that name, such as a link, is like any other ignored file: it keeps the worktree, unless the project ignores it and the rule or automatic cleanup [copies such files first](rules.md#copy-other-ignored-files).
 
 These still keep the worktree, with or without Finder’s file in them:
 
 - A `node_modules` folder that doesn’t pass Botmop’s checks.
-- A folder such as `secrets` that the project ignores, when the rule or automatic cleanup [copies ignored files](rules.md#copy-other-ignored-files).
+- A folder such as `secrets`, when the project ignores Finder’s file there and the rule or automatic cleanup [copies ignored files](rules.md#copy-other-ignored-files).
 - [Another Git repository](#nested-repositories).
 
 A [rule you approved in 0.1.0](rules.md#merged-pull-requests) refuses Finder’s file like every other ignored file.

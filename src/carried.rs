@@ -147,16 +147,17 @@ pub fn finder(
             progress::go_on()?;
             let e = e?;
             let rel = e.path().strip_prefix(&t.path)?;
+            // A copy leaves every install out, so nothing goes from one that
+            // Botmop couldn't verify. Git can also name a file inside one.
+            let install = rel.iter().any(|part| part == PACKAGES);
             if e.file_type().is_dir() {
-                // A copy leaves every install out, so nothing goes from one that
-                // Botmop couldn't verify.
-                if generated.contains_key(rel) || rel.ends_with(PACKAGES) {
+                if install || generated.contains_key(rel) {
                     walk.skip_current_dir();
                 }
                 continue;
             }
             let listed = || [carried, &found].into_iter().flat_map(|m| &m.entries);
-            if e.file_name() != FINDER || listed().any(|e| e.relative == rel) {
+            if install || e.file_name() != FINDER || listed().any(|e| e.relative == rel) {
                 continue;
             }
             let m = e.metadata()?;

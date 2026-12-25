@@ -4647,6 +4647,20 @@ fn a_finder_file_goes_with_a_finished_worktree() {
         f.now += 3 * DAY;
         assert_eq!(retired(&mut f, generated), generated);
     }
+
+    // Git names the file itself when it keeps something else in the install.
+    let mut f = Fixture::new();
+    ignore_finder(&f, false);
+    f.put("node_modules/keep.txt", "in Git");
+    git(&f.tree.path, &["add", "--force", "node_modules/keep.txt"]);
+    git(&f.tree.path, &["commit", "-m", "Keep a file there"]);
+    f.tree = f.tree.refresh().unwrap();
+    let file = f.put("node_modules/.DS_Store", FINDER);
+    assert!(!retired(&mut f, true));
+    fs::rename(&file, f.tree.path.join(".DS_Store")).unwrap();
+    f.j.data.rules.clear();
+    f.now += 3 * DAY;
+    assert!(retired(&mut f, true));
 }
 fn undo_at(f: &mut Fixture, hour: u64) -> maintenance::Back {
     let now = f.now + hour * HOUR;
