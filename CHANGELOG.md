@@ -3,6 +3,7 @@
 ## 0.3.22
 
 - Get a package you are patching back when you remove its worktree. `pnpm patch` keeps your edits in `node_modules` until you save them, and Botmop used to delete them with the packages. It now [copies them](https://github.com/czekaj/botmop/blob/main/docs/safety.md#pnpm-patches) like your other local files, says so before you confirm, and `botmop restore` brings them back.
+- Get a package you changed after `bun patch` back when you remove its worktree. Botmop [finds it by the dates of its files](https://github.com/czekaj/botmop/blob/main/docs/safety.md#bun-patches), names it before you confirm, and `botmop restore` brings it back.
 - Get a package that you edited after `yarn unplug` back when you remove its worktree. Botmop copied the rest of `.yarn` and left out the packages in `.yarn/unplugged`. It now copies them like your other local files, and `botmop restore` brings them back.
 - Read on the page that asks you to confirm a removal that everything in `node_modules` goes. It used to say “packages”.
 - Keep a finished worktree when you changed a file in one of its npm packages. After another `npm install`, automatic cleanup used to delete the change with the worktree and say nothing. Botmop now [finds the file by its date](https://github.com/czekaj/botmop/blob/main/docs/safety.md#npm-dates), keeps the worktree and says why. When it can’t tell your change from the work of the package’s own install script, it says so in its log, in `botmop history` and after `botmop restore`, as it already does for pnpm.

@@ -13,6 +13,7 @@ use std::{
     sync::Mutex,
 };
 
+pub(crate) mod bun;
 pub(crate) mod npm;
 pub(crate) mod pnpm;
 

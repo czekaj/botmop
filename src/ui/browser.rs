@@ -489,17 +489,20 @@ fn review_notes(width: u16, kept: &str) -> (&'static str, String) {
     };
     (goes, stays)
 }
-/// What happens to the packages someone is patching with pnpm. The rest of
-/// `node_modules` goes, so nobody would expect these to come back.
+/// What happens to the packages someone is patching with pnpm or Bun. The rest
+/// of `node_modules` goes, so nobody would expect these to come back.
 pub(super) fn patches_note(rows: &[&Row], kept: &str) -> Option<String> {
     let patches: Vec<_> = rows.iter().flat_map(|r| &r.patches).collect();
     Some(match patches[..] {
         [] => return None,
         [one] => format!(
-            "Keeps your pnpm patch of {} for {kept} too.",
+            "Keeps your changes to {} for {kept}.",
             safe(&one.display().to_string())
         ),
-        _ => format!("Keeps your {} pnpm patches for {kept} too.", patches.len()),
+        _ => format!(
+            "Keeps your changes to {} packages for {kept}.",
+            patches.len()
+        ),
     })
 }
 /// The page that asks before whole worktrees go.

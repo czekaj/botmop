@@ -1793,7 +1793,7 @@ fn finished_batch_respects_the_live_filter_omissions_and_open_card() {
 /// Nobody expects anything in `node_modules` to come back, so the page that
 /// asks says what happens to a package someone is patching there.
 #[test]
-fn the_removal_page_says_what_happens_to_a_pnpm_patch() {
+fn the_removal_page_says_what_happens_to_packages_someone_changed() {
     let mut rows = [sample("ready", Owner::Git), sample("ready", Owner::Git)];
     let history = history(0, 3);
     let notes = ["Some chats couldn't be read".to_string()];
@@ -1819,11 +1819,11 @@ fn the_removal_page_says_what_happens_to_a_pnpm_patch() {
     for ((width, height), goes) in sizes.into_iter().zip(goes) {
         let view = page(&rows, width, height);
         assert!(view.contains(goes), "{view}");
-        assert!(!view.contains("patch"), "{view}");
+        assert!(!view.contains("your changes"), "{view}");
         assert!(view.contains(&notes[0]), "{view}");
     }
     rows[1].patches = vec!["@vue/shared@3.5.22".into()];
-    let one = "Keeps your pnpm patch of @vue/shared@3.5.22 for 30 days too.";
+    let one = "Keeps your changes to @vue/shared@3.5.22 for 30 days.";
     for (width, height) in sizes {
         let view = page(&rows, width, height);
         // The name stays even where the line is cut.
@@ -1837,7 +1837,7 @@ fn the_removal_page_says_what_happens_to_a_pnpm_patch() {
     for (width, height) in sizes {
         let view = page(&rows, width, height);
         assert!(
-            view.contains("Keeps your 2 pnpm patches for 30 days too."),
+            view.contains("Keeps your changes to 2 packages for 30 days."),
             "{view}"
         );
     }

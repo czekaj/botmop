@@ -35,7 +35,7 @@ const TIMEOUT: i128 = 5 * 60 * SECOND;
 const BYTE: i128 = SECOND / 50_000;
 
 /// Whether a package has files that came after npm had installed it.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Later {
     No,
     /// They can also be from the package's own install script, or from an
@@ -61,7 +61,7 @@ fn package<'a>(packages: &'a Map<String, Value>, place: &Path) -> Option<&'a str
     Some(name)
 }
 /// Every file that is in a package, by when npm can have begun to write it.
-fn files<'a>(packages: &'a Map<String, Value>, m: &Manifest) -> Vec<File<'a>> {
+fn files<'a>(packages: &'a Map<String, Value>, found: &[Entry]) -> Vec<File<'a>> {
     let file = |e: &Entry| {
         // Finder writes one when someone only looks at a folder, and Python
         // the other when a package's script runs node-gyp.
@@ -80,7 +80,7 @@ fn files<'a>(packages: &'a Map<String, Value>, m: &Manifest) -> Vec<File<'a>> {
             to,
         })
     };
-    let mut files: Vec<_> = m.entries.iter().filter_map(file).collect();
+    let mut files: Vec<_> = found.iter().filter_map(file).collect();
     // It didn't begin with any of them before the package's first file.
     let mut first = BTreeMap::new();
     for f in &files {
@@ -115,13 +115,12 @@ fn longest<'a>(files: impl IntoIterator<Item = &'a File<'a>>) -> i128 {
 /// The packages that can write files of their own. npm notes most of the ones
 /// with an install script, and it also compiles a package that only has settings
 /// for that. Electron downloads its program the first time it starts.
-fn scripted<'a>(packages: &'a Map<String, Value>, m: &Manifest) -> BTreeSet<&'a str> {
+fn scripted<'a>(packages: &'a Map<String, Value>, found: &[Entry]) -> BTreeSet<&'a str> {
     let noted = packages
         .iter()
         .filter(|(_, record)| record["hasInstallScript"] == true)
         .map(|(name, _)| Path::new(name).to_owned());
-    let settings = m
-        .entries
+    let settings = found
         .iter()
         .filter(|e| e.relative.ends_with("binding.gyp"))
         .map(|e| Path::new("node_modules").join(&e.relative));
@@ -132,9 +131,21 @@ fn scripted<'a>(packages: &'a Map<String, Value>, m: &Manifest) -> BTreeSet<&'a 
         .filter_map(|place| package(packages, &place))
         .collect()
 }
-fn later(packages: &Map<String, Value>, m: &Manifest) -> Later {
-    let files = files(packages, m);
-    let scripted = scripted(packages, m);
+/// Whether any package in an npm install has a file that came later.
+fn later(packages: &Map<String, Value>, found: &[Entry]) -> Later {
+    let late = late(packages, &scripted(packages, found), found);
+    let worst = late.into_iter().map(|(_, later)| later).max();
+    worst.unwrap_or(Later::No)
+}
+/// The packages with files that can have come later, from their records by the
+/// folder they are in and what is in `node_modules`. The scripted ones can write
+/// files of their own.
+pub(super) fn late<'a>(
+    packages: &'a Map<String, Value>,
+    scripted: &BTreeSet<&str>,
+    found: &[Entry],
+) -> Vec<(&'a str, Later)> {
+    let files = files(packages, found);
     let mut owned: BTreeMap<_, Vec<_>> = BTreeMap::new();
     for f in &files {
         owned.entry(f.package).or_default().push(f);
@@ -151,24 +162,23 @@ fn later(packages: &Map<String, Value>, m: &Manifest) -> Later {
     let whole: BTreeSet<_> = whole.filter(|own| own.len() == 1).flatten().collect();
     // What a script downloads can keep dates from before the install.
     let start = files.iter().filter(|f| f.described).map(|f| f.to).min();
-    let mut found = Later::No;
-    for (name, own) in &owned {
-        let own = own.iter().copied();
-        let perhaps = if scripted.contains(name) {
-            longest(own.filter(|f| Some(f.to) >= start)) >= LONG
-        } else {
-            let pause = longest(own.clone());
-            let alone = !spells(&own.collect::<Vec<_>>()).is_subset(&whole);
-            if alone || pause >= TIMEOUT {
-                return Later::Yes;
-            }
-            pause >= PAUSE
-        };
-        if perhaps {
-            found = Later::Perhaps;
+    let later = |name: &str, own: &[&File]| {
+        if scripted.contains(name) {
+            let since = own.iter().copied().filter(|f| Some(f.to) >= start);
+            return match longest(since) {
+                LONG.. => Later::Perhaps,
+                _ => Later::No,
+            };
         }
-    }
-    found
+        match longest(own.iter().copied()) {
+            TIMEOUT.. => Later::Yes,
+            _ if !spells(own).is_subset(&whole) => Later::Yes,
+            PAUSE.. => Later::Perhaps,
+            _ => Later::No,
+        }
+    };
+    let all = owned.iter().map(|(name, own)| (*name, later(name, own)));
+    all.filter(|(_, later)| *later != Later::No).collect()
 }
 /// The packages in npm's record.
 fn packages(root: &Path) -> Result<Map<String, Value>> {
@@ -179,7 +189,7 @@ fn packages(root: &Path) -> Result<Map<String, Value>> {
 }
 /// The same for an install that passed every other check.
 pub(super) fn dates(root: &Path, m: &Manifest) -> Result<Later> {
-    Ok(later(&packages(root)?, m))
+    Ok(later(&packages(root)?, &m.entries))
 }
 /// Whether a package here can have a file that npm didn't write. A worktree
 /// that a person removes takes the install along whatever is in it, so nothing
@@ -189,7 +199,8 @@ pub(super) fn unconfirmed(root: &Path) -> Result<bool> {
     let m = disk::outline(root)?;
     let record = m.entries.iter().find(|e| e.relative == Path::new(RECORD));
     let end = nanoseconds(record.context("missing_install_record")?.mtime);
-    Ok(files(&packages, &m).iter().any(|f| f.to > end) || later(&packages, &m) != Later::No)
+    let after = files(&packages, &m.entries).iter().any(|f| f.to > end);
+    Ok(after || later(&packages, &m.entries) != Later::No)
 }
 
 #[cfg(test)]
@@ -221,12 +232,8 @@ mod tests {
             },
             digest: String::new(),
         };
-        let entries = files.iter().map(entry).collect();
-        let m = Manifest {
-            entries,
-            ..Manifest::default()
-        };
-        later(&packages, &m)
+        let found: Vec<_> = files.iter().map(entry).collect();
+        later(&packages, &found)
     }
     const A: (&str, i64, u64) = ("node_modules/a/package.json", 100, 10);
     const B: (&str, i64, u64) = ("node_modules/b/package.json", 101, 10);

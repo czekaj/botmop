@@ -23,6 +23,14 @@ npm run build
 npm run build:own
 # The tests only need the builds.
 rm -rf node_modules
+# A package that someone is about to patch, in both of Bun's layouts.
+cp -a /real/bun /real/bun-isolated
+cd /real/bun
+bun install --linker hoisted
+bun patch is-odd
+cd /real/bun-isolated
+bun install --linker isolated
+bun patch is-odd
 # The same workspace as the next one, installed twice before. The first
 # install kept the packages in the store and linked to them there. The next
 # ones keep them beside the links, and the last one updates vue. pnpm leaves

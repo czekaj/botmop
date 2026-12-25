@@ -1,8 +1,8 @@
 use crate::{
     activity::Activity,
-    artifact::{self, Kind, Review},
+    artifact::{self, Kind, Review, bun},
     carried, copies,
-    disk::{self, Copies, Manifest, Usage},
+    disk::{self, Copies, Entry, Manifest, Usage},
     git::{self, History, Tree},
     journal::{State, Target},
     policy::{self, DAY},
@@ -83,9 +83,10 @@ pub struct Row {
     /// `--kind` or `--path` left them out.
     #[serde(skip)]
     pub filtered: usize,
-    /// The packages that someone is patching with pnpm, such as `vue@3.5.22`.
-    /// Their edits are in `node_modules`, where nobody would look for them
-    /// before removing the worktree.
+    /// The packages that someone is patching with pnpm, such as `vue@3.5.22`,
+    /// or that they changed in an install from Bun, such as `vue`. Their edits
+    /// are in `node_modules`, where nobody would look for them before removing
+    /// the worktree.
     #[serde(skip)]
     pub patches: Vec<PathBuf>,
     /// Its commits, compared with the main branch. A scan leaves this out:
@@ -830,13 +831,24 @@ fn examine(
     let mut groups: BTreeMap<PathBuf, (Kind, Usage)> = BTreeMap::new();
     let mut stack: Vec<(PathBuf, Kind)> = vec![];
     let mut patches = vec![];
+    // What is in each install that Bun made.
+    let mut installs: Vec<(PathBuf, Vec<Entry>)> = vec![];
     let (reasons, latest, stamp, mut checked) =
         worktree(t, options, state, activity, stop, |p, rel, m, changed| {
             if m.is_dir() {
                 patches.extend(copies::patch(rel));
             }
             if let Some(kind) = enter(&mut stack, rel, m.is_dir()) {
+                if kind == Kind::Npm && bun::fills(t, rel) {
+                    installs.push((rel.into(), vec![]));
+                }
                 groups.insert(rel.into(), (kind, Usage::default()));
+            }
+            if m.is_file()
+                && let Some((install, found)) = installs.last_mut()
+                && let Ok(below) = rel.strip_prefix(install)
+            {
+                found.push(Entry::of(below, m));
             }
             let space = if m.is_file() && m.nlink() == 1 {
                 disk::space(p)
@@ -864,6 +876,12 @@ fn examine(
                 }
             }
         })?;
+    for (install, found) in installs {
+        let changed = bun::changed(t, &install, &found).into_iter();
+        // A file that a package's own script wrote is copied, but isn't news.
+        let own = changed.filter(|package| !package.script);
+        patches.extend(own.map(|package| package.name()));
+    }
     usage.latest = latest;
     let mut outputs = vec![];
     // A node_modules folder comes before the caches inside it.

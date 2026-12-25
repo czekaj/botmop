@@ -14,13 +14,15 @@ Before Botmop removes a whole worktree, it copies the files in it that Git doesn
 
 | Copied | Not copied |
 | --- | --- |
-| Ignored files, folders and symbolic links, with their permissions, packages you are [patching with pnpm](#pnpm-patches), and packages that `yarn unplug` unpacked in `.yarn/unplugged` | The rest of `node_modules`, with any file of your own in it, and sockets and pipes, which hold no data |
+| Ignored files, folders and symbolic links, with their permissions, packages you are patching with [pnpm](#pnpm-patches) or [Bun](#bun-patches), and packages that `yarn unplug` unpacked in `.yarn/unplugged` | The rest of `node_modules`, with any file of your own in it, and sockets and pipes, which hold no data |
 | A build folder that Botmop [doesn’t recognize](#supported-outputs) | Builds and caches that pass Botmop’s checks |
 | Where a link points, but not what is there | Folders that their tool marks as a cache with [`CACHEDIR.TAG`](https://bford.info/cachedir/), such as Cargo’s `target` |
 
 **If Botmop can’t make the copy and read it back, it doesn’t remove the worktree.** The error names the file.
 
 <a id="pnpm-patches"></a>**A package you are patching with pnpm comes back.** `pnpm patch` puts a copy to edit in `node_modules/.pnpm_patches`, and your edits are nowhere else until you run `pnpm patch-commit`. When you remove the worktree yourself, Botmop copies that folder, and the page that asks you to confirm names the package, or says how many there are. After `botmop restore`, run `pnpm install` and go on with `pnpm patch-commit`. pnpm leaves the folder in place after that, so Botmop keeps a finished patch too. Cleaning only the install, a rule and automatic cleanup all stop at that folder, so the install and its worktree stay.
+
+<a id="bun-patches"></a>**A package you changed in a Bun install comes back too.** After `bun patch`, you edit the package in its own place in `node_modules`, and your edits are nowhere else until you run `bun patch --commit`. Bun leaves no mark on such a package, but it writes each package in one go, so Botmop goes by dates. When a file is from three seconds or more after the rest of its package, Botmop copies the whole package with your other local files, and the page that asks you to confirm names it. When the package’s own install script may have written the file, Botmop copies the package and doesn’t name it. After `botmop restore`, run `bun install` and go on with `bun patch --commit`. An edit that got its old date back goes with the worktree, and so does one in the `electron` package, which downloads its program the first time it starts. Automatic cleanup keeps every worktree with a Bun install.
 
 `botmop restore` deletes the copy once every file is back and saved to disk. Botmop deletes any other copy 30 days after the removal or the last restore, at the next scheduled run or whole-worktree removal. Choose another time, see how much space the copies use, or delete one now.
 

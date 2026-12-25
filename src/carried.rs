@@ -109,15 +109,8 @@ pub fn ignored(
             let link = link.transpose()?;
             disk::trace(&mut outline, false, rel, &m, link.as_ref(), false)?;
             found.entries.push(Entry {
-                relative: rel.into(),
-                directory: m.is_dir(),
                 link,
-                shared: false,
-                outside: false,
-                size: m.len(),
-                mtime: disk::written(&m),
-                digest: String::new(),
-                identity: (&m).into(),
+                ..Entry::of(rel, &m)
             });
             files.push(m);
         }

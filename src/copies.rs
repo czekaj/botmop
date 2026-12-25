@@ -3,8 +3,8 @@
 //! folder with a record beside the files. The journal doesn't mention it,
 //! because an earlier Botmop would drop that and leave the copy forever.
 use crate::{
-    artifact::{self, Kind},
-    disk::{self, Held, Manifest},
+    artifact::{self, Kind, bun},
+    disk::{self, Entry, Held, Manifest},
     git::Tree,
     journal::{self, Phase, Receipt},
     policy::DAY,
@@ -260,9 +260,9 @@ pub(crate) fn patch(rel: &Path) -> Option<PathBuf> {
 fn unplugged(rel: &Path) -> bool {
     rel.ancestors().any(|p| p.ends_with(".yarn/unplugged"))
 }
-/// Where `pnpm patch` put packages in this folder, which is an install or can
-/// hold some.
-fn patches(t: &Tree, rel: &Path) -> Vec<PathBuf> {
+/// The folders of packages that someone is changing in this folder, which is an
+/// install or can hold some.
+fn patches(t: &Tree, rel: &Path) -> Result<Vec<PathBuf>> {
     let mut found = vec![];
     let mut walk = walkdir::WalkDir::new(t.path.join(rel)).into_iter();
     while let Some(e) = walk.next() {
@@ -271,14 +271,25 @@ fn patches(t: &Tree, rel: &Path) -> Vec<PathBuf> {
             continue;
         };
         walk.skip_current_dir();
-        let patches = install.path().join(PATCHES);
-        if let Ok(rel) = patches.strip_prefix(&t.path)
-            && !disk::vacant(&patches)
-        {
-            found.push(rel.to_owned());
+        let rel = install.path().strip_prefix(&t.path)?;
+        let patches = rel.join(PATCHES);
+        if !disk::vacant(&t.path.join(&patches)) {
+            found.push(patches);
+        }
+        if bun::fills(t, rel) {
+            let mut entries = vec![];
+            for e in walkdir::WalkDir::new(install.path()) {
+                let (e, below) = (e?, install.path());
+                if e.file_type().is_file() {
+                    let below = e.path().strip_prefix(below)?;
+                    entries.push(Entry::of(below, &e.metadata()?));
+                }
+            }
+            let changed = bun::changed(t, rel, &entries).into_iter();
+            found.extend(changed.map(|package| package.folder));
         }
     }
-    found
+    Ok(found)
 }
 
 /// The folders that say they are a cache, among files that a rule takes along.
@@ -386,7 +397,7 @@ fn copy(
     let worktree = t.itself()?;
     let to = folder(dir, id);
     let mut items = vec![];
-    let mut patched = vec![];
+    let mut skipped = vec![];
     for top in t.untracked()? {
         gather(t, &top, &mut items, &mut |rel, m| {
             // Every package manager fills this folder again, except for the
@@ -395,15 +406,18 @@ fn copy(
             // package it unplugs below a folder with the same name.
             let again = !unplugged(rel) && (rel.ends_with("node_modules") || rebuilt(rel));
             if again && m.is_dir() {
-                let patches = patches(t, rel);
-                patched.extend((!patches.is_empty()).then(|| (rel.to_owned(), patches)));
+                skipped.push(rel.to_owned());
             }
             again
         })?;
     }
     // Nothing makes any part of a patch again. A restore needs the folders that
     // lead to the patches too, because Git doesn't have those.
-    for (folder, patches) in patched {
+    for folder in skipped {
+        let patches = patches(t, &folder)?;
+        if patches.is_empty() {
+            continue;
+        }
         gather(t, &folder, &mut items, &mut |rel, _| {
             let part = |p: &PathBuf| p.starts_with(rel) || rel.starts_with(p);
             !patches.iter().any(part)

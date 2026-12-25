@@ -2180,6 +2180,86 @@ fn a_package_that_yarn_unplugged_comes_back_with_a_removed_worktree() {
         assert!(!f.tree.path.join(install).exists(), "{install}");
     }
 }
+/// `bun patch` has people edit a package in its own place, and leaves no mark.
+/// The edit is newer than the rest of the package.
+#[test]
+fn a_package_that_someone_changed_after_bun_patch_comes_back_with_a_removed_worktree() {
+    for (project, folder) in [
+        ("bun", "node_modules/is-odd"),
+        (
+            "bun-isolated",
+            "node_modules/.bun/is-odd@3.0.1/node_modules/is-odd",
+        ),
+    ] {
+        let Some(mut f) = Fixture::real(project, &["node_modules"]) else {
+            return;
+        };
+        // Nobody changed anything yet, so nothing would be lost.
+        assert!(f.inspect().patches.is_empty());
+        let file = format!("{folder}/index.js");
+        edit(&f, &file);
+        assert_eq!(f.inspect().patches, [PathBuf::from("is-odd")]);
+        let edited = fs::read_to_string(f.tree.path.join(&file)).unwrap();
+
+        let base = ["update-ref", "refs/remotes/origin/main", "agent/fix"];
+        git(&f.tree.repo, &base);
+        let plan = f.review().unwrap();
+        let id = maintenance::remove_checkout(&mut f.j, plan, &Idle, f.now).unwrap();
+        assert!(disk::vacant(&f.tree.path));
+        let back = maintenance::restore(&mut f.j, &id, f.now).unwrap();
+        // The next `bun install` brings the rest and leaves this one alone.
+        let files = ["LICENSE", "README.md", "index.js", "package.json"];
+        assert_eq!(back.files, files.len(), "{project}");
+        for name in files {
+            assert!(f.tree.path.join(folder).join(name).is_file(), "{name}");
+        }
+        let now = fs::read_to_string(f.tree.path.join(&file)).unwrap();
+        assert!(now == edited && now.starts_with("// mine"));
+    }
+}
+/// A package's own script can write files late as well. Botmop copies those too,
+/// because it can't tell, but doesn't call them someone's changes.
+#[test]
+fn a_late_file_in_a_bun_package_with_a_script_is_copied_without_a_word() {
+    let mut f = Fixture::new();
+    let exclude = f.tree.repo.join(".git/info/exclude");
+    fs::write(exclude, "bun.lock\nnode_modules/\n").unwrap();
+    f.put("bun.lock", "{}");
+    let script = r#"{"scripts":{"postinstall":"node build.js"}}"#;
+    let packages = [
+        ("node_modules/plain", "{}"),
+        ("node_modules/built", script),
+        ("node_modules/@me/fixed", "{}"),
+        // It downloads its program the first time someone starts it.
+        ("node_modules/electron", "{}"),
+        // Not a package of its own, only a folder in one.
+        ("node_modules/plain/lib", "{}"),
+    ];
+    for (folder, text) in packages {
+        age(&f.put(&format!("{folder}/package.json"), text));
+    }
+    for late in ["built/out.node", "@me/fixed/index.js", "electron/dist/app"] {
+        f.put(&format!("node_modules/{late}"), "late");
+    }
+    assert_eq!(f.inspect().patches, [PathBuf::from("@me/fixed")]);
+    let base = ["update-ref", "refs/remotes/origin/main", "agent/fix"];
+    git(&f.tree.repo, &base);
+    let plan = f.review().unwrap();
+    let id = maintenance::remove_checkout(&mut f.j, plan, &Idle, f.now).unwrap();
+    maintenance::restore(&mut f.j, &id, f.now).unwrap();
+    let back = |path: &str| f.tree.path.join("node_modules").join(path).exists();
+    assert!(back("built/out.node") && back("@me/fixed/index.js"));
+    assert!(back("built/package.json") && back("@me/fixed/package.json"));
+    assert!(!back("plain") && !back("electron"));
+
+    // Another package manager's install has its own rules.
+    let f = Fixture::new();
+    f.put("bun.lock", "{}");
+    f.put("node_modules/.yarn-integrity", "{}");
+    age(&f.put("node_modules/fixed/package.json", "{}"));
+    f.put("node_modules/fixed/index.js", "late");
+    assert!(f.inspect().patches.is_empty());
+}
 /// Nobody watches a scheduled run, so a worktree with a patch in it stays.
 #[test]
 fn a_run_keeps_a_worktree_with_a_pnpm_patch() {
