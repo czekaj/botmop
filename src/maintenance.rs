@@ -21,7 +21,7 @@ use crate::{
     provider::Provider,
 };
 use anyhow::{Context, Result, bail, ensure};
-pub use auto::{BEGUN, Goes, Looked, Step, first, goes_on, hand_over, preview, put_back, turn_off};
+pub use auto::{BEGUN, Goes, Looked, Step, first, goes_on, hand_over, preview, turn_off};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::Metadata,
@@ -2146,16 +2146,14 @@ pub fn restore(j: &mut Journal, id: &str, now: u64) -> Result<Back> {
         }
         j.save()?;
     }
-    // The copy goes once everything is back.
-    let copy = copies::of(&j.dir, &r).ok().flatten();
     let came = put_in_place(j, i, now);
     if came.is_err() && j.data.receipts[i].pending() {
         // The person hears why, so nothing tries it again by itself.
         j.data.receipts[i].wanted = false;
         j.save()?;
     }
-    let files = match came? {
-        Came::Now(files) => files,
+    let (files, packages) = match came? {
+        Came::Now(files, packages) => (files, packages),
         // A check may have put it back just now, without a pin.
         Came::Before(there) => {
             if j.data.pins.insert(there.id()) {
@@ -2167,10 +2165,9 @@ pub fn restore(j: &mut Journal, id: &str, now: u64) -> Result<Back> {
             });
         }
     };
-    let copy = copy.filter(|_| files > 0);
     let mut back = Back {
         files,
-        packages: copy.map_or(vec![], |copy| copy.packages()),
+        packages,
         ..Back::default()
     };
     if r.phase == Phase::Removed {
@@ -2251,17 +2248,34 @@ fn finish_undo(j: &mut Journal, i: usize, now: u64) -> String {
     if r.phase == Phase::Restored && !copies::unfinished(&j.dir, r) {
         return format!("{id}  Brought back {path}");
     }
-    match put_in_place(j, i, now) {
-        Ok(_) => format!("{id}  Brought back {path}"),
-        Err(e) => format!("{id}  Held · {e:#}"),
-    }
+    let packages = match put_in_place(j, i, now) {
+        Ok(came) => came.packages(),
+        Err(e) => return format!("{id}  Held · {e:#}"),
+    };
+    let told = told(&packages, &j.data.receipts[i].unsure);
+    format!("{id}  Brought back {path}{told}")
+}
+/// What a line in the log says about the packages that came back, and about the
+/// installs that may have held more.
+fn told(packages: &[PathBuf], unsure: &[PathBuf]) -> String {
+    let told = [undone(packages), missing(unsure)].into_iter().flatten();
+    told.map(|text| format!(" · {text}")).collect()
 }
 /// How something came to be in its place.
 enum Came {
-    /// With so many local files from the copy.
-    Now(usize),
+    /// With so many local files from the copy, and the packages that the copy has.
+    Now(usize, Vec<PathBuf>),
     /// It was there already, in this worktree.
     Before(Box<Tree>),
+}
+impl Came {
+    /// The packages that came from the copy.
+    fn packages(self) -> Vec<PathBuf> {
+        match self {
+            Self::Now(_, packages) => packages,
+            Self::Before(_) => vec![],
+        }
+    }
 }
 fn put_in_place(j: &mut Journal, i: usize, now: u64) -> Result<Came> {
     j.usable()?;
@@ -2302,21 +2316,24 @@ fn recover(j: &mut Journal, i: usize, r: &Receipt, now: u64) -> Result<Came> {
             )
         })
     };
-    let kept = r.output.is_none() && read()?.is_some();
+    // The copy goes once everything is back.
+    let copy = if r.output.is_none() { read()? } else { None };
+    let packages = copy.as_ref().map_or(vec![], |copy| copy.packages());
+    let kept = copy.is_some();
     if kept && matches!(r.phase, Phase::Removed | Phase::Removing | Phase::Restored) {
         // A restore that stops partway still leaves the copy its full time.
         copies::renew(&j.dir, id, now)?;
     }
     if r.phase == Phase::Restored && kept {
         // The worktree came back before, but not all of its local files.
-        return local_files(j, id, &r.tree, now).map(Came::Now);
+        return local_files(j, id, &r.tree, now).map(|files| Came::Now(files, packages));
     }
     if r.phase == Phase::Restored {
         return still_back(r).map(|there| Came::Before(there.into()));
     }
     bring_back(j, i, now)?;
     if !kept {
-        return Ok(Came::Now(0));
+        return Ok(Came::Now(0, vec![]));
     }
     if r.phase == Phase::Intent {
         // People went on using this worktree, so a file can be gone since. The
@@ -2326,9 +2343,13 @@ fn recover(j: &mut Journal, i: usize, r: &Receipt, now: u64) -> Result<Came> {
         // Nothing was deleted, so the worktree has the files themselves. A
         // copy that can't go now goes when it's too old.
         copies::remove(&j.dir, id).ok();
-        return Ok(Came::Now(0));
+        return Ok(Came::Now(0, vec![]));
     }
-    local_files(j, id, &r.tree, now).map(Came::Now)
+    let files = local_files(j, id, &r.tree, now)?;
+    // A worktree that people went on using has its own packages.
+    let ours = r.phase != Phase::Intent || files > 0;
+    let packages = packages.into_iter().filter(|_| ours).collect();
+    Ok(Came::Now(files, packages))
 }
 /// Make sure that what came back before is still what is there. Someone may have
 /// made another worktree in its place since, or built the folder again.

@@ -2799,6 +2799,89 @@ fn a_removal_by_hand_that_stops_partway_still_says_which_install_it_was_in() {
         assert!(f.tree.path.join("node_modules/.modules.yaml").is_file());
     }
 }
+/// A pnpm install with a folder of someone's own beside the packages, which has a
+/// copy, and their file in a package, which has none. Also a private folder for
+/// the real command, and what a removal by hand takes.
+fn with_their_own_in_pnpm() -> Option<(Fixture, Journal, maintenance::Checkout)> {
+    let f = Fixture::pnpm()?;
+    age(&f.put(STUB, "mine"));
+    age(&f.put(IN_VUE, "mine"));
+    let base = ["update-ref", "refs/remotes/origin/main", "agent/fix"];
+    git(&f.tree.repo, &base);
+    let (j, plan) = (f.command_journal(), f.review().unwrap());
+    Some((f, j, plan))
+}
+const STUB: &str = "node_modules/stub/index.js";
+const IN_VUE: &str = "node_modules/.pnpm/vue@3.5.22/node_modules/vue/mine.js";
+/// Have the real command bring it back. This answers with what it said.
+fn restored_by_command(f: &Fixture) -> (bool, String) {
+    let out = botmop(f, &["restore", "R000001"]).output().unwrap();
+    let said = [out.stdout, out.stderr].concat();
+    (out.status.success(), String::from_utf8(said).unwrap())
+}
+const SAVE_FIRST: &str =
+    "Save any changes in node_modules/stub first, because an install can undo them";
+const NO_COPY: &str = "Botmop couldn't confirm every file in node_modules, so files you added or changed there don't come back";
+/// Nobody wrote down which folders had begun to go, but the next install can
+/// still undo what came back from the copy. A run that finishes the restore of
+/// someone who was stopped says the same.
+#[test]
+fn a_removal_by_hand_that_stops_partway_says_what_to_save_before_the_next_install() {
+    for run in [false, true] {
+        let Some((f, mut j, plan)) = with_their_own_in_pnpm() else {
+            return;
+        };
+        let taken = j.stage("R000001").join(IN_VUE);
+        let host = Looks(Bin(PathBuf::new()), &|| {
+            fs::remove_file(&taken).ok();
+        });
+        maintenance::remove_checkout(&mut j, plan, &host, f.now).unwrap_err();
+        assert_eq!(j.data.receipts[0].phase, Phase::Removing);
+        if run {
+            j.data.receipts[0].wanted = true;
+            j.save().unwrap();
+            let provider = Local {
+                merged: 0,
+                failed: AtomicBool::new(true),
+            };
+            let log = maintenance::run(&mut j, &Idle, &provider, f.now + 1).unwrap();
+            let at = f.tree.path.display();
+            let said = format!("R000001  Brought back {at} · {SAVE_FIRST} · {NO_COPY}");
+            assert_eq!(log[0], said);
+        } else {
+            drop(j);
+            let (back, said) = restored_by_command(&f);
+            // The removal hadn't come to that folder yet, so the copy isn't needed.
+            let text = format!(
+                "agent/fix. {SAVE_FIRST}. Install and build again. Botmop keeps it from now on. {NO_COPY}."
+            );
+            assert!(back && said.trim_end().ends_with(&text), "{said}");
+        }
+        assert!(f.tree.path.join(STUB).is_file());
+    }
+}
+/// The first restore says only why it stopped, so the one that finishes it has
+/// the rest to say.
+#[test]
+fn a_restore_that_finishes_another_says_what_to_save_before_the_next_install() {
+    let Some((f, mut j, plan)) = with_their_own_in_pnpm() else {
+        return;
+    };
+    maintenance::remove_checkout(&mut j, plan, &Idle, f.now).unwrap();
+    let kept = copies::folder(&j.dir, "R000001").join("files").join(STUB);
+    drop(j);
+    chmod(&kept, 0o600);
+    fs::write(&kept, "else").unwrap();
+    let (back, said) = restored_by_command(&f);
+    assert!(!back && said.contains("restore R000001 again"), "{said}");
+    fs::write(&kept, "mine").unwrap();
+    let (back, said) = restored_by_command(&f);
+    let text = format!(
+        " with 1 local file. {SAVE_FIRST}. Install and build again. Botmop keeps it from now on. {NO_COPY}."
+    );
+    assert!(back && said.trim_end().ends_with(&text), "{said}");
+    assert!(f.tree.path.join(STUB).is_file());
+}
 /// pnpm's store may have a file of `node_modules` under another name, and each
 /// checkout that installs it then moves its change time. A file that has all
 /// its names in the worktree still shows an edit that kept its size and date.

@@ -730,7 +730,13 @@ pub fn came_back(name: &str, back: &Back, late: bool) -> String {
             "Brought back {name}{files}, but the cleanup had begun to delete {lost}. {again} Botmop keeps it from now on.{unsure}"
         );
     }
-    format!("Brought back {name}{files}. Botmop keeps it from now on.")
+    // A removal by hand that stopped partway, or a restore that did, can't tell
+    // which folders had begun to go.
+    let again = match back.packages.is_empty() && back.unsure.is_empty() {
+        true => String::new(),
+        false => format!(" {again}"),
+    };
+    format!("Brought back {name}{files}.{again} Botmop keeps it from now on.{unsure}")
 }
 /// When `left` worktrees have their turn that a person stopped before that.
 pub fn rest(facts: &Facts, left: usize) -> Option<String> {
