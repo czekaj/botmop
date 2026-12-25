@@ -363,7 +363,15 @@ fn patched<'a>(
         });
         (later != Later::No).then_some((name, later))
     });
-    changed.collect()
+    let mut changed: Vec<_> = changed.collect();
+    if changed.len() == most {
+        // There can be more. A removal that finds most of an install like this
+        // copies none of them, so nobody may promise that yet.
+        for (_, later) in &mut changed {
+            *later = Later::Perhaps;
+        }
+    }
+    changed
 }
 /// Where Bun keeps the packages it downloaded.
 fn cache() -> Option<PathBuf> {
@@ -502,12 +510,21 @@ mod tests {
             }
             assert_eq!(patched(&cache, most), changed);
         }
+        // When it stops at its limit with nothing but changes, there can be more.
+        let date = fs::File::options()
+            .write(true)
+            .open(p7.join("package.json"));
+        let last = UNIX_EPOCH + Duration::from_secs(1_800_000_099);
+        date.unwrap().set_modified(last).unwrap();
+        let perhaps = [("node_modules/p7", Later::Perhaps)];
+        assert_eq!(patched(&cache, 1), perhaps);
+        assert_eq!(patched(&cache, 2), changed);
         fs::remove_file(p7.join("mine.js")).unwrap();
         fs::write(p7.join("index.js"), "theirs").unwrap();
         assert!(patched(&cache, 30).is_empty());
         // Nobody can tell what is in this one.
         let locked = fs::Permissions::from_mode(0o0);
         fs::set_permissions(p7.join("index.js"), locked).unwrap();
-        assert_eq!(patched(&cache, 30), [("node_modules/p7", Later::Perhaps)]);
+        assert_eq!(patched(&cache, 30), perhaps);
     }
 }
