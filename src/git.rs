@@ -42,6 +42,12 @@ fn command(dir: &Path) -> Command {
             "core.untrackedCache=false",
             "-c",
             "core.splitIndex=false",
+            // A project can have Git compare less of what it noted about each
+            // file. An edit that keeps the size and time then looks like none.
+            "-c",
+            "core.checkStat=default",
+            "-c",
+            "core.trustctime=true",
             "-c",
             "submodule.recurse=false",
             "-c",

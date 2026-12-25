@@ -437,6 +437,27 @@ fn kept_time(path: &Path, content: &str) {
     let file = fs::File::options().write(true).open(path).unwrap();
     file.set_modified(time).unwrap();
 }
+/// Have a checkout's Git compare only the size and time of a file, and put
+/// another file with the same ones in its place. The folder keeps its time.
+/// This answers with what the file held.
+fn swapped(checkout: &Path, file: &str) -> String {
+    git(checkout, &["config", "core.checkStat", "minimal"]);
+    git(checkout, &["config", "core.trustctime", "false"]);
+    let path = checkout.join(file);
+    let written = fs::read_to_string(&path).unwrap();
+    age_locked(&path);
+    git(checkout, &["update-index", "-q", "--refresh"]);
+    let folder = path.parent().unwrap();
+    let time = folder.metadata().unwrap().modified().unwrap();
+    let other = folder.join("other");
+    fs::write(&other, written.to_uppercase()).unwrap();
+    age(&other);
+    fs::rename(&other, &path).unwrap();
+    assert_ne!(fs::read_to_string(&path).unwrap(), written);
+    let folder = fs::File::open(folder).unwrap();
+    folder.set_modified(time).unwrap();
+    written
+}
 /// Make every file in a folder look old.
 fn age_all(dir: &Path) {
     for entry in fs::read_dir(dir).unwrap() {
@@ -3033,6 +3054,28 @@ fn swift_dependency_cannot_hide_an_edit_or_start_a_program() {
         age_locked(&index);
         assert_eq!(f.reason(".build"), "ready", "{hide}");
     }
+
+    // The checkout's settings can also have Git compare less.
+    let written = swapped(&checkout, "Sources/Dep/Dep.swift");
+    age_locked(&settings);
+    age_locked(&index);
+    assert!(clean(&checkout), "Git reports the edit");
+    assert_eq!(f.reason(".build"), "changed_checkout");
+    rewrite(&source, &written);
+    assert_eq!(f.reason(".build"), "ready");
+}
+#[test]
+fn git_settings_that_compare_less_hide_no_edit() {
+    let f = Fixture::new();
+    let status = ["--no-optional-locks", "status", "--porcelain"];
+    f.tree.check().unwrap();
+    let written = swapped(&f.tree.path, ".gitignore");
+    assert_eq!(git_output(&f.tree.path, &status), "");
+    let error = f.tree.check().unwrap_err();
+    assert_eq!(error.to_string(), "local_changes");
+    // The settings alone keep nothing.
+    rewrite(&f.tree.path.join(".gitignore"), &written);
+    f.tree.check().unwrap();
 }
 /// A dependency's repository counts as part of the build folder only while
 /// that folder passes as SwiftPM's. Otherwise it is a repository Botmop can't
