@@ -2109,16 +2109,24 @@ fn an_npm_install_with_too_many_packages_in_question_stays() {
 }
 /// Remove the worktree as a person does, and bring it back.
 fn there_and_back(f: &mut Fixture) -> maintenance::Back {
+    let (back, warned) = there_and_back_warned(f);
+    // The page says before what can only be said after a removal otherwise.
+    assert_eq!(warned, !back.unsure.is_empty(), "{back:?}");
+    back
+}
+/// The same, with whether the page warned that not everything may come back.
+fn there_and_back_warned(f: &mut Fixture) -> (maintenance::Back, bool) {
     f.tree = f.tree.refresh().unwrap();
     let base = ["update-ref", "refs/remotes/origin/main", "agent/fix"];
     git(&f.tree.repo, &base);
+    let warned = f.inspect().left_out;
     let plan = f.review().unwrap();
     let id = maintenance::remove_checkout(&mut f.j, plan, &Idle, f.now).unwrap();
     assert!(disk::vacant(&f.tree.path));
     let unsure = f.j.data.receipts[0].unsure.clone();
     let back = maintenance::restore(&mut f.j, &id, f.now).unwrap();
     assert_eq!(back.unsure, unsure);
-    back
+    (back, warned)
 }
 const ELECTRON: &str = "node_modules/electron";
 const APP: &str = "node_modules/electron/dist/Electron.app/Contents";
@@ -2195,8 +2203,8 @@ impl Drop for Download {
     }
 }
 /// The download can go from Electron's cache while the worktree is set aside, or
-/// while Botmop copies the local files. Then nothing confirms the program any
-/// more, so all of it stays.
+/// while Botmop deletes a build in it. Then nothing confirms the program any more,
+/// so all of it stays.
 #[test]
 fn a_worktree_whose_electron_download_goes_before_it_does_stays() {
     for late in [false, true] {
@@ -2205,6 +2213,17 @@ fn a_worktree_whose_electron_download_goes_before_it_does_stays() {
         };
         move_to_agent(&mut f);
         let download = Download::of(&f);
+        // This one goes before the install.
+        let project = r#"{"scripts":{"build":"vite build"},"devDependencies":{"vite":"^7"}}"#;
+        f.put("a/package.json", project);
+        f.put("a/.gitignore", "dist/\n");
+        git(&f.tree.path, &["add", "."]);
+        git(&f.tree.path, &["commit", "-m", "Another project"]);
+        f.tree = f.tree.refresh().unwrap();
+        let index = "<script type=module src=/assets/app-1234abcd.js></script>";
+        f.put("a/dist/index.html", index);
+        f.put("a/dist/assets/app-1234abcd.js", "console.log(1)");
+        assert_eq!(f.reason("a/dist"), "ready");
         assert_eq!(f.install_reason("node_modules"), "ready");
         finish(&mut f);
         let provider = Local {
@@ -2219,7 +2238,7 @@ fn a_worktree_whose_electron_download_goes_before_it_does_stays() {
         if !late {
             download.goes();
         }
-        // The third look is the one right before the install would go.
+        // The third look is the one right before the build goes.
         let host = During {
             looks: Cell::new(0),
             at: if late { 3 } else { 0 },
@@ -2242,43 +2261,47 @@ fn a_worktree_whose_electron_download_goes_before_it_does_stays() {
             assert!(line.contains("botmop restore R000001"), "{line}");
             maintenance::restore(&mut f.j, "R000001", at).unwrap();
         }
+        assert_eq!(f.tree.path.join("a/dist").exists(), !late);
         assert!(f.tree.path.join(APP).join("Info.plist").is_file());
         assert!(f.tree.path.join("node_modules/is-odd").is_dir());
     }
 }
-/// The page named what someone changed, and then its copy of the original went.
-/// Whoever agreed counts on the change coming back, so nothing may go.
+/// The page had nothing to warn about, and then the download went. Nothing can tell
+/// any more whether someone changed the program, so nothing may go before they
+/// know that.
 #[test]
-fn a_removal_by_hand_stops_when_it_cannot_copy_what_the_page_named() {
-    let Some(mut f) = Fixture::real("electron", &["node_modules"]) else {
-        return;
-    };
-    let download = Download::of(&f);
-    other_library(&f);
-    let base = ["update-ref", "refs/remotes/origin/main", "agent/fix"];
-    git(&f.tree.repo, &base);
-    let row = f.inspect();
-    assert_eq!(row.patches, [PathBuf::from("electron")]);
-    assert_eq!(row.promised, [PathBuf::from(ELECTRON)]);
-    assert!(!row.left_out);
-    let plan = f.review().unwrap();
-    download.goes();
-    let e = maintenance::remove_checkout(&mut f.j, plan, &Idle, f.now).unwrap_err();
-    let said = format!("{e:#}");
-    for text in ["Nothing was removed", ELECTRON, "somewhere else"] {
-        assert!(said.contains(text), "{said}");
+fn a_removal_by_hand_stops_when_the_page_did_not_warn_of_what_it_finds() {
+    for changed in [false, true] {
+        let Some(mut f) = Fixture::real("electron", &["node_modules"]) else {
+            return;
+        };
+        let download = Download::of(&f);
+        if changed {
+            other_library(&f);
+        }
+        let base = ["update-ref", "refs/remotes/origin/main", "agent/fix"];
+        git(&f.tree.repo, &base);
+        let row = f.inspect();
+        let named: &[PathBuf] = if changed { &["electron".into()] } else { &[] };
+        assert_eq!(row.patches, named);
+        assert!(!row.left_out);
+        let plan = f.review().unwrap();
+        download.goes();
+        let e = maintenance::remove_checkout(&mut f.j, plan, &Idle, f.now).unwrap_err();
+        let said = format!("{e:#}");
+        for text in ["every file in node_modules", "nothing was removed"] {
+            assert!(said.contains(text), "{said}");
+        }
+        let library = fs::read(f.tree.path.join(APP).join(FFMPEG)).unwrap();
+        assert_eq!(library == b"plays other formats", changed);
+        assert!(f.tree.path.join("node_modules/is-odd").is_dir());
+        assert!(f.j.data.receipts.is_empty());
+        assert!(copies::load(&f.j.dir, "R000001").unwrap().is_none());
+        // The page warns the next time, and then the worktree can go.
+        assert!(f.inspect().patches.is_empty());
+        let back = there_and_back(&mut f);
+        assert!(!back.unsure.is_empty() && back.packages.is_empty());
     }
-    let library = f.tree.path.join(APP).join(FFMPEG);
-    let library = fs::read_to_string(library).unwrap();
-    assert_eq!(library, "plays other formats");
-    assert!(f.tree.path.join("node_modules/is-odd").is_dir());
-    assert!(f.j.data.receipts.is_empty());
-    assert!(copies::load(&f.j.dir, "R000001").unwrap().is_none());
-    // The page doesn't promise it again. Whoever agrees now knows that.
-    let row = f.inspect();
-    assert!(row.patches.is_empty() && row.left_out);
-    let back = there_and_back(&mut f);
-    assert!(!back.unsure.is_empty() && back.packages.is_empty());
 }
 /// Give Electron another checksum for its download, which then isn't in the cache.
 fn no_download(f: &Fixture) {
@@ -2313,10 +2336,7 @@ fn a_removal_by_hand_brings_back_an_electron_that_someone_changed() {
         };
         change(&f);
         let named: &[PathBuf] = if changed { &["electron".into()] } else { &[] };
-        let row = f.inspect();
-        assert_eq!(row.patches, named, "{case}");
-        // The page says so when the copy would have nothing of it.
-        assert_eq!(row.left_out, unsure, "{case}");
+        assert_eq!(f.inspect().patches, named, "{case}");
         let read = |f: &Fixture, name: &str| fs::read(f.tree.path.join(APP).join(name)).ok();
         let before = [read(&f, "Info.plist"), read(&f, FFMPEG)];
         let back = there_and_back(&mut f);
@@ -2616,6 +2636,7 @@ fn a_removal_by_hand_looks_at_each_install_of_a_workspace() {
         f.put(".gitignore", "node_modules/\n.next/\n*.lock\n");
         f.put("packages/web/package.json", "{}");
         // A project's samples are in Git, and come back from there.
+        f.put("tests/package.json", "{}");
         f.put("tests/node_modules/sample/index.js", "sample");
         git(&f.tree.path, &["add", "."]);
         let sample = "tests/node_modules/sample/index.js";
@@ -2854,23 +2875,59 @@ fn an_edit_right_after_bun_patch_comes_back_too() {
         assert_eq!(after, own.then_some(before), "{case}");
     }
 }
+/// Packages in Bun's cache that only one test uses. They go when it ends, however
+/// that ends.
+struct Packages(PathBuf, String);
+impl Packages {
+    fn new(test: &str) -> Self {
+        let cache = std::env::home_dir().unwrap().join(".bun/install/cache");
+        Self(cache, format!("{test}-{}-", std::process::id()))
+    }
+    fn place(&self, k: usize) -> String {
+        format!("node_modules/{}{k}", self.1)
+    }
+    fn copy(&self, k: usize) -> PathBuf {
+        self.0.join(format!("{}{k}@1.0.0@@@1", self.1))
+    }
+    /// Fill the cache and an install with so many packages. The first ones came
+    /// last, and some aren't like Bun's copy any more.
+    fn install(&self, f: &mut Fixture, all: usize, changed: impl Fn(usize) -> bool) {
+        let mut listed = serde_json::Map::new();
+        for k in 0..all {
+            let name = format!("{}{k}", self.1);
+            listed.insert(name.clone(), serde_json::json!([format!("{name}@1.0.0")]));
+            let old = std::time::UNIX_EPOCH;
+            let new = old + Duration::from_secs(2_000_000 - k as u64);
+            let text = if changed(k) { "edited" } else { "theirs" };
+            for (folder, date, text) in [
+                (self.copy(k), old, "theirs"),
+                (f.tree.path.join(self.place(k)), new, text),
+            ] {
+                fs::create_dir_all(&folder).unwrap();
+                let about = r#"{"version":"1.0.0"}"#;
+                for (file, text) in [("package.json", about), ("index.js", text)] {
+                    fs::write(folder.join(file), text).unwrap();
+                    let file = fs::File::options().write(true).open(folder.join(file));
+                    file.unwrap().set_modified(date).unwrap();
+                }
+            }
+        }
+        let lock = serde_json::json!({ "packages": listed }).to_string();
+        fs::write(f.tree.path.join("bun.lock"), lock).unwrap();
+        git(&f.tree.path, &["commit", "-am", "Other packages"]);
+        f.tree = f.tree.refresh().unwrap();
+    }
+}
+impl Drop for Packages {
+    fn drop(&mut self) {
+        (0..50).for_each(|k| drop(fs::remove_dir_all(self.copy(k))));
+    }
+}
 /// Bun writes every package again on another disk, and the page compares only
 /// some of them. The copy has none of them when most of the install turns out to
 /// differ, so the page names none until it knows, and says that edits can go.
 #[test]
 fn the_page_promises_no_bun_package_that_the_copy_can_leave_out() {
-    /// Packages in Bun's cache that only this test uses.
-    struct Packages(PathBuf, String);
-    impl Packages {
-        fn copy(&self, k: usize) -> PathBuf {
-            self.0.join(format!("{}{k}@1.0.0@@@1", self.1))
-        }
-    }
-    impl Drop for Packages {
-        fn drop(&mut self) {
-            (0..50).for_each(|k| drop(fs::remove_dir_all(self.copy(k))));
-        }
-    }
     // How many the page can look at first, how many of those and of the rest
     // someone or something changed, and what comes of it.
     for (all, first, rest, named, left_out, copied) in [
@@ -2885,47 +2942,66 @@ fn the_page_promises_no_bun_package_that_the_copy_can_leave_out() {
         let Some(mut f) = Fixture::real("bun", &[]) else {
             return;
         };
-        let cache = std::env::home_dir().unwrap().join(".bun/install/cache");
-        let packages = Packages(cache, format!("test-{}-", std::process::id()));
-        let place = |k: usize| format!("node_modules/{}{k}", packages.1);
-        let mut listed = serde_json::Map::new();
-        for k in 0..all {
-            let name = format!("{}{k}", packages.1);
-            listed.insert(name.clone(), serde_json::json!([format!("{name}@1.0.0")]));
-            // The page begins with the newest ones.
-            let changed = if k < 20 { k < first } else { k < 20 + rest };
-            let date = std::time::UNIX_EPOCH + Duration::from_secs(2_000_000 - k as u64);
-            for (folder, date, text) in [
-                (packages.copy(k), std::time::UNIX_EPOCH, "theirs"),
-                (
-                    f.tree.path.join(place(k)),
-                    date,
-                    if changed { "edited" } else { "theirs" },
-                ),
-            ] {
-                fs::create_dir_all(&folder).unwrap();
-                for (file, text) in [
-                    ("package.json", r#"{"version":"1.0.0"}"#),
-                    ("index.js", text),
-                ] {
-                    fs::write(folder.join(file), text).unwrap();
-                    let file = fs::File::options().write(true).open(folder.join(file));
-                    file.unwrap().set_modified(date).unwrap();
-                }
-            }
-        }
-        let lock = serde_json::json!({ "packages": listed }).to_string();
-        fs::write(f.tree.path.join("bun.lock"), lock).unwrap();
-        git(&f.tree.path, &["commit", "-am", "Other packages"]);
-        f.tree = f.tree.refresh().unwrap();
+        let packages = Packages::new("most");
+        // The page begins with the newest ones.
+        let changed = |k| if k < 20 { k < first } else { k < 20 + rest };
+        packages.install(&mut f, all, changed);
         let row = f.inspect();
         assert_eq!(row.patches.len(), named, "{case}");
         assert_eq!(row.left_out, left_out, "{case}");
-        let back = there_and_back(&mut f);
+        let (back, _) = there_and_back_warned(&mut f);
         assert_eq!(back.packages.len(), copied, "{case}");
         // Botmop also says so afterwards when it left some out.
         assert_eq!(!back.unsure.is_empty(), first + rest > copied, "{case}");
     }
+}
+/// The page named a package that isn't like Bun's copy, and then the copy went.
+/// The dates of its files don't show the change, so the removal doesn't find it.
+/// Whoever agreed counts on it coming back, so nothing may go.
+#[test]
+fn a_removal_by_hand_stops_when_it_cannot_copy_what_the_page_named() {
+    let Some(mut f) = Fixture::real("bun", &[]) else {
+        return;
+    };
+    let packages = Packages::new("named");
+    packages.install(&mut f, 3, |k| k == 1);
+    let base = ["update-ref", "refs/remotes/origin/main", "agent/fix"];
+    git(&f.tree.repo, &base);
+    let row = f.inspect();
+    let place = packages.place(1);
+    assert_eq!(row.promised, [PathBuf::from(&place)]);
+    assert!(!row.left_out);
+    let plan = f.review().unwrap();
+    fs::remove_dir_all(packages.copy(1)).unwrap();
+    let e = maintenance::remove_checkout(&mut f.j, plan, &Idle, f.now).unwrap_err();
+    let said = format!("{e:#}");
+    for text in ["Nothing was removed", &place, "somewhere else"] {
+        assert!(said.contains(text), "{said}");
+    }
+    let kept = f.tree.path.join(&place).join("index.js");
+    assert_eq!(fs::read_to_string(kept).unwrap(), "edited");
+    assert!(f.j.data.receipts.is_empty());
+    assert!(copies::load(&f.j.dir, "R000001").unwrap().is_none());
+}
+/// A folder with the name of a build can hold a project with an install of its own.
+#[test]
+fn a_removal_by_hand_looks_at_an_install_inside_a_build_folder() {
+    let mut f = Fixture::new();
+    f.put("dist/package.json", "{}");
+    f.put("dist/yarn.lock", "vue@3.5.22:\n  version \"3.5.22\"\n");
+    for file in ["package.json", "index.js"] {
+        age(&f.put(&format!("dist/node_modules/vue/{file}"), "{}"));
+    }
+    f.put("dist/node_modules/vue/index.js", "mine");
+    assert_eq!(f.inspect().patches, [PathBuf::from("vue")]);
+    let back = there_and_back(&mut f);
+    assert_eq!(back.packages, [PathBuf::from("dist/node_modules/vue")]);
+    // Nothing says what is in this one, and the page knows that too.
+    let mut f = Fixture::new();
+    f.put("dist/node_modules/vue/index.js", "mine");
+    assert!(f.inspect().patches.is_empty());
+    let back = there_and_back(&mut f);
+    assert_eq!(back.unsure, [PathBuf::from("dist/node_modules")]);
 }
 /// A package's own script can write files late as well. Botmop copies those too,
 /// because it can't tell, but doesn't call them someone's changes.
@@ -3150,6 +3226,7 @@ fn a_removal_by_hand_says_which_install_can_have_had_someones_own_file() {
         f.tree = f.tree.refresh().unwrap();
         let base = ["update-ref", "refs/remotes/origin/main", "agent/fix"];
         git(&f.tree.repo, &base);
+        assert_eq!(f.inspect().left_out, own, "{case}");
         let plan = f.review().unwrap();
         let id = maintenance::remove_checkout(&mut f.j, plan, &Idle, f.now).unwrap();
         let unsure = if own { &install[..] } else { &[] };

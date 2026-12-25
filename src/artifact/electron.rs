@@ -283,15 +283,18 @@ fn same(
         let mut sum = crc32fast::Hasher::new();
         match &e.link {
             Some(to) => sum.update(to.as_os_str().as_bytes()),
-            None if reading => {
+            None => {
+                // One that can't be opened can't be confirmed either.
                 let file = disk::regular_file(&root.join(&e.relative))?;
+                if !reading {
+                    continue;
+                }
                 let m = file.metadata()?;
                 if (m.len(), disk::written(&m)) != (e.size, e.mtime) {
                     return Ok(false);
                 }
                 disk::read_through(file, &m, &mut |part| sum.update(part))?;
             }
-            None => continue,
         }
         if sum.finalize() != listed.sum {
             return Ok(false);

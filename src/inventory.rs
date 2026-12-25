@@ -1,6 +1,6 @@
 use crate::{
     activity::Activity,
-    artifact::{self, Kind, Review, edited},
+    artifact::{self, Kind, Review},
     carried, copies,
     disk::{self, Copies, Entry, Manifest, Usage},
     git::{self, History, Tree},
@@ -92,7 +92,9 @@ pub struct Row {
     /// Where each of those is. A removal has to copy them all.
     #[serde(skip)]
     pub promised: Vec<PathBuf>,
-    /// Whether a removal can leave out something else that they changed in there.
+    /// Whether an install can hold something else of theirs that a removal
+    /// deletes without a copy. Like the two above, only for a worktree that a
+    /// person can remove.
     #[serde(skip)]
     pub left_out: bool,
     /// Its commits, compared with the main branch. A scan leaves this out:
@@ -840,25 +842,27 @@ fn examine(
     let mut stack: Vec<(PathBuf, Kind)> = vec![];
     let (mut patches, mut promised) = (vec![], vec![]);
     let mut left_out = false;
-    // What is in each install.
-    let mut installs: Vec<(PathBuf, Vec<Entry>)> = vec![];
+    // What is in each install, and whether that is all.
+    let mut installs: Vec<(PathBuf, Vec<Entry>, bool)> = vec![];
     let (reasons, latest, stamp, mut checked) =
         worktree(t, options, state, activity, stop, |p, rel, m, changed| {
-            if let Some(name) = copies::patch(rel).filter(|_| m.is_dir()) {
-                patches.push(name);
-                promised.push(rel.into());
+            if m.is_dir() && copies::install(rel) {
+                installs.push((rel.into(), vec![], true));
+            }
+            if m.is_dir() && copies::patch(rel).is_some() {
+                promised.push(rel.to_owned());
             }
             if let Some(kind) = enter(&mut stack, rel, m.is_dir()) {
-                if kind == Kind::Npm {
-                    installs.push((rel.into(), vec![]));
-                }
                 groups.insert(rel.into(), (kind, Usage::default()));
             }
             if (m.is_file() || m.is_symlink())
-                && let Some((install, found)) = installs.last_mut()
+                && let Some((install, found, whole)) = installs.last_mut()
                 && let Ok(below) = rel.strip_prefix(install)
             {
-                found.extend(Entry::at(p, below, m));
+                match Entry::at(p, below, m) {
+                    Ok(e) => found.push(e),
+                    Err(_) => *whole = false,
+                }
             }
             let space = if m.is_file() && m.nlink() == 1 {
                 disk::space(p)
@@ -886,9 +890,18 @@ fn examine(
                 }
             }
         })?;
-    for (install, found) in installs {
-        let found = edited::search(t, &install, &found, false);
-        left_out |= found.left_out;
+    // Only a worktree without a reason to stay can go, and this takes a moment.
+    let removable = reasons.is_empty() && stamp.is_some();
+    let untracked = match removable && !installs.is_empty() {
+        true => t.untracked()?,
+        false => vec![],
+    };
+    installs.retain(|(install, ..)| copies::deleted(&untracked, install));
+    promised.retain(|patch| installs.iter().any(|(rel, ..)| patch.starts_with(rel)));
+    patches.extend(promised.iter().filter_map(|rel| copies::patch(rel)));
+    for (install, found, whole) in installs {
+        let found = artifact::own(t, &install, &found, false);
+        left_out |= found.unsure || !whole;
         // A guess is copied, but isn't news.
         for own in found.own.into_iter().filter(|own| own.sure) {
             patches.push(own.name());

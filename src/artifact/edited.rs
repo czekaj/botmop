@@ -45,12 +45,10 @@ impl Own {
 pub(crate) struct Found {
     /// What a copy should have.
     pub own: Vec<Own>,
-    /// Something else in there can be someone's own as well, and nothing says
-    /// what.
+    /// Something else in there can be someone's own as well, and a copy leaves it
+    /// out. Without reading everything, this is also true when a removal can
+    /// still find that.
     pub unsure: bool,
-    /// What someone changed in there may be missing from the copy. A page that
-    /// asks to confirm a removal has to say so.
-    pub left_out: bool,
 }
 
 enum Manager {
@@ -109,7 +107,6 @@ pub(crate) fn search(t: &Tree, install: &Path, found: &[Entry], reading: bool) -
         own: vec![],
         // Nothing says which packages belong there.
         unsure: npm::beside(found, |_| false).next().is_some(),
-        left_out: false,
     })
 }
 fn look(t: &Tree, install: &Path, found: &[Entry], reading: bool) -> Option<Found> {
@@ -121,7 +118,7 @@ fn look(t: &Tree, install: &Path, found: &[Entry], reading: bool) -> Option<Foun
     let mut packages = Map::new();
     let mut changed = BTreeMap::new();
     let mut compared = BTreeMap::new();
-    let (mut unsure, mut left_out) = (false, false);
+    let mut unsure = false;
     let note = |name: &str, later| {
         let place = around.join(name);
         let sure = later == Later::Yes && !writes(&t.path.join(&place));
@@ -165,10 +162,11 @@ fn look(t: &Tree, install: &Path, found: &[Entry], reading: bool) -> Option<Foun
             let (edits, unread) = edits.unwrap_or_default();
             // The copy has none of them when most of the install differs. Nobody
             // may promise one while the unread ones can still make it that many.
-            left_out = most(edits.len() + unread, all);
+            let open = most(edits.len() + unread, all);
+            unsure |= open;
             compared = (edits.into_iter())
                 .map(|(name, later)| note(name, later))
-                .map(|(place, sure)| (place, sure && !left_out))
+                .map(|(place, sure)| (place, sure && !open))
                 .collect();
         }
     }
@@ -186,11 +184,10 @@ fn look(t: &Tree, install: &Path, found: &[Entry], reading: bool) -> Option<Foun
         beside.clear();
         changed.clear();
         compared.clear();
-        (unsure, left_out) = (true, true);
+        unsure = true;
     }
     let (mut changed, whole) = both(changed, compared, all);
     unsure |= !whole;
-    left_out |= !whole;
     changed.append(&mut beside);
     // pnpm's store confirms the files of a package that it only links to.
     let programs = match manager {
@@ -203,7 +200,7 @@ fn look(t: &Tree, install: &Path, found: &[Entry], reading: bool) -> Option<Foun
             Ok(Program::Changed) => drop(changed.insert(install.join(place), true)),
             // Nothing says whose a file in there is. The program is a lot to copy,
             // and hardly ever someone's own.
-            Ok(Program::Unknown) | Err(_) => (unsure, left_out) = (true, true),
+            Ok(Program::Unknown) | Err(_) => unsure = true,
         }
     }
     let own = changed.into_iter().map(|(place, sure)| Own { place, sure });
@@ -214,14 +211,10 @@ fn look(t: &Tree, install: &Path, found: &[Entry], reading: bool) -> Option<Foun
         let about = t.path.join(around).join("package.json");
         project == around || t.tracked(&about).is_ok()
     };
-    if (unsure || left_out || !own.is_empty()) && !member() {
+    if (unsure || !own.is_empty()) && !member() {
         return Some(Found::default());
     }
-    Some(Found {
-        own,
-        unsure,
-        left_out,
-    })
+    Some(Found { own, unsure })
 }
 
 /// Put together the packages that their dates gave away and those that differ

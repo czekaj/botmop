@@ -284,6 +284,29 @@ pub(crate) fn patch(rel: &Path) -> Option<PathBuf> {
 pub(crate) fn unplugged(rel: &Path) -> bool {
     rel.ancestors().any(|p| p.ends_with(".yarn/unplugged"))
 }
+/// Whether this folder is an install, and not a part of one.
+pub(crate) fn install(rel: &Path) -> bool {
+    let mut around = rel.iter().rev().skip(1);
+    rel.ends_with("node_modules") && !around.any(|part| part == "node_modules")
+}
+/// Whether a removal deletes this install and a copy has only what may be
+/// someone's own in it. Git has the ones that a project keeps for its tests, so
+/// they aren't in any `untracked` folder. A copy has all that Yarn unplugged.
+pub(crate) fn deleted(untracked: &[PathBuf], install: &Path) -> bool {
+    !unplugged(install) && untracked.iter().any(|top| install.starts_with(top))
+}
+/// The files and links in an install.
+pub(crate) fn listed(install: &Path) -> Result<Vec<Entry>> {
+    let mut found = vec![];
+    for e in walkdir::WalkDir::new(install).sort_by_file_name() {
+        let e = e?;
+        if e.file_type().is_file() || e.file_type().is_symlink() {
+            let below = e.path().strip_prefix(install)?;
+            found.push(Entry::at(e.path(), below, &e.metadata()?)?);
+        }
+    }
+    Ok(found)
+}
 /// What may be someone's own in this folder, which is an install or can hold
 /// some: packages they changed, and what they put beside the packages.
 fn patches(t: &Tree, rel: &Path) -> Result<Vec<PathBuf>> {
@@ -300,14 +323,7 @@ fn patches(t: &Tree, rel: &Path) -> Result<Vec<PathBuf>> {
         if !disk::vacant(&t.path.join(&patches)) {
             found.push(patches);
         }
-        let mut entries = vec![];
-        for e in walkdir::WalkDir::new(install.path()).sort_by_file_name() {
-            let e = e?;
-            if !e.file_type().is_dir() {
-                let below = e.path().strip_prefix(install.path())?;
-                entries.push(Entry::at(e.path(), below, &e.metadata()?)?);
-            }
-        }
+        let entries = listed(install.path())?;
         let own = edited::search(t, rel, &entries, true).own.into_iter();
         found.extend(own.map(|own| own.place));
     }

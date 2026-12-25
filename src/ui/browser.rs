@@ -566,18 +566,17 @@ impl Removal<'_> {
         let lines = rows
             .iter()
             .map(|(r, h)| {
-                let mut line = vec![
+                // The note above can't say which of them it means. A long path
+                // would push this out of the window if it came after that.
+                let lost = r.left_out && rows.len() > 1;
+                Line::from(vec![
+                    span(if lost { "edits may be lost  ·  " } else { "" }, t.danger),
                     span(human_path(&r.tree.path), Style::default()),
                     span(
                         format!("  ·  {}  ·  {}", safe(&h.base), bytes(r.usage.estimate())),
                         t.muted,
                     ),
-                ];
-                // The note above can't say which of them it means.
-                if r.left_out && rows.len() > 1 {
-                    line.push(span("  ·  edits may be lost", t.danger));
-                }
-                Line::from(line)
+                ])
             })
             .collect();
         let last = scroll(f, content, t, lines, offset);

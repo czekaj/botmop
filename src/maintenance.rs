@@ -962,6 +962,8 @@ pub struct Checkout {
     size: Size,
     /// What the page that asked said would be copied.
     promised: Vec<PathBuf>,
+    /// Whether it warned that something else may not be.
+    warned: bool,
 }
 impl Checkout {
     /// Freeze the files and base already displayed. Opening the confirmation
@@ -979,6 +981,7 @@ impl Checkout {
             bytes: row.usage.estimate(),
             size: Size::from(&row.usage),
             promised: row.promised.clone(),
+            warned: row.left_out,
         })
     }
     /// For the list that a person watches.
@@ -1060,9 +1063,7 @@ fn remove_reviewed(j: &mut Journal, plan: Checkout, host: &dyn Host, now: u64) -
         let stop = AtomicBool::new(false);
         let mut installs = BTreeSet::new();
         let note = |_: &Path, rel: &Path, m: &Metadata, _| {
-            let mut around = rel.iter().rev().skip(1);
-            let first = rel.ends_with("node_modules") && !around.any(|p| p == "node_modules");
-            installs.extend((first && m.is_dir()).then(|| rel.to_owned()));
+            installs.extend((m.is_dir() && copies::install(rel)).then(|| rel.to_owned()));
         };
         let (reasons, _, stamp, _) = inventory::worktree(t, &options, state, &seen, &stop, note)?;
         if let Some(reason) = reasons.first() {
@@ -1073,16 +1074,20 @@ fn remove_reviewed(j: &mut Journal, plan: Checkout, host: &dyn Host, now: u64) -
             "Files changed since review"
         );
         // The installs go whatever is in them, and the copy has only what Botmop
-        // can tell apart. Git has the ones that a project keeps for its tests.
-        let own = t.untracked()?;
-        installs.retain(|rel| {
-            let own = own.iter().any(|top| rel.starts_with(top));
-            own && !copies::unplugged(rel) && artifact::unconfirmed(t, rel)
-        });
+        // can tell apart.
+        let untracked = t.untracked()?;
+        installs.retain(|rel| copies::deleted(&untracked, rel) && artifact::unconfirmed(t, rel));
         progress::go_on()?;
         Ok(installs.into_iter().collect::<Vec<_>>())
     };
     let unsure = j.apart(look)??;
+    // Nothing brings back what the copy leaves out, so whoever agreed has to have
+    // known. A download that confirmed it can have left its cache since.
+    if let Some(text) = unconfirmed(&unsure).filter(|_| !plan.warned) {
+        bail!(
+            "{text}, so nothing was removed. Start Botmop again to see what can be lost before you confirm"
+        )
+    }
     progress::step(Doing::Merge);
     let history = t.history()?.context("No base branch available")?;
     ensure!(
@@ -1313,11 +1318,11 @@ fn purge_this(j: &mut Journal, i: usize, ctx: &Contexts<'_>) -> Result<()> {
         let folder = staged.join(rel);
         let frozen = j.apart(|_| disk::manifest(&folder))??;
         ensure!(frozen.matches(digest), "generated_files_changed");
-        check_unused(j, ctx.processes, &r, &current, ended, ctx.now)?;
-        merged()?;
         // Copying and deleting the rest took a while, and only the download can
         // bring Electron's program back.
         j.apart(|_| artifact::still_confirmed(&folder))??;
+        check_unused(j, ctx.processes, &r, &current, ended, ctx.now)?;
+        merged()?;
         disk::discard(&folder, &frozen, &mut || j.make_way())?;
     }
     let Extras { carried, ignored } = extras;
