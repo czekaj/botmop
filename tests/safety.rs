@@ -3857,7 +3857,11 @@ fn a_file_that_the_pnpm_store_does_not_list_keeps_the_install() {
     let ready = ("ready".to_string(), None);
     let changed = ("changed_package".to_string(), None);
     let unsure = Some("pnpm's store couldn't confirm every file. Reinstalling may need downloads.");
-    let script = "node_modules/.pnpm/vite@8.4.4/node_modules/vite/bin/vite.js";
+    // The version that the sample project asks for, which updates change.
+    let about = fs::read(f.tree.path.join("node_modules/vite/package.json")).unwrap();
+    let about: serde_json::Value = serde_json::from_slice(&about).unwrap();
+    let vite = format!("vite@{}", about["version"].as_str().unwrap());
+    let script = format!("node_modules/.pnpm/{vite}/node_modules/vite/bin/vite.js");
     let script = f.tree.path.join(script);
     // Someone's own file with an old date, and a listed one of another size.
     let refused = || {
@@ -3924,7 +3928,7 @@ fn a_file_that_the_pnpm_store_does_not_list_keeps_the_install() {
     let lock = f.tree.path.join("node_modules/.pnpm/lock.yaml");
     let text = fs::read_to_string(&lock).unwrap();
     for (package, expected) in [
-        ("vite@8.4.4", changed.clone()),
+        (&*vite, changed.clone()),
         ("vue@3.5.22", ("ready".into(), unsure)),
     ] {
         let patch = format!("\n\npatchedDependencies:\n  {package}: 01ab\n");

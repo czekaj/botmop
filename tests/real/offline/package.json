@@ -7,7 +7,7 @@
     "build:own": "vite build --mode own --outDir dist-test"
   },
   "devDependencies": {
-    "vite": "8.4.4",
+    "vite": "8.4.5",
     "vite-plugin-pwa": "2.0.0"
   }
 }

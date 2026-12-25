@@ -53,6 +53,7 @@ updates:
       - /tests/real/docs
       - /tests/real/offline
       - /tests/real/pnpm
+      - /tests/real/pnpm/packages/web
     schedule:
       interval: monthly
     # Not a tool, only something to install. The pnpm tests name its version.
