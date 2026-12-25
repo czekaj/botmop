@@ -313,8 +313,13 @@ fn patched<'a>(cache: &Path, around: &Path, packages: &'a Map<String, Value>) ->
     let mut prepared: Vec<_> = packages.keys().filter_map(prepared).collect();
     // Bun writes every package again when it can't share the files of its cache,
     // as on another disk. Reading them all would take a while, and one that
-    // someone patched came last.
-    prepared.sort_by_cached_key(|(_, folder, _)| Reverse(written(folder)));
+    // someone patched came last. One that has the same date as its copy
+    // is here only because the disk keeps no more than the seconds, so it comes
+    // after those.
+    prepared.sort_by_cached_key(|(_, folder, copy)| {
+        let date = written(folder);
+        (date == written(copy), Reverse(date))
+    });
     let prepared = prepared.into_iter().take(20);
     let changed = prepared.filter(|(_, one, other)| differs(one, other).unwrap_or(false));
     changed.map(|(name, ..)| name).collect()
@@ -413,20 +418,23 @@ mod tests {
             }
         }
         // On a disk that keeps only the seconds, the install and the patch can
-        // be from the same one.
-        for k in 0..30 {
-            let second = 1_800_000_000 + if k == 7 { 30 } else { k };
-            for folder in [
-                cache.join(format!("p{k}@1.0.0@@@1")),
-                project.join(format!("node_modules/p{k}")),
-            ] {
-                let about = folder.join("package.json");
-                let file = fs::File::options().write(true).open(&about).unwrap();
-                file.set_modified(UNIX_EPOCH + Duration::from_secs(second))
-                    .unwrap();
+        // be from the same one. When they aren't, packages that came later
+        // don't take the place of the patched one.
+        for (theirs, mine) in [(30, 30), (0, 1)] {
+            for k in 0..30 {
+                let (theirs, mine) = if k == 7 { (theirs, mine) } else { (k, k) };
+                for (folder, second) in [
+                    (cache.join(format!("p{k}@1.0.0@@@1")), theirs),
+                    (project.join(format!("node_modules/p{k}")), mine),
+                ] {
+                    let about = folder.join("package.json");
+                    let file = fs::File::options().write(true).open(&about).unwrap();
+                    let date = UNIX_EPOCH + Duration::from_secs(1_800_000_000 + second);
+                    file.set_modified(date).unwrap();
+                }
             }
+            assert_eq!(patched(&cache, &project, &packages), ["node_modules/p7"]);
         }
-        assert_eq!(patched(&cache, &project, &packages), ["node_modules/p7"]);
         let own = project.join("node_modules/p7");
         fs::remove_file(own.join("mine.js")).unwrap();
         fs::write(own.join("index.js"), "theirs").unwrap();
