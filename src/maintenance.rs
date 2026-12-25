@@ -2249,9 +2249,13 @@ fn put_in_place(j: &mut Journal, i: usize, now: u64) -> Result<Came> {
     });
     let back = &mut j.data.receipts[i];
     if !back.unsure.is_empty() && back.phase == Phase::Restored && r.phase != Phase::Restored {
-        // Only an install that went is still worth a note.
-        let (gone, again) = (lost(&r).0, back.remade.is_some());
-        back.unsure.retain(|rel| again || gone.contains(rel));
+        // Only an install that went is still worth a note. A removal by hand
+        // didn't note what was in them, so one that began to delete may have
+        // taken a file from any of them.
+        let by_hand = r.retirement.as_ref().is_some_and(|r| r.grant.is_none());
+        let any = back.remade.is_some() || by_hand && r.phase == Phase::Removing;
+        let gone = lost(&r).0;
+        back.unsure.retain(|rel| any || gone.contains(rel));
         j.save()?;
     }
     result

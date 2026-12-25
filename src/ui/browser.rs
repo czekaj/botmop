@@ -476,18 +476,18 @@ pub enum Outcome {
 }
 
 /// What goes for good, and what a person can still bring back.
-fn review_notes(wide: bool, kept: &str) -> (&'static str, String) {
-    if wide {
-        (
-            "Deletes builds and packages. Branches stay.",
-            format!("Keeps other local files, such as .env, for {kept}."),
-        )
+fn review_notes(width: u16, kept: &str) -> (&'static str, String) {
+    let goes = match width {
+        61.. => "Deletes builds and everything in node_modules. Branches stay.",
+        44.. => "Deletes builds, node_modules. Branches stay.",
+        _ => "Deletes builds and node_modules.",
+    };
+    let stays = if width >= 60 {
+        format!("Keeps other local files, such as .env, for {kept}.")
     } else {
-        (
-            "Deletes builds. Branches stay.",
-            format!("Keeps local files for {kept}."),
-        )
-    }
+        format!("Keeps local files for {kept}.")
+    };
+    (goes, stays)
 }
 /// What happens to the packages someone is patching with pnpm. The rest of
 /// `node_modules` goes, so nobody would expect these to come back.
@@ -521,7 +521,7 @@ impl Removal<'_> {
         };
         let summary = format!("Remove {} {noun} · {}?", rows.len(), bytes(total));
         header(f, area, t, "Remove worktrees", Line::default());
-        let (goes, stays) = review_notes(area.width >= 60, kept);
+        let (goes, stays) = review_notes(area.width, kept);
         let found: Vec<_> = rows.iter().map(|(row, _)| *row).collect();
         let patches = patches_note(&found, kept).map(|text| (text, t.muted));
         let notes = notes.iter().map(|text| (text.clone(), t.wait));

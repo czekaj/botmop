@@ -1810,8 +1810,15 @@ fn the_removal_page_says_what_happens_to_a_pnpm_patch() {
         })
     };
     let sizes = [(48, 12), (80, 19), (112, 30)];
-    for (width, height) in sizes {
+    // Everything in `node_modules` goes, and each size says so.
+    let goes = [
+        "Deletes builds, node_modules. Branches stay.",
+        "Deletes builds and everything in node_modules. Branches stay.",
+        "Deletes builds and everything in node_modules. Branches stay.",
+    ];
+    for ((width, height), goes) in sizes.into_iter().zip(goes) {
         let view = page(&rows, width, height);
+        assert!(view.contains(goes), "{view}");
         assert!(!view.contains("patch"), "{view}");
         assert!(view.contains(&notes[0]), "{view}");
     }

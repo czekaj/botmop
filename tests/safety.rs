@@ -1938,10 +1938,21 @@ fn a_pnpm_patch_comes_back_with_a_removed_worktree() {
             "Signature: 8a477f597d28d172789f06886806bc55",
         ),
         (web, "in one project"),
+        // A folder that says it's a cache can hold a whole project.
+        (
+            "cache/app/node_modules/.pnpm_patches/vue@3.5.22/index.js",
+            "beside a cache",
+        ),
     ];
     for (path, text) in edited {
         age(&f.put(path, text));
     }
+    let exclude = f.tree.repo.join(".git/info/exclude");
+    fs::write(exclude, "cache/\n").unwrap();
+    let tag = "Signature: 8a477f597d28d172789f06886806bc55";
+    f.put("cache/CACHEDIR.TAG", tag);
+    f.put("cache/app/index.js", "made again");
+    f.put("cache/app/node_modules/vue/index.js", "installed again");
     // Only pnpm's own folder of patches counts.
     f.put("node_modules/.pnpm_patches-old/vue@3.5.22/index.js", "");
     f.put(
@@ -1956,7 +1967,12 @@ fn a_pnpm_patch_comes_back_with_a_removed_worktree() {
     // The page that asks names each package.
     let mut patches = f.inspect().patches;
     patches.sort();
-    let named = ["@vue/shared@3.5.22", "is-odd@3.0.1", "vue@3.5.22"];
+    let named = [
+        "@vue/shared@3.5.22",
+        "is-odd@3.0.1",
+        "vue@3.5.22",
+        "vue@3.5.22",
+    ];
     assert_eq!(patches, named.map(PathBuf::from));
     let plan = f.review().unwrap();
     let id = maintenance::remove_checkout(&mut f.j, plan, &Idle, f.now).unwrap();
@@ -1976,6 +1992,9 @@ fn a_pnpm_patch_comes_back_with_a_removed_worktree() {
     };
     assert_eq!(names("node_modules"), [".pnpm_patches"]);
     assert_eq!(names("packages/web/node_modules"), [".pnpm_patches"]);
+    assert_eq!(names("cache"), ["app"]);
+    assert_eq!(names("cache/app"), ["node_modules"]);
+    assert_eq!(names("cache/app/node_modules"), [".pnpm_patches"]);
 }
 /// Nobody watches a scheduled run, so a worktree with a patch in it stays.
 #[test]
@@ -2077,6 +2096,39 @@ fn a_removal_by_hand_says_which_install_can_have_had_someones_own_file() {
         let said = maintenance::missing(&back.unsure);
         let text = "pnpm's store couldn't confirm every file in node_modules, so files you added or changed there don't come back";
         assert_eq!(said.as_deref(), own.then_some(text), "{case}");
+    }
+}
+/// Nobody wrote down what was in the install, so a restore can't tell whether
+/// the removal took someone's file before it stopped.
+#[test]
+fn a_removal_by_hand_that_stops_partway_still_says_which_install_it_was_in() {
+    for deleting in [true, false] {
+        let Some(mut f) = Fixture::pnpm() else {
+            return;
+        };
+        let mine = "node_modules/.pnpm/vue@3.5.22/node_modules/vue/mine.js";
+        age(&f.put(mine, "mine"));
+        let base = ["update-ref", "refs/remotes/origin/main", "agent/fix"];
+        git(&f.tree.repo, &base);
+        let plan = f.review().unwrap();
+        let taken = f.j.stage("R000001").join(mine);
+        // The first file goes, and then the removal can't go on.
+        let host = Looks(Bin(PathBuf::new()), &|| {
+            fs::remove_file(&taken).ok();
+        });
+        maintenance::remove_checkout(&mut f.j, plan, &host, f.now).unwrap_err();
+        assert!(f.j.stage("R000001").is_dir() && !taken.exists());
+        let r = &mut f.j.data.receipts[0];
+        assert_eq!(r.phase, Phase::Removing);
+        if !deleting {
+            r.phase = Phase::Held;
+        }
+        let back = maintenance::restore(&mut f.j, "R000001", f.now).unwrap();
+        let install = [PathBuf::from("node_modules")];
+        let unsure = if deleting { &install[..] } else { &[] };
+        assert_eq!(back.unsure, unsure);
+        assert_eq!(f.j.data.receipts[0].unsure, unsure);
+        assert!(f.tree.path.join("node_modules/.modules.yaml").is_file());
     }
 }
 /// pnpm's store may have a file of `node_modules` under another name, and each
@@ -9372,8 +9424,10 @@ fn local_files_that_cannot_be_copied_stop_the_removal() {
         );
         assert!(f.tree.path.join("data/app.sqlite").is_file());
         assert!(f.j.data.receipts.is_empty());
-        let left = copies::folder(&f.j.dir, "R000001").join("files/.env");
-        assert_eq!(left.exists(), reason == "another worktree");
+        let left = copies::folder(&f.j.dir, "R000001");
+        let kept = reason == "another worktree";
+        assert_eq!(left.exists(), kept);
+        assert_eq!(left.join("files/.env").exists(), kept);
     }
 }
 #[test]

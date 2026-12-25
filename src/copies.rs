@@ -254,6 +254,27 @@ pub(crate) fn patch(rel: &Path) -> Option<PathBuf> {
     (package.iter().count() == 1 + usize::from(scoped)).then_some(package)
 }
 
+/// Where `pnpm patch` put packages in this folder, which is an install or can
+/// hold some.
+fn patches(t: &Tree, rel: &Path) -> Vec<PathBuf> {
+    let mut found = vec![];
+    let mut walk = walkdir::WalkDir::new(t.path.join(rel)).into_iter();
+    while let Some(e) = walk.next() {
+        let install = e.ok().filter(|e| e.file_type().is_dir());
+        let Some(install) = install.filter(|e| e.file_name() == "node_modules") else {
+            continue;
+        };
+        walk.skip_current_dir();
+        let patches = install.path().join(PATCHES);
+        if let Ok(rel) = patches.strip_prefix(&t.path)
+            && !disk::vacant(&patches)
+        {
+            found.push(rel.to_owned());
+        }
+    }
+    found
+}
+
 /// The folders that say they are a cache, among files that a rule takes along.
 /// A copy leaves these out, so the tag has to be the recorded one, not one
 /// that a program just wrote. Nothing makes a log or a test report in one
@@ -313,8 +334,8 @@ pub fn complete(saved: Option<&Saved>, found: &Manifest, caches: &BTreeSet<PathB
 
 /// Copy what Git doesn't have and nothing can rebuild. Nothing may be removed
 /// before this succeeds. Returns None when there is nothing to keep. `way` comes
-/// before each file and can end this. Then nothing was removed, so what was
-/// copied until then goes.
+/// before each file and can end this. Whatever ends it, nothing was removed, so
+/// what was copied until then goes.
 pub fn save(
     dir: &Path,
     id: &str,
@@ -323,21 +344,6 @@ pub fn save(
     now: u64,
     way: &mut dyn FnMut() -> Result<()>,
 ) -> Result<Option<Saved>> {
-    let result = copy(dir, id, t, rebuilt, now, way);
-    if matches!(&result, Err(e) if e.to_string() == journal::BROUGHT_BACK) {
-        remove(dir, id)?;
-    }
-    result
-}
-fn copy(
-    dir: &Path,
-    id: &str,
-    t: &Tree,
-    rebuilt: &dyn Fn(&Path) -> bool,
-    now: u64,
-    way: &mut dyn FnMut() -> Result<()>,
-) -> Result<Option<Saved>> {
-    let worktree = t.itself()?;
     let to = folder(dir, id);
     // A removal that stopped before it began can leave a copy of files that
     // this worktree still has. Any other copy may be the last one.
@@ -356,28 +362,44 @@ fn copy(
         );
     }
     remove(dir, id)?;
+    let result = copy(dir, id, t, rebuilt, now, way);
+    if result.is_err() {
+        // One that can't go now goes when it's too old.
+        remove(dir, id).ok();
+    }
+    result
+}
+fn copy(
+    dir: &Path,
+    id: &str,
+    t: &Tree,
+    rebuilt: &dyn Fn(&Path) -> bool,
+    now: u64,
+    way: &mut dyn FnMut() -> Result<()>,
+) -> Result<Option<Saved>> {
+    let worktree = t.itself()?;
+    let to = folder(dir, id);
     let mut items = vec![];
-    let mut installs = vec![];
+    let mut patched = vec![];
     for top in t.untracked()? {
         gather(t, &top, &mut items, &mut |rel, m| {
             // Every package manager fills this folder again, except for the
             // packages that someone is patching in it. A link to another
             // checkout's folder has none of this worktree's.
-            if !rel.ends_with("node_modules") {
-                return rebuilt(rel);
+            let again = rel.ends_with("node_modules") || rebuilt(rel);
+            if again && m.is_dir() {
+                let patches = patches(t, rel);
+                patched.extend((!patches.is_empty()).then(|| (rel.to_owned(), patches)));
             }
-            if m.is_dir() && !disk::vacant(&t.path.join(rel).join(PATCHES)) {
-                installs.push(rel.to_owned());
-            }
-            true
+            again
         })?;
     }
-    // Nothing makes any part of a patch again. A restore needs the folder that
-    // holds the patches too, because Git doesn't have that one.
-    for install in installs {
-        let patches = install.join(PATCHES);
-        gather(t, &install, &mut items, &mut |rel, _| {
-            rel != install && !rel.starts_with(&patches)
+    // Nothing makes any part of a patch again. A restore needs the folders that
+    // lead to the patches too, because Git doesn't have those.
+    for (folder, patches) in patched {
+        gather(t, &folder, &mut items, &mut |rel, _| {
+            let part = |p: &PathBuf| p.starts_with(rel) || rel.starts_with(p);
+            !patches.iter().any(part)
         })?;
     }
     let around = around(t, &items)?;
@@ -412,10 +434,7 @@ fn copy(
     }
     disk::private_folder(&to)?;
     // Restore and expiry couldn't read a larger record, so nothing may go.
-    if let Err(e) = fits(&saved, RECORD_LIMIT) {
-        remove(dir, id)?;
-        return Err(e);
-    }
+    fits(&saved, RECORD_LIMIT)?;
     journal::store(&to, RECORD, &saved)?;
     // The copy has to outlast a crash before anything goes: each folder in
     // it, the record's name, and the folders that hold the copy.
