@@ -33,7 +33,7 @@ updates:
     rebase-strategy: disabled
 
   # The tools that build the sample projects in the test container. The
-  # maintainer approves each of these versions before the container gets it.
+  # maintainer approves these versions before they merge.
   - package-ecosystem: npm
     directories:
       - /tests/real/app
