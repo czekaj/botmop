@@ -88,6 +88,49 @@ pub struct Pending {
     pub target: Target,
     pub created: u64,
     pub days: u64,
+    /// The Botmop that wrote this. Versions up to 0.3.20 didn't say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+}
+impl Pending {
+    pub fn known(&self) -> Result<()> {
+        ensure!(
+            self.target.kind.known(),
+            "This is a type of folder that Botmop {VERSION} doesn't know, so it leaves it alone. {} to clean it",
+            install(self.version.as_deref())
+        );
+        Ok(())
+    }
+}
+pub(crate) const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// The parts of a version such as `0.3.21`, when it is one.
+fn parts(version: &str) -> Option<Vec<u64>> {
+    version.split('.').map(|part| part.parse().ok()).collect()
+}
+/// Which Botmop to install for something that this one can't read.
+fn install(wrote: Option<&str>) -> String {
+    match wrote.filter(|v| parts(v) > parts(VERSION)) {
+        Some(version) => format!("Install Botmop {version} or newer"),
+        None => "Install the newest Botmop".into(),
+    }
+}
+/// Say why the journal can't be read. One that a newer Botmop wrote can hold
+/// what this one has never heard of.
+fn unreadable(saved: &[u8], why: anyhow::Error) -> anyhow::Error {
+    let saved: Option<serde_json::Value> = serde_json::from_slice(saved).ok();
+    let wrote = |list: &str| {
+        let entries = saved.as_ref().and_then(|s| s[list].as_array());
+        let versions = entries.into_iter().flatten().map(|e| e["version"].as_str());
+        versions.flatten().max_by_key(|v| parts(v))
+    };
+    let wrote = [wrote("receipts"), wrote("queue")].into_iter().flatten();
+    let newest = wrote.max_by_key(|v| parts(v));
+    match newest.filter(|v| parts(v) > parts(VERSION)) {
+        Some(version) => anyhow::anyhow!(
+            "Botmop {version} wrote its history here, and Botmop {VERSION} can't read all of it. Install Botmop {version} or newer. Nothing was changed"
+        ),
+        None => why.context("unreadable journal, cleanup stopped"),
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -383,8 +426,22 @@ pub struct Receipt {
     /// so whoever finds it still pending can finish it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub wanted: bool,
+    /// The Botmop that last wrote this. Versions up to 0.3.20 didn't say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
 }
 impl Receipt {
+    /// Fails for an entry about a type of folder that only a newer Botmop
+    /// knows. Nothing may change such an entry, or the folder it is about.
+    pub fn known(&self) -> Result<()> {
+        ensure!(
+            self.output.as_ref().is_none_or(|o| o.kind.known()),
+            "{} is about a type of folder that Botmop {VERSION} doesn't know, so it leaves it alone. {} to restore or finish it",
+            self.id,
+            install(self.version.as_deref())
+        );
+        Ok(())
+    }
     /// Whether the automatic setting took this, not a person or a rule.
     pub fn auto(&self) -> bool {
         let grant = self.retirement.as_ref().and_then(|r| r.grant.as_ref());
@@ -847,12 +904,13 @@ fn read(dir: &Path) -> Result<State> {
             ..Default::default()
         });
     }
-    let mut state: State = serde_json::from_slice(&disk::read(&path, 64 * 1024 * 1024)?)
-        .context("unreadable journal, cleanup stopped")?;
-    ensure!(
-        matches!(state.version, 1..=3),
-        "unsupported journal version"
-    );
+    let saved = disk::read(&path, 64 * 1024 * 1024)?;
+    let mut state: State =
+        serde_json::from_slice(&saved).map_err(|e| unreadable(&saved, e.into()))?;
+    if !matches!(state.version, 1..=3) {
+        let why = anyhow::anyhow!("unsupported journal version");
+        return Err(unreadable(&saved, why));
+    }
     for r in &mut state.receipts {
         ensure!(receipt_id(&r.id), "invalid receipt");
         // The folder itself goes last. If it's gone, Botmop only stopped
@@ -862,7 +920,7 @@ fn read(dir: &Path) -> Result<State> {
         // It has no pin, and one that someone brings back gets that first.
         let pinned = r.output.is_none() || state.pins.contains(&r.tree.id());
         let gone = || disk::vacant(&dir.join(&r.id)) && !(pinned && r.in_place());
-        if r.phase == Phase::Removing && gone() {
+        if r.phase == Phase::Removing && r.known().is_ok() && gone() {
             r.phase = Phase::Removed;
         }
     }
@@ -1189,7 +1247,8 @@ impl Journal {
     pub fn new_id(&self) -> String {
         format!("R{:06}", self.data.receipts.len() + 1)
     }
-    pub fn intent(&mut self, r: Receipt) -> Result<usize> {
+    pub fn intent(&mut self, mut r: Receipt) -> Result<usize> {
+        r.version = Some(VERSION.into());
         ensure!(
             disk::vacant(&self.stage(&r.id)),
             "staging destination occupied"
@@ -1209,6 +1268,8 @@ impl Journal {
     }
     pub fn mark(&mut self, i: usize, phase: Phase, now: u64) -> Result<()> {
         let r = &mut self.data.receipts[i];
+        r.known()?;
+        r.version = Some(VERSION.into());
         r.phase = phase;
         r.changed = now;
         r.wanted &= r.pending();

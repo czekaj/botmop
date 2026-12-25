@@ -66,6 +66,8 @@ The read-only scan uses local data. It checks several worktrees at a time and re
 
 Only one process can write the journal at a time. It syncs a temporary snapshot, replaces the journal atomically and syncs the directory. Recording intent before each move lets later commands detect interruptions without repeating a deletion.
 
+Each entry names the Botmop version that wrote it. An older Botmop can meet an entry about a folder type that it doesn’t know. It leaves that entry and any copy as they are, says which version wrote it, and goes on with the rest.
+
 **An undo doesn’t wait for a cleanup to end.** Three locks in the state directory make that safe. The system frees each one when its process ends, also after a crash.
 
 | Lock | Who holds it |

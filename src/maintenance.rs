@@ -192,6 +192,7 @@ fn clean_one(
         remade: None,
         awake: None,
         wanted: false,
+        version: None,
         left: None,
         bytes: None,
     })?;
@@ -459,6 +460,7 @@ pub fn queue(
             target,
             days,
             created: now,
+            version: Some(crate::journal::VERSION.into()),
         });
     }
     j.save()
@@ -470,6 +472,11 @@ fn queued(j: &mut Journal, p: &dyn Host, now: u64, out: &mut Run) -> Result<()> 
     for item in j.data.queue.clone() {
         let t = &item.target;
         let path = t.path();
+        let waits = (item.created..item.created + DAY).contains(&now);
+        if waits && item.known().is_err() {
+            again.push(item);
+            continue;
+        }
         let check = |state: &State| -> Result<String> {
             ensure!(now >= item.created && now - item.created < DAY, "expired");
             ensure!(t.tree.refresh()? == t.tree, "worktree changed");
@@ -1132,6 +1139,7 @@ fn move_checkout(j: &mut Journal, t: &Tree, mut retirement: Retirement, now: u64
         remade: None,
         awake: None,
         wanted: false,
+        version: None,
         left: None,
         bytes: None,
     })?;
@@ -1730,6 +1738,9 @@ pub fn check(j: &mut Journal, p: &dyn Host, provider: &dyn Provider, now: u64) -
     for i in 0..j.data.receipts.len() {
         j.make_way()?;
         let r = &j.data.receipts[i];
+        if r.known().is_err() {
+            continue;
+        }
         // Restoring a copy needs the commit too.
         if disk::vacant(&copies::folder(&j.dir, &r.id))
             && let Err(e) = expire_reference(r, now)
@@ -2029,11 +2040,13 @@ fn discard_left(j: &mut Journal, i: usize, p: &dyn Host, now: u64) -> Result<()>
     disk::discard(&staged, &rest, &mut || j.make_way())?;
     commit_delta(j, i, before, now)
 }
+/// Find what a person asks to bring back or to finish.
 fn position(j: &Journal, id: &str) -> Result<usize> {
     let mut receipts = j.data.receipts.iter();
-    receipts
-        .position(|r| r.id == id)
-        .context("receipt not found")
+    let i = receipts.position(|r| r.id == id);
+    let i = i.context("receipt not found")?;
+    j.data.receipts[i].known()?;
+    Ok(i)
 }
 /// What came back, and what couldn't.
 #[derive(Debug, Default, PartialEq)]

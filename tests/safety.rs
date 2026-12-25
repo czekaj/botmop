@@ -651,6 +651,134 @@ fn interrupted_output_restores_without_overwrite() {
     maintenance::restore(&mut f.j, "R000001", f.now).unwrap();
     assert!(path.join("index.html").is_file());
 }
+/// A history file with an entry about a type of folder that a later version
+/// added, as after someone went back a version.
+#[test]
+fn an_entry_that_a_newer_botmop_wrote_stays_as_it_is() {
+    let file = |f: &Fixture| f.j.dir.join("journal.json");
+    let read = |f: &Fixture| -> serde_json::Value {
+        serde_json::from_slice(&fs::read(file(f)).unwrap()).unwrap()
+    };
+    // Close the journal, change the file and open it again.
+    let rewrite = |f: &mut Fixture, change: &dyn Fn(&mut serde_json::Value)| {
+        f.j.save().unwrap();
+        let mut saved = read(f);
+        change(&mut saved);
+        fs::write(file(f), saved.to_string()).unwrap();
+        let aside = Journal::open(f.j.dir.with_file_name("aside")).unwrap();
+        let dir = std::mem::replace(&mut f.j, aside).dir.clone();
+        Journal::open(dir).map(|j| f.j = j)
+    };
+    let provider = Local {
+        merged: 0,
+        failed: AtomicBool::new(true),
+    };
+    let install = "Install Botmop 99.0.0 or newer";
+    for phase in [
+        "intent", "staged", "held", "removing", "trashed", "removed", "restored",
+    ] {
+        // The folder is set aside, and nothing is at its place.
+        let mut f = interrupted();
+        rewrite(&mut f, &|saved| {
+            let entry = &mut saved["receipts"][0];
+            assert_eq!(entry["version"], env!("CARGO_PKG_VERSION"));
+            entry["version"] = "99.0.0".into();
+            entry["output"]["kind"] = "later_type".into();
+            entry["phase"] = phase.into();
+            entry["wanted"] = true.into();
+        })
+        .unwrap();
+        let (entry, all) = (read(&f)["receipts"][0].clone(), everything(&f.tree.repo));
+        let aside = everything(&f.j.stage("R000001"));
+        for hour in [0, 1, 2, 100] {
+            let log = maintenance::run(&mut f.j, &Idle, &provider, f.now + hour * HOUR).unwrap();
+            assert!(log.is_empty(), "{phase}: {log:?}");
+        }
+        let restored = maintenance::restore(&mut f.j, "R000001", f.now).map(drop);
+        let closed = maintenance::discard(&mut f.j, "R000001", &Idle, f.now);
+        for refused in [restored, closed] {
+            let e = refused.unwrap_err().to_string();
+            assert!(e.contains("doesn't know") && e.contains(install), "{e}");
+        }
+        assert!(f.j.mark(0, Phase::Removed, f.now).is_err());
+        f.j.save().unwrap();
+        assert_eq!(read(&f)["receipts"][0], entry, "{phase}");
+        assert!(everything(&f.j.stage("R000001")) == aside, "{phase}");
+        assert!(everything(&f.tree.repo) == all && !f.tree.path.join("dist").exists());
+        // The rest still works.
+        let pending = !["trashed", "removed", "restored"].contains(&phase);
+        assert_eq!(f.j.data.held(&f.tree), pending.then_some("staged"));
+        if !pending {
+            f.site();
+            f.clean("dist");
+            let new = &read(&f)["receipts"][1];
+            assert_eq!(
+                (&new["id"], &new["phase"]),
+                (&"R000002".into(), &"removed".into())
+            );
+            assert_eq!(read(&f)["receipts"][0], entry, "{phase}");
+        }
+
+        // The commands say so too.
+        let home = f.command_journal().dir.clone();
+        fs::copy(file(&f), home.join("journal.json")).unwrap();
+        for args in [
+            &["history"][..],
+            &["discard", "R000001"],
+            &["restore", "R000001"],
+        ] {
+            let out = botmop(&f, args).output().unwrap();
+            let text = String::from_utf8([out.stdout, out.stderr].concat()).unwrap();
+            assert!(text.contains(install), "{args:?}: {text}");
+            assert!(!text.contains("Put it back with"), "{text}");
+        }
+    }
+
+    // A folder that waits for its apps keeps waiting for a newer Botmop, for
+    // as long as any other approval lasts.
+    let mut f = Fixture::new();
+    f.site();
+    let t = f.target();
+    maintenance::queue(&mut f.j, vec![t], Method::Permanent, 3, f.now).unwrap();
+    rewrite(&mut f, &|saved| {
+        saved["queue"][0]["target"]["kind"] = "later_type".into();
+    })
+    .unwrap();
+    let queued = read(&f)["queue"].clone();
+    let mut check = |hours| {
+        let log = maintenance::run(&mut f.j, &Idle, &provider, f.now + hours * HOUR).unwrap();
+        assert!(f.tree.path.join("dist/index.html").is_file());
+        (log, f.j.data.queue.len())
+    };
+    assert_eq!(check(1), (vec![], 1));
+    let (log, left) = check(25);
+    assert!(log[0].ends_with("Approval expired after 24 hours") && left == 0);
+    assert_eq!(queued[0]["version"], env!("CARGO_PKG_VERSION"));
+
+    // Anything else it has never heard of still stops it, with the reason.
+    type Change = fn(&mut serde_json::Value);
+    let unknown: [Change; 3] = [
+        |saved| saved["receipts"][0]["phase"] = "later_phase".into(),
+        |saved| saved["later_setting"] = true.into(),
+        |saved| saved["version"] = 99.into(),
+    ];
+    for change in unknown {
+        for (version, expected) in [
+            (Some("99.0.0"), install),
+            (Some(env!("CARGO_PKG_VERSION")), "journal"),
+            (Some("\u{1b}[31m99"), "journal"),
+            (None, "journal"),
+        ] {
+            let mut f = interrupted();
+            let stopped = rewrite(&mut f, &|saved| {
+                saved["receipts"][0]["version"] = version.into();
+                change(saved);
+            });
+            let e = stopped.unwrap_err().to_string();
+            assert!(e.contains(expected) && !e.contains('\u{1b}'), "{e}");
+        }
+    }
+}
 #[test]
 fn queue_expires_without_deleting() {
     let mut f = Fixture::new();

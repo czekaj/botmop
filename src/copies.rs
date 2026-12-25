@@ -872,7 +872,8 @@ pub(crate) fn expire_one(
         Ok(Some(saved)) => r.tree.itself().map_or(true, |o| o == saved.worktree),
         _ => true,
     };
-    if !old || receipts.iter().any(|r| r.id == id && r.pending() && own(r)) {
+    let open = |r: &Receipt| r.pending() || r.known().is_err();
+    if !old || receipts.iter().any(|r| r.id == id && open(r) && own(r)) {
         return None;
     }
     Some(match remove(dir, id) {

@@ -1455,6 +1455,7 @@ fn discard(cli: &Cli, id: &str) -> Result<()> {
         return discard_unclaimed(cli, &dir, id);
     };
     ensure!(!cli.json, "discarding a folder requires a terminal");
+    receipt.known()?;
     if !receipt.pending()
         && let Some(kept) = copies::of(&dir, receipt)?
     {
@@ -1768,6 +1769,9 @@ fn execute(cli: Cli) -> Result<()> {
                         item.method.label(),
                         console::human_path(&item.target.path())
                     );
+                    if let Err(e) = item.known() {
+                        println!("         {e}");
+                    }
                 }
                 for pin in &state.pins {
                     println!("Pinned  {pin}");
@@ -1806,6 +1810,10 @@ fn execute(cli: Cli) -> Result<()> {
                     console::date(r.changed),
                     console::human_path(&r.source())
                 );
+                if let Err(e) = r.known() {
+                    println!("         {e}");
+                    continue;
+                }
                 if r.phase == journal::Phase::Staged {
                     let due = r.due(botmop::now(), &Awake::now());
                     println!("         Undo before {}", console::date(due));

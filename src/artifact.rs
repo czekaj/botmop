@@ -10,6 +10,7 @@ use serde_json::{Map, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
+    sync::Mutex,
 };
 
 mod pnpm;
@@ -23,8 +24,31 @@ pub enum Kind {
     Npm,
     Browsers,
     Swift,
+    /// One that only a newer Botmop knows. An entry about it stays in the
+    /// history as it is, and nothing acts on it.
+    #[serde(untagged)]
+    #[value(skip)]
+    Newer(Name),
+}
+/// What a newer Botmop calls a type of folder that this one doesn't know.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Name(&'static str);
+impl<'de> Deserialize<'de> for Name {
+    fn deserialize<D: serde::Deserializer<'de>>(from: D) -> std::result::Result<Self, D::Error> {
+        // There are only ever a few, and each is kept once.
+        static KNOWN: Mutex<BTreeSet<&'static str>> = Mutex::new(BTreeSet::new());
+        let name = String::deserialize(from)?;
+        let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+        if !known.contains(name.as_str()) {
+            known.insert(name.clone().leak());
+        }
+        Ok(Self(known.get(name.as_str()).unwrap()))
+    }
 }
 impl Kind {
+    pub fn known(self) -> bool {
+        !matches!(self, Self::Newer(_))
+    }
     pub fn label(self) -> &'static str {
         match self {
             Self::Build => "Site build",
@@ -33,6 +57,7 @@ impl Kind {
             Self::Npm => "npm install",
             Self::Browsers => "Browsers",
             Self::Swift => "Swift build",
+            Self::Newer(_) => "Newer type",
         }
     }
     pub fn download(self) -> bool {
@@ -146,6 +171,7 @@ fn package(output: &Path, kind: Kind) -> Option<&Path> {
         Kind::Build | Kind::Npm | Kind::Swift => 1,
         Kind::Vite | Kind::Vitest => 2,
         Kind::Browsers => 3,
+        Kind::Newer(_) => return None,
     };
     output.ancestors().nth(up)
 }
@@ -282,6 +308,7 @@ fn contents(
         },
         Kind::Browsers => browsers(root, pkg, m)?,
         Kind::Swift => swift(t, pkg, root, m)?,
+        Kind::Newer(_) => bail!("unexpected_path"),
     }
     Ok(None)
 }
