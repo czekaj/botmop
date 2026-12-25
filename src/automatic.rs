@@ -728,7 +728,8 @@ pub fn came_back(name: &str, back: &Back, late: bool) -> String {
             "Brought back {name}{files}, but the cleanup had begun to delete {lost}. Install and build again. Botmop keeps it from now on.{unsure}"
         );
     }
-    format!("Brought back {name}{files}. Botmop keeps it from now on.")
+    // A restore that goes on with local files doesn't know what went before.
+    format!("Brought back {name}{files}. Botmop keeps it from now on.{unsure}")
 }
 /// When `left` worktrees have their turn that a person stopped before that.
 pub fn rest(facts: &Facts, left: usize) -> Option<String> {

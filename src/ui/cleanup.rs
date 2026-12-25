@@ -397,6 +397,8 @@ impl Folders {
         let noted;
         let hint = if let Some(why) = &target.review {
             why.as_str()
+        } else if item.later && target.unsure() {
+            "After the app quits. pnpm's store couldn't confirm every file."
         } else if item.later {
             "After the app quits. Approval lasts 24 hours."
         } else if self.beside(item) {

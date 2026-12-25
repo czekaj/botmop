@@ -716,6 +716,10 @@ fn an_entry_that_a_newer_botmop_wrote_stays_as_it_is() {
             assert!(e.contains("doesn't know") && e.contains(install), "{e}");
         }
         assert!(f.j.mark(0, Phase::Removed, f.now).is_err());
+        // Neither does a pause change it, nor a session in its worktree.
+        for tree in [None, Some(f.tree.id())] {
+            f.j.data.freeze(tree.as_deref());
+        }
         f.j.save().unwrap();
         assert_eq!(read(&f)["receipts"][0], entry, "{phase}");
         assert!(everything(&f.j.stage("R000001")) == aside, "{phase}");
@@ -2363,9 +2367,31 @@ fn a_file_that_the_pnpm_store_does_not_list_keeps_the_install() {
     let mut outputs = f.downloads().outputs.into_iter();
     let one = outputs.find(|o| o.path == Path::new(top)).unwrap();
     let target = one.target.unwrap();
-    let log = maintenance::clean(&mut f.j, &[target], Method::Permanent, 3, &Idle, f.now);
+    // Whoever approved it while the store could still confirm every file didn't
+    // agree to that. They can choose it again.
+    let mut before = target.clone();
+    before.note = None;
+    let again = "pnpm's store can't confirm every file any more. Choose it again to clean it";
+    let approved = std::slice::from_ref(&before);
+    let log = maintenance::clean(&mut f.j, approved, Method::Permanent, 3, &Idle, f.now).unwrap();
+    assert!(
+        log[0].starts_with("Held ") && log[0].ends_with(again),
+        "{log:?}"
+    );
+    let provider = Local {
+        merged: 0,
+        failed: AtomicBool::new(true),
+    };
     let said = "node_modules · pnpm's store couldn't confirm every file in node_modules";
-    assert!(log.unwrap()[0].ends_with(said));
+    // The same for one that waits for its apps, also in a later run.
+    for (one, said) in [(before, again), (target, said)] {
+        assert!(f.j.data.receipts.is_empty());
+        maintenance::queue(&mut f.j, vec![one], Method::Permanent, 3, f.now).unwrap();
+        f.j.data = journal::load(&f.j.dir).unwrap();
+        let log = maintenance::run(&mut f.j, &Idle, &provider, f.now).unwrap();
+        assert!(log[0].ends_with(said), "{log:?}");
+        assert!(f.j.data.queue.is_empty());
+    }
     assert_eq!(f.j.data.receipts[0].unsure, [PathBuf::from(top)]);
 }
 /// pnpm leaves the packages of earlier installs in place for a while, and

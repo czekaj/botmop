@@ -146,6 +146,7 @@ fn check_target(j: &mut Journal, target: &Target, p: &dyn Host, now: u64) -> Res
     let found = j.apart(|_| inventory::assess(t, &target.rel, target.kind, target.bytes))?;
     let (found, _) = found?;
     ensure!(found == *target, "target changed");
+    target.informed(&found)?;
     let a = check_idle(j, p, t, &target.path())?;
     no_chat_since(&a.chats, &t.path, &t.path, now)?;
     Ok(found)
@@ -469,6 +470,7 @@ pub fn queue(
         j.data.queue.retain(|x| x.target.path() != target.path());
         j.data.queue.push(Pending {
             method,
+            unsure: target.unsure(),
             target,
             days,
             created: now,
@@ -481,7 +483,8 @@ fn queued(j: &mut Journal, p: &dyn Host, now: u64, out: &mut Run) -> Result<()> 
     let log = &mut out.log;
     let mut ready: BTreeMap<(u64, Method), Vec<Pending>> = BTreeMap::new();
     let mut again = vec![];
-    for item in j.data.queue.clone() {
+    for mut item in j.data.queue.clone() {
+        item.target.note = item.unsure.then_some(crate::artifact::pnpm::UNSURE);
         let t = &item.target;
         let path = t.path();
         let waits = (item.created..item.created + DAY).contains(&now);
@@ -509,6 +512,7 @@ fn queued(j: &mut Journal, p: &dyn Host, now: u64, out: &mut Run) -> Result<()> 
                 .iter()
                 .find(|o| o.target.as_ref() == Some(t))
                 .context("folder changed since approval")?;
+            output.target.iter().try_for_each(|now| t.informed(now))?;
             Ok(output.reason.clone())
         };
         let found = j.apart(check)?;
@@ -2032,12 +2036,10 @@ pub fn discard(j: &mut Journal, id: &str, p: &dyn Host, now: u64) -> Result<()> 
         }
         // Another worktree in that place isn't the one that this was about.
         let there = r.in_place() || (r.output.is_some() && r.untouched(&j.dir));
-        let phase = if there {
-            Phase::Restored
-        } else {
-            Phase::Removed
+        return match there {
+            true => returned(j, i, now),
+            false => j.mark(i, Phase::Removed, now),
         };
-        return j.mark(i, phase, now);
     }
     if asked {
         j.save()?;
@@ -2255,14 +2257,17 @@ fn put_in_place(j: &mut Journal, i: usize, now: u64) -> Result<Came> {
         Ok(_) => Fate::Back,
         Err(e) => Fate::stays(e),
     });
-    let back = &mut j.data.receipts[i];
-    if !back.unsure.is_empty() && back.phase == Phase::Restored && r.phase != Phase::Restored {
-        // Only an install that went is still worth a note.
-        let (gone, again) = (lost(&r).0, back.remade.is_some());
-        back.unsure.retain(|rel| again || gone.contains(rel));
-        j.save()?;
-    }
     result
+}
+/// Note that something is back in its place.
+fn returned(j: &mut Journal, i: usize, now: u64) -> Result<()> {
+    let r = &mut j.data.receipts[i];
+    if !r.unsure.is_empty() {
+        // Only an install that went is still worth a note.
+        let (gone, again) = (lost(r).0, r.remade.is_some());
+        r.unsure.retain(|rel| again || gone.contains(rel));
+    }
+    j.mark(i, Phase::Restored, now)
 }
 fn recover(j: &mut Journal, i: usize, r: &Receipt, now: u64) -> Result<Came> {
     let id = &r.id;
@@ -2311,7 +2316,7 @@ fn recover(j: &mut Journal, i: usize, r: &Receipt, now: u64) -> Result<Came> {
         copies::renew(&j.dir, id, now)?;
     }
     if j.data.receipts[i].pending() {
-        j.mark(i, Phase::Restored, now)?;
+        returned(j, i, now)?;
     }
     Ok(Came::Now(files))
 }
@@ -2398,7 +2403,7 @@ fn bring_back(j: &mut Journal, i: usize, now: u64) -> Result<()> {
         if !unasked(&r) {
             j.data.pins.insert(r.tree.id());
         }
-        return j.mark(i, Phase::Restored, now);
+        return returned(j, i, now);
     }
     // Git may have made the worktree again before Botmop could note that.
     if r.output.is_none()
@@ -2623,5 +2628,5 @@ fn back(
         // long it takes until all of them are back or a person decides.
         return j.save();
     }
-    j.mark(i, Phase::Restored, now)
+    returned(j, i, now)
 }

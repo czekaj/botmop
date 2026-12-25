@@ -58,6 +58,12 @@ impl Target {
     pub fn unsure(&self) -> bool {
         self.note == Some(crate::artifact::pnpm::UNSURE)
     }
+    /// Whether someone who approved this knew as much as a later look `found`.
+    /// Its files are the same, but pnpm's store may be gone since.
+    pub fn informed(&self, found: &Self) -> Result<()> {
+        ensure!(self.unsure() || !found.unsure(), "store_changed");
+        Ok(())
+    }
     /// As versions up to 0.3.20 noted it, for digests that outlast an update.
     pub fn numbered(&self) -> Self {
         Self {
@@ -99,6 +105,9 @@ pub struct Pending {
     /// The Botmop that wrote this. Versions up to 0.3.20 didn't say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
+    /// Whoever approved it knew that pnpm's store couldn't confirm every file.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unsure: bool,
 }
 impl Pending {
     pub fn known(&self) -> Result<()> {
@@ -657,7 +666,8 @@ impl State {
         self.queue
             .retain(|p| tree.is_some_and(|id| id != p.target.tree.id()));
         for r in &mut self.receipts {
-            if r.phase == Phase::Staged && tree.is_none_or(|id| id == r.tree.id()) {
+            let ours = r.phase == Phase::Staged && r.known().is_ok();
+            if ours && tree.is_none_or(|id| id == r.tree.id()) {
                 r.phase = Phase::Held;
             }
         }
