@@ -68,8 +68,11 @@ pub struct Facts {
     pub last: Option<Check>,
     pub job: Option<Job>,
     pub trouble: Option<String>,
-    /// Until when Botmop keeps the local files of a removed worktree.
-    pub until: BTreeMap<String, u64>,
+    /// Until when Botmop keeps the local files of a removed worktree. Without
+    /// a time, it keeps them until a person decides.
+    pub until: BTreeMap<String, Option<u64>>,
+    /// The cleanups whose worktree is back without all of its local files.
+    pub partly: BTreeSet<String>,
     pub now: u64,
     pub awake: Awake,
     /// Another Botmop command is at work.
@@ -104,13 +107,17 @@ impl Facts {
             });
         }
         let job = Job::load(&w.dir);
+        let until = |c: &copies::Saved| (!c.undecided()).then_some(c.at + days * DAY);
+        let partly = state.receipts.iter();
+        let partly = partly.filter(|r| copies::partly_back(&w.dir, r));
         Ok(Self {
             trouble: w.system.health(&state, &w.dir, now),
             running: state.auto.is_some() && journal::busy(&w.dir),
+            until: kept.map(|(id, c)| (id, until(&c))).collect(),
+            partly: partly.map(|r| r.id.clone()).collect(),
             state,
             last,
             job,
-            until: kept.map(|(id, c)| (id, c.at + days * DAY)).collect(),
             now,
             awake: w.host.awake(now),
             stamp,
@@ -123,7 +130,16 @@ impl Facts {
     /// The worktrees that are in their undo hour, newest first.
     pub fn aside(&self) -> Vec<&Receipt> {
         let all = self.state.receipts.iter().rev();
-        all.filter(|r| r.auto() && r.pending()).collect()
+        let back = |r: &Receipt| self.partly.contains(&r.id);
+        all.filter(|r| r.auto() && r.pending() && !back(r))
+            .collect()
+    }
+    /// The ones that are back in their folder without all of their local files,
+    /// newest first.
+    pub fn partly_back(&self) -> Vec<&Receipt> {
+        let all = self.state.receipts.iter().rev();
+        all.filter(|r| r.auto() && self.partly.contains(&r.id))
+            .collect()
     }
     /// The ones that automatic cleanup removed, newest first.
     pub fn removed(&self) -> Vec<&Receipt> {
@@ -223,6 +239,7 @@ pub fn brief(code: &str, text: &str) -> (String, &'static str) {
         "kept" => ("Kept by you".into(), "Kept"),
         "locked" => (said(), "Kept"),
         "sensitive_file" => ("Has a .env file, a key or a database".into(), "Local data"),
+        "partly_back" => (said(), "Files missing"),
         _ => (said(), "Other"),
     }
 }
@@ -575,7 +592,8 @@ pub fn turn_off(w: &World) -> Result<Off> {
     };
     let aside = |j: &Journal| {
         let all = j.data.receipts.iter();
-        all.filter(|r| r.auto() && r.pending()).count()
+        let all = all.filter(|r| r.auto() && r.pending());
+        all.filter(|r| !copies::partly_back(&j.dir, r)).count()
     };
     let before = aside(&j);
     let cron = Job::load(&w.dir).filter(|job| job.kind == Kind::Cron);
@@ -645,6 +663,17 @@ pub fn set_aside(facts: &Facts, aside: &[&Receipt]) -> String {
     let size: u64 = aside.iter().filter_map(|r| r.bytes).sum();
     let (all, when) = (worktrees(aside.len()), deletion(facts, aside));
     format!("Set aside {all} · {}. {when}", bytes(size))
+}
+/// What is missing from the ones that came back in part.
+pub fn incomplete(back: &[&Receipt]) -> Option<String> {
+    match back {
+        [] => None,
+        [_] => Some("1 worktree is back, but not all of its local files are.".into()),
+        many => Some(format!(
+            "{} are back, but not all of their local files are.",
+            worktrees(many.len())
+        )),
+    }
 }
 /// Until when these can come back.
 pub fn deletion(facts: &Facts, aside: &[&Receipt]) -> String {

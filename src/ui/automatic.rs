@@ -344,9 +344,11 @@ impl Automatic {
         }
         let new: Vec<_> = self.items(rows).into_iter().filter(|p| p.new).collect();
         let more = match &new[..] {
-            [] => match self.facts.aside().len() {
-                0 => String::new(),
-                n => format!("{} set aside", worktrees(n)),
+            [] => match (self.facts.aside().len(), self.facts.partly_back().len()) {
+                (0, 0) => String::new(),
+                (0, 1) => "1 worktree misses local files".into(),
+                (0, n) => format!("{n} worktrees miss local files"),
+                (n, _) => format!("{} set aside", worktrees(n)),
             },
             [one] => format!("{} isn't in it yet", project(&one.repo)),
             many => format!("{} projects aren't in it yet", many.len()),
@@ -1553,6 +1555,10 @@ impl On {
             let text = "Automatic cleanup is on. Nothing to remove right now.";
             say(f, &mut y, text.into(), t.title);
         }
+        if let Some(text) = automatic::incomplete(&facts.partly_back()) {
+            let text = text + " botmop status names the commands.";
+            say(f, &mut y, text, t.wait);
+        }
         if let Some(text) = &self.note {
             say(f, &mut y, safe(text), t.wait);
         }
@@ -1694,7 +1700,9 @@ fn gone(
             _ if !wide => String::new(),
             (Some(at), _) => format!("  goes at {}", clock::local(at).time()),
             (None, _) if r.pending() => "  goes at next run".into(),
-            (_, Some(until)) => format!("  files until {}", clock::local(*until).date()),
+            (_, Some(Some(until))) => format!("  files until {}", clock::local(*until).date()),
+            // Nobody has decided about these.
+            (_, Some(None)) => "  files stay".into(),
             _ => String::new(),
         };
         Line::from(vec![
@@ -1756,6 +1764,9 @@ fn off(f: &mut Frame, area: Rect, t: Theme, facts: &Facts) {
         0 => {}
         1 => text += " 1 worktree set aside goes back.",
         n => text += &format!(" {n} worktrees set aside go back."),
+    }
+    if let Some(more) = automatic::incomplete(&facts.partly_back()) {
+        text += &format!(" {more} Botmop tries once more to put them back.");
     }
     let (text, height) = wrapped(text, Style::default(), area.width);
     let body = inside(area, 4, 2);

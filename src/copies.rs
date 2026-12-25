@@ -94,7 +94,7 @@ impl Folders {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Saved {
     /// When it was made, or when a restore last began to use it. `UNDECIDED` from
-    /// when a rule puts the worktree back by itself until a person restores or
+    /// when Botmop puts the worktree back by itself until a person restores or
     /// discards it.
     pub at: u64,
     /// Tells the worktree apart from any other, also after it moved.
@@ -204,6 +204,12 @@ pub fn of(dir: &Path, r: &Receipt) -> Result<Option<Saved>> {
 /// once they're all back, so one that is there or can't be read says so.
 pub fn unfinished(dir: &Path, r: &Receipt) -> bool {
     r.phase == Phase::Restored && !matches!(of(dir, r), Ok(None))
+}
+/// Whether a scheduled cleanup put a worktree back without all of its local
+/// files. It stays open, and keeps the worktree and the copy, until they're all
+/// back or a person decides.
+pub fn partly_back(dir: &Path, r: &Receipt) -> bool {
+    r.partly_back() && !matches!(of(dir, r), Ok(None))
 }
 /// The copies, each by its receipt's ID.
 #[derive(Default)]

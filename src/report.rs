@@ -179,7 +179,7 @@ fn count(n: usize, one: &str, many: &str) -> String {
 pub fn changes(before: &Before, state: &State) -> String {
     let (mut cleaned, mut trashed, mut retired) = (vec![], vec![], vec![]);
     let (mut staged, mut held) = (vec![], vec![]);
-    let (mut freed, mut waiting) = (vec![], vec![]);
+    let (mut freed, mut waiting, mut partly) = (vec![], vec![], vec![]);
     for r in &state.receipts {
         if before.get(&r.id) == Some(&r.phase) {
             continue;
@@ -200,6 +200,9 @@ pub fn changes(before: &Before, state: &State) -> String {
                 let unsure = crate::maintenance::unconfirmed(&r.unsure).map(|s| safe(&s));
                 let unsure = unsure.map_or(String::new(), |s| format!(" · {s}"));
                 staged.push(format!("{line}{unsure} · `botmop restore {}`", r.id));
+            }
+            _ if r.partly_back() => {
+                partly.push(format!("{line} · `botmop restore {}`", r.id));
             }
             Phase::Intent | Phase::Held | Phase::Removing => held.push(line),
             Phase::Restored => {}
@@ -235,6 +238,13 @@ pub fn changes(before: &Before, state: &State) -> String {
                 count(retired.len(), "merged worktree", "merged worktrees")
             ),
             retired,
+        ),
+        (
+            format!(
+                "**Botmop put back {} without all of its files** · see `botmop status`",
+                count(partly.len(), "worktree", "worktrees")
+            ),
+            partly,
         ),
         (
             format!(

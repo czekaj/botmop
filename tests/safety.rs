@@ -13146,20 +13146,21 @@ fn a_put_back_that_stops_partway_is_finished_by_a_later_check() {
         stopped += 1;
         let two = f.tree.path.join("two.log");
         assert!(run.log[0].contains("but not all"), "{at}: {run:?}");
-        assert!(r.phase == Phase::Restored && !two.exists(), "{at}: {run:?}");
+        assert!(r.phase == Phase::Removing && !two.exists(), "{at}: {run:?}");
         assert!(f.tree.path.join("one.log").is_file() && f.j.data.pins.is_empty());
 
         agents.stops();
         let run = hourly(&mut f, &agents, &hub, 2);
         assert!(run.log[0].contains("but not all"), "{at}: {run:?}");
         // Nothing takes it again meanwhile.
-        assert_eq!(waits(&run).0, "put_back", "{at}");
+        assert_eq!(waits(&run).0, "partly_back", "{at}");
 
         fs::write(&copy, "passed").unwrap();
         let run = hourly(&mut f, &agents, &hub, 3);
         assert!(run.log[0].contains("Put back"), "{at}: {run:?}");
         assert_eq!(fs::read_to_string(two).unwrap(), "passed");
         assert!(!copy.exists() && f.j.data.receipts.len() == 1);
+        assert!(f.j.data.receipts[0].phase == Phase::Restored, "{at}");
     }
     assert!(stopped > 0);
 }
@@ -14273,6 +14274,132 @@ fn a_check_that_dies_as_it_puts_a_worktree_back_is_finished_by_the_next() {
     assert!(r.phase == Phase::Restored && !copies::unfinished(&dir, r));
     // Nobody asked to keep it.
     assert!(j.data.pins.is_empty());
+}
+/// Someone's file is in the way of a copied one when such a worktree is back. The
+/// setting leaves the cleanup open. That keeps the worktree, and the copy past
+/// its time limit, until the file is gone or a person decides.
+#[test]
+fn the_setting_keeps_a_copy_until_someone_decides_about_a_file_in_the_way() {
+    for case in ["goes", "restores", "closes", "deletes"] {
+        let (mut f, hub, agents) = one_with_reports();
+        let mut j = f.command_journal();
+        j.data = f.j.data.clone();
+        f.j = j;
+        hourly(&mut f, &agents, &hub, 0);
+        let (dir, place) = (f.j.dir.clone(), f.tree.path.clone());
+        let (staged, now) = (f.j.stage("R000001"), f.now + HOUR);
+        let (local, mine) = ("run-9.log", place.join("run-9.log"));
+        // A chat goes on there after the copied files went, and another folder
+        // is in its place.
+        let chat = AgentRecords {
+            dir: agents.dir.clone(),
+            ..agents_again(&dir)
+        };
+        let begins = || {
+            if staged.exists() && !staged.join(local).exists() && !place.exists() {
+                fs::create_dir(&place).unwrap();
+                chat.runs(&place, "new", now);
+            }
+        };
+        let run = hourly(&mut f, &Each(agents, &begins), &hub, 1);
+        let log = run.log.join("\n");
+        assert!(log.contains("R000001  Stopped partway · "), "{case}: {log}");
+        // It's back before Botmop can note that.
+        chat.stops();
+        fs::remove_dir(&place).unwrap();
+        let [from, to] = [&staged, &place].map(|p| p.to_str().unwrap());
+        git(&f.tree.repo, &["worktree", "move", from, to]);
+        assert!(!mine.exists());
+        fs::write(&mine, "someone's").unwrap();
+        age(&mine);
+
+        // Two checks in a row could take it, and a year goes by.
+        let year = 365 * 24;
+        for hour in [2, 3, 30, 31, 40 * 24, 40 * 24 + 1, year - 1, year] {
+            let run = hourly(&mut f, &chat, &hub, hour);
+            let log = run.log.join("\n");
+            assert!(log.contains("R000001  Stopped partway · "), "{hour}: {log}");
+            assert!(
+                log.contains("1 local files there are different"),
+                "{hour}: {log}"
+            );
+            let why = ("partly_back", "Back without all of its files");
+            assert_eq!(waits(&run), why, "{hour}");
+        }
+        let phase = |f: &Fixture| f.j.data.receipts[0].phase.clone();
+        assert!(f.j.data.receipts.len() == 1 && phase(&f) == Phase::Removing);
+        assert!(f.j.data.pins.is_empty() && !staged.exists());
+        for n in (0..20).filter(|n| *n != 9) {
+            let text = fs::read_to_string(place.join(format!("run-{n}.log")));
+            assert_eq!(text.unwrap(), format!("passed {n}"));
+        }
+        assert_eq!(fs::read_to_string(&mine).unwrap(), "someone's");
+        let copy = copies::folder(&dir, "R000001");
+        let kept = || fs::read_to_string(copy.join("files").join(local)).unwrap();
+        let saved = || copies::load(&dir, "R000001").unwrap().unwrap();
+        assert!(kept() == "passed 9" && saved().undecided());
+        let status = |f: &Fixture| {
+            let out = botmop(f, &["status"]).output().unwrap();
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let said = status(&f);
+        for text in [
+            "1 worktree is back, but not all of its local files are.",
+            "  app / agent/done   botmop restore R000001",
+            "The worktree is back in its folder, but not all of its local files are",
+            "Put back the rest with botmop restore R000001",
+            "If you don't need the rest, close this with botmop discard R000001",
+        ] {
+            assert!(said.contains(text), "{text}: {said}");
+        }
+        let aside = |said: &str| said.to_lowercase().contains("set aside");
+        assert!(!aside(&said) && !said.contains("Staged"), "{said}");
+
+        let later = f.now + (year + 1) * HOUR;
+        match case {
+            "goes" => {
+                // The next check finishes once that file is out of the way.
+                fs::remove_file(&mine).unwrap();
+                let run = hourly(&mut f, &chat, &hub, year + 1);
+                assert!(run.log[0].contains("R000001  Put back "), "{run:?}");
+                assert!(phase(&f) == Phase::Restored && is_back(&place, 20));
+                assert!(f.j.data.pins.is_empty() && !copy.exists());
+                assert_eq!(waits(&run).0, "put_back");
+                // Then the setting decides about it again.
+                hourly(&mut f, &chat, &hub, year + 2);
+                assert_eq!(f.j.data.receipts[1].phase, Phase::Staged);
+                continue;
+            }
+            "restores" => {
+                let e = maintenance::restore(&mut f.j, "R000001", later).unwrap_err();
+                assert!(format!("{e:#}").contains("are different"), "{e:#}");
+            }
+            "closes" => {
+                maintenance::discard(&mut f.j, "R000001", &Idle, later).unwrap();
+            }
+            _ => {
+                // Nobody has decided about the copy yet.
+                git(&f.tree.repo, &["worktree", "remove", "--force", to]);
+                f.j.data = journal::load(&dir).unwrap();
+                assert_eq!(phase(&f), Phase::Removed);
+                hourly(&mut f, &chat, &hub, 2 * year);
+                assert!(kept() == "passed 9" && saved().undecided());
+                let said = status(&f);
+                assert!(said.contains("kept until you decide"), "{said}");
+                let later = f.now + 2 * year * HOUR;
+                maintenance::restore(&mut f.j, "R000001", later).unwrap();
+                assert!(is_back(&place, 20) && !copy.exists());
+                continue;
+            }
+        }
+        // From then on the copy has its usual time.
+        assert!(phase(&f) == Phase::Restored && !saved().undecided());
+        assert_eq!(fs::read_to_string(&mine).unwrap(), "someone's");
+        hourly(&mut f, &chat, &hub, year + 29 * 24);
+        assert_eq!(kept(), "passed 9");
+        hourly(&mut f, &chat, &hub, year + 32 * 24);
+        assert!(!copy.exists(), "{case}");
+    }
 }
 const CACHE: &str = "node_modules/.vitest-cache";
 /// A worktree with a build that is in the Trash and a cache of so many files.

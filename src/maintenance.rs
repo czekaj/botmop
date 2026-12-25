@@ -496,8 +496,9 @@ fn queued(j: &mut Journal, p: &dyn Host, now: u64, out: &mut Run) -> Result<()> 
         let check = |state: &State| -> Result<String> {
             ensure!(now >= item.created && now - item.created < DAY, "expired");
             ensure!(t.tree.refresh()? == t.tree, "worktree changed");
-            // Another folder of this worktree waits for someone to look at it.
-            if let Some(code @ "staged") = state.held(&t.tree) {
+            // Another folder of this worktree waits for someone to look at it,
+            // or the worktree isn't back in full.
+            if let Some(code @ ("staged" | "partly_back")) = state.held(&t.tree) {
                 return Ok(code.into());
             }
             let opts = Options {
@@ -523,7 +524,9 @@ fn queued(j: &mut Journal, p: &dyn Host, now: u64, out: &mut Run) -> Result<()> 
             continue;
         }
         match found {
-            Ok(reason) if ["app_open", "staged"].contains(&reason.as_str()) => again.push(item),
+            Ok(reason) if ["app_open", "staged", "partly_back"].contains(&reason.as_str()) => {
+                again.push(item)
+            }
             Ok(reason) if reason == "ready" => ready
                 .entry((item.days, item.method))
                 .or_default()
@@ -1031,6 +1034,7 @@ fn landed(dir: &Path, r: &Receipt, e: &anyhow::Error) -> Fate {
     let asked = e.to_string() == BROUGHT_BACK;
     match r.phase {
         Phase::Staged => Fate::Aside,
+        _ if copies::partly_back(dir, r) => Fate::stays(e),
         _ if r.pending() => Fate::Held,
         // Someone wanted it back, but not all of its local files are there.
         _ if asked && copies::unfinished(dir, r) => Fate::Held,
@@ -1996,10 +2000,10 @@ fn unasked(r: &Receipt) -> bool {
     let grant = r.retirement.as_ref().and_then(|r| r.grant.as_ref());
     r.pending() && !r.wanted && grant.is_some()
 }
-/// From when the time limit of its copy counts. While a rule puts a worktree
+/// From when the time limit of its copy counts. While Botmop puts a worktree
 /// back by itself, nobody has decided about the local files.
 fn counts_from(r: &Receipt, now: u64) -> u64 {
-    match unasked(r) && !r.auto() {
+    match unasked(r) {
         true => copies::UNDECIDED,
         false => now,
     }
@@ -2716,7 +2720,7 @@ fn back(
     }
     let same = t.root_id == removed.root_id && t.admin_id == removed.admin_id;
     j.data.receipts[i].remade = (!same).then(|| (t.root_id.clone(), t.admin_id.clone()));
-    if alone && kept.is_some() && !j.data.receipts[i].auto() {
+    if alone && kept.is_some() {
         // Nobody knows about this one yet, and only this worktree may get the
         // files. An open cleanup keeps both the worktree and the copy, however
         // long it takes until all of them are back or a person decides.

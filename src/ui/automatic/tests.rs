@@ -617,8 +617,76 @@ fn turning_off_names_local_files_that_did_not_come_back() {
     fs::remove_dir_all(copies::folder(&j.dir, &r.id).join("files")).unwrap();
     drop(j);
     s.press("xy");
-    s.shows(&["is off, but not everything went back", "botmop restore"]);
+    s.shows(&["is off, but not everything went back"]);
+    s.says("Run botmop restore R000001 again to finish");
     assert!(!s.ui.on() && checkout.join("page.txt").is_file());
+}
+
+/// One that waits for a decision about a file is neither set aside nor gone.
+#[test]
+fn one_that_is_back_without_a_local_file_says_so() {
+    let mut s = Sample::new();
+    let checkout = s.path("atlas", "checkout");
+    fs::write(checkout.join("test.log"), "passed").unwrap();
+    s.at(4 * DAY + HOUR);
+    s.turn_on();
+    s.computer.cut_off();
+    // It stays like that, however many checks there are.
+    for _ in 0..3 {
+        s.hourly();
+    }
+    let back = "1 worktree is back, but not all of its local files are.";
+    s.says(&format!("{back} botmop status names the commands."));
+    s.shows(&["atlas / claude/checkout", "Back without all of its files"]);
+    let waiting = &s.ui.facts.last.as_ref().unwrap().waiting;
+    assert!(summary(waiting).contains("Files missing 1"));
+    let aside = ["et aside", "at next run", "Staged", "u undo", "go back yet"];
+    s.hides(&aside);
+    let rows = s.rows();
+    let more = "1 worktree misses local files";
+    assert!(matches!(s.ui.banner(&rows), Banner::On(text) if text == more));
+    for (w, h) in [(40, 12), (62, 14), (120, 40)] {
+        s.screen(w, h);
+    }
+    s.press("x");
+    s.says(&format!("{back} Botmop tries once more to put them back."));
+    s.hides(&["goes back", "et aside"]);
+    s.press("y");
+    s.shows(&["is off, but not everything went back"]);
+    s.says("Run botmop restore R000001 again to finish");
+    s.hides(&aside);
+    let mine = || fs::read_to_string(checkout.join("test.log")).unwrap();
+    assert!(!s.ui.on() && mine() == "someone's");
+    // It's still open, so turning the setting on again goes on with it.
+    fs::remove_file(checkout.join("test.log")).unwrap();
+    s.reopen();
+    s.turn_on();
+    s.hourly();
+    assert_eq!(s.state().receipts[0].phase, Phase::Restored);
+    assert_eq!(mine(), "passed");
+}
+
+/// Someone deletes that worktree before they decide about the file.
+#[test]
+fn a_copy_that_waits_for_a_decision_has_no_date() {
+    let mut s = Sample::new();
+    let checkout = s.path("atlas", "checkout");
+    fs::write(checkout.join("test.log"), "passed").unwrap();
+    s.at(4 * DAY + HOUR);
+    s.turn_on();
+    s.computer.cut_off();
+    s.hourly();
+    let repo = s.root.join("dev/atlas");
+    let remove = ["worktree", "remove", "--force", checkout.to_str().unwrap()];
+    s.git(&repo, &remove);
+    s.later(90 * DAY);
+    s.hourly();
+    s.shows(&["Removed      1 worktree", "files stay"]);
+    s.hides(&["files until", "not all of its local files"]);
+    s.press("u");
+    s.shows(&["Brought back atlas / claude/checkout"]);
+    let text = fs::read_to_string(checkout.join("test.log")).unwrap();
+    assert_eq!(text, "passed");
 }
 
 #[test]
