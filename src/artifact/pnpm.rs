@@ -25,7 +25,6 @@ use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    os::unix::fs::MetadataExt,
     path::{Component, Path, PathBuf},
 };
 
@@ -143,8 +142,9 @@ impl Install {
         );
         // pnpm writes its record and the copy of the lockfile as the install
         // ends. It writes nothing else after them.
-        let end = written(&modules.join(".modules.yaml"))?;
-        let end = end.max(written(&modules.join(".pnpm/lock.yaml"))?);
+        let written = |file| modules.join(file).symlink_metadata();
+        let end = disk::written(&written(".modules.yaml")?);
+        let end = end.max(disk::written(&written(".pnpm/lock.yaml")?));
         let caches = caches(t, pkg, root, meta, m)?;
         for e in m.entries.iter().skip(1) {
             let cached = || caches.iter().any(|dir| e.relative.starts_with(dir));
@@ -221,20 +221,12 @@ impl Install {
                 _ => None,
             };
             let timed = known.context("unknown_package")?;
-            // Many files share the install's last second, so a file from
-            // that second is compared to the nanosecond.
-            let later = e.mtime > end.0 || e.mtime == end.0 && written(&place)? > end;
-            ensure!(!timed || !later, "later_writes");
+            ensure!(!timed || e.mtime <= end, "later_writes");
         }
         Ok(())
     }
 }
 
-/// When a file was last written, to the nanosecond.
-pub(super) fn written(path: &Path) -> Result<(i64, i64)> {
-    let m = path.symlink_metadata()?;
-    Ok((m.mtime(), m.mtime_nsec()))
-}
 /// A store's folder for one version of its layout, such as `v11`.
 fn numbered(name: &str) -> bool {
     name.strip_prefix('v')

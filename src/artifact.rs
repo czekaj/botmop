@@ -1,7 +1,7 @@
 //! A path is a hint for discovery. Every candidate also needs repository
 //! evidence. A layout we can’t verify needs a separate choice in the browser.
 use crate::{
-    disk::{self, Entry, Manifest},
+    disk::{self, Entry, Manifest, Time},
     git::{self, Tree},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -397,7 +397,7 @@ fn originals<'a>(
     root: &Path,
     m: &'a Manifest,
     mut unknown: Vec<&'a Entry>,
-    run: Option<(i64, i64)>,
+    run: Option<(Time, Time)>,
 ) -> Result<Vec<&'a Entry>> {
     // Index the tracked files by their path below a `public` folder. A build
     // can hold a hundred thousand pages, too many to compare with each file.
@@ -612,6 +612,10 @@ fn vite_hash(stem: &str) -> Option<bool> {
 
 /// The longest pause between two writes of one build run, in seconds.
 const PAUSE: i64 = 60;
+/// The end of such a pause after this write.
+fn paused((seconds, nanoseconds): Time) -> Time {
+    (seconds.saturating_add(PAUSE), nanoseconds)
+}
 /// When the build run that wrote `record` began and ended: the stretch of
 /// writes around it with no pause longer than a minute. A build's own plugins
 /// and the steps after it keep writing once its record is on disk, so the
@@ -620,19 +624,19 @@ const PAUSE: i64 = 60;
 /// Only a file that was written is such a write. A folder's time also changes
 /// when a file in it is removed or renamed, which says nothing of a build
 /// still writing, so it can't join a later file to the run.
-fn run(m: &Manifest, record: i64) -> (i64, i64) {
+fn run(m: &Manifest, record: Time) -> (Time, Time) {
     let written = m.entries.iter().filter(|e| !e.directory);
-    let mut times: Vec<i64> = written.map(|e| e.mtime).collect();
+    let mut times: Vec<Time> = written.map(|e| e.mtime).collect();
     times.sort_unstable();
     let (mut start, mut end) = (record, record);
     for &time in times.iter().filter(|&&time| time > record) {
-        if time - end > PAUSE {
+        if time > paused(end) {
             break;
         }
         end = time;
     }
     for &time in times.iter().rev().filter(|&&time| time < record) {
-        if start - time > PAUSE {
+        if start > paused(time) {
             break;
         }
         start = time;
@@ -642,7 +646,7 @@ fn run(m: &Manifest, record: i64) -> (i64, i64) {
 /// Vite's own list of what a build wrote, kept when `build.manifest` is on.
 /// Returns when it was written, if every file it names is in the folder: each
 /// chunk's own file, its styles and the other files it loads.
-fn vite_record(root: &Path, m: &Manifest) -> Option<i64> {
+fn vite_record(root: &Path, m: &Manifest) -> Option<Time> {
     let at = Path::new(".vite/manifest.json");
     let file = |e: &&Entry| !e.directory && e.link.is_none();
     let entry = m.entries.iter().filter(file).find(|e| e.relative == at)?;
@@ -665,7 +669,7 @@ fn vite_record(root: &Path, m: &Manifest) -> Option<i64> {
 
 /// The files that need another explanation, and the build run that Vite's own
 /// list places them in, when the folder holds that list.
-type Unexplained<'a> = (Vec<&'a Entry>, Option<(i64, i64)>);
+type Unexplained<'a> = (Vec<&'a Entry>, Option<(Time, Time)>);
 /// Sort a Vite build's files into the ones its layout explains and the rest.
 fn vite_site<'a>(
     root: &Path,
@@ -752,7 +756,7 @@ fn vite_site<'a>(
     // part of the run, though it doesn't keep the run going.
     let run = vite_record(root, m).map(|record| run(m, record));
     if let Some(end) = run.map(|(_, end)| end).or(completed) {
-        let tidied = |e: &Entry| e.directory && run.is_some() && e.mtime - end <= PAUSE;
+        let tidied = |e: &Entry| e.directory && run.is_some() && e.mtime <= paused(end);
         let later = |e: &Entry| e.mtime > end && !tidied(e);
         ensure!(!m.entries.iter().any(later), "later_writes");
     }
@@ -774,7 +778,7 @@ fn vitepress_site<'a>(
     let shell = String::from_utf8(disk::read(&root.join("404.html"), 16 * 1024 * 1024)?)?;
     let mut bundle = false;
     let mut unknown = vec![];
-    let mut end = 0;
+    let mut end = (0, 0);
     for e in m.entries.iter().skip(1) {
         let p = e.relative.to_str().unwrap();
         let name = e.relative.file_name().unwrap().to_str().unwrap();
@@ -1120,10 +1124,7 @@ fn npm(t: &Tree, pkg: &Path, root: &Path, meta: &Value, m: &Manifest) -> Result<
         if sample(e) {
             let package = Path::new("node_modules").join(e.relative.parent().unwrap());
             ensure!(listed(&package), "sensitive_file");
-            // Several files share the install's last second.
-            let record = pnpm::written(&root.join(".package-lock.json"))?;
-            let written = pnpm::written(&root.join(&e.relative))?;
-            ensure!(written <= record, "later_writes");
+            ensure!(e.mtime <= end, "later_writes");
         }
         if e.directory || caches.iter().any(|dir| e.relative.starts_with(dir)) {
             continue;

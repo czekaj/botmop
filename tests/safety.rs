@@ -458,6 +458,27 @@ fn swapped(checkout: &Path, file: &str) -> String {
     folder.set_modified(time).unwrap();
     written
 }
+/// Check a folder with one of its files dated around `last`, the last file
+/// that its tool wrote. The same moment is fine, also on a disk that keeps
+/// whole seconds only. A nanosecond later is not.
+fn around_the_end(file: &Path, last: &Path, reason: &dyn Fn() -> String) {
+    let time = |path: &Path| path.metadata().unwrap().modified().unwrap();
+    // The owner can set a file's time without opening it for writing.
+    let set = |path, at| fs::File::open(path).unwrap().set_modified(at).unwrap();
+    let (before, end) = (time(file), time(last));
+    let since = end.duration_since(std::time::UNIX_EPOCH).unwrap();
+    let whole = end - Duration::from_nanos(since.subsec_nanos().into());
+    set(file, end + Duration::from_nanos(1));
+    assert_eq!(reason(), "later_writes", "{}", file.display());
+    set(file, end);
+    assert_eq!(reason(), "ready", "{}", file.display());
+    set(last, whole + Duration::from_secs(1));
+    set(file, whole + Duration::from_secs(1));
+    assert_eq!(reason(), "ready", "{}", file.display());
+    set(last, end);
+    set(file, before);
+    assert_eq!(reason(), "ready", "{}", file.display());
+}
 /// Make every file in a folder look old.
 fn age_all(dir: &Path) {
     for entry in fs::read_dir(dir).unwrap() {
@@ -1067,6 +1088,8 @@ fn npm_accepts_its_own_links_and_caches_but_nothing_else() {
         "unsafe_entry"
     );
     assert_eq!(reason(), "ready");
+
+    around_the_end(&program, &root.join(".package-lock.json"), &reason);
 
     // A second name for the same file is fine only inside node_modules.
     fs::hard_link(&program, root.join("demo/bin/copy.js")).unwrap();
@@ -2504,6 +2527,8 @@ fn real_offline_app_builds_are_cleaned_but_handwritten_workers_are_not() {
     );
 
     let page = f.tree.path.join("dist/index.html");
+    let last = f.tree.path.join("dist/sw.js");
+    around_the_end(&page, &last, &|| f.reason("dist"));
     fs::write(&page, read("dist/index.html")).unwrap();
     assert_eq!(f.reason("dist"), "later_writes");
     let extra = f.put("dist/extra/notes.txt", "extra");
@@ -2576,6 +2601,8 @@ fn real_vitepress_output_is_cleaned_without_touching_the_source() {
         );
     }
     let copy = f.tree.path.join(dist).join("humans.txt");
+    let last = f.tree.path.join(dist).join("hashmap.json");
+    around_the_end(&copy, &last, &|| f.reason(dist));
     fs::write(&copy, fs::read(&copy).unwrap()).unwrap();
     assert_eq!(f.reason(dist), "later_writes");
     age(&copy);
@@ -3492,6 +3519,10 @@ fn swift_build_folder_stays_when_a_file_in_it_is_not_from_swiftpm() {
     assert_eq!(f.reason(".build"), "later_writes");
     fs::remove_file(late).unwrap();
     assert_eq!(f.reason(".build"), "ready");
+    let marker = build.join("CACHEDIR.TAG");
+    fs::write(&marker, fs::read(&marker).unwrap()).unwrap();
+    let state = build.join("workspace-state.json");
+    around_the_end(&state, &marker, &|| f.reason(".build"));
 
     // What someone commits or stashes inside a dependency is stored in that
     // checkout alone, and stays there once the files are back as they were
@@ -3501,7 +3532,6 @@ fn swift_build_folder_stays_when_a_file_in_it_is_not_from_swiftpm() {
     fs::write(&work, "local work").unwrap();
     git(&checkout, &["hash-object", "-w", work.to_str().unwrap()]);
     assert_eq!(f.reason(".build"), "later_writes");
-    let marker = build.join("CACHEDIR.TAG");
     fs::write(&marker, fs::read(&marker).unwrap()).unwrap();
     assert_eq!(f.reason(".build"), "changed_checkout");
 }
@@ -7874,7 +7904,12 @@ fn a_build_folder_is_trusted_when_one_build_run_wrote_all_of_it() {
     dated(&rules, written, 90);
     assert_eq!(f.reason("dist"), "ready");
 
-    // A change a minute after the last write is not the build's.
+    // A change more than a minute after the last write is not the build's,
+    // not even by a nanosecond.
+    dated(&rules, written, 100);
+    assert_eq!(f.reason("dist"), "ready");
+    dated(&rules, written + Duration::from_nanos(1), 100);
+    assert_eq!(f.reason("dist"), "later_writes");
     dated(&rules, written, 101);
     assert_eq!(f.reason("dist"), "later_writes");
     // Removing a file changes only its folder's time. That is no write, so
@@ -7993,15 +8028,12 @@ fn one_build_run_excuses_neither_an_edited_copy_nor_a_later_run() {
     assert_eq!(f.reason("dist"), "ready");
 
     // Without Vite's list no run is known. The other record is then the
-    // build's last write, and a change a second later is a later write.
+    // build's last write, and any change after it is a later write.
     fs::remove_dir_all(f.tree.path.join("dist/.vite")).unwrap();
     assert_eq!(f.reason("dist"), "unexpected_build_entry");
     fs::remove_file(plugin).unwrap();
     assert_eq!(f.reason("dist"), "ready");
-    dated(&copy, written, 31);
-    assert_eq!(f.reason("dist"), "later_writes");
-    dated(&copy, written, 30);
-    assert_eq!(f.reason("dist"), "ready");
+    around_the_end(&copy, &pages, &|| f.reason("dist"));
 }
 #[test]
 fn a_cache_is_accepted_when_a_package_below_it_lists_the_tool() {

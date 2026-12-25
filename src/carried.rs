@@ -45,7 +45,7 @@ fn recorded(mut found: Manifest) -> Result<Manifest> {
     let seen: Vec<_> = found
         .entries
         .iter()
-        .map(|e| (&e.relative, &e.identity, e.mtime, &e.link, &e.digest))
+        .map(|e| (&e.relative, &e.identity, e.mtime.0, &e.link, &e.digest))
         .collect();
     found.digest = crate::id(&serde_json::to_vec(&seen)?);
     Ok(found)
@@ -104,7 +104,7 @@ pub fn ignored(
                 directory: m.is_dir(),
                 link,
                 shared: false,
-                mtime: m.mtime(),
+                mtime: disk::written(&m),
                 digest: String::new(),
                 identity: (&m).into(),
             });
@@ -168,7 +168,7 @@ fn entry(t: &Tree, rel: &Path) -> Option<Entry> {
         directory: m.is_dir(),
         link,
         shared: false,
-        mtime: m.mtime(),
+        mtime: disk::written(&m),
         identity: (&m).into(),
         digest,
     })

@@ -47,10 +47,18 @@ pub struct Stamp {
 impl From<&Metadata> for Stamp {
     fn from(m: &Metadata) -> Self {
         Self {
-            mtime: (m.mtime(), m.mtime_nsec()),
+            mtime: written(m),
             ctime: (m.ctime(), m.ctime_nsec()),
         }
     }
+}
+/// A time in seconds, and in nanoseconds within the last one. A tool writes
+/// many files in one second, so seconds alone can't tell which came last. Some
+/// disks keep only the seconds.
+pub type Time = (i64, i64);
+/// When a file was last written, or a folder last got or lost an entry.
+pub fn written(m: &Metadata) -> Time {
+    (m.mtime(), m.mtime_nsec())
 }
 pub fn latest(m: &Metadata) -> u64 {
     m.mtime().max(m.ctime()).max(0) as u64
@@ -440,7 +448,7 @@ pub struct Entry {
     pub link: Option<PathBuf>,
     /// The same file appears more than once, always inside this manifest.
     pub shared: bool,
-    pub mtime: i64,
+    pub mtime: Time,
     pub identity: Identity,
     pub digest: String,
 }
@@ -483,8 +491,7 @@ pub(crate) fn read_through(
         m.ino() == expected.ino()
             && m.dev() == expected.dev()
             && m.len() == expected.len()
-            && m.mtime() == expected.mtime()
-            && m.mtime_nsec() == expected.mtime_nsec()
+            && written(m) == written(expected)
             && m.nlink() == expected.nlink()
             && m.uid() == uid()
     };
@@ -598,7 +605,7 @@ pub fn contents(root: &Path, e: &Entry) -> Result<String> {
     let file = regular(&dir, name)?;
     let m = file.metadata()?;
     ensure!(
-        Identity::from(&m) == e.identity && m.mtime() == e.mtime,
+        Identity::from(&m) == e.identity && written(&m) == e.mtime,
         "file replaced before hashing"
     );
     file_digest(file, &m)
@@ -736,7 +743,7 @@ fn walk(
             directory: m.is_dir(),
             link: target,
             shared: m.is_file() && m.nlink() > 1,
-            mtime: m.mtime(),
+            mtime: written(&m),
             identity: (&m).into(),
             digest,
         });
