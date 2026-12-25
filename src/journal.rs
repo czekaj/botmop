@@ -37,6 +37,9 @@ pub struct Target {
     /// Only selectable by hand. Never a grant for a queue or a rule.
     #[serde(skip)]
     pub review: Option<String>,
+    /// What its check couldn't tell, for whoever chooses it.
+    #[serde(skip)]
+    pub note: Option<&'static str>,
 }
 impl Target {
     /// The space that cleaning all of these together frees.
@@ -72,6 +75,7 @@ impl Target {
             bytes: _,
             copies: _,
             review: _,
+            note: _,
         } = self;
         (tree, rel, kind, digest, parent_id, root_id)
     }

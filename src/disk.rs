@@ -178,8 +178,12 @@ impl Walk {
 }
 
 pub fn read(path: &Path, limit: u64) -> Result<Vec<u8>> {
+    whole(regular_file(path)?, limit)
+}
+/// Open a file for reading only, without following a link on the way.
+pub(crate) fn regular_file(path: &Path) -> Result<File> {
     let (dir, name) = parent(path)?;
-    whole(regular(&dir, name)?, limit)
+    regular(&dir, name)
 }
 fn whole(file: File, limit: u64) -> Result<Vec<u8>> {
     ensure!(file.metadata()?.len() <= limit, "metadata file too large");
@@ -494,6 +498,8 @@ pub struct Entry {
     pub link: Option<PathBuf>,
     /// The same file appears more than once, always inside this manifest.
     pub shared: bool,
+    /// How much a file holds.
+    pub size: u64,
     pub mtime: Time,
     pub identity: Identity,
     pub digest: String,
@@ -509,6 +515,8 @@ pub struct Manifest {
     pub digest: String,
     /// What its files hold.
     pub length: u64,
+    /// What the check of a folder that passed couldn't tell, in plain words.
+    pub note: Option<&'static str>,
 }
 impl Manifest {
     /// Whether this is the folder that a scan recorded. Versions up to 0.2.0
@@ -674,6 +682,7 @@ impl Walked {
             entries: self.entries,
             outline: self.outline,
             digest,
+            note: None,
         }
     }
     /// Read every file.
@@ -789,6 +798,7 @@ fn walk(
             directory: m.is_dir(),
             link: target,
             shared: m.is_file() && m.nlink() > 1,
+            size: m.len(),
             mtime: written(&m),
             identity: (&m).into(),
             digest,

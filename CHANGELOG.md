@@ -10,6 +10,7 @@
 - Go back to an earlier version and keep using Botmop. One entry about a folder type from a newer version used to stop every command. From this version on, Botmop leaves such an entry and its folder as they are, names the version to install for it, and goes on with the rest.
 - Change your mind about an install on the cleanup screen. Unselect it, and the caches inside it come back as you had them. They used to be gone from the list until you opened the screen again.
 - Clean a Vite build when a folder that a plugin added to it changed up to a minute after the last file. It used to stay protected. A file written after the build still protects it.
+- Keep a pnpm install that holds a file you copied into one of its packages, however old the file looks. Botmop now checks each file against the list in pnpm’s store. One that isn’t there, or has another size, keeps the install. When [the store can’t confirm every file](https://github.com/czekaj/botmop/blob/main/docs/safety.md#pnpm-store-index), such as with pnpm 10, the cleanup screen says so.
 - Look up [what a version number promises](https://github.com/czekaj/botmop/blob/main/CONTRIBUTING.md#versions) to your scripts, and [where to ask](https://github.com/czekaj/botmop/blob/main/CONTRIBUTING.md#questions) about Botmop.
 
 ## 0.3.20

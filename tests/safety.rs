@@ -1879,20 +1879,24 @@ fn a_changed_pnpm_install_keeps_its_worktree_and_says_why() {
     age(&data);
     assert_eq!(reason(top), "sensitive_file");
     fs::remove_file(&data).unwrap();
-    // It can also ship a sample of its settings, which real ones aren't.
+    // It can also ship a sample of its settings, which real ones aren't. The
+    // store's index says that this package has none.
     let nested = "node_modules/.pnpm/vue@3.5.22/node_modules/vue/dist/package.json";
-    age(&f.put(nested, "{}"));
-    for (name, expected) in [
-        (".env.sample", "ready"),
-        (".env", "sensitive_file"),
-        ("dist/.env.sample", "sensitive_file"),
-        ("../.env.sample", "sensitive_file"),
-    ] {
-        let file = format!("node_modules/.pnpm/vue@3.5.22/node_modules/vue/{name}");
-        let found = f.install_reason_with(top, &file, "KEY=");
-        assert_eq!(found, expected, "{name}");
-    }
-    fs::remove_file(f.tree.path.join(nested)).unwrap();
+    let samples = |shipped: &str| {
+        age(&f.put(nested, "{}"));
+        for (name, expected) in [
+            (".env.sample", shipped),
+            (".env", "sensitive_file"),
+            ("dist/.env.sample", "sensitive_file"),
+            ("../.env.sample", "sensitive_file"),
+        ] {
+            let file = format!("node_modules/.pnpm/vue@3.5.22/node_modules/vue/{name}");
+            let found = f.install_reason_with(top, &file, "KEY=");
+            assert_eq!(found, expected, "{name}");
+        }
+        fs::remove_file(f.tree.path.join(nested)).unwrap();
+    };
+    samples("changed_package");
     // A write in the second the install ended, after pnpm's record.
     let index = vue.join("index.js");
     let lock = f.tree.path.join("node_modules/.pnpm/lock.yaml");
@@ -1954,6 +1958,8 @@ fn a_changed_pnpm_install_keeps_its_worktree_and_says_why() {
     assert_ne!(text, home);
     kept_time(&record, &home);
     assert_eq!(pnpm_installs(&f), both("ready"));
+    // That store isn't there, so nothing says what the package holds.
+    samples("ready");
     // Only pnpm's own files count as such a store. One that other checkouts
     // link into notes where they are, and has to stay for them.
     for file in [
@@ -1969,6 +1975,89 @@ fn a_changed_pnpm_install_keeps_its_worktree_and_says_why() {
     }
     fs::remove_dir_all(&store).unwrap();
     assert_eq!(pnpm_installs(&f), both("ready"));
+}
+/// The index of pnpm's store lists every file of a package. One that isn't
+/// there keeps the install, however old it looks, and so does one of another
+/// size. Without an answer from the store, place and time have to do, and the
+/// person who chooses the install is told.
+#[test]
+fn a_file_that_the_pnpm_store_does_not_list_keeps_the_install() {
+    let Some(f) = Fixture::pnpm() else {
+        return;
+    };
+    let top = "node_modules";
+    let vue = "node_modules/.pnpm/vue@3.5.22/node_modules/vue";
+    // What the check says about the install, and what it couldn't tell.
+    let found = || {
+        let mut outputs = f.downloads().outputs.into_iter();
+        let one = outputs.find(|o| o.path == Path::new(top)).unwrap();
+        (one.reason, one.target.and_then(|t| t.note))
+    };
+    let ready = ("ready".to_string(), None);
+    let changed = ("changed_package".to_string(), None);
+    let unsure = Some("pnpm's store couldn't confirm every file.");
+    // Someone's own file with an old date, and a listed one of another size.
+    let refused = || {
+        for (file, text) in [("notes.txt", "mine"), ("dist/mine/index.js", "mine")] {
+            let file = f.put(&format!("{vue}/{file}"), text);
+            age(&file);
+            assert_eq!(found(), changed, "{}", file.display());
+            fs::remove_file(&file).unwrap();
+        }
+        let listed = f.tree.path.join(vue).join("index.js");
+        let before = fs::read_to_string(&listed).unwrap();
+        kept_time(&listed, &format!("{before}// mine\n"));
+        assert_eq!(found(), changed);
+        kept_time(&listed, &before);
+        // Commands are pnpm's own, once they look like it.
+        let command = f.put(&format!("{vue}/node_modules/.bin/mine"), "mine");
+        age(&command);
+        assert_eq!(found(), changed);
+        let shim = "#!/bin/sh\nexec node\n# cmd-shim-target=../../index.js\n";
+        kept_time(&command, shim);
+        assert_eq!(found(), ready);
+        fs::remove_file(&command).unwrap();
+        // Earlier versions of pnpm take a Windows line ending off a script.
+        let script = "node_modules/.pnpm/vite@8.4.4/node_modules/vite/bin/vite.js";
+        let script = f.tree.path.join(script);
+        let before = fs::read_to_string(&script).unwrap();
+        assert!(before.starts_with("#!"));
+        kept_time(&script, &before[..before.len() - 1]);
+        assert_eq!(found(), ready);
+        kept_time(&script, &before[..before.len() - 2]);
+        assert_eq!(found(), changed);
+        kept_time(&script, &before);
+        assert_eq!(found(), ready);
+    };
+    // The store in the install.
+    assert_eq!(found(), ready);
+    refused();
+
+    // The store in the home folder, where the check only reads it.
+    let own = f.tree.path.join("node_modules/.pnpm-store");
+    let home = f.tree.repo.parent().unwrap().join("home");
+    shell("cp", &[Path::new("-a"), &own, &home]);
+    fs::remove_dir_all(&own).unwrap();
+    let record = f.tree.path.join("node_modules/.modules.yaml");
+    let text = fs::read_to_string(&record).unwrap();
+    let moved = text.replace(own.to_str().unwrap(), home.to_str().unwrap());
+    assert_ne!(text, moved);
+    kept_time(&record, &moved);
+    let store = || disk::manifest(&home).unwrap().digest;
+    let before = store();
+    assert_eq!(found(), ready);
+    refused();
+    assert_eq!(store(), before);
+
+    // An index that can't be read, or that is gone.
+    let index = home.join("v11/index.db");
+    kept_time(&index, "not a database");
+    assert_eq!(found(), ("ready".into(), unsure));
+    fs::remove_dir_all(&home).unwrap();
+    assert_eq!(found(), ("ready".into(), unsure));
+    let old = f.put(&format!("{vue}/notes.txt"), "mine");
+    age(&old);
+    assert_eq!(found(), ("ready".into(), unsure));
 }
 /// pnpm leaves the packages of earlier installs in place for a while, and
 /// neither lockfile lists them. They go with the install, unless the project
@@ -2002,6 +2091,13 @@ fn packages_from_an_earlier_pnpm_install_go_with_the_newer_one() {
     ] {
         let reason = f.install_reason_with(top, &file, "mine");
         assert_eq!(reason, "unknown_package", "{file}");
+    }
+    for package in [
+        earlier.to_string(),
+        format!("{stored}/{hash}/node_modules/vue"),
+    ] {
+        let reason = f.install_reason_with(top, &format!("{package}/notes.txt"), "mine");
+        assert_eq!(reason, "changed_package", "{package}");
     }
     for file in [
         format!("{earlier}/index.js"),

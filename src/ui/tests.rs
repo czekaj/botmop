@@ -290,6 +290,7 @@ fn shared_space_counts_only_when_every_copy_is_selected() {
             kind: Kind::Build,
             digest: String::new(),
             review: None,
+            note: None,
             parent_id: Default::default(),
             root_id: Default::default(),
             bytes: output.usage.estimate(),
@@ -750,6 +751,7 @@ fn folder(row: &Row, path: &str, kind: Kind, bytes: u64, reason: &str) -> Output
         kind,
         digest: String::new(),
         review: None,
+        note: None,
         parent_id: Default::default(),
         root_id: Default::default(),
         bytes,
@@ -1129,6 +1131,14 @@ fn installs_are_offered_on_the_cleanup_screen_and_join_it_when_asked_for() {
     let together = rows(&[("dist", true), ("node_modules", true)]);
     assert_eq!((state(&both), both.index), (together, 1));
     assert!(draw(&both, 100).contains("85.0 MB selected   ·   2 of 2 folders"));
+
+    // What its check couldn't tell comes first.
+    let mut noted = passed.target.clone().unwrap();
+    noted.note = Some("The store couldn't confirm every file.");
+    let picker = cleanup::Folders::new(&[noted], &[], vec![], false);
+    let view = draw(&picker, 100);
+    let words = "↻ The store couldn't confirm every file. Reinstalling may need downloads.";
+    assert!(view.contains(words), "{view}");
 
     // The person unselected the cache, and the install would remove it after
     // all. So their choices stay as they are: the install joins unselected,

@@ -234,7 +234,7 @@ pub(crate) fn assess(t: &Tree, rel: &Path, kind: Kind) -> Result<(Manifest, Opti
         );
     }
     // Cleanup reads every file before it deletes one. A scan doesn't.
-    let m = disk::outline(&root)?;
+    let mut m = disk::outline(&root)?;
     ensure!(m.entries.iter().any(|e| !e.directory), "empty");
     // No build or install makes a repository, so one here is somebody's own,
     // however old it is. SwiftPM does keep some, and its check knows which.
@@ -256,7 +256,13 @@ pub(crate) fn assess(t: &Tree, rel: &Path, kind: Kind) -> Result<(Manifest, Opti
         kind == Kind::Swift || !m.entries.iter().any(|e| suspect(&e.relative) && !own(e)),
         "sensitive_file"
     );
-    let review = contents(t, pkg, &root, kind, &meta, &m, pnpm.as_ref())?;
+    let review = match &pnpm {
+        Some(install) => {
+            m.note = install.check(t, pkg, &root, &meta, &m)?;
+            None
+        }
+        None => contents(t, pkg, &root, kind, &meta, &m)?,
+    };
     Ok((m, review))
 }
 /// A file named like a sample of the settings that a package reads. It can go
@@ -273,24 +279,19 @@ fn contents(
     kind: Kind,
     meta: &Value,
     m: &Manifest,
-    pnpm: Option<&pnpm::Install>,
 ) -> Result<Option<Review>> {
     ensure!(
         kind.links() || !m.entries.iter().any(|e| e.link.is_some() || e.shared),
         "unsafe_entry"
     );
-    // pnpm links a project's packages from the workspace's install, and its
-    // check says where each link may go. Every other link stays inside, except
-    // one that a project keeps in the install's `.cache`.
+    // Every link stays inside, except one that a project keeps in an install's
+    // `.cache`. A pnpm install's own check says where its links may go.
     let inside = |e: &Entry| {
         let to = e.link.as_ref();
         to.is_none_or(|to| disk::resolve(&e.relative, to).is_some())
             || kind == Kind::Npm && disk::shortcut(&e.relative)
     };
-    ensure!(
-        pnpm.is_some() || m.entries.iter().all(inside),
-        "unsafe_entry"
-    );
+    ensure!(m.entries.iter().all(inside), "unsafe_entry");
     match kind {
         Kind::Build => return build(t, pkg, root, meta, m),
         Kind::Vite => {
@@ -302,10 +303,7 @@ fn contents(
             declared(t, pkg, meta, &["vitest"])?;
             return vitest(root, m);
         }
-        Kind::Npm => match pnpm {
-            Some(install) => install.check(t, pkg, root, meta, m)?,
-            None => npm(t, pkg, root, meta, m)?,
-        },
+        Kind::Npm => npm(t, pkg, root, meta, m)?,
         Kind::Browsers => browsers(root, pkg, m)?,
         Kind::Swift => swift(t, pkg, root, m)?,
         Kind::Newer(_) => bail!("unexpected_path"),
@@ -1085,7 +1083,7 @@ fn caches<'a>(
                 .collect(),
             ..Manifest::default()
         };
-        if let Some(review) = contents(t, pkg, &path, kind, meta, &part, None)? {
+        if let Some(review) = contents(t, pkg, &path, kind, meta, &part)? {
             // Selecting the install must never approve the cache inside it.
             bail!(review.code)
         }

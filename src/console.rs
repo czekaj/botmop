@@ -276,6 +276,7 @@ pub(super) fn brief(code: &str, row: &Row, report: &Report) -> String {
         "lock_mismatch" => "Lockfile mismatch",
         "sensitive_file" => "Local data inside",
         "unsafe_entry" => "Links or odd files",
+        "changed_package" => "Package changed",
         "not_ignored" => "Not ignored by Git",
         "tracked_output" => "Holds tracked files",
         "no_swift_package" => "No Package.swift",
@@ -322,7 +323,10 @@ pub(super) fn lines(r: &Row, now: u64) -> Vec<String> {
         let why = match &o.review {
             Some(choice) => format!("Review · {}", choice.review.as_deref().unwrap_or_default()),
             None if size == 0 && o.reason == "ready" => policy::describe("shared_space").into(),
-            None => r.why(o).to_owned(),
+            None => match o.target.as_ref().and_then(|t| t.note) {
+                Some(note) => format!("{} · {note}", r.why(o)),
+                None => r.why(o).to_owned(),
+            },
         };
         out.push(format!("            {} · {why}", o.kind.label()));
     }

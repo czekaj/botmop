@@ -394,12 +394,16 @@ impl Folders {
             return;
         };
         let target = &item.target;
+        let noted;
         let hint = if let Some(why) = &target.review {
             why.as_str()
         } else if item.later {
             "After the app quits. Approval lasts 24 hours."
         } else if self.beside(item) {
             "□ Holds a folder you unselected. Selecting this removes that folder too."
+        } else if let Some(note) = target.note {
+            noted = format!("↻ {note} Reinstalling may need downloads.");
+            &noted
         } else if target.kind.download() {
             "↻ Reinstalling may require downloads and scripts."
         } else {
