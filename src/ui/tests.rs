@@ -946,8 +946,8 @@ fn the_review_names_unmerged_work_before_the_folders() {
         (first.tree.id(), line.to_owned()),
         ("W-not-chosen".to_owned(), "another worktree".to_owned()),
     ]);
-    let (phrase, lines) = cleanup::outline(&ready, &[], &unmerged, Method::Permanent, false);
-    assert_eq!(phrase, "CLEAN");
+    let lines = cleanup::outline(&ready, &[], &unmerged, Method::Permanent, false);
+    assert_eq!(cleanup::phrase(Method::Permanent), "CLEAN");
     // Each worktree is named once, ahead of everything else, and only when
     // one of its folders is in the cleanup.
     assert_eq!(lines[0], "Branch checks at review time");
@@ -961,7 +961,8 @@ fn the_review_names_unmerged_work_before_the_folders() {
 
     // With the work merged, the review starts with the folders.
     let none = Default::default();
-    let (phrase, lines) = cleanup::outline(&ready[2..], &ready[..1], &none, Method::Trash, true);
+    let lines = cleanup::outline(&ready[2..], &ready[..1], &none, Method::Trash, true);
+    let phrase = cleanup::phrase(Method::Trash);
     assert_eq!((phrase, lines[0].as_str()), ("TRASH", "Can clean now"));
     assert!(!lines.iter().any(|l| l.contains("Branch checks")));
     assert!(

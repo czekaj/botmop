@@ -1,7 +1,7 @@
 //! One worktree at a glance: what it is, whether it can be cleaned, and the
 //! commits it adds to the main branch.
 use super::*;
-use crate::console::{self, app_name, blocker, brief, cleanable, label, unmerged};
+use crate::console::{self, app_name, blocker, brief, cleanable, label, unmerged, unmerged_brief};
 use botmop::{
     git::{Comparisons, History, Tree},
     inventory::{self, OFFERED, Report, Row},
@@ -11,6 +11,9 @@ use std::{
     collections::{BTreeMap, VecDeque, btree_map::Entry},
     sync::{Arc, mpsc},
 };
+
+#[cfg(test)]
+mod tests;
 
 /// What is known about one worktree's commits.
 pub(super) enum Commits {
@@ -100,6 +103,16 @@ impl Reader {
     }
     pub(super) fn get(&self, id: &str) -> Option<&Commits> {
         self.known.get(id)
+    }
+    /// What a cleanup review says about a worktree's commits, when there is
+    /// something to say.
+    pub(super) fn note(&self, row: &Row) -> Option<String> {
+        let note = match self.get(&row.id)? {
+            Commits::Reading => "Checking commits…".into(),
+            Commits::Failed => "Botmop couldn't read its commits".into(),
+            commits => unmerged_brief(commits.unmerged()?),
+        };
+        Some(format!("{}  ·  {note}", label(row)))
     }
     #[cfg(test)]
     pub(super) fn know(&mut self, id: &str, commits: Commits) {

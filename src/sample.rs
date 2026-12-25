@@ -42,6 +42,30 @@ impl Host for Programs {
         a
     }
 }
+/// Put a named pipe in place of a file. A program that opens it waits until
+/// someone writes to it, as Git does on a disk that doesn't answer.
+pub fn stuck(file: &Path) -> PathBuf {
+    fs::remove_file(file).ok();
+    let made = Command::new("mkfifo").arg(file).status().unwrap();
+    assert!(made.success());
+    file.into()
+}
+/// Let the program that waits for it go on, with an empty file.
+pub fn stop(pipe: PathBuf) {
+    use std::os::unix::fs::OpenOptionsExt;
+    let aside = pipe.with_extension("aside");
+    fs::rename(&pipe, &aside).unwrap();
+    let mut open = fs::File::options();
+    // This fails until the program has the pipe open.
+    open.write(true).custom_flags(libc::O_NONBLOCK);
+    for _ in 0..500 {
+        if open.open(&aside).is_ok() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("nothing waits for {}", aside.display());
+}
 /// No project here is on GitHub.
 struct Offline;
 impl Provider for Offline {

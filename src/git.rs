@@ -100,6 +100,10 @@ fn excludes_file(dir: &Path) -> Result<OsString> {
 }
 /// Snapshot the refs once. An unfetched origin still rules out local main.
 pub fn tips(repo: &Path) -> Result<String> {
+    tips_by(repo, None)
+}
+fn tips_by(repo: &Path, until: Option<Instant>) -> Result<String> {
+    let run = |repo: &Path, args: &[&str]| run_by(repo, args, until);
     let format = "--format=%(refname) %(objectname) %(symref)";
     let mut listed = run(
         repo,
@@ -168,6 +172,23 @@ fn origin_head(listed: &str) -> Option<&str> {
 }
 pub(crate) fn run(dir: &Path, args: &[&str]) -> Result<String> {
     finish(command(dir), dir, args)
+}
+/// The same, only until then when there is a limit.
+fn run_by(dir: &Path, args: &[&str], until: Option<Instant>) -> Result<String> {
+    let mut c = command(dir);
+    c.arg("--literal-pathspecs").args(args);
+    let printed = printed_by(c, until);
+    let printed =
+        printed.with_context(|| format!("git {} failed in {}", args[0], dir.display()))?;
+    Ok(String::from_utf8(printed)?)
+}
+fn printed_by(mut c: Command, until: Option<Instant>) -> Result<Vec<u8>> {
+    let Some(until) = until else {
+        let r = c.output().context("could not start Git")?;
+        ensure!(r.status.success(), "git failed");
+        return Ok(r.stdout);
+    };
+    within(c, until)
 }
 /// Match the user's Git status for interactive checkout removal. Folder
 /// cleanup and scheduled removal still require the project's own rules.
@@ -1086,15 +1107,37 @@ type Comparison = (usize, usize, Option<Landed>);
 
 /// A single private file for interactive scans. Only the comparison of two
 /// immutable commits is reusable. Re-read branch names and remote copies.
-#[derive(Default)]
 pub struct Comparisons {
     refs: Mutex<BTreeMap<PathBuf, Refs>>,
     previous: BTreeMap<String, Comparison>,
     seen: Mutex<BTreeMap<String, Comparison>>,
+    /// How long Git may take to list a project's branches, and then to count
+    /// and name one worktree's commits.
+    patience: Duration,
+}
+impl Default for Comparisons {
+    fn default() -> Self {
+        Self {
+            refs: Mutex::default(),
+            previous: BTreeMap::new(),
+            seen: Mutex::default(),
+            patience: Self::PATIENCE,
+        }
+    }
 }
 
 impl Comparisons {
     const FILE: &str = "comparisons.json";
+    /// Counting takes a few seconds in the largest projects, and longer on a
+    /// busy disk. Git that takes longer than this is stuck, such as on a
+    /// network drive that is gone.
+    pub const PATIENCE: Duration = Duration::from_secs(60);
+
+    /// Give up on Git after another time than usual.
+    pub fn patient(mut self, patience: Duration) -> Self {
+        self.patience = patience;
+        self
+    }
 
     pub fn load(dir: &Path) -> Self {
         let previous = disk::read(&dir.join(Self::FILE), 1024 * 1024)
@@ -1128,7 +1171,7 @@ impl Comparisons {
             .or_default()
             .clone();
         let listed = refs
-            .get_or_init(|| tips(&tree.repo).ok())
+            .get_or_init(|| tips_by(&tree.repo, Some(Instant::now() + self.patience)).ok())
             .as_deref()
             .context("Cannot read Git branches")?;
         tree.compare(listed, Some(self))
@@ -1178,12 +1221,15 @@ impl Tree {
                 );
                 (cache, blake3::hash(key.as_bytes()).to_hex().to_string())
             });
+        // A final check has no limit, so a slow disk never decides whether a
+        // worktree can go.
+        let until = cache.map(|cache| Instant::now() + cache.patience);
         let (ahead, behind, landed) = match cached
             .as_ref()
             .and_then(|(cache, key)| cache.previous.get(key))
         {
             Some(&answer) => answer,
-            None => self.compare_commits(&tip)?,
+            None => self.compare_commits(&tip, until)?,
         };
         if let Some((cache, key)) = cached
             && (ahead == 0 || landed.is_some())
@@ -1194,7 +1240,7 @@ impl Tree {
         let commits = if ahead == 0 {
             vec![]
         } else {
-            self.commits(&tip)?
+            self.commits(&tip, until)?
         };
         let held = match landed {
             Some(Landed::Missing) => self.held(&tip, listed),
@@ -1212,12 +1258,10 @@ impl Tree {
             held,
         }))
     }
-    fn compare_commits(&self, tip: &str) -> Result<Comparison> {
+    fn compare_commits(&self, tip: &str, until: Option<Instant>) -> Result<Comparison> {
         let range = format!("{tip}...{}", self.head);
-        let counts = run(
-            &self.repo,
-            &["rev-list", "--left-right", "--count", &range, "--"],
-        )?;
+        let count = ["rev-list", "--left-right", "--count", &range, "--"];
+        let counts = run_by(&self.repo, &count, until)?;
         let (behind, ahead) = counts
             .trim()
             .split_once('\t')
@@ -1231,18 +1275,16 @@ impl Tree {
         Ok((ahead, behind, landed))
     }
 
-    fn commits(&self, tip: &str) -> Result<Vec<Commit>> {
+    fn commits(&self, tip: &str, until: Option<Instant>) -> Result<Vec<Commit>> {
         // A project's own settings could make Git start a signature checker.
-        let log = command(&self.repo)
-            .args(["--literal-pathspecs", "log", "-z", "--no-show-signature"])
+        let mut log = command(&self.repo);
+        log.args(["--literal-pathspecs", "log", "-z", "--no-show-signature"])
             .arg(format!("--max-count={}", History::LISTED))
             .arg("--format=%h%x1f%ct%x1f%s")
             .arg(format!("{tip}..{}", self.head))
-            .arg("--")
-            .output()
-            .context("could not start Git")?;
-        ensure!(log.status.success(), "git log failed");
-        let log = String::from_utf8_lossy(&log.stdout);
+            .arg("--");
+        let log = printed_by(log, until).context("git log failed")?;
+        let log = String::from_utf8_lossy(&log);
         let commits: Vec<Commit> = log
             .split_terminator('\0')
             .filter_map(|record| {
@@ -1585,13 +1627,17 @@ impl Tree {
                 name.args(["patch-id", "--stable"]).stdin(out);
                 within(name, until)
             });
-        // Stop the first program when the second one gave up, and wait for it
-        // either way.
-        if ids.is_err() {
-            let _ = patch.kill();
-        }
+        // Stop the first program when the second one gave up. As in `answer`,
+        // nobody waits for it then.
+        let ids = match ids {
+            Ok(ids) => ids,
+            Err(e) => {
+                let _ = patch.kill();
+                std::thread::spawn(move || patch.wait());
+                return Err(e);
+            }
+        };
         let printed = patch.wait()?.success();
-        let ids = ids?;
         ensure!(printed, "git could not print the patch");
         Ok(String::from_utf8_lossy(&ids)
             .lines()
@@ -1803,11 +1849,15 @@ fn answer(mut child: std::process::Child, until: Instant) -> Result<Vec<u8>> {
         let _ = tx.send(out.read_to_end(&mut printed).map(|_| printed));
     });
     let printed = rx.recv_timeout(until.saturating_duration_since(Instant::now()));
-    if printed.is_err() {
+    let Ok(printed) = printed else {
         let _ = child.kill();
-    }
+        // A program that waits for a disk can't end before that answers, so
+        // nobody waits for it here.
+        std::thread::spawn(move || child.wait());
+        anyhow::bail!("Git took too long");
+    };
     let ended = child.wait()?;
-    let printed = printed.context("Git took too long")??;
+    let printed = printed?;
     ensure!(ended.success(), "git failed");
     Ok(printed)
 }

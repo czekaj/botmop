@@ -28,9 +28,10 @@ pub(super) struct Batch<'a> {
     pub installs: Vec<Offer>,
     pub explicit: Option<Method>,
     pub saved: Option<Method>,
-    /// The worktrees whose commits the main branch lacks, by ID, each with
-    /// the line that says so.
-    pub unmerged: &'a BTreeMap<String, String>,
+    /// What the review says about each worktree's commits as of now, by the
+    /// worktree's ID, and whether Git still reads some. Git goes on with that
+    /// while the screen is open, and the screen never waits for it.
+    pub commits: &'a mut dyn FnMut() -> (BTreeMap<String, String>, bool),
     /// What the list doesn't know, such as chats Botmop can't read.
     pub notes: &'a [String],
 }
@@ -461,22 +462,28 @@ fn check(ui: &mut Ui, installs: &[Offer], motion: bool) -> Result<Vec<Option<Res
     Ok(answers)
 }
 
-/// What the review says before it asks for the word that starts a cleanup,
-/// and that word.
+/// The word that starts a cleanup.
+pub(super) fn phrase(method: Method) -> &'static str {
+    match method {
+        Method::Trash => "TRASH",
+        Method::Permanent => "CLEAN",
+    }
+}
+/// What the review says before it asks for that word.
 pub(super) fn outline(
     ready: &[Target],
     waiting: &[Target],
-    unmerged: &BTreeMap<String, String>,
+    commits: &BTreeMap<String, String>,
     method: Method,
     remember: bool,
-) -> (&'static str, Vec<String>) {
+) -> Vec<String> {
     let mut lines = Vec::new();
     // What a person could lose by mistaking this for the removal of a
     // worktree comes before everything else.
     let mut named = std::collections::BTreeSet::new();
     for folder in ready.iter().chain(waiting) {
         let id = folder.tree.id();
-        if let Some(line) = unmerged.get(&id).filter(|_| named.insert(id.clone())) {
+        if let Some(line) = commits.get(&id).filter(|_| named.insert(id.clone())) {
             if lines.is_empty() {
                 lines.push("Branch checks at review time".to_owned());
             }
@@ -515,12 +522,9 @@ pub(super) fn outline(
         lines.push(format!("  {:>9}  {}", bytes(shared), SHARED));
         lines.push(String::new());
     }
-    let (phrase, impact) = match method {
-        Method::Trash => ("TRASH", "Space stays in use until Trash is emptied."),
-        Method::Permanent => (
-            "CLEAN",
-            "Any edits inside these folders will be lost. No undo.",
-        ),
+    let impact = match method {
+        Method::Trash => "Space stays in use until Trash is emptied.",
+        Method::Permanent => "Any edits inside these folders will be lost. No undo.",
     };
     lines.push(impact.to_owned());
     if remember {
@@ -530,7 +534,7 @@ pub(super) fn outline(
         lines.push("Reinstallation may require downloads and scripts.".into());
     }
     lines.push(crate::console::UNSEEN.into());
-    (phrase, lines)
+    lines
 }
 
 #[derive(Clone, Copy)]
@@ -547,7 +551,7 @@ pub(super) fn pick(ui: &mut Ui, batch: Batch, motion: bool) -> Result<form::Deci
         installs,
         explicit,
         saved,
-        unmerged,
+        commits,
         notes,
     } = batch;
     let locked = explicit.is_some() || !cfg!(target_os = "macos");
@@ -566,7 +570,11 @@ pub(super) fn pick(ui: &mut Ui, batch: Batch, motion: bool) -> Result<form::Deci
         let (count, total) = folders.total();
         match stage {
             Stage::Folders => {
-                let key = ui.key(|f, r, t| folders.draw(f, r, t, chosen))?;
+                let wait = commits().1.then(|| super::progress::tick(motion));
+                let key = ui.turn(wait, &mut |f, r, t| folders.draw(f, r, t, chosen))?;
+                let Some(key) = key else {
+                    continue;
+                };
                 if move_by(key, &mut folders.index, folders.items.len(), 7) {
                     continue;
                 }
@@ -634,10 +642,15 @@ pub(super) fn pick(ui: &mut Ui, batch: Batch, motion: bool) -> Result<form::Deci
                     chosen.map(|item| item.target.clone()).collect()
                 };
                 let (ready, waiting) = (group(false), group(true));
-                let (phrase, mut lines) = outline(&ready, &waiting, unmerged, method, remember);
-                if !notes.is_empty() {
-                    lines.splice(0..0, notes.iter().cloned().chain([String::new()]));
-                }
+                let phrase = phrase(method);
+                let mut body = || {
+                    let (commits, reading) = commits();
+                    let mut lines = outline(&ready, &waiting, &commits, method, remember);
+                    if !notes.is_empty() {
+                        lines.splice(0..0, notes.iter().cloned().chain([String::new()]));
+                    }
+                    (lines, reading.then(|| super::progress::tick(motion)))
+                };
                 let summary = format!(
                     "{}  ·  {}  ·  {count} {}",
                     method.label(),
@@ -645,7 +658,7 @@ pub(super) fn pick(ui: &mut Ui, batch: Batch, motion: bool) -> Result<form::Deci
                     if count == 1 { "folder" } else { "folders" }
                 );
                 let steps = Some(folders.steps());
-                match review(ui, "Clean once", phrase, &summary, &lines, steps)? {
+                match review(ui, "Clean once", phrase, &summary, &mut body, steps)? {
                     Back => {
                         stage = if picked {
                             Stage::Method

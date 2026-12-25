@@ -868,27 +868,25 @@ fn show(
                 };
                 let mut installs: Vec<_> = included.iter().flat_map(|r| r.offers()).collect();
                 installs.sort_by_key(|o| std::cmp::Reverse(o.usage.estimate()));
-                // Folders keep their checkout. Show warnings already available
-                // from the scan without making the picker wait on history.
-                let unmerged: BTreeMap<String, String> = included
-                    .iter()
-                    .filter_map(|r| {
-                        let status = match b.commits.get(&r.id)? {
-                            card::Commits::Reading => format!("{}  ·  Checking commits…", label(r)),
-                            commits => {
-                                format!("{}  ·  {}", label(r), unmerged_brief(commits.unmerged()?))
-                            }
-                        };
-                        Some((r.tree.id(), status))
-                    })
-                    .collect();
+                // Folders keep their checkout, so the screen opens without
+                // waiting for Git. The commits of these worktrees come first
+                // now, and the review shows each answer when it's there.
+                for r in included.iter().rev() {
+                    b.commits.want(&r.tree, true);
+                }
+                let mut commits = || {
+                    let reading = b.commits.poll();
+                    let note = |r: &&Row| Some((r.tree.id(), b.commits.note(r)?));
+                    let notes: BTreeMap<_, _> = included.iter().filter_map(note).collect();
+                    (notes, reading)
+                };
                 let batch = cleanup::Batch {
                     ready: &ready,
                     waiting: &waiting,
                     installs,
                     explicit: start.explicit,
                     saved: start.saved,
-                    unmerged: &unmerged,
+                    commits: &mut commits,
                     notes: &report.notes,
                 };
                 match cleanup::pick(&mut ui, batch, motion)? {

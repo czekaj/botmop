@@ -50,7 +50,7 @@ GitHub PR or local merge ─── merged rule only ─────────�
 
 The browser combines disk measurements with Git comparisons as they arrive. Each repository gets one snapshot of its branch tips per scan. The browser can reuse comparisons from `comparisons.json` when the version, repository and both commits match. The file stores counts and merge results. It cannot authorize a deletion.
 
-The list and [Projects chart](../src/ui/projects.rs) use the same state for each worktree. Shared blocks count once in the smallest group that contains all copies. Reviewing a batch freezes the selection while background checks continue.
+The list and [Projects chart](../src/ui/projects.rs) use the same state for each worktree. Shared blocks count once in the smallest group that contains all copies. Reviewing a batch freezes the selection while background checks continue, and the review shows each answer as it arrives. A Git command that takes longer than a minute there is stopped, so a repository on a disk that stopped answering is named as unread and the others still get their turn. The checks before a removal have no such limit.
 
 ## Progress
 
