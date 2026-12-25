@@ -1828,7 +1828,6 @@ fn a_rule_removes_a_finished_agent_worktree_with_its_pnpm_installs() {
 }
 fn finished_pnpm_worktree_goes(f: Fixture, home: bool) {
     let (mut f, store) = finished_pnpm_worktree(f, home);
-    assert_eq!(pnpm_installs(&f), both("ready"));
     let provider = Local {
         merged: f.now,
         failed: AtomicBool::new(false),
@@ -1860,6 +1859,7 @@ fn finished_pnpm_worktree(mut f: Fixture, home: bool) -> (Fixture, Option<PathBu
     f.tree = git::lookup(&f.tree.repo, &path).unwrap();
     f.store_moved(&from, &path);
     let store = home.then(|| f.store_at_home());
+    assert_eq!(pnpm_installs(&f), both("ready"));
     f.enroll(merged_into_main(Some(3)));
     f.j.data.session(&f.tree, "one".into(), true, f.now);
     f.j.data.session(&f.tree, "one".into(), false, f.now);
@@ -1877,7 +1877,6 @@ fn a_run_says_which_install_the_pnpm_store_could_not_confirm() {
     fs::remove_dir_all(f.tree.path.join("node_modules/.pnpm-store")).unwrap();
     let own = f.put("node_modules/.pnpm/vue@3.5.22/node_modules/vue/mine", "");
     age(&own);
-    assert_eq!(pnpm_installs(&f), both("ready"));
     let provider = Local {
         merged: f.now,
         failed: AtomicBool::new(false),
@@ -1981,6 +1980,7 @@ fn a_pnpm_install_linked_to_the_home_store_goes_and_the_store_stays() {
     assert_eq!(seen(&f), before);
 
     // A file with a name anywhere else keeps the install.
+    let tree = f.tree.path.clone();
     let index = "node_modules/.pnpm/vue@3.5.22/node_modules/vue/index.js";
     let index = f.tree.path.join(index);
     let aside = f.tree.repo.join("aside");
@@ -2000,6 +2000,18 @@ fn a_pnpm_install_linked_to_the_home_store_goes_and_the_store_stays() {
             fs::remove_file(&aside).unwrap();
         }
     }
+    // A package's own script can give one of the store's files another name.
+    let again = index.with_file_name("Index.js");
+    fs::hard_link(&index, &again).unwrap();
+    assert_eq!(f.install_reason(top), "ready");
+    fs::remove_file(&again).unwrap();
+    // The home folder can be behind a link.
+    let real = home.with_file_name("real-home");
+    fs::rename(&home, &real).unwrap();
+    symlink(&real, &home).unwrap();
+    assert_eq!(f.install_reason(top), "ready");
+    fs::remove_file(&home).unwrap();
+    fs::rename(&real, &home).unwrap();
     // Without the store's list nothing shows that they are its files.
     let list = home.join("v11/index.db");
     fs::rename(&list, &aside).unwrap();
@@ -2023,6 +2035,12 @@ fn a_pnpm_install_linked_to_the_home_store_goes_and_the_store_stays() {
     let Some(mut f) = Fixture::pnpm() else {
         return;
     };
+    // A store in the install goes with it, so it doesn't keep the file.
+    let index = f.tree.path.join(index.strip_prefix(&tree).unwrap());
+    let mine = f.tree.repo.join("mine.js");
+    fs::hard_link(&index, &mine).unwrap();
+    assert_eq!(f.install_reason(top), "shared_store");
+    fs::remove_file(&mine).unwrap();
     let home = f.store_at_home();
     let found = target(&f);
     interrupt(&mut f, found);
@@ -2193,6 +2211,8 @@ fn a_file_that_the_pnpm_store_does_not_list_keeps_the_install() {
     let ready = ("ready".to_string(), None);
     let changed = ("changed_package".to_string(), None);
     let unsure = Some("pnpm's store couldn't confirm every file. Reinstalling may need downloads.");
+    let script = "node_modules/.pnpm/vite@8.4.4/node_modules/vite/bin/vite.js";
+    let script = f.tree.path.join(script);
     // Someone's own file with an old date, and a listed one of another size.
     let refused = || {
         for (file, text) in [("notes.txt", "mine"), ("dist/mine/index.js", "mine")] {
@@ -2206,6 +2226,11 @@ fn a_file_that_the_pnpm_store_does_not_list_keeps_the_install() {
         kept_time(&listed, &format!("{before}// mine\n"));
         assert_eq!(found(), changed);
         kept_time(&listed, &before);
+        // One with a listed name in other letters, which is another file here.
+        let other = f.put(&format!("{vue}/Index.js"), &"m".repeat(before.len()));
+        age(&other);
+        assert_eq!(found(), changed);
+        fs::remove_file(&other).unwrap();
         // Commands are pnpm's own, once they look like it.
         let command = f.put(&format!("{vue}/node_modules/.bin/mine"), "mine");
         age(&command);
@@ -2214,14 +2239,9 @@ fn a_file_that_the_pnpm_store_does_not_list_keeps_the_install() {
         kept_time(&command, shim);
         assert_eq!(found(), ready);
         fs::remove_file(&command).unwrap();
-        // Earlier versions of pnpm take a Windows line ending off a script.
-        let script = "node_modules/.pnpm/vite@8.4.4/node_modules/vite/bin/vite.js";
-        let script = f.tree.path.join(script);
+        // A script that is a byte shorter than the store's.
         let before = fs::read_to_string(&script).unwrap();
-        assert!(before.starts_with("#!"));
         kept_time(&script, &before[..before.len() - 1]);
-        assert_eq!(found(), ready);
-        kept_time(&script, &before[..before.len() - 2]);
         assert_eq!(found(), changed);
         kept_time(&script, &before);
         assert_eq!(found(), ready);
@@ -2229,6 +2249,28 @@ fn a_file_that_the_pnpm_store_does_not_list_keeps_the_install() {
     // The store in the install.
     assert_eq!(found(), ready);
     refused();
+    // Earlier versions of pnpm take the Windows line ending off a script's
+    // first line, and the store keeps the script as it was.
+    let before = fs::read_to_string(&script).unwrap();
+    assert!(before.starts_with("#!"));
+    let own = f.tree.path.join("node_modules/.pnpm-store");
+    let files = walkdir::WalkDir::new(own.join("v11/files")).into_iter();
+    let same = |p: &PathBuf| p.is_file() && fs::read(p).unwrap() == before.as_bytes();
+    let kept = files.map(|e| e.unwrap().into_path()).find(same).unwrap();
+    fs::remove_file(&kept).unwrap();
+    let windows = before.replacen('\n', "\r\n", 1);
+    fs::write(&kept, &windows[..before.len()]).unwrap();
+    age(&kept);
+    let shorter = &before[..before.len() - 1];
+    kept_time(&script, shorter);
+    assert_eq!(found(), ready);
+    // Any other script of that size is someone's.
+    kept_time(&script, &format!("#!{}", "x".repeat(shorter.len() - 2)));
+    assert_eq!(found(), changed);
+    kept_time(&script, &before);
+    fs::remove_file(&kept).unwrap();
+    fs::hard_link(&script, &kept).unwrap();
+    assert_eq!(found(), ready);
     // A patch explains a changed file only in the package that it is for.
     let listed = f.tree.path.join(vue).join("index.js");
     let before = fs::read_to_string(&listed).unwrap();
@@ -2248,7 +2290,6 @@ fn a_file_that_the_pnpm_store_does_not_list_keeps_the_install() {
     assert_eq!(found(), ready);
 
     // The store in the home folder, where the check only reads it.
-    let own = f.tree.path.join("node_modules/.pnpm-store");
     let home = f.tree.repo.parent().unwrap().join("home");
     shell("cp", &[Path::new("-a"), &own, &home]);
     fs::remove_dir_all(&own).unwrap();

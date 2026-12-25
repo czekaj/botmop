@@ -31,6 +31,7 @@ use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fs::Metadata,
     os::unix::fs::{FileExt, MetadataExt},
     path::{Component, Path, PathBuf},
 };
@@ -53,6 +54,8 @@ pub(crate) const UNSURE: &str =
 const STORED: &str = "Frees little, because its files stay in pnpm's store.";
 /// The most a lockfile may hold. A large workspace's is a few megabytes.
 const LOCKFILE: u64 = 64 * 1024 * 1024;
+/// The most a command that pnpm changed may hold.
+const SCRIPT: u64 = 64 * 1024 * 1024;
 /// The folder where pnpm records the scripts it ran across the workspace.
 const TASK_RUNS: &str = ".pnpm-task-run-state-v1";
 /// The most a record of one run may hold. Each script it ran takes a line.
@@ -149,8 +152,12 @@ impl Install {
             listings: BTreeMap::new(),
             sure: true,
         };
-        // The files with another name elsewhere that the store has as well.
-        let mut stored = 0;
+        // The store, under its own name also when a link leads there.
+        let home = Path::new(record["storeDir"].as_str().unwrap_or_default());
+        let home = Some(home).filter(|p| p.is_absolute());
+        let home = home.and_then(|p| p.canonicalize().ok()).unwrap_or_default();
+        // The files that the store has as well, by their volume and number.
+        let mut stored = BTreeSet::new();
         // The project's own part of both lockfiles.
         let below = pkg.strip_prefix(&self.workspace)?;
         let importer = if own {
@@ -234,8 +241,7 @@ impl Install {
                     let folder = packages.store.join(dir);
                     let package = packages.package(&folder)?;
                     let known = place.starts_with(&package.at);
-                    let store = record["storeDir"].as_str().unwrap_or_default();
-                    inside = Some((package, PathBuf::from(store)));
+                    inside = Some((package, home.clone()));
                     known.then_some(true)
                 }
                 // A store that pnpm keeps inside the install when it can't
@@ -254,18 +260,26 @@ impl Install {
             ensure!(!timed || e.mtime <= end, "later_writes");
             if let Some((package, store)) = inside {
                 packages.compare(&store, &package, &place, e.size)?;
-                if e.outside {
-                    ensure!(packages.stored(&store, &package, &place, e), SHARED);
-                    stored += 1;
+                // A store in the install goes with it.
+                let stays = !store.starts_with(&modules);
+                if e.outside && stays && packages.stored(&store, &package, &place, e) {
+                    stored.insert((e.identity.dev, e.identity.ino));
                 }
             }
         }
         // Any other file with a name elsewhere, wherever it is in the install.
-        let outside = m.entries.iter().filter(|e| e.outside).count();
-        ensure!(outside == stored, "unsafe_entry");
+        // A package's script can give one of the store's files another name,
+        // as esbuild's does with its program.
+        for e in m.entries.iter().filter(|e| e.outside) {
+            let package = matches!(parts(&e.relative)[..], [".pnpm" | ".pnpm-store", _, _, ..]);
+            ensure!(
+                stored.contains(&(e.identity.dev, e.identity.ino)),
+                if package { SHARED } else { "unsafe_entry" }
+            );
+        }
         Ok(match packages.sure {
             false => Some(UNSURE),
-            true => (stored > 0).then_some(STORED),
+            true => (!stored.is_empty()).then_some(STORED),
         })
     }
 }
@@ -616,17 +630,26 @@ impl Packages<'_> {
         }
         let rel = place.strip_prefix(&package.at).unwrap_or(place);
         let listing = self.listings[&package.at].as_ref();
-        let known = listing.is_some_and(|l| rel.to_str().is_some_and(|rel| l.holds(rel, size)));
+        // Two names that differ only in case are one file on most Macs.
+        let same = |name: &str| {
+            let find = |path: &Path| path.symlink_metadata().map(|m| (m.dev(), m.ino()));
+            matches!((find(&package.at.join(name)), find(place)), (Ok(a), Ok(b)) if a == b)
+        };
+        let known = |l: &Listing| rel.to_str().is_some_and(|rel| l.holds(rel, size, same));
+        let known = listing.is_some_and(known);
         // pnpm adds the commands of the packages that this one needs.
         let command = || {
             let folder = rel.parent();
             folder.is_some_and(|dir| dir.ends_with("node_modules/.bin")) && shim(place).is_some()
         };
         // Versions before 12 take a Windows line ending off the first line of
-        // a command, which leaves the file a byte shorter.
+        // a command. The store still has it as it was.
         let shorter = || {
-            let listed = |l: &Listing| rel.to_str().is_some_and(|rel| l.holds(rel, size + 1));
-            listing.is_some_and(listed) && script(place)
+            let mut files = listing.into_iter().flat_map(|l| {
+                let hashes = rel.to_str().into_iter().flat_map(|rel| l.hashes(rel));
+                hashes.flat_map(|hash| by_hash(store, hash))
+            });
+            script(place) && files.any(|from| shortened(&from, place, size))
         };
         if known || listing.is_some() && command() || shorter() {
             return Ok(());
@@ -647,14 +670,10 @@ impl Packages<'_> {
         let (Some(listing), Some(rel)) = (listing, rel) else {
             return false;
         };
-        let mut hashes = listing.hashes(rel).filter(|hash| hex(hash, 128));
-        hashes.any(|hash| {
-            let (folder, name) = hash.split_at(2);
-            let kept = store.join("files").join(folder);
-            [name.to_string(), format!("{name}-exec")]
-                .iter()
-                .filter_map(|name| kept.join(name).symlink_metadata().ok())
-                .any(|m| m.is_file() && (m.dev(), m.ino()) == (e.identity.dev, e.identity.ino))
+        let mut files = listing.hashes(rel).flat_map(|hash| by_hash(store, hash));
+        files.any(|file| {
+            let m = file.symlink_metadata();
+            m.is_ok_and(|m| m.is_file() && (m.dev(), m.ino()) == (e.identity.dev, e.identity.ino))
         })
     }
     fn listing(&mut self, store: &Path, package: &Package) -> Option<Listing> {
@@ -707,6 +726,35 @@ fn shim(place: &Path) -> Option<PathBuf> {
     } else {
         land(place.parent()?, to)
     }
+}
+
+/// Where a store keeps the file with this hash, which depends on whether it can
+/// run as a program. There may be none.
+fn by_hash(store: &Path, hash: &str) -> Vec<PathBuf> {
+    if !hex(hash, 128) {
+        return vec![];
+    }
+    let (folder, name) = hash.split_at(2);
+    let folder = store.join("files").join(folder);
+    let names = [name.to_string(), format!("{name}-exec")];
+    names.map(|name| folder.join(name)).into()
+}
+/// Whether a file of this `size` is one of the store's without the Windows
+/// line ending of its first line.
+fn shortened(from: &Path, place: &Path, size: u64) -> bool {
+    let longer = |m: &Metadata| m.is_file() && m.len() == size + 1 && m.len() <= SCRIPT;
+    if !from.symlink_metadata().is_ok_and(|m| longer(&m)) {
+        return false;
+    }
+    let (Ok(mut text), Ok(found)) = (disk::read(from, SCRIPT), disk::read(place, SCRIPT)) else {
+        return false;
+    };
+    let end = text.iter().position(|b| *b == b'\n').unwrap_or_default();
+    if end == 0 || text[end - 1] != b'\r' {
+        return false;
+    }
+    text.remove(end - 1);
+    text == found
 }
 
 /// Whether a file starts by naming the program that runs it.

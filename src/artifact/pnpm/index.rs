@@ -43,16 +43,15 @@ pub(super) struct Listing {
     pub(super) unrecorded: bool,
 }
 impl Listing {
-    /// Whether the package has this file, with this size.
-    pub(super) fn holds(&self, path: &str, size: u64) -> bool {
+    /// Whether the package has this file, with this size. Where two names that
+    /// differ only in case are one file, it has the first one's name and the
+    /// last one's contents. `same` says whether that other name leads to it.
+    pub(super) fn holds(&self, path: &str, size: u64, same: impl Fn(&str) -> bool) -> bool {
         let has = |files: &BTreeSet<(u64, String)>| files.iter().any(|(n, _)| *n == size);
-        self.files.get(path).is_some_and(has)
-            // Two names that differ only in case are one file on most Macs,
-            // with the first one's name and the last one's contents.
-            || self
-                .files
-                .iter()
-                .any(|(name, files)| has(files) && name.eq_ignore_ascii_case(path))
+        let other = |(name, files): (&String, &BTreeSet<(u64, String)>)| {
+            has(files) && name.eq_ignore_ascii_case(path) && same(name)
+        };
+        self.files.get(path).is_some_and(has) || self.files.iter().any(other)
     }
     /// The hashes that this file can have.
     pub(super) fn hashes(&self, path: &str) -> impl Iterator<Item = &str> {
@@ -713,6 +712,49 @@ mod tests {
         fs::remove_file(&file).unwrap();
         assert!(Index::open(&store.dir).is_none());
     }
+    /// The row of a package with many files goes on over pages of its own,
+    /// each of which names the next.
+    #[test]
+    fn a_damaged_row_on_pages_of_its_own_gives_no_answer() {
+        const PAGE: usize = 512;
+        let store = Store::new(PAGE as u32);
+        for n in 0..4_u8 {
+            // One file with a name of 1280 letters.
+            let mut row = b"\x81\xa5files\x81\xda\x05\x00".to_vec();
+            row.extend([b'a' + n; 1280]);
+            row.extend(b"\x82\xa6digest\xa2ab\xa4size\x05");
+            store.put(&format!("sha512-{n}\tp{n}@1.0.0"), &row);
+        }
+        store.run("PRAGMA wal_checkpoint(TRUNCATE)");
+        let file = store.dir.join("index.db");
+        let good = fs::read(&file).unwrap();
+        let found = Index::open(&store.dir)
+            .unwrap()
+            .listed("sha512-3", "p3@1.0.0");
+        assert!(found.unwrap().hashes(&"d".repeat(1280)).eq(["ab"]));
+        // The same again with the last page of each row leading to itself.
+        let mut round = good.clone();
+        let mut ends = 0;
+        for (n, page) in round.chunks_mut(PAGE).enumerate().skip(1) {
+            if page[..4] == [0; 4] {
+                page[..4].copy_from_slice(&(n as u32 + 1).to_be_bytes());
+                ends += 1;
+            }
+        }
+        assert!(ends >= 4, "{ends}");
+        // Nothing may panic, hang or take all memory.
+        for base in [good, round] {
+            for at in (100..base.len()).step_by(3) {
+                let mut bytes = base.clone();
+                bytes[at] = !bytes[at];
+                fs::write(&file, bytes).unwrap();
+                if let Some(mut index) = Index::open(&store.dir) {
+                    index.listed("sha512-3", "p3@1.0.0");
+                    index.earlier("p3@1.0.0");
+                }
+            }
+        }
+    }
     #[test]
     fn finds_a_package_by_its_download_or_by_its_name() {
         let store = Store::new(4096);
@@ -728,11 +770,13 @@ mod tests {
         let mut index = Index::open(&store.dir).unwrap();
         let sizes = |found: Option<Listing>| {
             let found = found.unwrap();
-            assert!(found.holds("README.md", 256) && found.holds("readme.md", 256));
-            assert!(!found.holds("README.md", 5) && !found.holds("notes.txt", 5));
+            let holds = |path: &str, size| found.holds(path, size, |_| false);
+            assert!(holds("README.md", 256) && !holds("readme.md", 256));
+            assert!(found.holds("readme.md", 256, |name| name == "README.md"));
+            assert!(!holds("README.md", 5) && !holds("notes.txt", 5));
             assert!(!found.recorded && !found.unrecorded);
             assert!(found.hashes("README.md").eq(["cd"]) && found.hashes("x").next().is_none());
-            [5, 6].map(|size| found.holds("index.js", size))
+            [5, 6].map(|size| holds("index.js", size))
         };
         assert_eq!(sizes(index.listed("sha512-A", "vue@3.5.22")), [true, false]);
         assert_eq!(sizes(index.listed("sha512-C", "vue@3.5.22")), [false, true]);
@@ -794,8 +838,8 @@ mod tests {
         let effects = b"\xadrequiresBuild\xc3\xabsideEffects\x81\xa5linux\x81\xa5added\x81\xa5bin/x\x81\xa4size\x07";
         let built = list(3, effects);
         assert!(built.recorded && !built.unrecorded);
-        assert!([5, 7].iter().all(|size| built.holds("bin/x", *size)));
-        assert!(!built.holds("bin/x", 6));
+        let holds = |size| built.holds("bin/x", size, |_| false);
+        assert!(holds(5) && !holds(6) && holds(7));
         // Not a list of files at all.
         for row in [
             b"".as_slice(),
