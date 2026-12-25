@@ -95,11 +95,13 @@ fn files<'a, 'e>(packages: &'a Map<String, Value>, found: &'e [Entry]) -> Vec<Fi
         if e.directory || nobodys(e) || electron::part(&e.relative) {
             return None;
         }
+        // A link can be a package itself, so only the folder says which one it's in.
         let folder = e.relative.parent()?;
-        let place = Path::new("node_modules").join(&e.relative);
+        let modules = Path::new("node_modules");
+        let place = modules.join(&e.relative);
         let known = last.filter(|(of, _)| *of == folder);
-        let (_, package) =
-            *last.insert(known.unwrap_or_else(|| (folder, package(packages, &place))));
+        let look = || (folder, package(packages, &modules.join(folder)));
+        let (_, package) = *last.insert(known.unwrap_or_else(look));
         let package = package?;
         if linked(e, place.strip_prefix(package).ok()?) {
             return None;
@@ -305,7 +307,11 @@ mod tests {
             let mark = mark.map_or("version", |(_, mark)| mark);
             packages.insert(name.into(), serde_json::json!({ mark: true }));
         }
-        let entry = |(file, second, size): &(&str, i64, u64)| Entry {
+        let found: Vec<_> = files.iter().map(entry).collect();
+        later(&packages, &found)
+    }
+    fn entry((file, second, size): &(&str, i64, u64)) -> Entry {
+        Entry {
             relative: Path::new(file).strip_prefix("node_modules").unwrap().into(),
             directory: false,
             link: None,
@@ -319,13 +325,33 @@ mod tests {
                 born: None,
             },
             digest: String::new(),
-        };
-        let found: Vec<_> = files.iter().map(entry).collect();
-        later(&packages, &found)
+        }
     }
     const A: (&str, i64, u64) = ("node_modules/a/package.json", 100, 10);
     const B: (&str, i64, u64) = ("node_modules/b/package.json", 101, 10);
 
+    /// npm links to the projects of a workspace, and lists them with the packages.
+    #[test]
+    fn a_link_counts_only_inside_a_package() {
+        let link = |file| Entry {
+            link: Some("elsewhere".into()),
+            ..entry(&(file, 100, 9))
+        };
+        let mut packages = Map::new();
+        for name in ["a", "web", "a/node_modules/web"] {
+            packages.insert(format!("node_modules/{name}"), Value::Null);
+        }
+        let found = [
+            entry(&A),
+            link("node_modules/a/mine.js"),
+            link("node_modules/a/node_modules/.bin/tool"),
+            link("node_modules/a/node_modules/web"),
+            link("node_modules/web"),
+            entry(&("node_modules/web.txt", 100, 9)),
+        ];
+        let files = files(&packages, &found);
+        assert!(files.len() == 2 && files.iter().all(|f| f.package == "node_modules/a"));
+    }
     #[test]
     fn a_file_that_is_far_from_the_rest_of_its_package_is_not_from_npm() {
         let a = |second| ("node_modules/a/index.js", second, 10);
