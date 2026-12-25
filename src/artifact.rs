@@ -273,7 +273,13 @@ pub(crate) fn assess(t: &Tree, rel: &Path, kind: Kind) -> Result<(Manifest, Opti
             if kind == Kind::Npm {
                 m.note = match npm::dates(&root, &m)? {
                     npm::Later::No => None,
-                    npm::Later::Perhaps => Some(npm::UNSURE),
+                    npm::Later::Perhaps => {
+                        // The copy of a worktree has the packages in question, unless
+                        // there are too many for that.
+                        let found = edited::search(t, rel, &m.entries, false);
+                        ensure!(!found.unsure, "unverified_packages");
+                        Some(npm::UNSURE)
+                    }
                     npm::Later::Yes => bail!(CHANGED),
                 };
             }

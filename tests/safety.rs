@@ -2057,6 +2057,43 @@ fn a_run_says_which_npm_install_can_hold_an_edit_beside_a_script() {
     finish(&mut f);
     the_run_says_it_could_not_confirm(f, &own, true);
 }
+/// The copy has the packages that can hold an edit. When that is most of the
+/// install, nothing says which ones they are, so the install stays.
+#[test]
+fn an_npm_install_with_too_many_packages_in_question_stays() {
+    let Some(f) = Fixture::real("docs", &["node_modules"]) else {
+        return;
+    };
+    let folders = |dir: PathBuf| -> Vec<PathBuf> {
+        let all = fs::read_dir(dir).unwrap().map(|e| e.unwrap().path());
+        all.filter(|p| p.is_dir()).collect()
+    };
+    let top = folders(f.tree.path.join("node_modules")).into_iter();
+    let packages = top.flat_map(|p| match p.file_name().unwrap().to_str().unwrap() {
+        name if name.starts_with('@') => folders(p),
+        _ => vec![p],
+    });
+    let packages: Vec<_> = packages
+        .filter(|p| p.join("package.json").is_file())
+        .collect();
+    assert!(packages.len() > 40, "{}", packages.len());
+    for (some, reason) in [(5, "ready"), (packages.len(), "unverified_packages")] {
+        for p in &packages[..some] {
+            let files = fs::read_dir(p).unwrap().map(|e| e.unwrap());
+            let files = files.filter(|e| e.file_type().unwrap().is_file());
+            let date = |p: &Path| p.metadata().unwrap().modified().unwrap();
+            let last = files.map(|e| date(&e.path())).max().unwrap();
+            fs::write(p.join("late.js"), "").unwrap();
+            let file = fs::File::options().write(true).open(p.join("late.js"));
+            // npm can stop for that long when it waits for a download.
+            file.unwrap()
+                .set_modified(last + Duration::from_secs(5))
+                .unwrap();
+        }
+        installed_again(&f);
+        assert_eq!(f.install_reason("node_modules"), reason);
+    }
+}
 /// Remove the worktree as a person does, and bring it back.
 fn there_and_back(f: &mut Fixture) -> maintenance::Back {
     f.tree = f.tree.refresh().unwrap();
