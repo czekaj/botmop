@@ -2093,6 +2093,19 @@ fn an_npm_install_with_too_many_packages_in_question_stays() {
         installed_again(&f);
         assert_eq!(f.install_reason("node_modules"), reason);
     }
+    // So does its worktree.
+    let mut f = f;
+    move_to_agent(&mut f);
+    finish(&mut f);
+    let provider = Local {
+        merged: f.now,
+        failed: AtomicBool::new(false),
+    };
+    for hour in CHECKS {
+        let at = f.now + hour * HOUR;
+        maintenance::run(&mut f.j, &Idle, &provider, at).unwrap();
+    }
+    assert!(f.tree.path.is_dir() && f.j.data.receipts.is_empty());
 }
 /// Remove the worktree as a person does, and bring it back.
 fn there_and_back(f: &mut Fixture) -> maintenance::Back {
@@ -2139,6 +2152,57 @@ fn a_finished_worktree_goes_with_the_program_that_electron_downloaded() {
         assert_eq!(f.j.data.receipts[0].phase, Phase::Removed);
         assert!(f.j.data.receipts[0].unsure.is_empty());
     }
+}
+/// The download can go from Electron's cache while the worktree is set aside. Then
+/// nothing confirms the program any more, so all of it stays.
+#[test]
+fn a_worktree_whose_electron_download_goes_during_its_undo_hour_stays() {
+    use sha2::{Digest, Sha256};
+    let Some(mut f) = Fixture::real("electron", &["node_modules"]) else {
+        return;
+    };
+    move_to_agent(&mut f);
+    // Other tests use the real download, so this one has its own. It differs in
+    // the date of a file, which says nothing.
+    let cache = std::env::home_dir().unwrap().join(".cache/electron");
+    let folders = fs::read_dir(&cache).unwrap().map(|e| e.unwrap().path());
+    let zips = folders.flat_map(|dir| fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()));
+    let zip = { zips }.find(|p| p.extension().is_some_and(|kind| kind == "zip"));
+    let zip = zip.unwrap();
+    let mut bytes = fs::read(&zip).unwrap();
+    bytes[10] ^= 1;
+    let name = zip.file_name().unwrap().to_str().unwrap();
+    let own = cache.join("undo-hour");
+    fs::create_dir(&own).unwrap();
+    fs::write(own.join(name), &bytes).unwrap();
+    let sum: String = Sha256::digest(&bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let sums = f.tree.path.join(ELECTRON).join("checksums.json");
+    let text = fs::read_to_string(&sums).unwrap();
+    let mut all: BTreeMap<String, String> = serde_json::from_str(&text).unwrap();
+    *all.get_mut(name).unwrap() = sum;
+    kept_time(&sums, &serde_json::to_string_pretty(&all).unwrap());
+    assert_eq!(f.install_reason("node_modules"), "ready");
+    finish(&mut f);
+    let provider = Local {
+        merged: f.now,
+        failed: AtomicBool::new(false),
+    };
+    for hour in &CHECKS[..3] {
+        let at = f.now + hour * HOUR;
+        maintenance::run(&mut f.j, &Idle, &provider, at).unwrap();
+    }
+    assert_eq!(f.j.data.receipts[0].phase, Phase::Staged);
+    fs::remove_dir_all(&own).unwrap();
+    let at = f.now + CHECKS[3] * HOUR;
+    let log = maintenance::run(&mut f.j, &Idle, &provider, at).unwrap();
+    let why = "Electron's download isn't in its cache";
+    assert!(log.iter().any(|line| line.contains(why)), "{log:?}");
+    assert_eq!(f.j.data.receipts[0].phase, Phase::Held);
+    maintenance::restore(&mut f.j, "R000001", at).unwrap();
+    assert!(f.tree.path.join(APP).join("Info.plist").is_file());
 }
 /// Give Electron another checksum for its download, which then isn't in the cache.
 fn no_download(f: &Fixture) {

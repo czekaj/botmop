@@ -1268,6 +1268,10 @@ fn purge_this(j: &mut Journal, i: usize, ctx: &Contexts<'_>) -> Result<()> {
         j.data.receipts[i].phase == Phase::Staged && disk::vacant(&t.path),
         "original path reused"
     );
+    j.apart(|_| {
+        let mut installs = retire.generated.keys();
+        installs.try_for_each(|rel| artifact::still_confirmed(&staged.join(rel)))
+    })??;
     // The main checkout has some of these files too, but may not have them for
     // long. Nothing else has the other ignored ones.
     let caches = copies::caches(&current, &extras.ignored);

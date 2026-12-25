@@ -301,6 +301,15 @@ pub(crate) fn unconfirmed(t: &Tree, install: &Path) -> bool {
     };
     look().unwrap_or(true)
 }
+/// Make sure that Electron's program in an install that was set aside can still
+/// be compared with its download. The cache may have lost that since.
+pub(crate) fn still_confirmed(folder: &Path) -> Result<()> {
+    // pnpm's store confirms the files of its packages.
+    if !folder.ends_with("node_modules") || folder.join(".modules.yaml").is_file() {
+        return Ok(());
+    }
+    electron::confirmed(folder, &disk::outline(folder)?.entries)
+}
 /// A file named like a sample of the settings that a package reads. It can go
 /// with an install only when it is right in the folder of one of its packages.
 fn sample(e: &Entry) -> bool {
@@ -1219,13 +1228,7 @@ fn installed(t: &Tree, pkg: &Path, root: &Path, meta: &Value, m: &Manifest) -> R
     }
     // This reads the whole program, so it's only for an install that can go. A
     // scan needs it as well, because automatic cleanup goes by what one says.
-    for (place, files) in electron::programs(&m.entries) {
-        match electron::program(root, place, &files, true)? {
-            electron::Program::Own => {}
-            electron::Program::Changed => bail!(CHANGED),
-            electron::Program::Unknown => bail!(electron::MISSING),
-        }
-    }
+    electron::confirmed(root, &m.entries)?;
     Ok(())
 }
 

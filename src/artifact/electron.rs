@@ -10,7 +10,7 @@
 //! gets one itself.
 use super::{Entry, Result, json};
 use crate::disk::{self, Identity, Time};
-use anyhow::{Context, ensure};
+use anyhow::{Context, bail, ensure};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
@@ -101,6 +101,18 @@ pub(super) fn program(
         }
     }
     Ok(answer)
+}
+/// Make sure that the program of every `electron` package in this `node_modules`
+/// is the one from its download, or say why the install stays.
+pub(super) fn confirmed(root: &Path, found: &[Entry]) -> Result<()> {
+    for (place, files) in programs(found) {
+        match program(root, place, &files, true)? {
+            Program::Own => {}
+            Program::Changed => bail!(super::CHANGED),
+            Program::Unknown => bail!(MISSING),
+        }
+    }
+    Ok(())
 }
 /// The kind of computer that a program is for, as the name of its download ends.
 /// None when nothing in it says so.
