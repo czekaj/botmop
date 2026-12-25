@@ -564,8 +564,8 @@ pub fn manifest(root: &Path) -> Result<Manifest> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reading {
     /// What Git tracks, and only names, sizes and dates of installs, builds
-    /// and ignored files. That's enough to choose a worktree. None can move
-    /// after it alone.
+    /// and ignored files. One that goes only because Finder left it is read
+    /// too. That's enough to choose a worktree. None can move after it alone.
     Quick,
     /// What every file holds, as before a worktree moves or goes.
     Full,
