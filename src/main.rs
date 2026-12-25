@@ -1910,6 +1910,7 @@ fn execute(cli: Cli) -> Result<()> {
                             "         If you don't need the rest, close this with botmop discard {}",
                             r.id
                         );
+                        println!("         The copy then goes at its time limit");
                     }
                     let source = r.source();
                     if !disk::vacant(&left) && !disk::vacant(&source) {

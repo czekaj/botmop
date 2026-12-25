@@ -540,14 +540,21 @@ impl State {
         self.release_time(t).max(self.damaged)
     }
     pub fn session(&mut self, t: &Tree, id: String, start: bool, now: u64) {
+        // An event from a removed worktree can come late. The one that is at its
+        // path now keeps the time that its own last session ended.
+        let other = self.released.get(&t.path).is_some_and(|(id, _)| {
+            *id != t.root_id && disk::identity(&t.path).is_ok_and(|now| now == *id)
+        });
         let open = self.sessions.entry(t.path.clone()).or_default();
         let named = t.itself().map(|tree| format!("{id}@{tree}"));
         let named = named.unwrap_or_else(|_| id.clone());
         if start {
             open.insert(named);
-            self.released.remove(&t.path);
+            if !other {
+                self.released.remove(&t.path);
+            }
             self.freeze(Some(&t.id()));
-        } else if open.remove(&named) | open.remove(&id) && !self.active(t) {
+        } else if open.remove(&named) | open.remove(&id) && !self.active(t) && !other {
             self.released
                 .insert(t.path.clone(), (t.root_id.clone(), now));
         }
