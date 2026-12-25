@@ -4569,6 +4569,15 @@ fn the_last_session_of_a_removed_worktree_does_not_hold_the_next_one() {
     f.j.data
         .session(&f.tree, "earlier".into(), false, f.now + 2);
     assert!(!f.j.data.active(&f.tree));
+
+    // The removed one can still report late. That says nothing about when the
+    // last session of the new one ended.
+    for (id, start) in [("later", true), ("later", false), ("late", false)] {
+        f.j.data.session(&removed, id.into(), start, f.now + 3);
+        assert_eq!(f.j.data.release_time(&f.tree), Some(f.now + 2), "{id}");
+        assert_eq!(f.j.data.held(&f.tree), None, "{id}");
+    }
+    assert!(f.j.data.sessions[&f.tree.path].is_empty());
 }
 /// Only a removed worktree's sessions are over. Botmop knows of no reason to
 /// ignore any other, such as one from a worktree that someone else removed or
@@ -5365,6 +5374,7 @@ fn a_run_finishes_a_return_that_was_cut_off() {
             "The worktree is back in its folder, but not all of its local files are",
             "Put back the rest with botmop restore R000001",
             "If you don't need the rest, close this with botmop discard R000001",
+            "The copy then goes at its time limit",
         ] {
             assert!(said.contains(text), "{text}: {said}");
         }
