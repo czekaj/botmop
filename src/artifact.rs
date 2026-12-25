@@ -14,7 +14,7 @@ use std::{
 };
 
 pub(crate) mod edited;
-mod electron;
+pub(crate) mod electron;
 pub(crate) mod npm;
 pub(crate) mod pnpm;
 
@@ -291,7 +291,7 @@ pub(crate) fn unconfirmed(t: &Tree, install: &Path) -> bool {
         if modules.join(".modules.yaml").is_file() {
             return pnpm::Install::unconfirmed(t, &modules, &found);
         }
-        Ok(edited::search(t, install, &found).unsure)
+        Ok(edited::search(t, install, &found, true).unsure)
     };
     look().unwrap_or(true)
 }
@@ -1175,7 +1175,11 @@ fn installed(t: &Tree, pkg: &Path, root: &Path, meta: &Value, m: &Manifest) -> R
         .context("missing_install_record")?
         .mtime;
     let caches = caches(t, pkg, root, meta, m)?;
-    let electron = electron::program(root, pkgs, &m.entries)?;
+    match electron::program(root, &m.entries, true)? {
+        electron::Program::None | electron::Program::Own => {}
+        electron::Program::Changed => bail!(CHANGED),
+        electron::Program::Unknown => bail!(electron::MISSING),
+    }
     let listed = |p: &Path| p.to_str().is_some_and(|p| pkgs.contains_key(p));
     for e in m.entries.iter().skip(1) {
         // A package names its folders as it likes, such as `Log` for the code
@@ -1194,8 +1198,7 @@ fn installed(t: &Tree, pkg: &Path, root: &Path, meta: &Value, m: &Manifest) -> R
             continue;
         }
         if let Some(target) = &e.link {
-            let own = electron && electron::link(&e.relative, target);
-            if !own && !disk::shortcut(&e.relative) {
+            if !electron::part(&e.relative) && !disk::shortcut(&e.relative) {
                 command(e, target, pkgs).context("unsafe_entry")?;
             }
             continue;
@@ -1203,8 +1206,10 @@ fn installed(t: &Tree, pkg: &Path, root: &Path, meta: &Value, m: &Manifest) -> R
         if typescript(root, e) || leftover(t, pkg, root, meta, e)? {
             continue;
         }
-        let started = electron && e.relative == Path::new(electron::START);
-        ensure!(started || e.mtime <= end, "later_writes");
+        ensure!(
+            electron::part(&e.relative) || e.mtime <= end,
+            "later_writes"
+        );
         if e.relative == Path::new(".package-lock.json") {
             continue;
         }

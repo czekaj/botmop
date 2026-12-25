@@ -1896,18 +1896,10 @@ fn a_run_says_which_install_the_pnpm_store_could_not_confirm() {
     fs::remove_dir_all(f.tree.path.join("node_modules/.pnpm-store")).unwrap();
     let own = f.put("node_modules/.pnpm/vue@3.5.22/node_modules/vue/mine", "");
     age(&own);
-    the_run_says_it_could_not_confirm(f, &own, After::Lost);
+    the_run_says_it_could_not_confirm(f, &own, false);
 }
-/// What a restore finds of a file once its worktree is gone.
-#[derive(PartialEq)]
-enum After {
-    /// Botmop can't tell which file it was, so it has to say so.
-    Lost,
-    Copied,
-    /// It was the package's own, and the package makes it again.
-    Made,
-}
-fn the_run_says_it_could_not_confirm(mut f: Fixture, own: &Path, after: After) {
+/// Where Botmop can tell which package it was, `copied`, that one comes back.
+fn the_run_says_it_could_not_confirm(mut f: Fixture, own: &Path, copied: bool) {
     let provider = Local {
         merged: f.now,
         failed: AtomicBool::new(false),
@@ -1937,13 +1929,9 @@ fn the_run_says_it_could_not_confirm(mut f: Fixture, own: &Path, after: After) {
     assert_eq!(f.j.data.receipts[1].phase, Phase::Removed);
     let back = maintenance::restore(&mut f.j, "R000002", f.now + 303 * HOUR).unwrap();
     assert!(back.branch.is_some());
-    assert_eq!(own.exists(), after == After::Copied);
+    assert_eq!(own.exists(), copied);
     // The history goes on saying so as well.
-    let lost = if after == After::Lost {
-        &unsure[..]
-    } else {
-        &[]
-    };
+    let lost = if copied { &[][..] } else { &unsure };
     assert_eq!(back.unsure, lost);
     assert_eq!(f.j.data.receipts[1].unsure, lost);
 }
@@ -2029,7 +2017,7 @@ fn a_run_says_which_npm_install_can_hold_an_edit_beside_a_script() {
         "A package file may have changed after the install. Reinstalling may need downloads.";
     assert_eq!(note(&f), Some(said));
     finish(&mut f);
-    the_run_says_it_could_not_confirm(f, &own, After::Copied);
+    the_run_says_it_could_not_confirm(f, &own, true);
 }
 /// Remove the worktree as a person does, and bring it back.
 fn there_and_back(f: &mut Fixture) -> maintenance::Back {
@@ -2046,72 +2034,88 @@ fn there_and_back(f: &mut Fixture) -> maintenance::Back {
 }
 const ELECTRON: &str = "node_modules/electron";
 const APP: &str = "node_modules/electron/dist/Electron.app/Contents";
-/// Put the few files in place that tell the program for Linux from the one for
-/// a Mac.
-fn electron_for_linux(f: &Fixture) {
-    let dist = f.tree.path.join(ELECTRON).join("dist");
-    let date = dist.join("version").metadata().unwrap().modified().unwrap();
-    fs::remove_dir_all(dist.join("Electron.app")).unwrap();
-    for name in ["electron", "locales/af.pak", "resources/default_app.asar"] {
-        let file = f.put(&format!("{ELECTRON}/dist/{name}"), "program");
-        let file = fs::File::options().write(true).open(file).unwrap();
-        file.set_modified(date).unwrap();
-    }
-    f.put(&format!("{ELECTRON}/path.txt"), "electron");
-}
+const FFMPEG: &str = "Frameworks/Electron Framework.framework/Versions/A/Libraries/libffmpeg.dylib";
 /// Electron downloads its program the first time it starts, after npm has
-/// finished. That goes with a finished worktree, and the run says it couldn't
-/// confirm it while everything can still come back.
+/// finished. The download is still in Electron's cache, so Botmop can tell that
+/// nobody changed the program, and it goes with a finished worktree.
 #[test]
 fn a_finished_worktree_goes_with_the_program_that_electron_downloaded() {
-    type Change = fn(&Fixture);
-    let cases: [(&str, Change); 3] = [
-        ("for a Mac", |_| ()),
-        ("for Linux", electron_for_linux),
-        ("and another install", installed_again),
-    ];
-    for (case, change) in cases {
+    for again in [false, true] {
         let Some(mut f) = Fixture::real("electron", &["node_modules"]) else {
             return;
         };
         move_to_agent(&mut f);
-        change(&f);
-        assert_eq!(f.install_reason("node_modules"), "ready", "{case}");
+        if again {
+            installed_again(&f);
+        }
+        assert_eq!(f.install_reason("node_modules"), "ready");
         finish(&mut f);
-        let program = f.tree.path.join(ELECTRON).join("dist/version");
-        the_run_says_it_could_not_confirm(f, &program, After::Made);
+        let provider = Local {
+            merged: f.now,
+            failed: AtomicBool::new(false),
+        };
+        for hour in CHECKS {
+            let at = f.now + hour * HOUR;
+            let log = maintenance::run(&mut f.j, &Idle, &provider, at).unwrap();
+            let log = log.join("\n");
+            assert!(!log.contains("couldn't confirm"), "{log}");
+        }
+        assert!(!f.tree.path.exists());
+        assert_eq!(f.j.data.receipts[0].phase, Phase::Removed);
+        assert!(f.j.data.receipts[0].unsure.is_empty());
     }
 }
-/// A person's removal has nothing to say about such a program. One that they
-/// changed comes back whole.
+/// Give Electron another checksum for its download, which then isn't in the cache.
+fn no_download(f: &Fixture) {
+    let sums = f.tree.path.join(ELECTRON).join("checksums.json");
+    let text = fs::read_to_string(&sums).unwrap();
+    let mut all: BTreeMap<String, String> = serde_json::from_str(&text).unwrap();
+    all.values_mut().for_each(|sum| *sum = "0".repeat(64));
+    kept_time(&sums, &serde_json::to_string_pretty(&all).unwrap());
+}
+/// A person's removal has nothing to say about Electron's own program. One that
+/// they changed comes back whole. Without the download, nothing can tell.
 #[test]
 fn a_removal_by_hand_brings_back_an_electron_that_someone_changed() {
-    let plist = format!("{APP}/Info.plist");
-    for changed in [false, true] {
+    type Change = fn(&Fixture);
+    let cases: [(&str, bool, bool, Change); 4] = [
+        ("Electron's own", false, false, |_| ()),
+        ("an edit", true, false, |f| {
+            edit(f, &format!("{APP}/Info.plist"))
+        }),
+        ("another library", true, false, other_library),
+        ("no download", false, true, no_download),
+    ];
+    for (case, changed, unsure, change) in cases {
         let Some(mut f) = Fixture::real("electron", &["node_modules"]) else {
             return;
         };
-        if changed {
-            edit(&f, &plist);
-        }
+        change(&f);
         let named: &[PathBuf] = if changed { &["electron".into()] } else { &[] };
-        assert_eq!(f.inspect().patches, named);
-        let before = fs::read(f.tree.path.join(&plist)).unwrap();
+        assert_eq!(f.inspect().patches, named, "{case}");
+        let read = |f: &Fixture, name: &str| fs::read(f.tree.path.join(APP).join(name)).ok();
+        let before = [read(&f, "Info.plist"), read(&f, FFMPEG)];
         let back = there_and_back(&mut f);
-        assert!(back.unsure.is_empty());
-        let after = fs::read(f.tree.path.join(&plist)).ok();
-        assert_eq!(after, changed.then_some(before));
+        assert_eq!(!back.unsure.is_empty(), unsure, "{case}");
+        let after = [read(&f, "Info.plist"), read(&f, FFMPEG)];
+        assert_eq!(after, if changed { before } else { [None, None] }, "{case}");
         let framework = f.tree.path.join(APP).join("Frameworks/Mantle.framework");
         assert_eq!(framework.join("Versions/Current").is_symlink(), changed);
         assert!(!f.tree.path.join("node_modules/is-odd").exists());
     }
+}
+/// Electron offers this library with other formats as a download of its own, and
+/// its files have the same date as those of the program.
+fn other_library(f: &Fixture) {
+    let library = f.tree.path.join(APP).join(FFMPEG);
+    kept_time(&library, "plays other formats");
 }
 /// Only what the package itself puts there goes. Anything that someone changed
 /// or added keeps the worktree, also after another install.
 #[test]
 fn a_change_in_electron_or_beside_it_keeps_the_worktree() {
     type Change = fn(&Fixture);
-    let cases: [(&str, &str, Change); 14] = [
+    let cases: [(&str, &str, Change); 16] = [
         ("the program's settings", "changed_package", |f| {
             edit(f, &format!("{APP}/Info.plist"));
         }),
@@ -2124,10 +2128,17 @@ fn a_change_in_electron_or_beside_it_keeps_the_worktree() {
         ("a new file beside it", "changed_package", |f| {
             f.put(&format!("{ELECTRON}/dist/mine.js"), "mine");
         }),
-        ("a file in the one for Linux", "changed_package", |f| {
-            electron_for_linux(f);
-            f.put(&format!("{ELECTRON}/dist/resources/app/main.js"), "mine");
-        }),
+        ("another library", "changed_package", other_library),
+        (
+            "an edit that got its old date back",
+            "changed_package",
+            |f| {
+                let plist = f.tree.path.join(APP).join("Info.plist");
+                let text = fs::read_to_string(&plist).unwrap();
+                kept_time(&plist, &text.replacen("Electron", "electroN", 1));
+            },
+        ),
+        ("no download", "electron_download", no_download),
         ("another version's program", "changed_package", |f| {
             let version = f.tree.path.join(ELECTRON).join("dist/version");
             let date = version.metadata().unwrap().modified().unwrap();
@@ -2141,10 +2152,10 @@ fn a_change_in_electron_or_beside_it_keeps_the_worktree() {
         ("no program", "changed_package", |f| {
             fs::remove_file(f.tree.path.join(APP).join("MacOS/Electron")).unwrap();
         }),
-        ("a new link in it", "unsafe_entry", |f| {
+        ("a new link in it", "changed_package", |f| {
             symlink("Info.plist", f.tree.path.join(APP).join("mine")).unwrap();
         }),
-        ("a link that leads elsewhere", "unsafe_entry", |f| {
+        ("a link that leads elsewhere", "changed_package", |f| {
             let mantle = f.tree.path.join(APP).join("Frameworks/Mantle.framework");
             fs::remove_file(mantle.join("Mantle")).unwrap();
             symlink("Versions/A/Mantle", mantle.join("Mantle")).unwrap();

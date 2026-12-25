@@ -27,6 +27,7 @@ USER dev
 WORKDIR /work
 COPY --from=real --chown=dev /real /real
 COPY --from=real --chown=dev /root/.bun/install/cache /home/dev/.bun/install/cache
+COPY --from=real --chown=dev /root/.cache/electron /home/dev/.cache/electron
 COPY --from=swift --chown=dev /real/swift /real/swift
 COPY --from=swift --chown=dev /real/swift-native /real/swift-native
 COPY --from=swift --chown=dev /real/swift-caches /real/swift-caches

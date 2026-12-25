@@ -1429,8 +1429,9 @@ fn removable(row: &inventory::Row) -> Result<()> {
 /// among them that can hold someone's own file in a package. An install that
 /// does hold one keeps the worktree, and this says so.
 fn verified(row: inventory::Row) -> Result<(BTreeMap<PathBuf, String>, Vec<PathBuf>)> {
-    let changed = row.outputs.iter().any(|o| o.reason == artifact::CHANGED);
-    ensure!(!changed, artifact::CHANGED);
+    for reason in [artifact::CHANGED, artifact::electron::MISSING] {
+        ensure!(!row.outputs.iter().any(|o| o.reason == reason), reason);
+    }
     let ready = row.outputs.into_iter().filter(|o| o.reason == "ready");
     let targets: Vec<_> = ready.filter_map(|o| o.target).collect();
     let unsure = targets.iter().filter(|t| t.unsure());

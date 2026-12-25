@@ -844,11 +844,11 @@ fn examine(
                 }
                 groups.insert(rel.into(), (kind, Usage::default()));
             }
-            if m.is_file()
+            if (m.is_file() || m.is_symlink())
                 && let Some((install, found)) = installs.last_mut()
                 && let Ok(below) = rel.strip_prefix(install)
             {
-                found.push(Entry::of(below, m));
+                found.extend(Entry::at(p, below, m));
             }
             let space = if m.is_file() && m.nlink() == 1 {
                 disk::space(p)
@@ -877,7 +877,7 @@ fn examine(
             }
         })?;
     for (install, found) in installs {
-        let own = edited::search(t, &install, &found).own.into_iter();
+        let own = edited::search(t, &install, &found, false).own.into_iter();
         // A guess is copied, but isn't news.
         let own = own.filter(|own| own.sure);
         patches.extend(own.map(|own| own.name()));

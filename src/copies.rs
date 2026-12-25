@@ -293,13 +293,13 @@ fn patches(t: &Tree, rel: &Path) -> Result<Vec<PathBuf>> {
         }
         let mut entries = vec![];
         for e in walkdir::WalkDir::new(install.path()).sort_by_file_name() {
-            let (e, below) = (e?, install.path());
-            if e.file_type().is_file() {
-                let below = e.path().strip_prefix(below)?;
-                entries.push(Entry::of(below, &e.metadata()?));
+            let e = e?;
+            if !e.file_type().is_dir() {
+                let below = e.path().strip_prefix(install.path())?;
+                entries.push(Entry::at(e.path(), below, &e.metadata()?)?);
             }
         }
-        let own = edited::search(t, rel, &entries).own.into_iter();
+        let own = edited::search(t, rel, &entries, true).own.into_iter();
         found.extend(own.map(|own| own.place));
     }
     Ok(found)

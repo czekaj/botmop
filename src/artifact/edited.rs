@@ -6,7 +6,8 @@
 //! the lockfile and by dates. It looks for whatever a copy should have, so a
 //! wrong guess costs some space for a while.
 use super::{
-    electron, json,
+    electron::{self, Program},
+    json,
     npm::{self, Later},
     pnpm,
 };
@@ -97,15 +98,16 @@ pub(super) fn most(some: usize, all: usize) -> bool {
     some > 20 && some * 2 > all
 }
 
-/// What may be someone's own in this `node_modules`, from what is in it.
-pub(crate) fn search(t: &Tree, install: &Path, found: &[Entry]) -> Found {
-    look(t, install, found).unwrap_or_else(|| Found {
+/// What may be someone's own in this `node_modules`, from what is in it. Only a
+/// removal is worth `reading` the program that Electron downloaded.
+pub(crate) fn search(t: &Tree, install: &Path, found: &[Entry], reading: bool) -> Found {
+    look(t, install, found, reading).unwrap_or_else(|| Found {
         own: vec![],
         // Nothing says which packages belong there.
         unsure: npm::beside(found, |_| false).next().is_some(),
     })
 }
-fn look(t: &Tree, install: &Path, found: &[Entry]) -> Option<Found> {
+fn look(t: &Tree, install: &Path, found: &[Entry], reading: bool) -> Option<Found> {
     let around = install.parent()?;
     let (project, manager) = filled(t, install)?;
     let dir = t.path.join(project);
@@ -174,17 +176,13 @@ fn look(t: &Tree, install: &Path, found: &[Entry]) -> Option<Found> {
     }
     changed.append(&mut beside);
     let electron = install.join("electron");
-    let dated = electron::dated(&packages);
-    if dated && electron::program(&t.path.join(install), &packages, found).is_err() {
-        changed.insert(electron.clone(), true);
+    match electron::program(&t.path.join(install), found, reading) {
+        Ok(Program::None | Program::Own) => {}
+        Ok(Program::Changed) => drop(changed.insert(electron, true)),
+        // Nothing says whose a file in there is. The program is a lot to copy, and
+        // hardly ever someone's own.
+        Ok(Program::Unknown) | Err(_) => unsure = true,
     }
-    // Any other Electron downloads its whole program the first time it starts, and
-    // nothing says whose a file in there is. That is a lot to copy, and hardly
-    // ever someone's own.
-    let known = |place: &Path| dated && *place == electron;
-    let before = changed.len();
-    changed.retain(|place, _| known(place) || !place.ends_with(electron::PACKAGE));
-    unsure |= changed.len() < before;
     let own = changed.into_iter().map(|(place, sure)| Own { place, sure });
     let own: Vec<_> = own.collect();
     // A build can put packages in a folder of its own, as Next.js does to run

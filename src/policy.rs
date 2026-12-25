@@ -107,6 +107,9 @@ fn explain(code: &str) -> Option<&'static str> {
         "nested_repository" => "Holds another Git repository",
         "unknown_cache_file" => "Unrecognized cache contents",
         "extra_files" => "Extra files or directories",
+        "electron_download" => {
+            "Electron's download isn't in its cache, so Botmop can't check the program in the install"
+        }
         "unverified_packages" => "Has packages that Botmop can't verify",
         "missing_install_record" => "No npm or pnpm install record",
         "unknown_build" => "Cannot verify the build command",

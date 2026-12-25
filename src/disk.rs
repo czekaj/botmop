@@ -531,6 +531,14 @@ impl Entry {
             digest: String::new(),
         }
     }
+    /// The same, with where the link at `path` points if it is one.
+    pub(crate) fn at(path: &Path, rel: &Path, m: &Metadata) -> Result<Self> {
+        let link = m.is_symlink().then(|| read_link(path)).transpose()?;
+        Ok(Self {
+            link,
+            ..Self::of(rel, m)
+        })
+    }
 }
 #[derive(Debug, Default)]
 pub struct Manifest {

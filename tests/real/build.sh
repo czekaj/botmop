@@ -37,17 +37,13 @@ bun install --linker isolated
 bun patch is-odd
 # Electron downloads its program the first time it starts. This is the one for
 # a Mac, which has links in it. It doesn't run here, but everything is in place
-# by then. Its large files are only names and dates to the tests.
+# by then.
 cd /real/electron
 npm install --no-audit --no-fund
 ELECTRON_INSTALL_PLATFORM=darwin ELECTRON_INSTALL_ARCH=arm64 \
   node node_modules/electron/cli.js --version || true
 test -f node_modules/electron/path.txt
-find node_modules/electron/dist -type f -size +1M | while read -r file; do
-  touch -r "$file" /tmp/date
-  : > "$file"
-  touch -r /tmp/date "$file"
-done
+node /real/smaller.js
 # The same workspace as the next one, installed twice before. The first
 # install kept the packages in the store and linked to them there. The next
 # ones keep them beside the links, and the last one updates vue. pnpm leaves
