@@ -2048,7 +2048,7 @@ fn a_run_says_which_npm_install_can_hold_an_edit_beside_a_script() {
     before.note = None;
     let log = maintenance::clean(&mut f.j, &[before], Method::Permanent, 3, &Idle, f.now);
     let log = log.unwrap();
-    let again = "Botmop can't confirm every file any more. Choose it again to clean it";
+    let again = "Botmop can't confirm every file. Choose it again to clean it";
     assert!(
         log[0].starts_with("Held ") && log[0].ends_with(again),
         "{log:?}"
@@ -2896,7 +2896,7 @@ fn a_removal_by_hand_says_which_install_can_have_had_someones_own_file() {
         assert_eq!(back.unsure, unsure, "{case}");
         let stub = f.tree.path.join("node_modules/stub/index.js");
         assert_eq!(stub.exists(), case.starts_with("a folder"), "{case}");
-        let said = maintenance::missing(&back.unsure);
+        let said = maintenance::missing(&back.unsure, &back.packages, back.remade);
         let text = "Botmop couldn't confirm every file in node_modules, so files you added or changed there don't come back";
         assert_eq!(said.as_deref(), own.then_some(text), "{case}");
     }
@@ -2956,7 +2956,9 @@ fn restored_by_command(f: &Fixture) -> (bool, String) {
 }
 const SAVE_FIRST: &str =
     "Save any changes in node_modules/stub first, because an install can undo them";
-const NO_COPY: &str = "Botmop couldn't confirm every file in node_modules, so files you added or changed there don't come back";
+const NO_COPY: &str = "Botmop couldn't confirm every file in node_modules, so other files you added or changed there don't come back";
+/// The same when nobody knows how far the removal came.
+const PERHAPS: &str = "Botmop couldn't confirm every file in node_modules, so other files you added or changed there may be gone";
 /// Nobody wrote down which folders had begun to go, but the next install can
 /// still undo what came back from the copy. A run that finishes the restore of
 /// someone who was stopped says the same.
@@ -2981,14 +2983,14 @@ fn a_removal_by_hand_that_stops_partway_says_what_to_save_before_the_next_instal
             };
             let log = maintenance::run(&mut j, &Idle, &provider, f.now + 1).unwrap();
             let at = f.tree.path.display();
-            let said = format!("R000001  Brought back {at} · {SAVE_FIRST} · {NO_COPY}");
+            let said = format!("R000001  Brought back {at} · {SAVE_FIRST} · {PERHAPS}");
             assert_eq!(log[0], said);
         } else {
             drop(j);
             let (back, said) = restored_by_command(&f);
             // The removal hadn't come to that folder yet, so the copy isn't needed.
             let text = format!(
-                "agent/fix. {SAVE_FIRST}. Install and build again. Botmop keeps it from now on. {NO_COPY}."
+                "agent/fix. {SAVE_FIRST}. Install and build again. Botmop keeps it from now on. {PERHAPS}."
             );
             assert!(back && said.trim_end().ends_with(&text), "{said}");
         }
@@ -3005,6 +3007,9 @@ fn a_restore_that_finishes_another_says_what_to_save_before_the_next_install() {
     maintenance::remove_checkout(&mut j, plan, &Idle, f.now).unwrap();
     let kept = copies::folder(&j.dir, "R000001").join("files").join(STUB);
     drop(j);
+    let history = botmop(&f, &["history"]).output().unwrap().stdout;
+    let history = String::from_utf8(history).unwrap();
+    assert!(history.contains(NO_COPY), "{history}");
     chmod(&kept, 0o600);
     fs::write(&kept, "else").unwrap();
     let (back, said) = restored_by_command(&f);
@@ -3452,7 +3457,7 @@ fn a_file_that_the_pnpm_store_does_not_list_keeps_the_install() {
     // agree to that. They can choose it again.
     let mut before = target.clone();
     before.note = None;
-    let again = "Botmop can't confirm every file any more. Choose it again to clean it";
+    let again = "Botmop can't confirm every file. Choose it again to clean it";
     let approved = std::slice::from_ref(&before);
     let log = maintenance::clean(&mut f.j, approved, Method::Permanent, 3, &Idle, f.now).unwrap();
     assert!(

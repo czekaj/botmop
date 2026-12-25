@@ -665,11 +665,15 @@ fn remove(plans: Vec<maintenance::Checkout>, at: u64, motion: bool) -> Result<()
                 Ok(id) => {
                     said.push(title);
                     said.push(format!("Removed · Recover it with botmop restore {id}"));
+                    let mut packages = vec![];
                     if let Some(kept) = copies::load(&j.dir, &id)? {
                         said.push(format!("Kept {} for {days}", console::local_files(&kept)));
+                        packages = kept.packages();
                     }
                     let gone = j.data.receipts.iter().find(|r| r.id == id);
-                    said.extend(gone.and_then(|r| maintenance::missing(&r.unsure)));
+                    said.extend(
+                        gone.and_then(|r| maintenance::missing(&r.unsure, &packages, true)),
+                    );
                 }
                 Err(e) if e.to_string() == progress::STOPPED => break,
                 Err(e) => {
@@ -1835,7 +1839,10 @@ fn execute(cli: Cli) -> Result<()> {
                 }
                 let unsure = match r.phase {
                     journal::Phase::Removed | journal::Phase::Restored => {
-                        maintenance::missing(&r.unsure)
+                        let kept = read.as_ref().ok().and_then(|kept| kept.as_ref());
+                        let kept = kept.map_or(vec![], |kept| kept.packages());
+                        let gone = r.phase == journal::Phase::Removed || r.remade.is_some();
+                        maintenance::missing(&r.unsure, &kept, gone)
                     }
                     // The Trash still has all of it.
                     journal::Phase::Trashed => None,

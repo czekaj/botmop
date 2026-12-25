@@ -107,7 +107,7 @@ pub struct Pending {
     /// The Botmop that wrote this. Versions up to 0.3.20 didn't say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
-    /// Whoever approved it knew that pnpm's store couldn't confirm every file.
+    /// Whoever approved it knew that Botmop couldn't confirm every file.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unsure: bool,
 }

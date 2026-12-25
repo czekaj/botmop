@@ -857,7 +857,7 @@ pub(super) fn undo(j: &mut Journal, i: usize, why: Option<&anyhow::Error>, now: 
         if let Some(folders) = begun(&gone, caches) {
             said += &format!(" · {BEGUN} {folders}, so install and build again");
         }
-        said += &told(&packages, &j.data.receipts[i].unsure);
+        said += &told(&packages, &j.data.receipts[i]);
     }
     said
 }

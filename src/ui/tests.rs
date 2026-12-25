@@ -1140,6 +1140,17 @@ fn installs_are_offered_on_the_cleanup_screen_and_join_it_when_asked_for() {
     let view = draw(&picker, 100);
     let words = "↻ The store couldn't confirm every file. Reinstalling may need downloads.";
     assert!(view.contains(words), "{view}");
+    // An install that waits for its app says so too, whoever made it.
+    for note in [
+        "A package file may have changed after the install. Reinstalling may need downloads.",
+        "pnpm's store couldn't confirm every file. Reinstalling may need downloads.",
+    ] {
+        let mut waits = passed.target.clone().unwrap();
+        waits.note = Some(note);
+        let view = draw(&cleanup::Folders::new(&[], &[waits], vec![], false), 100);
+        let words = "After the app quits. Botmop couldn't confirm every file.";
+        assert!(view.contains(words), "{view}");
+    }
 
     // The person unselected the cache, and the install would remove it after
     // all. So their choices stay as they are: the install joins unselected,

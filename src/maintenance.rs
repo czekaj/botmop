@@ -2147,6 +2147,8 @@ pub struct Back {
     pub before: bool,
     /// The branch that it's on, when it had to be made again from its commit.
     pub branch: Option<String>,
+    /// It had to be made again, so what no copy has is gone.
+    pub remade: bool,
     /// The build and package folders that had begun to go.
     pub lost: Vec<PathBuf>,
     /// Other caches may have begun to go too.
@@ -2200,7 +2202,9 @@ pub fn restore(j: &mut Journal, id: &str, now: u64) -> Result<Back> {
     if back.branch.is_none() {
         (back.lost, back.caches) = lost(&r);
     }
-    back.unsure.clone_from(&j.data.receipts[i].unsure);
+    let r = &j.data.receipts[i];
+    back.remade = r.remade.is_some();
+    back.unsure.clone_from(&r.unsure);
     Ok(back)
 }
 /// The build and package folders that a cleanup had begun to delete, once what
@@ -2245,11 +2249,19 @@ pub fn unconfirmed(installs: &[PathBuf]) -> Option<String> {
     let all = begun(installs, false)?;
     Some(format!("Botmop couldn't confirm every file in {all}"))
 }
-/// The same about installs that are gone.
-pub fn missing(installs: &[PathBuf]) -> Option<String> {
+/// The same once they went, or had begun to. `kept` are the packages that a copy
+/// has. When all the rest is `gone`, it doesn't come back. In a worktree that
+/// went back as it was, nobody knows whether the removal had come to such a file.
+pub fn missing(installs: &[PathBuf], kept: &[PathBuf], gone: bool) -> Option<String> {
     let text = unconfirmed(installs)?;
+    let other = if kept.is_empty() { "" } else { "other " };
+    let end = if gone {
+        "don't come back"
+    } else {
+        "may be gone"
+    };
     Some(format!(
-        "{text}, so files you added or changed there don't come back"
+        "{text}, so {other}files you added or changed there {end}"
     ))
 }
 /// Say which packages came back that the next install can put back as they were.
@@ -2275,13 +2287,14 @@ fn finish_undo(j: &mut Journal, i: usize, now: u64) -> String {
         Ok(came) => came.packages(),
         Err(e) => return format!("{id}  Held · {e:#}"),
     };
-    let told = told(&packages, &j.data.receipts[i].unsure);
+    let told = told(&packages, &j.data.receipts[i]);
     format!("{id}  Brought back {path}{told}")
 }
 /// What a line in the log says about the packages that came back, and about the
 /// installs that may have held more.
-fn told(packages: &[PathBuf], unsure: &[PathBuf]) -> String {
-    let told = [undone(packages), missing(unsure)].into_iter().flatten();
+fn told(packages: &[PathBuf], r: &Receipt) -> String {
+    let missing = missing(&r.unsure, packages, r.remade.is_some());
+    let told = [undone(packages), missing].into_iter().flatten();
     told.map(|text| format!(" · {text}")).collect()
 }
 /// How something came to be in its place.
