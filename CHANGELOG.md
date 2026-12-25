@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.3.21
+
+- Open the cleanup review even when one project’s disk has stopped answering. Botmop gives each Git command there a minute, names the worktrees whose commits it couldn’t read, and shows its answers for all the others.
+- See a commit that a chat made after the scan. The review now lists each project’s commits again when it opens, so its warning about unmerged commits includes the newest ones. When Git can’t list them, the review says that Botmop couldn’t check for newer ones.
+- Keep a file you edited when your project tells Git to compare less. With `core.checkStat=minimal` or `core.trustctime=false`, a file swapped for another one of the same size and time used to pass as unchanged.
+- Keep a file you wrote in the last second of a build or install. Botmop used to compare whole seconds, so such a file passed as part of the npm install or the Vite, VitePress or Swift build.
+- Get local files back only in the worktree they came from, also on Linux. Linux can give a new folder the number of a deleted one, and restore could take a worktree made again at the same path for the old one. Botmop now also notes when each folder was made.
+- Go back to an earlier version and keep using Botmop. One entry about a folder type from a newer version used to stop every command. From this version on, Botmop leaves such an entry and its folder as they are, names the version to install for it, and goes on with the rest.
+- Change your mind about an install on the cleanup screen. Unselect it, and the caches inside it come back as you had them. They used to be gone from the list until you opened the screen again.
+- Clean a Vite build when a folder that a plugin added to it changed up to a minute after the last file. It used to stay protected. A file written after the build still protects it.
+- Look up [what a version number promises](https://github.com/czekaj/botmop/blob/main/CONTRIBUTING.md#versions) to your scripts, and [where to ask](https://github.com/czekaj/botmop/blob/main/CONTRIBUTING.md#questions) about Botmop.
+
 ## 0.3.20
 
 - Get local files back only in the worktree that `botmop restore` checked. If another folder takes its place meanwhile, that one gets nothing, restore stops and the copy stays.
