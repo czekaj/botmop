@@ -292,6 +292,10 @@ fn names(lock: &Path) -> Option<Names> {
 /// longer like Bun's own copy of them. An edit can follow at once, and then its
 /// date says nothing.
 fn patched<'a>(cache: &Path, around: &Path, packages: &'a Map<String, Value>) -> Vec<&'a str> {
+    // It can be behind a link, such as one to another disk.
+    let Ok(cache) = cache.canonicalize() else {
+        return vec![];
+    };
     // Every other package has the date of the copy it comes from.
     let written = |dir: &Path| {
         let about = dir.join("package.json").symlink_metadata();
@@ -369,7 +373,8 @@ mod tests {
     fn an_edit_shows_when_every_package_differs_in_date_from_the_cache() {
         use std::{fs, time::Duration};
         let tmp = crate::disposable::folder().unwrap();
-        let (cache, project) = (tmp.path().join("cache"), tmp.path().join("project"));
+        let tmp = tmp.path().canonicalize().unwrap();
+        let (cache, project) = (tmp.join("cache"), tmp.join("project"));
         let mut packages = Map::new();
         for k in 0..30 {
             let place = format!("node_modules/p{k}");
@@ -378,6 +383,7 @@ mod tests {
                 (project.join(&place), if k == 7 { 60 } else { 10 }),
             ] {
                 fs::create_dir_all(&folder).unwrap();
+                fs::write(folder.join("index.js"), "theirs").unwrap();
                 let about = folder.join("package.json");
                 fs::write(&about, r#"{"version":"1.0.0"}"#).unwrap();
                 let date = about.metadata().unwrap().modified().unwrap();
@@ -387,8 +393,20 @@ mod tests {
             }
             packages.insert(place, Value::Null);
         }
-        assert!(patched(&cache, &project, &packages).is_empty());
-        fs::write(project.join("node_modules/p7/mine.js"), "mine").unwrap();
-        assert_eq!(patched(&cache, &project, &packages), ["node_modules/p7"]);
+        // Someone can have moved the cache and left a link to it.
+        let linked = tmp.join("linked");
+        std::os::unix::fs::symlink(&cache, &linked).unwrap();
+        for (file, text) in [
+            ("index.js", "theirs"),
+            ("index.js", "edited"),
+            ("mine.js", "mine"),
+        ] {
+            fs::write(project.join("node_modules/p7").join(file), text).unwrap();
+            let own = ["node_modules/p7"];
+            let own = if text == "theirs" { &[][..] } else { &own };
+            for cache in [&cache, &linked] {
+                assert_eq!(patched(cache, &project, &packages), own, "{text}");
+            }
+        }
     }
 }
