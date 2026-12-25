@@ -29,6 +29,12 @@ const ROW: usize = 64 * 1024 * 1024;
 const DEPTH: usize = 32;
 /// The most values inside each other in a row.
 const NESTED: usize = 64;
+/// The most memory that a row may take once it's unpacked, besides its texts. A
+/// few bytes can stand for a large object, and thousands of them for thousands.
+/// A package with 100,000 files takes about 100 MB.
+const ROOM: usize = 256 * 1024 * 1024;
+/// What an object takes besides its names and values.
+const OBJECT: usize = 640;
 
 /// The files that pnpm unpacked for a package.
 #[derive(Debug, Default)]
@@ -81,7 +87,8 @@ impl Listing {
     }
     fn add(&mut self, files: &Map<String, Value>) -> Option<()> {
         for (path, file) in files {
-            let size = file["size"].as_f64().filter(|n| *n >= 0.0)?;
+            let size = file["size"].as_f64();
+            let size = size.filter(|n| *n >= 0.0 && n.fract() == 0.0)?;
             let hash = file["digest"].as_str().unwrap_or_default();
             let files = self.files.entry(path.clone()).or_default();
             files.insert((size as u64, hash.into()));
@@ -291,9 +298,10 @@ impl Pages {
         }
         Some((cells, after))
     }
-    /// The first `length` bytes of a row, or a few more.
+    /// The first `length` bytes of a row, or a few more. No row has more than it
+    /// says itself, and its pages could go round for good.
     fn whole(&self, cell: &Cell, length: usize) -> Option<Vec<u8>> {
-        if length > ROW {
+        if length > ROW.min(cell.length) {
             return None;
         }
         let mut row = cell.start.to_vec();
@@ -464,15 +472,22 @@ fn newer(log: &[u8], size: usize) -> BTreeMap<u32, usize> {
 struct Unpack<'a> {
     rest: &'a [u8],
     shapes: BTreeMap<u8, Vec<String>>,
+    /// How much more memory it may take.
+    room: usize,
 }
 impl<'a> Unpack<'a> {
     fn all(row: &'a [u8]) -> Option<Value> {
         let mut unpack = Self {
             rest: row,
             shapes: BTreeMap::new(),
+            room: ROOM,
         };
         let value = unpack.value(NESTED)?;
         unpack.rest.is_empty().then_some(value)
+    }
+    fn spend(&mut self, memory: usize) -> Option<()> {
+        self.room = self.room.checked_sub(memory)?;
+        Some(())
     }
     fn take(&mut self, n: usize) -> Option<&'a [u8]> {
         let (part, rest) = self.rest.split_at_checked(n)?;
@@ -493,6 +508,7 @@ impl<'a> Unpack<'a> {
         (0..n).map(|_| self.value(deeper)).collect()
     }
     fn map(&mut self, n: usize, deeper: usize) -> Option<Value> {
+        self.spend(OBJECT)?;
         let mut map = Map::new();
         for _ in 0..n {
             let Value::String(name) = self.value(deeper)? else {
@@ -503,6 +519,9 @@ impl<'a> Unpack<'a> {
         Some(map.into())
     }
     fn shaped(&mut self, shape: u8, deeper: usize) -> Option<Value> {
+        let names = self.shapes.get(&shape)?;
+        let memory = |name: &String| size_of::<String>() + name.len();
+        self.spend(OBJECT + names.iter().map(memory).sum::<usize>())?;
         let names = self.shapes.get(&shape)?.clone();
         let mut map = Map::new();
         for name in names {
@@ -512,6 +531,7 @@ impl<'a> Unpack<'a> {
     }
     fn value(&mut self, depth: usize) -> Option<Value> {
         let deeper = depth.checked_sub(1)?;
+        self.spend(size_of::<Value>())?;
         let head = self.take(1)?[0];
         Some(match head {
             // The number of a shape, once it has one, and a plain number
@@ -755,6 +775,72 @@ mod tests {
             }
         }
     }
+    /// The name of a real row takes two bytes to say how long it is, so one that
+    /// is damaged can ask for more than the whole row has.
+    #[test]
+    fn a_name_that_is_longer_than_its_row_gives_no_answer() {
+        const PAGE: usize = 512;
+        let store = Store::new(PAGE as u32);
+        let sum = format!("sha512-{}", "a".repeat(88));
+        let mut row = b"\x81\xa5files\x81\xda\x05\x00".to_vec();
+        row.extend([b'd'; 1280]);
+        row.extend(b"\x82\xa6digest\xa2ab\xa4size\x05");
+        store.put(&format!("{sum}\tp@1.0.0"), &row);
+        store.run("PRAGMA wal_checkpoint(TRUNCATE)");
+        assert!(
+            Index::open(&store.dir)
+                .unwrap()
+                .listed(&sum, "p@1.0.0")
+                .is_some()
+        );
+
+        let file = store.dir.join("index.db");
+        let mut bytes = fs::read(&file).unwrap();
+        // The last page of the row leads to itself.
+        let last = (1..bytes.len() / PAGE).rfind(|n| bytes[n * PAGE..][..4] == [0; 4]);
+        let last = last.unwrap();
+        bytes[last * PAGE..][..4].copy_from_slice(&(last as u32 + 1).to_be_bytes());
+        // Its page has only the beginning of the row.
+        let name = bytes.windows(7).position(|part| part == b"sha512-");
+        // Two bytes about the name, then two about the list of files.
+        let long = &mut bytes[name.unwrap() - 4];
+        assert_eq!(*long, 0x81);
+        *long = 0xbf;
+        fs::write(&file, bytes).unwrap();
+        let mut index = Index::open(&store.dir).unwrap();
+        assert!(index.listed(&sum, "p@1.0.0").is_none());
+        assert!(index.earlier("p@1.0.0").is_none());
+    }
+    /// A small row can stand for more than fits in memory, because each object of
+    /// a known shape takes one byte and has all of its names.
+    #[test]
+    fn a_row_that_takes_all_memory_gives_no_answer() {
+        let list = |names: &[u8], n: u32, values: &[u8]| {
+            let mut row = b"\x81\xa5files\xdf".to_vec();
+            row.extend(n.to_be_bytes());
+            for i in 0..n {
+                row.push(0xaa);
+                row.extend(format!("{i:010}").bytes());
+                match i {
+                    0 => row.extend([b"\xd4r\x40", names].concat()),
+                    _ => row.push(0x40),
+                }
+                row.extend(values);
+            }
+            Listing::read(&row).map(|found| found.files.len())
+        };
+        // As pnpm writes them, for more files than any package has.
+        let names = b"\x94\xa9checkedAt\xa6digest\xa4mode\xa4size";
+        let mut values = b"\xcb\x42\x79\0\0\0\0\0\0\xd9\x80".to_vec();
+        values.extend([b'0'; 128]);
+        values.extend(b"\xcd\x01\xa4\x05");
+        assert_eq!(list(names, 100_000, &values), Some(100_000));
+        // These would take 400 MB.
+        let mut names = b"\x92\xa4size\xda\x10\x00".to_vec();
+        names.extend([b'x'; 4096]);
+        assert_eq!(list(&names, 100, b"\x05\x01"), Some(100));
+        assert_eq!(list(&names, 100_000, b"\x05\x01"), None);
+    }
     #[test]
     fn finds_a_package_by_its_download_or_by_its_name() {
         let store = Store::new(4096);
@@ -840,6 +926,16 @@ mod tests {
         assert!(built.recorded && !built.unrecorded);
         let holds = |size| built.holds("bin/x", size, |_| false);
         assert!(holds(5) && !holds(6) && holds(7));
+        // Some tools write a whole number like one with a fraction. A size that
+        // really has one is damaged.
+        let size = |bytes: &[u8]| {
+            let row = [b"\x81\xa5files\x81\xa1x\x81\xa4size\xcb".as_slice(), bytes].concat();
+            Listing::read(&row).map(|found| found.holds("x", 3, |_| false))
+        };
+        assert_eq!(size(&3_f64.to_be_bytes()), Some(true));
+        for wrong in [3.7, -3.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(size(&wrong.to_be_bytes()), None);
+        }
         // Not a list of files at all.
         for row in [
             b"".as_slice(),
