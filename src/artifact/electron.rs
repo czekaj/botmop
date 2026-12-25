@@ -192,7 +192,7 @@ fn matches(mut zip: &File, sum: &str) -> Result<bool> {
     let mut hash = Sha256::new();
     disk::read_through(zip.try_clone()?, &m, &mut |part| hash.update(part))?;
     zip.seek(SeekFrom::Start(0))?;
-    let is = format!("{:x}", hash.finalize());
+    let is = crate::hex(&hash.finalize());
     let same = is == sum;
     read.push((which, size, date, is));
     Ok(same)
