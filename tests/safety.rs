@@ -1908,6 +1908,26 @@ fn a_run_says_which_install_the_pnpm_store_could_not_confirm() {
     assert!(back.branch.is_some() && !own.exists());
     assert_eq!(back.unsure, unsure);
 }
+/// pnpm's store may have a file of `node_modules` under another name, and each
+/// checkout that installs it then moves its change time. A file that has all
+/// its names in the worktree still shows an edit that kept its size and date.
+#[test]
+fn an_edit_after_the_review_keeps_the_worktree_also_in_a_file_with_two_names() {
+    let mut f = Fixture::new();
+    let file = f.put("node_modules/tool/index.js", "before");
+    fs::hard_link(&file, file.with_file_name("again.js")).unwrap();
+    let base = ["update-ref", "refs/remotes/origin/main", "agent/fix"];
+    git(&f.tree.repo, &base);
+    let plan = f.review().unwrap();
+    let used = f.inspect().usage.latest;
+    std::thread::sleep(Duration::from_millis(1100));
+    kept_time(&file, "edited");
+    // It also counts as the last use of the worktree.
+    assert!(f.inspect().usage.latest > used);
+    let gone = maintenance::remove_checkout(&mut f.j, plan, &Idle, f.now);
+    assert_eq!(gone.unwrap_err().to_string(), "Files changed since review");
+    assert!(file.exists() && f.j.data.receipts.is_empty());
+}
 /// Give every file of a store another name, as one more install does.
 fn linked_elsewhere(store: &Path, name: &str) {
     let other = store.with_file_name(name);

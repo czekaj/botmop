@@ -690,7 +690,7 @@ pub(crate) fn worktree(
     if let Err(e) = checked {
         reasons.push(policy::code(&e));
     }
-    let mut hash = blake3::Hasher::new();
+    let mut stamp = disk::CheckoutStamp::default();
     let uid = disk::uid();
     let mut owned = true;
     // The folders Botmop cleans that the walk is inside, and those of them
@@ -749,9 +749,11 @@ pub(crate) fn worktree(
         };
         latest = latest.max(changed);
         owned &= m.uid() == uid;
-        disk::stamp_entry(&mut hash, rel, &m);
+        stamp.add(rel, &m);
         visit(p, rel, &m, changed);
     }
+    let (stamp, changed) = stamp.end();
+    latest = latest.max(changed);
     // Where the walk's own reasons end, among the worktree's.
     let walked = reasons.len();
     for name in ["HEAD", "index", "logs/HEAD", "gitdir"] {
@@ -791,12 +793,7 @@ pub(crate) fn worktree(
         }
     }
     reasons.dedup();
-    Ok((
-        reasons,
-        latest,
-        whole.then(|| hash.finalize().to_hex().to_string()),
-        checked,
-    ))
+    Ok((reasons, latest, whole.then_some(stamp), checked))
 }
 /// What the walk already found out about the folders it had to check, so a
 /// scan doesn't check them a second time.

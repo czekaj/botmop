@@ -92,7 +92,9 @@ pub fn latest(m: &Metadata) -> u64 {
 }
 /// Whether a file of a worktree can be one that pnpm's store has too. Each
 /// checkout that installs it then moves its change time, which says nothing
-/// about this worktree. Its write time still does.
+/// about this worktree. Its write time still does. Only a look at the whole
+/// worktree tells whether one of its names is elsewhere, as `CheckoutStamp`
+/// does.
 pub(crate) fn stored(rel: &Path, m: &Metadata) -> bool {
     m.is_file() && m.nlink() > 1 && rel.iter().any(|part| part == "node_modules")
 }
@@ -582,27 +584,66 @@ pub(crate) fn read_through(
     Ok(())
 }
 
-/// Detect edits across review and staging without opening ignored files.
-/// Git rewrites the worktree's .git pointer and touches its root on move.
-pub(crate) fn stamp_entry(hash: &mut blake3::Hasher, rel: &Path, m: &Metadata) {
-    if rel.as_os_str().is_empty() || rel == Path::new(".git") {
-        return;
+/// What the files of a worktree look like, to detect edits across review and
+/// staging without opening ignored files.
+#[derive(Default)]
+pub(crate) struct CheckoutStamp {
+    hash: blake3::Hasher,
+    /// Each file that pnpm's store may have too, by its volume and number.
+    linked: BTreeMap<(u64, u64), Linked>,
+}
+struct Linked {
+    /// How many of its names the worktree has, and how many there are.
+    here: u64,
+    names: u64,
+    changed: (i64, i64),
+}
+impl CheckoutStamp {
+    /// Git rewrites the worktree's .git pointer and touches its root on move.
+    pub(crate) fn add(&mut self, rel: &Path, m: &Metadata) {
+        if rel.as_os_str().is_empty() || rel == Path::new(".git") {
+            return;
+        }
+        let name = rel.as_os_str().as_encoded_bytes();
+        self.hash.update(name).update(&[0]);
+        let mut changed = (m.ctime(), m.ctime_nsec());
+        if stored(rel, m) {
+            let new = Linked {
+                here: 0,
+                names: m.nlink(),
+                changed,
+            };
+            self.linked.entry((m.dev(), m.ino())).or_insert(new).here += 1;
+            changed = (0, 0);
+        }
+        self.numbers(&[
+            m.dev(),
+            m.ino(),
+            m.len(),
+            m.mtime() as u64,
+            m.mtime_nsec() as u64,
+            changed.0 as u64,
+            changed.1 as u64,
+        ]);
     }
-    hash.update(rel.as_os_str().as_encoded_bytes()).update(&[0]);
-    let changed = match stored(rel, m) {
-        true => (0, 0),
-        false => (m.ctime(), m.ctime_nsec()),
-    };
-    for n in [
-        m.dev(),
-        m.ino(),
-        m.len(),
-        m.mtime() as u64,
-        m.mtime_nsec() as u64,
-        changed.0 as u64,
-        changed.1 as u64,
-    ] {
-        hash.update(&n.to_le_bytes());
+    fn numbers(&mut self, all: &[u64]) {
+        for n in all {
+            self.hash.update(&n.to_le_bytes());
+        }
+    }
+    /// The stamp of all of them. Nothing outside the worktree moves the change
+    /// time of a file that has all of its names here, so that counts as for any
+    /// other file. This also returns the last one of those.
+    pub(crate) fn end(mut self) -> (String, u64) {
+        let mut latest = 0;
+        for ((dev, ino), file) in std::mem::take(&mut self.linked) {
+            if file.here == file.names {
+                let (secs, nanos) = file.changed;
+                self.numbers(&[dev, ino, secs as u64, nanos as u64]);
+                latest = latest.max(secs.max(0) as u64);
+            }
+        }
+        (self.hash.finalize().to_hex().to_string(), latest)
     }
 }
 
@@ -611,7 +652,7 @@ pub(crate) fn stamp_entry(hash: &mut blake3::Hasher, rel: &Path, m: &Metadata) {
 /// stamp to a worktree with one that didn't pass, and one that someone added
 /// since, or changed in any way, gives another stamp.
 pub(crate) fn checkout_stamp(root: &Path) -> Result<String> {
-    let mut hash = blake3::Hasher::new();
+    let mut stamp = CheckoutStamp::default();
     let volume = identity(root)?.dev;
     for item in walkdir::WalkDir::new(root)
         .min_depth(1)
@@ -629,9 +670,9 @@ pub(crate) fn checkout_stamp(root: &Path) -> Result<String> {
             "Cannot verify {}",
             rel.display()
         );
-        stamp_entry(&mut hash, rel, &meta);
+        stamp.add(rel, &meta);
     }
-    Ok(hash.finalize().to_hex().to_string())
+    Ok(stamp.end().0)
 }
 
 /// Record a folder without reading its files.
