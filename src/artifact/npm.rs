@@ -6,7 +6,7 @@
 //! the rest of its package in time came from somewhere else. That stays true
 //! after another install, which moves the date of npm's record forward and
 //! leaves the packages that were there as they are.
-use super::{Entry, Manifest, Map, Result, Time, Tree, Value, disk, edited, json};
+use super::{Entry, Manifest, Map, Result, Time, Tree, Value, disk, edited, electron, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
@@ -64,7 +64,7 @@ pub(super) fn package<'a>(packages: &'a Map<String, Value>, place: &Path) -> Opt
 }
 /// Finder writes one when someone only looks at a folder, and Python the other
 /// when a package's script runs node-gyp.
-fn nobodys(e: &Entry) -> bool {
+pub(super) fn nobodys(e: &Entry) -> bool {
     e.relative.ends_with(".DS_Store") || e.relative.extension().is_some_and(|kind| kind == "pyc")
 }
 /// The files beside the packages, in places that only a person makes. Tools begin
@@ -79,12 +79,15 @@ pub(super) fn beside(
         !e.directory && e.link.is_none() && !tools && !nobodys(e) && !packaged(&e.relative)
     })
 }
-/// Every file that is in a package, by when it was finished.
+/// Every file that is in a package, by when it was finished. Electron's program
+/// has a check of its own when its files have the dates of their download.
 fn files<'a, 'e>(packages: &'a Map<String, Value>, found: &'e [Entry]) -> Vec<File<'a>> {
     // The files of a folder come one after the other.
     let mut last: Option<(&Path, Option<&'a str>)> = None;
+    let program = electron::dated(packages);
     let file = |e: &'e Entry| {
-        if e.directory || e.link.is_some() || nobodys(e) {
+        let checked = program && electron::part(&e.relative);
+        if e.directory || e.link.is_some() || nobodys(e) || checked {
             return None;
         }
         let folder = e.relative.parent()?;
@@ -139,7 +142,8 @@ fn longest<'a>(files: impl IntoIterator<Item = &'a File<'a>>) -> i128 {
 }
 /// The packages that can write files of their own. npm notes most of the ones
 /// with an install script, and it also compiles a package that only has settings
-/// for that. Electron downloads its program the first time it starts.
+/// for that. Electron downloads its program the first time it starts. That only
+/// matters here when its files don't have the dates of their download.
 fn scripted<'a>(packages: &'a Map<String, Value>, found: &[Entry]) -> BTreeSet<&'a str> {
     let noted = packages
         .iter()
@@ -149,18 +153,25 @@ fn scripted<'a>(packages: &'a Map<String, Value>, found: &[Entry]) -> BTreeSet<&
         .iter()
         .filter(|e| e.relative.ends_with("binding.gyp"))
         .map(|e| Path::new("node_modules").join(&e.relative));
-    let electron = Path::new("node_modules/electron").to_owned();
-    noted
+    let electron = Path::new(electron::PACKAGE).to_owned();
+    let mut scripted: BTreeSet<_> = noted
         .chain(settings)
         .chain([electron])
         .filter_map(|place| package(packages, &place))
-        .collect()
+        .collect();
+    if electron::dated(packages) {
+        scripted.remove(electron::PACKAGE);
+    }
+    scripted
 }
 /// Whether any package in an npm install has a file that came later.
 fn later(packages: &Map<String, Value>, found: &[Entry]) -> Later {
     let late = late(packages, &scripted(packages, found), found);
     let worst = late.into_iter().map(|(_, later)| later).max();
-    worst.unwrap_or(Later::No)
+    // Botmop has no checksum of the program that Electron downloaded.
+    let program = electron::dated(packages) && found.iter().any(|e| electron::part(&e.relative));
+    let least = if program { Later::Perhaps } else { Later::No };
+    worst.unwrap_or(Later::No).max(least)
 }
 /// The packages with files that can have come later, from their records by the
 /// folder they are in and what is in `node_modules`. The scripted ones can write

@@ -1896,10 +1896,18 @@ fn a_run_says_which_install_the_pnpm_store_could_not_confirm() {
     fs::remove_dir_all(f.tree.path.join("node_modules/.pnpm-store")).unwrap();
     let own = f.put("node_modules/.pnpm/vue@3.5.22/node_modules/vue/mine", "");
     age(&own);
-    the_run_says_it_could_not_confirm(f, &own, false);
+    the_run_says_it_could_not_confirm(f, &own, After::Lost);
 }
-/// Where Botmop can tell which package it was, `copied`, that one comes back.
-fn the_run_says_it_could_not_confirm(mut f: Fixture, own: &Path, copied: bool) {
+/// What a restore finds of a file once its worktree is gone.
+#[derive(PartialEq)]
+enum After {
+    /// Botmop can't tell which file it was, so it has to say so.
+    Lost,
+    Copied,
+    /// It was the package's own, and the package makes it again.
+    Made,
+}
+fn the_run_says_it_could_not_confirm(mut f: Fixture, own: &Path, after: After) {
     let provider = Local {
         merged: f.now,
         failed: AtomicBool::new(false),
@@ -1929,9 +1937,13 @@ fn the_run_says_it_could_not_confirm(mut f: Fixture, own: &Path, copied: bool) {
     assert_eq!(f.j.data.receipts[1].phase, Phase::Removed);
     let back = maintenance::restore(&mut f.j, "R000002", f.now + 303 * HOUR).unwrap();
     assert!(back.branch.is_some());
-    assert_eq!(own.exists(), copied);
+    assert_eq!(own.exists(), after == After::Copied);
     // The history goes on saying so as well.
-    let lost = if copied { &[][..] } else { &unsure };
+    let lost = if after == After::Lost {
+        &unsure[..]
+    } else {
+        &[]
+    };
     assert_eq!(back.unsure, lost);
     assert_eq!(f.j.data.receipts[1].unsure, lost);
 }
@@ -2017,7 +2029,7 @@ fn a_run_says_which_npm_install_can_hold_an_edit_beside_a_script() {
         "A package file may have changed after the install. Reinstalling may need downloads.";
     assert_eq!(note(&f), Some(said));
     finish(&mut f);
-    the_run_says_it_could_not_confirm(f, &own, true);
+    the_run_says_it_could_not_confirm(f, &own, After::Copied);
 }
 /// Remove the worktree as a person does, and bring it back.
 fn there_and_back(f: &mut Fixture) -> maintenance::Back {
@@ -2031,6 +2043,141 @@ fn there_and_back(f: &mut Fixture) -> maintenance::Back {
     let back = maintenance::restore(&mut f.j, &id, f.now).unwrap();
     assert_eq!(back.unsure, unsure);
     back
+}
+const ELECTRON: &str = "node_modules/electron";
+const APP: &str = "node_modules/electron/dist/Electron.app/Contents";
+/// Put the few files in place that tell the program for Linux from the one for
+/// a Mac.
+fn electron_for_linux(f: &Fixture) {
+    let dist = f.tree.path.join(ELECTRON).join("dist");
+    let date = dist.join("version").metadata().unwrap().modified().unwrap();
+    fs::remove_dir_all(dist.join("Electron.app")).unwrap();
+    for name in ["electron", "locales/af.pak", "resources/default_app.asar"] {
+        let file = f.put(&format!("{ELECTRON}/dist/{name}"), "program");
+        let file = fs::File::options().write(true).open(file).unwrap();
+        file.set_modified(date).unwrap();
+    }
+    f.put(&format!("{ELECTRON}/path.txt"), "electron");
+}
+/// Electron downloads its program the first time it starts, after npm has
+/// finished. That goes with a finished worktree, and the run says it couldn't
+/// confirm it while everything can still come back.
+#[test]
+fn a_finished_worktree_goes_with_the_program_that_electron_downloaded() {
+    type Change = fn(&Fixture);
+    let cases: [(&str, Change); 3] = [
+        ("for a Mac", |_| ()),
+        ("for Linux", electron_for_linux),
+        ("and another install", installed_again),
+    ];
+    for (case, change) in cases {
+        let Some(mut f) = Fixture::real("electron", &["node_modules"]) else {
+            return;
+        };
+        move_to_agent(&mut f);
+        change(&f);
+        assert_eq!(f.install_reason("node_modules"), "ready", "{case}");
+        finish(&mut f);
+        let program = f.tree.path.join(ELECTRON).join("dist/version");
+        the_run_says_it_could_not_confirm(f, &program, After::Made);
+    }
+}
+/// A person's removal has nothing to say about such a program. One that they
+/// changed comes back whole.
+#[test]
+fn a_removal_by_hand_brings_back_an_electron_that_someone_changed() {
+    let plist = format!("{APP}/Info.plist");
+    for changed in [false, true] {
+        let Some(mut f) = Fixture::real("electron", &["node_modules"]) else {
+            return;
+        };
+        if changed {
+            edit(&f, &plist);
+        }
+        let named: &[PathBuf] = if changed { &["electron".into()] } else { &[] };
+        assert_eq!(f.inspect().patches, named);
+        let before = fs::read(f.tree.path.join(&plist)).unwrap();
+        let back = there_and_back(&mut f);
+        assert!(back.unsure.is_empty());
+        let after = fs::read(f.tree.path.join(&plist)).ok();
+        assert_eq!(after, changed.then_some(before));
+        let framework = f.tree.path.join(APP).join("Frameworks/Mantle.framework");
+        assert_eq!(framework.join("Versions/Current").is_symlink(), changed);
+        assert!(!f.tree.path.join("node_modules/is-odd").exists());
+    }
+}
+/// Only what the package itself puts there goes. Anything that someone changed
+/// or added keeps the worktree, also after another install.
+#[test]
+fn a_change_in_electron_or_beside_it_keeps_the_worktree() {
+    type Change = fn(&Fixture);
+    let cases: [(&str, &str, Change); 14] = [
+        ("the program's settings", "changed_package", |f| {
+            edit(f, &format!("{APP}/Info.plist"));
+        }),
+        ("a new file in it", "changed_package", |f| {
+            f.put(&format!("{APP}/Resources/mine.js"), "mine");
+        }),
+        ("an old file in it", "changed_package", |f| {
+            age(&f.put(&format!("{APP}/Resources/mine.js"), "mine"));
+        }),
+        ("a new file beside it", "changed_package", |f| {
+            f.put(&format!("{ELECTRON}/dist/mine.js"), "mine");
+        }),
+        ("a file in the one for Linux", "changed_package", |f| {
+            electron_for_linux(f);
+            f.put(&format!("{ELECTRON}/dist/resources/app/main.js"), "mine");
+        }),
+        ("another version's program", "changed_package", |f| {
+            let version = f.tree.path.join(ELECTRON).join("dist/version");
+            let date = version.metadata().unwrap().modified().unwrap();
+            fs::write(&version, "45.8.1").unwrap();
+            let version = fs::File::options().write(true).open(version).unwrap();
+            version.set_modified(date).unwrap();
+        }),
+        ("a way to another program", "changed_package", |f| {
+            f.put(&format!("{ELECTRON}/path.txt"), "mine/electron");
+        }),
+        ("no program", "changed_package", |f| {
+            fs::remove_file(f.tree.path.join(APP).join("MacOS/Electron")).unwrap();
+        }),
+        ("a new link in it", "unsafe_entry", |f| {
+            symlink("Info.plist", f.tree.path.join(APP).join("mine")).unwrap();
+        }),
+        ("a link that leads elsewhere", "unsafe_entry", |f| {
+            let mantle = f.tree.path.join(APP).join("Frameworks/Mantle.framework");
+            fs::remove_file(mantle.join("Mantle")).unwrap();
+            symlink("Versions/A/Mantle", mantle.join("Mantle")).unwrap();
+        }),
+        ("a file named like a key", "sensitive_file", |f| {
+            f.put(&format!("{ELECTRON}/dist/mine.pem"), "mine");
+        }),
+        ("the package's own code", "changed_package", |f| {
+            edit(f, &format!("{ELECTRON}/index.js"));
+        }),
+        ("a new file in the package", "changed_package", |f| {
+            f.put(&format!("{ELECTRON}/mine.js"), "mine");
+        }),
+        ("another package", "changed_package", |f| {
+            edit(f, "node_modules/is-odd/index.js");
+        }),
+    ];
+    let mut wrong = vec![];
+    for (case, expected, change) in cases {
+        let Some(mut f) = Fixture::real("electron", &["node_modules"]) else {
+            return;
+        };
+        move_to_agent(&mut f);
+        change(&f);
+        // Right after the change, its date alone can give another reason.
+        let first = f.install_reason("node_modules");
+        installed_again(&f);
+        let then = f.install_reason("node_modules");
+        if first == "ready" || then != expected {
+            wrong.push(format!("{case}: {first}, then {then}, not {expected}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 /// A person's removal takes the install whatever is in it. What may be their own
 /// comes back with the worktree, and the page names it when that is certain.

@@ -6,7 +6,7 @@
 //! the lockfile and by dates. It looks for whatever a copy should have, so a
 //! wrong guess costs some space for a while.
 use super::{
-    json,
+    electron, json,
     npm::{self, Later},
     pnpm,
 };
@@ -173,10 +173,17 @@ fn look(t: &Tree, install: &Path, found: &[Entry]) -> Option<Found> {
         unsure = true;
     }
     changed.append(&mut beside);
-    // Electron downloads its whole program the first time it starts. That is a lot
-    // to copy, and hardly ever someone's own.
+    let electron = install.join("electron");
+    let dated = electron::dated(&packages);
+    if dated && electron::program(&t.path.join(install), &packages, found).is_err() {
+        changed.insert(electron.clone(), true);
+    }
+    // Any other Electron downloads its whole program the first time it starts, and
+    // nothing says whose a file in there is. That is a lot to copy, and hardly
+    // ever someone's own.
+    let known = |place: &Path| dated && *place == electron;
     let before = changed.len();
-    changed.retain(|place, _| !place.ends_with("node_modules/electron"));
+    changed.retain(|place, _| known(place) || !place.ends_with(electron::PACKAGE));
     unsure |= changed.len() < before;
     let own = changed.into_iter().map(|(place, sure)| Own { place, sure });
     let own: Vec<_> = own.collect();

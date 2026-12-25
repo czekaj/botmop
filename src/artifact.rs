@@ -14,6 +14,7 @@ use std::{
 };
 
 pub(crate) mod edited;
+mod electron;
 pub(crate) mod npm;
 pub(crate) mod pnpm;
 
@@ -1174,6 +1175,7 @@ fn installed(t: &Tree, pkg: &Path, root: &Path, meta: &Value, m: &Manifest) -> R
         .context("missing_install_record")?
         .mtime;
     let caches = caches(t, pkg, root, meta, m)?;
+    let electron = electron::program(root, pkgs, &m.entries)?;
     let listed = |p: &Path| p.to_str().is_some_and(|p| pkgs.contains_key(p));
     for e in m.entries.iter().skip(1) {
         // A package names its folders as it likes, such as `Log` for the code
@@ -1192,7 +1194,8 @@ fn installed(t: &Tree, pkg: &Path, root: &Path, meta: &Value, m: &Manifest) -> R
             continue;
         }
         if let Some(target) = &e.link {
-            if !disk::shortcut(&e.relative) {
+            let own = electron && electron::link(&e.relative, target);
+            if !own && !disk::shortcut(&e.relative) {
                 command(e, target, pkgs).context("unsafe_entry")?;
             }
             continue;
@@ -1200,7 +1203,8 @@ fn installed(t: &Tree, pkg: &Path, root: &Path, meta: &Value, m: &Manifest) -> R
         if typescript(root, e) || leftover(t, pkg, root, meta, e)? {
             continue;
         }
-        ensure!(e.mtime <= end, "later_writes");
+        let started = electron && e.relative == Path::new(electron::START);
+        ensure!(started || e.mtime <= end, "later_writes");
         if e.relative == Path::new(".package-lock.json") {
             continue;
         }
