@@ -1902,8 +1902,14 @@ fn partway(dir: &Path, r: &Receipt) -> bool {
     let there = || !disk::vacant(&dir.join(&r.id)) || back();
     r.phase == Phase::Removing && grant.is_some() && there()
 }
+/// Whether Botmop puts this back by itself. Nobody asked for that, so nobody
+/// chose to keep the worktree from then on.
+fn unasked(r: &Receipt) -> bool {
+    let grant = r.retirement.as_ref().and_then(|r| r.grant.as_ref());
+    r.pending() && !r.wanted && grant.is_some()
+}
 /// Put such a worktree back and say so. Its rule counts the quiet days from the
-/// start again. Nothing keeps it for good once its local files are all back.
+/// start again. The cleanup stays open until its local files are all back.
 fn give_back(j: &mut Journal, i: usize, why: Option<&anyhow::Error>, now: u64) -> Result<String> {
     let said = auto::undo(j, i, why, now);
     j.usable()?;
@@ -2218,7 +2224,11 @@ fn recover(j: &mut Journal, i: usize, r: &Receipt, now: u64) -> Result<Came> {
         copies::remove(&j.dir, id).ok();
         return Ok(Came::Now(0));
     }
-    local_files(j, id, &r.tree, now).map(Came::Now)
+    let files = local_files(j, id, &r.tree, now)?;
+    if j.data.receipts[i].pending() {
+        j.mark(i, Phase::Restored, now)?;
+    }
+    Ok(Came::Now(files))
 }
 /// Make sure that what came back before is still what is there. Someone may have
 /// made another worktree in its place since, or built the folder again.
@@ -2505,16 +2515,25 @@ fn back(
         // Another worktree in its place gets no pin either.
         copies::recipient(&j.dir, &id, removed, t)?;
     }
-    j.data.pins.insert(t.id());
+    let alone = unasked(&j.data.receipts[i]);
+    if !alone {
+        j.data.pins.insert(t.id());
+    }
     if kept.is_some() {
         // Name the worktree that gets the local files before the receipt says
         // it's back. If that fails, the receipt stays as it was, and the next
-        // restore checks the worktree again. The pin keeps the schedule away
-        // from the worktree meanwhile.
+        // restore checks the worktree again. The pin, or the open cleanup,
+        // keeps the schedule away from the worktree meanwhile.
         j.save()?;
         copies::hand_to(&j.dir, &id, removed, t, now)?;
     }
     let same = t.root_id == removed.root_id && t.admin_id == removed.admin_id;
     j.data.receipts[i].remade = (!same).then(|| (t.root_id.clone(), t.admin_id.clone()));
+    if alone && kept.is_some() && !j.data.receipts[i].auto() {
+        // Nobody knows about this one yet, and only this worktree may get the
+        // files. An open cleanup keeps both the worktree and the copy, however
+        // long it takes until all of them are back or a person decides.
+        return j.save();
+    }
     j.mark(i, Phase::Restored, now)
 }
