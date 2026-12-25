@@ -703,7 +703,8 @@ fn moved_matches(a: &Tree, b: &Tree) -> bool {
 struct Extras {
     /// What an agent's tool copied from the main checkout.
     carried: Manifest,
-    /// The other ignored files, for a rule that copies those first.
+    /// What Finder left, and for a rule that copies them first, the other
+    /// ignored files.
     ignored: Manifest,
 }
 /// What a check of every file in such a checkout found.
@@ -743,6 +744,16 @@ fn read_files(
     }
     if rule.copies_ignored() {
         extras.ignored = carried::ignored(t, generated, &extras.carried, rule.auto, reading)?;
+    }
+    // A rule approved in 0.1.0 takes nothing that Git ignores.
+    if matches!(
+        rule.action,
+        Action::Merged {
+            generated: true,
+            ..
+        }
+    ) {
+        extras.ignored = carried::finder(t, generated, &extras.carried, extras.ignored)?;
     }
     let files = t.files_beside(generated, &extras.carried, &extras.ignored, reading)?;
     let (mut outline, mut digest) = (files.outline, files.digest);

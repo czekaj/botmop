@@ -6,6 +6,7 @@ use anyhow::{Result, bail};
 use botmop::{
     activity::Activity,
     artifact::{self, Kind},
+    carried,
     chats::Chats,
     clock::Awake,
     copies, disk, disposable,
@@ -5335,6 +5336,199 @@ fn an_empty_folder_goes_with_a_finished_worktree() {
         assert_eq!(f.j.data.receipts[0].phase, Phase::Removed);
         assert!(!f.tree.path.exists());
     }
+}
+/// Finder starts the file it leaves in a folder like this.
+const FINDER: &str = "\0\0\0\x01Bud1\0\0\x10\0\0\0\x08\0";
+const FINDER_FILE: &str = ".claude/.DS_Store";
+/// Let the project ignore Finder's files, or only a personal list.
+fn ignore_finder(f: &Fixture, personal: bool) {
+    if !personal {
+        let list = f.tree.repo.join(".git/info/exclude");
+        return fs::write(list, ".DS_Store\n").unwrap();
+    }
+    let list = f.tree.repo.with_file_name("personal");
+    fs::write(&list, ".DS_Store\n").unwrap();
+    let set = ["config", "core.excludesFile", list.to_str().unwrap()];
+    git(&f.tree.repo, &set);
+}
+/// Finder's file goes with a finished worktree, whether the project or only a
+/// personal list ignores it. Another file with its name keeps the worktree.
+#[test]
+fn a_finder_file_goes_with_a_finished_worktree() {
+    for path in [CLAUDE, CODEX] {
+        for (personal, copies) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut f = finished(path);
+            ignore_finder(&f, personal);
+            copy_ignored(&mut f, copies);
+            let file = f.put(FINDER_FILE, "notes");
+            // A rule that copies every file the project ignores takes this too.
+            if personal || !copies {
+                for hour in CHECKS {
+                    let log = check_at(&mut f, &Idle, hour);
+                    assert!(log.ends_with("Extra files or directories"), "{log}");
+                }
+                assert_eq!(fs::read_to_string(&file).unwrap(), "notes");
+            }
+            fs::write(&file, FINDER).unwrap();
+            for hour in CHECKS {
+                check_at(&mut f, &Idle, 200 + hour);
+            }
+            let phase = &f.j.data.receipts[0].phase;
+            assert_eq!(*phase, Phase::Removed, "{path} {personal} {copies}");
+            assert!(!f.tree.path.exists() && !f.j.stage("R000001").exists());
+            // Like any local file, it comes back with the commit.
+            let back = undo_at(&mut f, 9999);
+            assert_eq!(back.files, 1);
+            assert_eq!(fs::read_to_string(&file).unwrap(), FINDER);
+        }
+    }
+    // A link isn't Finder's, even when it leads to such a file.
+    let mut f = finished(CLAUDE);
+    ignore_finder(&f, false);
+    let outside = f.tree.repo.with_file_name("outside");
+    fs::write(&outside, FINDER).unwrap();
+    symlink(&outside, f.tree.path.join(".DS_Store")).unwrap();
+    for hour in CHECKS {
+        check_at(&mut f, &Idle, hour);
+    }
+    assert!(f.tree.path.exists() && f.j.data.receipts.is_empty());
+
+    // A copy leaves out every install. One that Botmop can't verify keeps the
+    // worktree in its place, also when it holds nothing but Finder's file.
+    for (copies, why) in [
+        (false, "Extra files or directories"),
+        (true, "Has packages that Botmop can't verify"),
+    ] {
+        let mut f = finished(CLAUDE);
+        copy_ignored(&mut f, copies);
+        f.put("node_modules/.DS_Store", FINDER);
+        for hour in CHECKS {
+            let log = check_at(&mut f, &Idle, hour);
+            assert!(log.ends_with(why), "{log}");
+        }
+        assert!(f.tree.path.exists() && f.j.data.receipts.is_empty());
+    }
+
+    // The same goes for a worktree of your own, unless its rule is from 0.1.0
+    // and takes nothing that is ignored.
+    for generated in [true, false] {
+        let mut f = Fixture::new();
+        ignore_finder(&f, false);
+        let file = f.put(FINDER_FILE, "notes");
+        assert!(!retired(&mut f, generated));
+        fs::write(&file, FINDER).unwrap();
+        f.j.data.rules.clear();
+        f.now += 3 * DAY;
+        assert_eq!(retired(&mut f, generated), generated);
+    }
+
+    // Git names the file itself when it keeps something else in the install.
+    let mut f = Fixture::new();
+    ignore_finder(&f, false);
+    f.put("node_modules/keep.txt", "in Git");
+    git(&f.tree.path, &["add", "--force", "node_modules/keep.txt"]);
+    git(&f.tree.path, &["commit", "-m", "Keep a file there"]);
+    f.tree = f.tree.refresh().unwrap();
+    let file = f.put("node_modules/.DS_Store", FINDER);
+    assert!(!retired(&mut f, true));
+    fs::rename(&file, f.tree.path.join(".DS_Store")).unwrap();
+    f.j.data.rules.clear();
+    f.now += 3 * DAY;
+    assert!(retired(&mut f, true));
+}
+fn undo_at(f: &mut Fixture, hour: u64) -> maintenance::Back {
+    let now = f.now + hour * HOUR;
+    maintenance::restore(&mut f.j, "R000001", now).unwrap()
+}
+/// Someone who opens a repository in Finder leaves the file there too. The
+/// repository keeps the worktree, also when it comes in the undo hour.
+#[test]
+fn a_repository_with_finder_files_keeps_a_finished_worktree() {
+    const LEFT: [&str; 3] = [".DS_Store", "cache/.DS_Store", "cache/mirror/.DS_Store"];
+    let mirror = "cache/mirror";
+    let fill = |f: &Fixture| {
+        let commit = bare_repository(&f.tree.path.join(mirror));
+        for file in LEFT {
+            f.put(file, FINDER);
+        }
+        commit
+    };
+    let has = |tree: &Path, commit: &str| {
+        let log = git_output(&tree.join(mirror), &["log", "--format=%H", "main"]);
+        assert_eq!(log.trim(), commit);
+        for file in LEFT {
+            assert_eq!(fs::read_to_string(tree.join(file)).unwrap(), FINDER);
+        }
+    };
+    let apart = |f: &Fixture| f.tree.repo.with_file_name("apart");
+    let ignore = |f: &Fixture| {
+        ignore_finder(f, true);
+        fs::write(f.tree.repo.join(".git/info/exclude"), "cache/\n").unwrap();
+    };
+    for copies in [false, true] {
+        let mut f = finished(CLAUDE);
+        ignore(&f);
+        copy_ignored(&mut f, copies);
+        let commit = fill(&f);
+        for hour in CHECKS {
+            let log = check_at(&mut f, &Idle, hour);
+            assert!(log.ends_with("Holds another Git repository"), "{log}");
+        }
+        assert!(f.j.data.receipts.is_empty());
+        has(&f.tree.path, &commit);
+
+        // Only the repository kept it.
+        fs::rename(f.tree.path.join(mirror), apart(&f)).unwrap();
+        for hour in &CHECKS[..3] {
+            check_at(&mut f, &Idle, 200 + hour);
+        }
+        let staged = f.j.stage("R000001");
+        assert!(!f.tree.path.exists() && staged.exists(), "{copies}");
+        fs::rename(apart(&f), staged.join(mirror)).unwrap();
+        let log = check_at(&mut f, &Idle, 302);
+        assert!(!log.contains("Removed"), "{log}");
+        has(&staged, &commit);
+        undo_at(&mut f, 303);
+        has(&f.tree.path, &commit);
+    }
+
+    let (mut f, hub) = automatic(CLAUDE);
+    ignore(&f);
+    let agents = quiet_chats(&f);
+    let commit = fill(&f);
+    let run = hourly(&mut f, &agents, &hub, 0);
+    assert_eq!(waits(&run).0, NESTED);
+    assert!(f.j.data.receipts.is_empty());
+    has(&f.tree.path, &commit);
+    fs::rename(f.tree.path.join(mirror), apart(&f)).unwrap();
+    let run = hourly(&mut f, &agents, &hub, 1);
+    assert!(run.log[0].contains("Staged"), "{run:?}");
+    let staged = f.j.stage("R000001");
+    fs::rename(apart(&f), staged.join(mirror)).unwrap();
+    let run = hourly(&mut f, &agents, &hub, 2);
+    assert!(run.log[0].contains("Put back"), "{run:?}");
+    has(&f.tree.path, &commit);
+}
+/// A worktree that is chosen and then moved has to have the same Finder files
+/// both times. One without any keeps the record that earlier versions made.
+#[test]
+fn a_record_of_the_files_covers_what_finder_left() {
+    let f = Fixture::new();
+    ignore_finder(&f, true);
+    let record = || {
+        let none = disk::Manifest::default;
+        let found = carried::finder(&f.tree, &BTreeMap::new(), &none(), none()).unwrap();
+        (found.entries.len(), found.outline, found.digest)
+    };
+    assert_eq!(record(), (0, String::new(), String::new()));
+    let file = f.put(FINDER_FILE, "notes");
+    assert_eq!(record(), (0, String::new(), String::new()));
+    fs::write(&file, FINDER).unwrap();
+    let first = record();
+    assert!(first.0 == 1 && first == record());
+    kept_time(&file, &FINDER.replace("Bud1\0", "Bud1\u{1}"));
+    let second = record();
+    assert!(second.0 == 1 && second.1 != first.1 && second.2 != first.2);
 }
 /// Ignored files that Botmop can't verify: an extra page in a build, a build
 /// that no tool of its own names, a file a script writes, and what Wrangler
@@ -11519,8 +11713,8 @@ fn undo(dir: &Path, id: &str, now: u64) -> Result<maintenance::Back> {
     let mut j = Journal::open_to_undo(dir.into())?;
     maintenance::restore(&mut j, id, now)
 }
-/// One worktree that is past its undo hour, with a build and a few reports, and
-/// another one that the next check sets aside.
+/// One worktree that is past its undo hour, with a build, a few reports and a
+/// file that Finder left, and another one that the next check sets aside.
 fn two_in_turn() -> (Fixture, Hub, AgentRecords<'static>, PathBuf) {
     let (mut f, hub, agents) = one_with_reports();
     let run = hourly(&mut f, &agents, &hub, 0);
@@ -11531,6 +11725,8 @@ fn two_in_turn() -> (Fixture, Hub, AgentRecords<'static>, PathBuf) {
 fn one_with_reports() -> (Fixture, Hub, AgentRecords<'static>) {
     let (f, hub) = automatic(CLAUDE);
     fs::write(f.tree.repo.join(".git/info/exclude"), "*.log\n").unwrap();
+    ignore_finder(&f, true);
+    age(&f.put(FINDER_FILE, FINDER));
     let agents = quiet_chats(&f);
     for n in 0..20 {
         age(&f.put(&format!("run-{n}.log"), &format!("passed {n}")));
@@ -11555,10 +11751,13 @@ fn let_in<T>(j: &mut Journal, waits: std::thread::ScopedJoinHandle<T>) -> T {
     }
     waits.join().unwrap()
 }
-/// Whether a worktree is there with everything that Git and its copy have.
+/// Whether a worktree is there with everything that Git and its copy have. One
+/// with logs also has a file that Finder left.
 fn is_back(tree: &Path, logs: usize) -> bool {
     let log = |n| fs::read_to_string(tree.join(format!("run-{n}.log")));
+    let finder = || fs::read_to_string(tree.join(FINDER_FILE));
     tree.join("feature.js").is_file()
+        && (logs == 0 || finder().is_ok_and(|text| text == FINDER))
         && (0..logs).all(|n| log(n).is_ok_and(|text| text == format!("passed {n}")))
 }
 /// What `undo` said has to be what is there.
@@ -11668,6 +11867,8 @@ fn a_worktree_that_is_being_deleted_comes_back_with_its_files() {
     for _ in 0..10 {
         let (mut f, hub) = automatic(CLAUDE);
         fs::write(f.tree.repo.join(".git/info/exclude"), "*.log\n").unwrap();
+        ignore_finder(&f, true);
+        age(&f.put(FINDER_FILE, FINDER));
         let agents = quiet_chats(&f);
         for n in 0..1500 {
             age(&f.put(&format!("run-{n}.log"), &format!("passed {n}")));

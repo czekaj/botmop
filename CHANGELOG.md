@@ -22,6 +22,10 @@
 - Use a removed worktree’s path again without its last session in the way. A session that started just before the removal used to hold every new worktree there until you ran `botmop clear-sessions`.
 - Let a finished worktree go when its `node_modules/.cache` holds a link to a shared folder. Projects put one there to share a browser download between checkouts, and it used to keep the worktree and its install. Botmop deletes only the link and never opens what it points to, so the shared folder stays as it is. A link that leaves the install from any other place still keeps it.
 
+## 0.3.19
+
+- Remove a finished worktree that Finder left a `.DS_Store` in. Finder writes one when someone opens the folder, and a rule without `--copy-ignored` used to keep the worktree because of it. Automatic cleanup and every other rule did too when only your personal Git settings ignore the file. Botmop checks that the file starts the way Finder’s does, and copies it like your other local files. It treats a link or another file with that name as before. Rules you approved in 0.1.0 still refuse every ignored file.
+
 ## 0.3.18
 
 - Keep every Git repository inside a worktree. Botmop didn’t notice a bare one, which has no `.git` folder around it. A cleanup could delete it with the worktree, an install or a build folder, along with commits that were nowhere else. Botmop now keeps the worktree and its folders and says “Holds another Git repository”.
