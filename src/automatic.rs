@@ -687,7 +687,7 @@ pub fn deletion(facts: &Facts, aside: &[&Receipt]) -> String {
     }
     if !names.is_empty() {
         lines.push(format!(
-            "pnpm's store couldn't confirm every package file in {}.",
+            "Botmop couldn't confirm every package file in {}.",
             list(&names)
         ));
     }

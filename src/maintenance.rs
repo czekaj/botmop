@@ -809,7 +809,7 @@ struct Ready {
     /// What the check saw of its files, to compare with the next look.
     seen: String,
     generated: BTreeMap<PathBuf, String>,
-    /// Those of them that can hold a file that pnpm's store couldn't confirm.
+    /// Those of them that can hold someone's own file in a package.
     unsure: Vec<PathBuf>,
     bytes: Option<u64>,
     size: Size,
@@ -1050,9 +1050,14 @@ fn remove_reviewed(j: &mut Journal, plan: Checkout, host: &dyn Host, now: u64) -
         let seen = host.snapshot();
         progress::go_on()?;
         let stop = AtomicBool::new(false);
-        let mut installs = vec![];
+        // Each folder with a record that npm or pnpm wrote in it.
+        let mut installs = BTreeSet::new();
+        let records = [
+            "node_modules/.package-lock.json",
+            "node_modules/.modules.yaml",
+        ];
         let note = |_: &Path, rel: &Path, _: &_, _| {
-            if rel.ends_with("node_modules/.modules.yaml") {
+            if records.iter().any(|record| rel.ends_with(record)) {
                 installs.extend(rel.parent().map(Path::to_path_buf));
             }
         };
@@ -1067,7 +1072,7 @@ fn remove_reviewed(j: &mut Journal, plan: Checkout, host: &dyn Host, now: u64) -
         // The installs go whatever is in them, and no copy has their packages.
         installs.retain(|rel| artifact::unconfirmed(t, &t.path.join(rel)));
         progress::go_on()?;
-        Ok(installs)
+        Ok(installs.into_iter().collect::<Vec<_>>())
     };
     let unsure = j.apart(look)??;
     progress::step(Doing::Merge);
@@ -1414,14 +1419,17 @@ fn removable(row: &inventory::Row) -> Result<()> {
     Ok(())
 }
 /// The build and package folders here that passed their check, and the installs
-/// among them that can hold a file that pnpm's store couldn't confirm.
-fn verified(row: inventory::Row) -> (BTreeMap<PathBuf, String>, Vec<PathBuf>) {
+/// among them that can hold someone's own file in a package. An install that
+/// does hold one keeps the worktree, and this says so.
+fn verified(row: inventory::Row) -> Result<(BTreeMap<PathBuf, String>, Vec<PathBuf>)> {
+    let changed = row.outputs.iter().any(|o| o.reason == artifact::CHANGED);
+    ensure!(!changed, artifact::CHANGED);
     let ready = row.outputs.into_iter().filter(|o| o.reason == "ready");
     let targets: Vec<_> = ready.filter_map(|o| o.target).collect();
     let unsure = targets.iter().filter(|t| t.unsure());
     let unsure = unsure.map(|t| t.rel.clone()).collect();
     let all = targets.into_iter().map(|t| (t.rel, t.digest));
-    (all.collect(), unsure)
+    Ok((all.collect(), unsure))
 }
 /// The line for a worktree that is in its undo hour from now on.
 fn staged(r: &Receipt) -> String {
@@ -1560,7 +1568,7 @@ fn run_rule(
                 }
                 bytes = Some(row.usage.estimate());
                 size = Size::from(&row.usage);
-                (generated, unsure) = verified(row);
+                (generated, unsure) = verified(row)?;
             }
             let look = |_: &State| -> Result<(String, Proof)> {
                 let digest = read_files(t, t.owner, &generated, rule, Reading::Full)?.digest;
@@ -2109,8 +2117,8 @@ pub struct Back {
     pub lost: Vec<PathBuf>,
     /// Other caches may have begun to go too.
     pub caches: bool,
-    /// The installs that went, or had begun to, that can have held a file that
-    /// pnpm's store couldn't confirm.
+    /// The installs that went, or had begun to, that can have held someone's
+    /// own file in a package.
     pub unsure: Vec<PathBuf>,
 }
 /// Put something back where it was, because a person asks for it. Botmop keeps
@@ -2196,11 +2204,11 @@ pub fn begun(lost: &[PathBuf], caches: bool) -> Option<String> {
     }
     (!lost.is_empty()).then(|| policy::list(&lost))
 }
-/// Say which installs can hold a file that pnpm's store couldn't confirm, if
+/// Say which installs can hold a file that npm or pnpm didn't put there, if
 /// there are any. Such a file may be someone's own.
 pub fn unconfirmed(installs: &[PathBuf]) -> Option<String> {
     let all = begun(installs, false)?;
-    Some(format!("pnpm's store couldn't confirm every file in {all}"))
+    Some(format!("Botmop couldn't confirm every file in {all}"))
 }
 /// The same about installs that are gone.
 pub fn missing(installs: &[PathBuf]) -> Option<String> {

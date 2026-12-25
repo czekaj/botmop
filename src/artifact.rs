@@ -13,7 +13,11 @@ use std::{
     sync::Mutex,
 };
 
+pub(crate) mod npm;
 pub(crate) mod pnpm;
+
+/// A package holds a file that npm or pnpm didn't put there.
+pub(crate) const CHANGED: &str = "changed_package";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "snake_case")]
@@ -262,14 +266,26 @@ pub(crate) fn assess(t: &Tree, rel: &Path, kind: Kind) -> Result<(Manifest, Opti
             m.note = install.check(t, pkg, &root, &meta, &m)?;
             None
         }
-        None => contents(t, pkg, &root, kind, &meta, &m)?,
+        None => {
+            let review = contents(t, pkg, &root, kind, &meta, &m)?;
+            if kind == Kind::Npm {
+                m.note = match npm::dates(&root, &m)? {
+                    npm::Later::No => None,
+                    npm::Later::Perhaps => Some(npm::UNSURE),
+                    npm::Later::Yes => bail!(CHANGED),
+                };
+            }
+            review
+        }
     };
     Ok((m, review))
 }
-/// Whether a pnpm install can hold a file of somebody's own in one of its
-/// packages. It can when Botmop doesn't know how to read the install.
+/// Whether an npm or pnpm install can hold a file of somebody's own in one of
+/// its packages. It can when Botmop doesn't know how to read the install.
 pub(crate) fn unconfirmed(t: &Tree, modules: &Path) -> bool {
-    pnpm::Install::unconfirmed(t, modules).unwrap_or(true)
+    let has = |record: &str| modules.join(record).is_file();
+    has(".modules.yaml") && pnpm::Install::unconfirmed(t, modules).unwrap_or(true)
+        || has(".package-lock.json") && npm::unconfirmed(modules).unwrap_or(true)
 }
 /// A file named like a sample of the settings that a package reads. It can go
 /// with an install only when it is right in the folder of one of its packages.
@@ -309,7 +325,7 @@ fn contents(
             declared(t, pkg, meta, &["vitest"])?;
             return vitest(root, m);
         }
-        Kind::Npm => npm(t, pkg, root, meta, m)?,
+        Kind::Npm => installed(t, pkg, root, meta, m)?,
         Kind::Browsers => browsers(root, pkg, m)?,
         Kind::Swift => swift(t, pkg, root, m)?,
         Kind::Newer(_) => bail!("unexpected_path"),
@@ -1098,7 +1114,8 @@ fn caches<'a>(
     Ok(found)
 }
 
-fn npm(t: &Tree, pkg: &Path, root: &Path, meta: &Value, m: &Manifest) -> Result<()> {
+/// Check an npm install against npm's own record of it and the lockfile.
+fn installed(t: &Tree, pkg: &Path, root: &Path, meta: &Value, m: &Manifest) -> Result<()> {
     let lock = pkg.join("package-lock.json");
     t.tracked(&lock)?;
     let expected = json(&lock)?;

@@ -384,7 +384,7 @@ fn later_it_lists_what_went_and_brings_one_back() {
     assert!(checkout.join("page.txt").is_file());
 }
 
-/// Someone's own file may be in packages that pnpm's store couldn't confirm.
+/// Someone's own file may be in packages that Botmop couldn't confirm.
 #[test]
 fn it_names_the_packages_that_the_store_could_not_confirm() {
     let mut s = Sample::new();
@@ -400,10 +400,10 @@ fn it_names_the_packages_that_the_store_could_not_confirm() {
     s.hourly();
     s.hourly();
     assert_eq!(s.state().receipts[0].phase, Phase::Removed);
-    s.shows(&["pnpm's store couldn't confirm every file in node_modules, so"]);
+    s.shows(&["Botmop couldn't confirm every file in node_modules, so"]);
     s.press("u");
     s.says(
-        "Botmop keeps it from now on. pnpm's store couldn't confirm every file in node_modules, so files you added or changed there don't come back.",
+        "Botmop keeps it from now on. Botmop couldn't confirm every file in node_modules, so files you added or changed there don't come back.",
     );
 }
 

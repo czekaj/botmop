@@ -224,7 +224,7 @@ impl Fixture {
         if existed {
             fs::rename(&full, &aside).unwrap();
         }
-        age(&self.put(file, content));
+        came_with_package(&self.put(file, content));
         let reason = self.install_reason(path);
         fs::remove_file(&full).unwrap();
         if existed {
@@ -427,6 +427,16 @@ impl Fixture {
 fn age(path: &Path) {
     let file = fs::File::options().write(true).open(path).unwrap();
     file.set_modified(std::time::UNIX_EPOCH).unwrap();
+}
+/// Give a file the date of the package it is in, or an old one outside of any.
+fn came_with_package(path: &Path) {
+    let around = path.ancestors().skip(1).map(|p| p.join("package.json"));
+    let mut around = around.take_while(|p| !p.parent().unwrap().ends_with("node_modules"));
+    let Some(time) = around.find_map(|p| p.metadata().ok()?.modified().ok()) else {
+        return age(path);
+    };
+    let file = fs::File::options().write(true).open(path).unwrap();
+    file.set_modified(time).unwrap();
 }
 /// The same for a file its tool left read-only, as SwiftPM leaves a
 /// dependency's.
@@ -1250,7 +1260,7 @@ fn npm_accepts_its_own_links_and_caches_but_nothing_else() {
         file.set_modified(SystemTime::now() + Duration::from_secs(5))
             .unwrap();
         assert_eq!(reason(), "later_writes");
-        age(&shipped);
+        came_with_package(&shipped);
         // Even in the same second.
         around_the_end(&shipped, &root.join(".package-lock.json"), &reason);
         fs::remove_file(shipped).unwrap();
@@ -1852,19 +1862,27 @@ fn finished_pnpm_worktree_goes(f: Fixture, home: bool) {
 /// The sample pnpm workspace as an agent's finished worktree that a rule
 /// covers, and the store when that is in the home folder.
 fn finished_pnpm_worktree(mut f: Fixture, home: bool) -> (Fixture, Option<PathBuf>) {
-    let path = f.tree.repo.join(".claude/worktrees/pnpm");
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
     let from = f.tree.path.clone();
-    let (old, new) = (from.to_str().unwrap(), path.to_str().unwrap());
-    git(&f.tree.repo, &["worktree", "move", old, new]);
-    f.tree = git::lookup(&f.tree.repo, &path).unwrap();
-    f.store_moved(&from, &path);
+    move_to_agent(&mut f);
+    f.store_moved(&from, &f.tree.path);
     let store = home.then(|| f.store_at_home());
     assert_eq!(pnpm_installs(&f), both("ready"));
+    finish(&mut f);
+    (f, store)
+}
+/// Move a sample project to an agent's worktree.
+fn move_to_agent(f: &mut Fixture) {
+    let path = f.tree.repo.join(".claude/worktrees/sample");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let (old, new) = (f.tree.path.to_str().unwrap(), path.to_str().unwrap());
+    git(&f.tree.repo, &["worktree", "move", old, new]);
+    f.tree = git::lookup(&f.tree.repo, &path).unwrap();
+}
+/// Have a rule cover the agent's worktree, and the agent be done with it.
+fn finish(f: &mut Fixture) {
     f.enroll(merged_into_main(Some(3)));
     f.j.data.session(&f.tree, "one".into(), true, f.now);
     f.j.data.session(&f.tree, "one".into(), false, f.now);
-    (f, store)
 }
 /// A run also takes an install when pnpm's store couldn't confirm every file
 /// in it. Someone's own file may be among them, so the run says so while they
@@ -1874,10 +1892,13 @@ fn a_run_says_which_install_the_pnpm_store_could_not_confirm() {
     let Some(f) = Fixture::pnpm() else {
         return;
     };
-    let (mut f, _) = finished_pnpm_worktree(f, false);
+    let (f, _) = finished_pnpm_worktree(f, false);
     fs::remove_dir_all(f.tree.path.join("node_modules/.pnpm-store")).unwrap();
     let own = f.put("node_modules/.pnpm/vue@3.5.22/node_modules/vue/mine", "");
     age(&own);
+    the_run_says_it_could_not_confirm(f, &own);
+}
+fn the_run_says_it_could_not_confirm(mut f: Fixture, own: &Path) {
     let provider = Local {
         merged: f.now,
         failed: AtomicBool::new(false),
@@ -1890,7 +1911,7 @@ fn a_run_says_which_install_the_pnpm_store_could_not_confirm() {
             log = maintenance::run(&mut f.j, &Idle, &provider, at).unwrap();
         }
         let said = format!(
-            "{id}  Staged {} · pnpm's store couldn't confirm every file in node_modules · undo with botmop restore {id}",
+            "{id}  Staged {} · Botmop couldn't confirm every file in node_modules · undo with botmop restore {id}",
             f.tree.path.display()
         );
         assert!(log.contains(&said), "{log:?}");
@@ -1910,6 +1931,129 @@ fn a_run_says_which_install_the_pnpm_store_could_not_confirm() {
     assert_eq!(back.unsure, unsure);
     // The history goes on saying so.
     assert_eq!(f.j.data.receipts[1].unsure, unsure);
+}
+/// Install another package, as far as the packages that were there can tell. npm
+/// writes its record again and leaves them alone.
+fn installed_again(f: &Fixture) {
+    let record = f.tree.path.join("node_modules/.package-lock.json");
+    let text = fs::read(&record).unwrap();
+    fs::write(&record, text).unwrap();
+}
+/// Edit a file as an editor does, which gives it a new date.
+fn edit(f: &Fixture, file: &str) {
+    let file = f.tree.path.join(file);
+    let text = fs::read_to_string(&file).unwrap();
+    fs::write(&file, format!("// mine\n{text}")).unwrap();
+}
+/// npm keeps no list of a package's files, and after another install its record
+/// is newer than an edit. A file that came after the rest of its package still
+/// shows.
+#[test]
+fn an_npm_package_that_someone_changed_keeps_its_worktree_after_another_install() {
+    type Change = fn(&Fixture);
+    let cases: [(&str, bool, Change); 5] = [
+        ("as npm left it", false, |_| ()),
+        ("a file that Finder left", false, |f| {
+            f.put("node_modules/vue/.DS_Store", FINDER);
+        }),
+        ("an edit", true, |f| edit(f, "node_modules/vue/index.js")),
+        ("a new file", true, |f| {
+            f.put("node_modules/vue/mine.js", "mine");
+        }),
+        ("a file that kept its older date", true, |f| {
+            age(&f.put("node_modules/vue/mine.js", "mine"));
+        }),
+    ];
+    for (case, changed, change) in cases {
+        let Some(mut f) = Fixture::real("app", &["node_modules"]) else {
+            return;
+        };
+        move_to_agent(&mut f);
+        change(&f);
+        installed_again(&f);
+        let expected = if changed { "changed_package" } else { "ready" };
+        assert_eq!(f.install_reason("node_modules"), expected, "{case}");
+        finish(&mut f);
+        let provider = Local {
+            merged: f.now,
+            failed: AtomicBool::new(false),
+        };
+        for hour in CHECKS {
+            let at = f.now + hour * HOUR;
+            let log = maintenance::run(&mut f.j, &Idle, &provider, at).unwrap();
+            let log = log.join("\n");
+            let why = "Has a package file that was added or changed after the install";
+            assert_eq!(log.ends_with(why), changed, "{case}: {log}");
+            assert!(!log.contains("couldn't confirm"), "{case}: {log}");
+        }
+        assert_eq!(f.tree.path.exists(), changed, "{case}");
+        assert_eq!(f.j.data.receipts.is_empty(), changed, "{case}");
+        assert!(f.j.data.receipts.iter().all(|r| r.unsure.is_empty()));
+    }
+}
+/// A package's own install script can write files long after npm wrote the rest,
+/// so nothing tells an edit there from the script's work. A run takes the install
+/// and says so.
+#[test]
+fn a_run_says_which_npm_install_can_hold_an_edit_beside_a_script() {
+    let Some(mut f) = Fixture::real("docs", &["node_modules"]) else {
+        return;
+    };
+    let note = |f: &Fixture| {
+        let row = f.downloads();
+        let install = row.outputs.iter().find(|o| o.kind == Kind::Npm).unwrap();
+        assert_eq!(install.reason, "ready");
+        install.target.as_ref().unwrap().note
+    };
+    // The script itself ran in this one, as in every ordinary install.
+    assert_eq!(note(&f), None);
+    move_to_agent(&mut f);
+    let own = f.put("node_modules/esbuild/lib/mine.js", "mine");
+    installed_again(&f);
+    let said =
+        "A package file may have changed after the install. Reinstalling may need downloads.";
+    assert_eq!(note(&f), Some(said));
+    finish(&mut f);
+    the_run_says_it_could_not_confirm(f, &own);
+}
+/// A person's removal takes the install whatever is in it. It says so when that
+/// can have been someone's own file, also when npm installed nothing since.
+#[test]
+fn a_removal_by_hand_says_which_npm_install_can_have_had_someones_own_file() {
+    type Change = fn(&Fixture);
+    let cases: [(&str, bool, Change); 5] = [
+        ("as npm left it", false, |_| ()),
+        ("a tool's cache beside it", false, |f| {
+            f.put("node_modules/.cache/tool/data", "cached");
+        }),
+        ("the project asks for other packages by now", false, |f| {
+            let lock = f.tree.path.join("package-lock.json");
+            let text = fs::read_to_string(&lock).unwrap();
+            fs::write(&lock, text.replace("3.5.22", "3.5.23")).unwrap();
+            git(&f.tree.path, &["commit", "-am", "Update vue"]);
+        }),
+        ("an edit", true, |f| edit(f, "node_modules/vue/index.js")),
+        ("an edit before another install", true, |f| {
+            edit(f, "node_modules/vue/index.js");
+            installed_again(f);
+        }),
+    ];
+    let install = [PathBuf::from("node_modules")];
+    for (case, own, change) in cases {
+        let Some(mut f) = Fixture::real("app", &["node_modules"]) else {
+            return;
+        };
+        change(&f);
+        f.tree = f.tree.refresh().unwrap();
+        let base = ["update-ref", "refs/remotes/origin/main", "agent/fix"];
+        git(&f.tree.repo, &base);
+        let plan = f.review().unwrap();
+        let id = maintenance::remove_checkout(&mut f.j, plan, &Idle, f.now).unwrap();
+        let unsure = if own { &install[..] } else { &[] };
+        assert_eq!(f.j.data.receipts[0].unsure, unsure, "{case}");
+        let back = maintenance::restore(&mut f.j, &id, f.now).unwrap();
+        assert_eq!(back.unsure, unsure, "{case}");
+    }
 }
 /// Until someone saves a `pnpm patch`, their edits are only in `node_modules`.
 /// They come back with a worktree that a person removed. Nothing else in there
@@ -2094,7 +2238,7 @@ fn a_removal_by_hand_says_which_install_can_have_had_someones_own_file() {
         let back = back.unwrap_or_else(|e| panic!("{case}: {e:#}"));
         assert_eq!(back.unsure, unsure, "{case}");
         let said = maintenance::missing(&back.unsure);
-        let text = "pnpm's store couldn't confirm every file in node_modules, so files you added or changed there don't come back";
+        let text = "Botmop couldn't confirm every file in node_modules, so files you added or changed there don't come back";
         assert_eq!(said.as_deref(), own.then_some(text), "{case}");
     }
 }
@@ -2563,7 +2707,7 @@ fn a_file_that_the_pnpm_store_does_not_list_keeps_the_install() {
     let one = outputs.find(|o| o.path == Path::new(top)).unwrap();
     let target = one.target.unwrap();
     let log = maintenance::clean(&mut f.j, &[target], Method::Permanent, 3, &Idle, f.now);
-    let said = "node_modules · pnpm's store couldn't confirm every file in node_modules";
+    let said = "node_modules · Botmop couldn't confirm every file in node_modules";
     assert!(log.unwrap()[0].ends_with(said));
     assert_eq!(f.j.data.receipts[0].unsure, [PathBuf::from(top)]);
 }

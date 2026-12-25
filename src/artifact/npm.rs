@@ -1,0 +1,278 @@
+//! What the dates in an npm install say about files that came after it.
+//!
+//! npm keeps no list of a package's files, so nothing can say for sure where
+//! each one came from. But npm writes a package in one go, and while it
+//! installs it's always writing something somewhere. So a file that is far from
+//! the rest of its package in time came from somewhere else. That stays true
+//! after another install, which moves the date of npm's record forward and
+//! leaves the packages that were there as they are.
+use super::{Entry, Manifest, Map, Result, Time, Value, disk, json};
+use anyhow::Context;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
+
+/// npm's record of what it installed, inside `node_modules`.
+const RECORD: &str = ".package-lock.json";
+/// What to say when a file may not be npm's.
+pub(crate) const UNSURE: &str =
+    "A package file may have changed after the install. Reinstalling may need downloads.";
+const SECOND: i128 = 1_000_000_000;
+/// npm doesn't stop for this long while it writes a package, unless it has to
+/// wait for the rest of the download. With a third of a processor to itself, it
+/// stopped for 1.7 seconds at most.
+const PAUSE: i128 = 3 * SECOND;
+/// Nor does the whole install, unless its connection stopped. After that it
+/// also writes packages that it hadn't begun.
+const LONG: i128 = 10 * SECOND;
+/// npm gives up on a download that takes this long, and starts that package
+/// again.
+const TIMEOUT: i128 = 5 * 60 * SECOND;
+/// The longest that npm may take to write one byte. The date of a file is from
+/// when it was finished, so a large program looks later than the small files
+/// around it.
+const BYTE: i128 = SECOND / 50_000;
+
+/// Whether a package has files that came after npm had installed it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Later {
+    No,
+    /// They can also be from the package's own install script, or from an
+    /// install that had to wait for its connection.
+    Perhaps,
+    Yes,
+}
+struct File<'a> {
+    package: &'a str,
+    /// The package's description of itself, which npm always writes.
+    described: bool,
+    /// When npm can have begun to write it, and when it was finished.
+    from: i128,
+    to: i128,
+}
+/// The package whose download has this file. One that came in another one's
+/// download goes by that one.
+fn package<'a>(packages: &'a Map<String, Value>, place: &Path) -> Option<&'a str> {
+    let mut around = place
+        .ancestors()
+        .filter_map(|p| packages.get_key_value(p.to_str()?));
+    let (name, _) = around.find(|(_, record)| record["inBundle"] != true)?;
+    Some(name)
+}
+/// Every file that is in a package, by when npm can have begun to write it.
+fn files<'a>(packages: &'a Map<String, Value>, m: &Manifest) -> Vec<File<'a>> {
+    let file = |e: &Entry| {
+        // Finder writes one when someone only looks at a folder, and Python
+        // the other when a package's script runs node-gyp.
+        let left = e.relative.ends_with(".DS_Store")
+            || e.relative.extension().is_some_and(|kind| kind == "pyc");
+        if e.directory || e.link.is_some() || left {
+            return None;
+        }
+        let place = Path::new("node_modules").join(&e.relative);
+        let package = package(packages, &place)?;
+        let to = nanoseconds(e.mtime);
+        Some(File {
+            package,
+            described: place == Path::new(package).join("package.json"),
+            from: to - i128::from(e.size) * BYTE,
+            to,
+        })
+    };
+    let mut files: Vec<_> = m.entries.iter().filter_map(file).collect();
+    // It didn't begin with any of them before the package's first file.
+    let mut first = BTreeMap::new();
+    for f in &files {
+        let first = first.entry(f.package).or_insert(f.to);
+        *first = f.to.min(*first);
+    }
+    for f in &mut files {
+        f.from = f.from.max(first[f.package]);
+    }
+    files.sort_by_key(|f| f.from);
+    files
+}
+fn nanoseconds((seconds, nanoseconds): Time) -> i128 {
+    i128::from(seconds) * SECOND + i128::from(nanoseconds)
+}
+/// When writing began after each pause, with how long the pause was.
+fn pauses<'a>(files: impl IntoIterator<Item = &'a File<'a>>) -> Vec<(i128, i128)> {
+    let mut pauses = vec![];
+    let mut end = None;
+    for f in files {
+        if let Some(end) = end.filter(|end| *end < f.from) {
+            pauses.push((f.from, f.from - end));
+        }
+        end = end.max(Some(f.to));
+    }
+    pauses
+}
+fn longest<'a>(files: impl IntoIterator<Item = &'a File<'a>>) -> i128 {
+    let pauses = pauses(files).into_iter();
+    pauses.map(|(_, pause)| pause).max().unwrap_or(0)
+}
+/// The packages that can write files of their own. npm notes most of the ones
+/// with an install script, and it also compiles a package that only has settings
+/// for that. Electron downloads its program the first time it starts.
+fn scripted<'a>(packages: &'a Map<String, Value>, m: &Manifest) -> BTreeSet<&'a str> {
+    let noted = packages
+        .iter()
+        .filter(|(_, record)| record["hasInstallScript"] == true)
+        .map(|(name, _)| Path::new(name).to_owned());
+    let settings = m
+        .entries
+        .iter()
+        .filter(|e| e.relative.ends_with("binding.gyp"))
+        .map(|e| Path::new("node_modules").join(&e.relative));
+    let electron = Path::new("node_modules/electron").to_owned();
+    noted
+        .chain(settings)
+        .chain([electron])
+        .filter_map(|place| package(packages, &place))
+        .collect()
+}
+fn later(packages: &Map<String, Value>, m: &Manifest) -> Later {
+    let files = files(packages, m);
+    let scripted = scripted(packages, m);
+    let mut owned: BTreeMap<_, Vec<_>> = BTreeMap::new();
+    for f in &files {
+        owned.entry(f.package).or_default().push(f);
+    }
+    // Between which long pauses of the whole install each package has files.
+    // npm was at work when a whole package was written.
+    let mut begins = pauses(&files);
+    begins.retain(|(_, pause)| *pause >= LONG);
+    let spells = |own: &[&File]| -> BTreeSet<_> {
+        let spell = |f: &&File| begins.partition_point(|(at, _)| *at <= f.to);
+        own.iter().map(spell).collect()
+    };
+    let whole = owned.values().map(|own| spells(own));
+    let whole: BTreeSet<_> = whole.filter(|own| own.len() == 1).flatten().collect();
+    // What a script downloads can keep dates from before the install.
+    let start = files.iter().filter(|f| f.described).map(|f| f.to).min();
+    let mut found = Later::No;
+    for (name, own) in &owned {
+        let own = own.iter().copied();
+        let perhaps = if scripted.contains(name) {
+            longest(own.filter(|f| Some(f.to) >= start)) >= LONG
+        } else {
+            let pause = longest(own.clone());
+            let alone = !spells(&own.collect::<Vec<_>>()).is_subset(&whole);
+            if alone || pause >= TIMEOUT {
+                return Later::Yes;
+            }
+            pause >= PAUSE
+        };
+        if perhaps {
+            found = Later::Perhaps;
+        }
+    }
+    found
+}
+/// The packages in npm's record.
+fn packages(root: &Path) -> Result<Map<String, Value>> {
+    match json(&root.join(RECORD))?["packages"].take() {
+        Value::Object(packages) => Ok(packages),
+        _ => anyhow::bail!("missing_install_record"),
+    }
+}
+/// The same for an install that passed every other check.
+pub(super) fn dates(root: &Path, m: &Manifest) -> Result<Later> {
+    Ok(later(&packages(root)?, m))
+}
+/// Whether a package here can have a file that npm didn't write. A worktree
+/// that a person removes takes the install along whatever is in it, so nothing
+/// else counts here, nor whether the project asks for the same packages.
+pub(super) fn unconfirmed(root: &Path) -> Result<bool> {
+    let packages = packages(root)?;
+    let m = disk::outline(root)?;
+    let record = m.entries.iter().find(|e| e.relative == Path::new(RECORD));
+    let end = nanoseconds(record.context("missing_install_record")?.mtime);
+    Ok(files(&packages, &m).iter().any(|f| f.to > end) || later(&packages, &m) != Later::No)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What an install says whose files were finished at these seconds. A
+    /// package can have an install script, or come in another one's download.
+    fn says(files: &[(&str, i64, u64)], marks: &[(&str, &str)]) -> Later {
+        let mut packages = Map::new();
+        for (file, ..) in files {
+            let name = file.rsplit_once('/').unwrap().0;
+            let mark = marks.iter().find(|(of, _)| *of == name);
+            let mark = mark.map_or("version", |(_, mark)| mark);
+            packages.insert(name.into(), serde_json::json!({ mark: true }));
+        }
+        let entry = |(file, second, size): &(&str, i64, u64)| Entry {
+            relative: Path::new(file).strip_prefix("node_modules").unwrap().into(),
+            directory: false,
+            link: None,
+            shared: false,
+            outside: false,
+            size: *size,
+            mtime: (*second, 0),
+            identity: disk::Identity {
+                dev: 1,
+                ino: 1,
+                born: None,
+            },
+            digest: String::new(),
+        };
+        let entries = files.iter().map(entry).collect();
+        let m = Manifest {
+            entries,
+            ..Manifest::default()
+        };
+        later(&packages, &m)
+    }
+    const A: (&str, i64, u64) = ("node_modules/a/package.json", 100, 10);
+    const B: (&str, i64, u64) = ("node_modules/b/package.json", 101, 10);
+
+    #[test]
+    fn a_file_that_is_far_from_the_rest_of_its_package_is_not_from_npm() {
+        let a = |second| ("node_modules/a/index.js", second, 10);
+        assert_eq!(says(&[A, B, a(100)], &[]), Later::No);
+        assert_eq!(says(&[A, B, a(102)], &[]), Later::No);
+        // Too soon after the rest to be sure whose it is.
+        assert_eq!(says(&[A, B, a(104)], &[]), Later::Perhaps);
+        assert_eq!(says(&[A, B, a(112)], &[]), Later::Yes);
+        // An older one was copied there with its date.
+        assert_eq!(says(&[A, B, a(-9999)], &[]), Later::Yes);
+        // A package that a later install added has all its files from then.
+        let c = ("node_modules/c/package.json", 9999, 10);
+        assert_eq!(says(&[A, B, a(100), c], &[]), Later::No);
+        assert_eq!(says(&[A, B, a(5000), c], &[]), Later::Yes);
+        assert_eq!(says(&[A, B, a(9999), c], &[]), Later::Yes);
+        // When a connection stops, npm finishes that package beside others.
+        let c = ("node_modules/c/package.json", 200, 10);
+        assert_eq!(says(&[A, B, a(199), c], &[]), Later::Perhaps);
+        assert_eq!(says(&[A, B, a(150), c], &[]), Later::Yes);
+    }
+    #[test]
+    fn a_large_file_or_a_script_may_come_long_after_the_rest() {
+        let program = |size| ("node_modules/a/program", 160, size);
+        assert_eq!(says(&[A, B, program(3_000_000)], &[]), Later::No);
+        assert_eq!(says(&[A, B, program(1_000)], &[]), Later::Yes);
+        let script = ("node_modules/a", "hasInstallScript");
+        assert_eq!(says(&[A, B, program(1_000)], &[script]), Later::Perhaps);
+        // What a script downloads can have dates from when it was made.
+        let old = ("node_modules/a/build.node", -9999, 1_000);
+        assert_eq!(says(&[A, B, old], &[script]), Later::No);
+        assert_eq!(says(&[A, B, old], &[]), Later::Yes);
+        // npm also compiles a package that only has settings for that.
+        let gyp = ("node_modules/a/binding.gyp", 100, 10);
+        assert_eq!(says(&[A, B, gyp, program(1_000)], &[]), Later::Perhaps);
+        // Python and Finder leave files that are nobody's.
+        let python = ("node_modules/a/x.cpython-311.pyc", 160, 10);
+        let finder = ("node_modules/a/.DS_Store", 160, 10);
+        assert_eq!(says(&[A, B, python, finder], &[]), Later::No);
+        // A package that came in another one's download goes by that one.
+        let inner = ("node_modules/a/node_modules/c/build.node", 160, 1_000);
+        let bundled = ("node_modules/a/node_modules/c", "inBundle");
+        assert_eq!(says(&[A, B, inner], &[]), Later::No);
+        assert_eq!(says(&[A, B, inner], &[bundled]), Later::Yes);
+    }
+}

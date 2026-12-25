@@ -22,7 +22,7 @@
 //! computers, pnpm gives each file of its store another name in the install.
 //! Only that name goes when the install is cleaned, and the store keeps the
 //! file.
-use super::{caches, hex, json, leftover, sample, typescript};
+use super::{CHANGED, caches, hex, json, leftover, sample, typescript};
 use crate::{
     disk::{self, Entry, Manifest},
     git::Tree,
@@ -44,8 +44,6 @@ const UNREADABLE: &str = "old_install_record";
 /// A store outside the install that the record doesn't name plainly, or a
 /// package in it that can't be read.
 const SHARED: &str = "shared_store";
-/// A file in a package that pnpm's store doesn't list for it.
-const CHANGED: &str = "changed_package";
 /// What to say when the store couldn't answer for every file. It may be gone,
 /// or from another version of pnpm, or pnpm may have tidied it up.
 pub(crate) const UNSURE: &str =
