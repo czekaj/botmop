@@ -726,6 +726,10 @@ fn an_entry_that_a_newer_botmop_wrote_stays_as_it_is() {
             assert!(e.contains("doesn't know") && e.contains(install), "{e}");
         }
         assert!(f.j.mark(0, Phase::Removed, f.now).is_err());
+        // Neither does a pause change it, nor a session in its worktree.
+        for tree in [None, Some(f.tree.id())] {
+            f.j.data.freeze(tree.as_deref());
+        }
         f.j.save().unwrap();
         assert_eq!(read(&f)["receipts"][0], entry, "{phase}");
         assert!(everything(&f.j.stage("R000001")) == aside, "{phase}");
@@ -1089,6 +1093,27 @@ fn release_waits_for_every_recorded_consumer() {
     assert_eq!(f.j.data.release_time(&replacement), None);
     f.j.data.session(t, "new".into(), true, f.now + 2);
     assert_eq!(f.j.data.release_time(t), None);
+
+    // Two worktrees can have had the same path, such as one that is set aside
+    // and one that someone made there since. Each keeps its own time.
+    f.j.data.session(t, "new".into(), false, f.now + 3);
+    let mut other = |start, at| {
+        let s = &mut f.j.data;
+        s.session(&replacement, "other".into(), start, f.now + at);
+        [s.release_time(t), s.release_time(&replacement)].map(|at| at.map(|at| at - f.now))
+    };
+    assert_eq!(other(true, 4), [Some(3), None]);
+    assert_eq!(other(false, 5), [Some(3), Some(5)]);
+    f.j.data.session(t, "last".into(), true, f.now + 6);
+    f.j.data.session(t, "last".into(), false, f.now + 7);
+    assert_eq!(f.j.data.release_time(t), Some(f.now + 7));
+    assert_eq!(f.j.data.release_time(&replacement), Some(f.now + 5));
+    // An earlier version left only the path.
+    f.j.data.released.retain(|key, _| *key == t.path);
+    assert_eq!(f.j.data.release_time(t), Some(f.now + 7));
+    f.j.data
+        .session(&replacement, "late".into(), true, f.now + 8);
+    assert_eq!(f.j.data.release_time(t), Some(f.now + 7));
 }
 #[test]
 fn npm_requires_matching_tracked_lock_and_explicit_downloads() {
@@ -2016,6 +2041,19 @@ fn a_run_says_which_npm_install_can_hold_an_edit_beside_a_script() {
     let said =
         "A package file may have changed after the install. Reinstalling may need downloads.";
     assert_eq!(note(&f), Some(said));
+    // Version 0.3.21 didn't tell whoever approved it there.
+    let mut outputs = f.downloads().outputs.into_iter();
+    let install = outputs.find(|o| o.kind == Kind::Npm).unwrap();
+    let mut before = install.target.unwrap();
+    before.note = None;
+    let log = maintenance::clean(&mut f.j, &[before], Method::Permanent, 3, &Idle, f.now);
+    let log = log.unwrap();
+    let again = "Botmop can't confirm every file any more. Choose it again to clean it";
+    assert!(
+        log[0].starts_with("Held ") && log[0].ends_with(again),
+        "{log:?}"
+    );
+    assert!(f.j.data.receipts.is_empty() && own.exists());
     finish(&mut f);
     the_run_says_it_could_not_confirm(f, &own, true);
 }
@@ -3410,9 +3448,31 @@ fn a_file_that_the_pnpm_store_does_not_list_keeps_the_install() {
     let mut outputs = f.downloads().outputs.into_iter();
     let one = outputs.find(|o| o.path == Path::new(top)).unwrap();
     let target = one.target.unwrap();
-    let log = maintenance::clean(&mut f.j, &[target], Method::Permanent, 3, &Idle, f.now);
+    // Whoever approved it while the store could still confirm every file didn't
+    // agree to that. They can choose it again.
+    let mut before = target.clone();
+    before.note = None;
+    let again = "Botmop can't confirm every file any more. Choose it again to clean it";
+    let approved = std::slice::from_ref(&before);
+    let log = maintenance::clean(&mut f.j, approved, Method::Permanent, 3, &Idle, f.now).unwrap();
+    assert!(
+        log[0].starts_with("Held ") && log[0].ends_with(again),
+        "{log:?}"
+    );
+    let provider = Local {
+        merged: 0,
+        failed: AtomicBool::new(true),
+    };
     let said = "node_modules · Botmop couldn't confirm every file in node_modules";
-    assert!(log.unwrap()[0].ends_with(said));
+    // The same for one that waits for its apps, also in a later run.
+    for (one, said) in [(before, again), (target, said)] {
+        assert!(f.j.data.receipts.is_empty());
+        maintenance::queue(&mut f.j, vec![one], Method::Permanent, 3, f.now).unwrap();
+        f.j.data = journal::load(&f.j.dir).unwrap();
+        let log = maintenance::run(&mut f.j, &Idle, &provider, f.now).unwrap();
+        assert!(log[0].ends_with(said), "{log:?}");
+        assert!(f.j.data.queue.is_empty());
+    }
     assert_eq!(f.j.data.receipts[0].unsure, [PathBuf::from(top)]);
 }
 /// pnpm leaves the packages of earlier installs in place for a while, and
@@ -6107,16 +6167,17 @@ fn a_program_in_the_moved_folder_stops_the_removal() {
 }
 #[test]
 fn a_short_session_while_the_files_go_stops_the_removal() {
-    /// A session starts and ends in the moved folder before the given look.
-    struct Brief(Cell<u32>, u32, PathBuf, Tree);
+    /// A session starts and ends in the moved folder before the given look, and
+    /// so does one of each other worktree here after that.
+    struct Brief(Cell<u32>, u32, PathBuf, Vec<Tree>);
     impl Host for Brief {
         fn snapshot(&self) -> Activity {
             self.0.set(self.0.get() + 1);
             if self.0.get() == self.1 {
-                for start in [true, false] {
-                    let tree = self.3.clone();
+                let all = self.3.iter();
+                for (tree, start) in all.flat_map(|t| [(t, true), (t, false)]) {
                     let event = Event {
-                        tree,
+                        tree: tree.clone(),
                         session: "two".into(),
                         start,
                         at: botmop::now(),
@@ -6128,12 +6189,25 @@ fn a_short_session_while_the_files_go_stops_the_removal() {
         }
     }
     // Every look, also the last one before Git removes the worktree.
-    for at in 1..=5 {
+    for (at, late) in (1..=5).flat_map(|at| [(at, false), (at, true)]) {
         let mut f = with_copies(CLAUDE);
         for hour in &CHECKS[..3] {
             check_at(&mut f, &Idle, *hour);
         }
-        let host = Brief(Cell::new(0), at, f.j.dir.clone(), f.tree.clone());
+        let mut trees = vec![f.tree.clone()];
+        if late {
+            // An earlier worktree with this path reports only now. That mustn't
+            // hide the session, also when it was the first one on record.
+            let mut earlier = f.j.data.receipts[0].clone();
+            earlier.id = "R000009".into();
+            earlier.phase = Phase::Removed;
+            earlier.tree.root_id.ino += 1;
+            trees.push(earlier.tree.clone());
+            f.j.data.receipts.push(earlier);
+            f.j.data.released.clear();
+            f.j.save().unwrap();
+        }
+        let host = Brief(Cell::new(0), at, f.j.dir.clone(), trees);
         let log = check_at(&mut f, &host, 102);
         // Once files had begun to go, the worktree comes back.
         let (said, place) = match at {
@@ -6210,6 +6284,15 @@ fn the_last_session_of_a_removed_worktree_does_not_hold_the_next_one() {
     f.j.data
         .session(&f.tree, "earlier".into(), false, f.now + 2);
     assert!(!f.j.data.active(&f.tree));
+
+    // The removed one can still report late. That says nothing about when the
+    // last session of the new one ended.
+    for (id, start) in [("later", true), ("later", false), ("late", false)] {
+        f.j.data.session(&removed, id.into(), start, f.now + 3);
+        assert_eq!(f.j.data.release_time(&f.tree), Some(f.now + 2), "{id}");
+        assert_eq!(f.j.data.held(&f.tree), None, "{id}");
+    }
+    assert!(f.j.data.sessions[&f.tree.path].is_empty());
 }
 /// Only a removed worktree's sessions are over. Botmop knows of no reason to
 /// ignore any other, such as one from a worktree that someone else removed or
@@ -6784,7 +6867,8 @@ fn a_change_to_a_copied_file_stops_the_removal() {
             // One that had begun to go is back in its place already.
             let place = match f.j.data.receipts[0].phase {
                 Phase::Held => f.j.stage("R000001"),
-                Phase::Restored => f.tree.path.clone(),
+                // With their version there, the cleanup stays open.
+                Phase::Restored | Phase::Removing => f.tree.path.clone(),
                 ref phase => panic!("{at} {name}: {phase:?}"),
             };
             assert_eq!(fs::read_to_string(place.join(name)).unwrap(), "changed");
@@ -6927,12 +7011,20 @@ fn a_removal_that_stops_partway_names_the_command_when_its_place_is_taken() {
     assert!(!status(&f).contains("R000001"));
 }
 /// Botmop stopped right after Git moved such a worktree back. The next run
-/// finishes that. Until every local file is back, the worktree is the only
-/// place they may go, so the rule leaves it there.
+/// finishes that. When someone's file is in the way of a copied one, the cleanup
+/// stays open. That keeps the worktree, and the copy past its time limit, until
+/// the file is gone or a person decides.
 #[test]
 fn a_run_finishes_a_return_that_was_cut_off() {
-    for conflict in [false, true] {
+    let (none, leaves, person, closes, at_once, deletes, early) = (0, 1, 2, 3, 4, 5, 6);
+    let unsure = 7;
+    for conflict in [
+        none, leaves, person, closes, at_once, deletes, early, unsure,
+    ] {
         let mut f = with_unverified(CLAUDE, true);
+        let mut j = f.command_journal();
+        j.data = f.j.data.clone();
+        f.j = j;
         for hour in &CHECKS[..3] {
             check_at(&mut f, &Idle, *hour);
         }
@@ -6963,35 +7055,157 @@ fn a_run_finishes_a_return_that_was_cut_off() {
         git(&f.tree.repo, &["worktree", "move", from, to]);
         assert_eq!(f.j.data.receipts[0].phase, Phase::Removing);
         assert!(!place.join(local).exists());
-        if conflict {
+        let folder = place.join("dist");
+        if conflict == unsure {
+            // Botmop can put files into this one, but can't read it to make sure
+            // that the disk keeps their names.
+            fs::create_dir_all(&folder).unwrap();
+            chmod(&folder, 0o300);
+        } else if conflict != none {
             f.put(local, "someone's");
         }
+        // The copy still has the file itself, not only its record.
+        let whole = |f: &Fixture| {
+            let copy = copies::folder(&f.j.dir, "R000001");
+            assert!(copies::load(&f.j.dir, "R000001").unwrap().is_some());
+            let saved = fs::read_to_string(copy.join("files").join(local));
+            assert_eq!(saved.unwrap(), local);
+        };
         f.j.data.session(&tree, "new".into(), false, now);
+        if conflict == early {
+            // Someone deletes it before Botmop could note anything more.
+            git(&f.tree.repo, &["worktree", "remove", "--force", to]);
+            f.j.data = journal::load(&f.j.dir).unwrap();
+            assert_eq!(f.j.data.receipts[0].phase, Phase::Removed);
+            check_at(&mut f, &Idle, 103 + 60 * 24);
+            whole(&f);
+            continue;
+        }
+        if conflict == at_once {
+            // Whoever closes it before the next run can still get the file.
+            let now = f.now + 103 * HOUR;
+            maintenance::discard(&mut f.j, "R000001", &Idle, now).unwrap();
+            assert_eq!(f.j.data.receipts[0].phase, Phase::Restored);
+            fs::remove_file(place.join(local)).unwrap();
+            maintenance::restore(&mut f.j, "R000001", now + HOUR).unwrap();
+            assert_eq!(fs::read_to_string(place.join(local)).unwrap(), local);
+            continue;
+        }
 
         let log = check_at(&mut f, &Idle, 103);
-        assert_eq!(f.j.data.receipts[0].phase, Phase::Restored, "{log}");
+        // Nobody asked to keep it.
+        assert!(f.j.data.pins.is_empty());
+        let phase = |f: &Fixture| f.j.data.receipts[0].phase.clone();
         let text = |name: &str| fs::read_to_string(place.join(name)).unwrap();
         for name in UNVERIFIED.iter().filter(|name| **name != local) {
             assert_eq!(text(name), *name);
         }
-        if !conflict {
+        let copy = copies::folder(&f.j.dir, "R000001");
+        let undecided = |f: &Fixture| {
+            let saved = copies::load(&f.j.dir, "R000001").unwrap().unwrap();
+            saved.undecided()
+        };
+        if conflict == none {
             assert!(log.contains("R000001  Put back "), "{log}");
-            assert_eq!(text(local), local);
-            assert!(f.j.data.pins.is_empty());
+            assert!(phase(&f) == Phase::Restored && text(local) == local);
+            assert!(!copy.exists());
             continue;
         }
-        assert!(log.contains("1 local files there are different"), "{log}");
-        assert!(log.contains("Run botmop restore R000001 again"), "{log}");
-        assert_eq!(text(local), "someone's");
-        for hour in [104, 180, 300, 301, 302] {
-            check_at(&mut f, &Idle, hour);
+        if conflict == unsure {
+            // Every file is back, so the copy only stays for its usual time.
+            assert!(log.contains("R000001  Put back "), "{log}");
+            assert!(phase(&f) == Phase::Restored && text(local) == local);
+            whole(&f);
+            assert!(!undecided(&f));
+            check_at(&mut f, &Idle, 103 + 29 * 24);
+            assert!(copy.exists());
+            check_at(&mut f, &Idle, 103 + 31 * 24);
+            assert!(!copy.exists());
+            chmod(&folder, 0o700);
+            continue;
         }
-        assert!(f.j.data.receipts.len() == 1 && place.join(local).exists());
-        // Restore finishes once that file is out of the way.
+        // A year goes by.
+        let year = 103 + 365 * 24;
+        for hour in [104, 180, 300, year - 1, year] {
+            let log = check_at(&mut f, &Idle, hour);
+            assert!(log.contains("R000001  Stopped partway · "), "{log}");
+            assert!(log.contains("1 local files there are different"), "{log}");
+            assert!(log.contains("Run botmop restore R000001 again"), "{log}");
+        }
+        assert!(f.j.data.receipts.len() == 1 && phase(&f) == Phase::Removing);
+        assert!(text(local) == "someone's" && copy.exists() && undecided(&f));
+        let out = botmop(&f, &["status"]).output().unwrap();
+        let said = String::from_utf8(out.stdout).unwrap();
+        for text in [
+            "kept until this cleanup ends",
+            "The worktree is back in its folder, but not all of its local files are",
+            "Put back the rest with botmop restore R000001",
+            "If you don't need the rest, close this with botmop discard R000001",
+            "The copy then goes at its time limit",
+        ] {
+            assert!(said.contains(text), "{text}: {said}");
+        }
+        assert!(!said.contains("Finish the cleanup"), "{said}");
+
+        if conflict == person {
+            // Whoever asks for it hears about the file. From then on the copy
+            // has its usual time.
+            let now = f.now + (year + 1) * HOUR;
+            let e = maintenance::restore(&mut f.j, "R000001", now).unwrap_err();
+            assert!(format!("{e:#}").contains("are different"), "{e:#}");
+            assert!(phase(&f) == Phase::Restored && !undecided(&f));
+            check_at(&mut f, &Idle, year + 29 * 24);
+            assert!(copy.exists());
+            check_at(&mut f, &Idle, year + 32 * 24);
+            assert!(text(local) == "someone's" && !copy.exists());
+            continue;
+        }
+        if conflict == closes {
+            // No check ran for longer than the time limit.
+            let closed = year + 60 * 24;
+            maintenance::discard(&mut f.j, "R000001", &Idle, f.now + closed * HOUR).unwrap();
+            assert!(phase(&f) == Phase::Restored && text(local) == "someone's");
+            check_at(&mut f, &Idle, closed + 29 * 24);
+            assert!(copy.exists());
+            check_at(&mut f, &Idle, closed + 31 * 24);
+            assert!(!copy.exists());
+            continue;
+        }
+        if conflict == deletes {
+            // That ends the cleanup. Nobody has decided about the copy yet, and
+            // no check ran for longer than the time limit.
+            let path = place.to_str().unwrap();
+            git(&f.tree.repo, &["worktree", "remove", "--force", path]);
+            f.j.data = journal::load(&f.j.dir).unwrap();
+            assert_eq!(phase(&f), Phase::Removed);
+            for days in [60, 400] {
+                check_at(&mut f, &Idle, year + days * 24);
+                whole(&f);
+            }
+            let out = botmop(&f, &["status"]).output().unwrap();
+            let said = String::from_utf8(out.stdout).unwrap();
+            for text in [
+                "not all of them went back  ·  kept until you decide",
+                "Get them with botmop restore R000001",
+                "Delete the copy with botmop discard R000001",
+            ] {
+                assert!(said.contains(text), "{text}: {said}");
+            }
+            // The worktree that Botmop makes again gets all of them.
+            let now = f.now + (year + 401 * 24) * HOUR;
+            maintenance::restore(&mut f.j, "R000001", now).unwrap();
+            for name in UNVERIFIED {
+                assert_eq!(text(name), name);
+            }
+            assert!(!copy.exists());
+            continue;
+        }
+        // The next run finishes once that file is out of the way.
         fs::remove_file(place.join(local)).unwrap();
-        maintenance::restore(&mut f.j, "R000001", f.now + 303 * HOUR).unwrap();
-        assert_eq!(text(local), local);
-        assert!(!copies::folder(&f.j.dir, "R000001").exists());
+        let log = check_at(&mut f, &Idle, year + 1);
+        assert!(log.contains("R000001  Put back "), "{log}");
+        assert!(phase(&f) == Phase::Restored && text(local) == local);
+        assert!(f.j.data.pins.is_empty() && !copy.exists());
     }
 }
 /// Someone's program writes to such a file while Botmop copies it, then puts

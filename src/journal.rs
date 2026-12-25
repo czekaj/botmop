@@ -59,6 +59,13 @@ impl Target {
         use crate::artifact::{npm, pnpm};
         [Some(npm::UNSURE), Some(pnpm::UNSURE)].contains(&self.note)
     }
+    /// Whether someone who approved this knew as much as a later look `found`.
+    /// Its files are the same, but pnpm's store may be gone since, or an earlier
+    /// Botmop didn't check them as closely.
+    pub fn informed(&self, found: &Self) -> Result<()> {
+        ensure!(self.unsure() || !found.unsure(), "store_changed");
+        Ok(())
+    }
     /// As versions up to 0.3.20 noted it, for digests that outlast an update.
     pub fn numbered(&self) -> Self {
         Self {
@@ -100,6 +107,9 @@ pub struct Pending {
     /// The Botmop that wrote this. Versions up to 0.3.20 didn't say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
+    /// Whoever approved it knew that pnpm's store couldn't confirm every file.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unsure: bool,
 }
 impl Pending {
     pub fn known(&self) -> Result<()> {
@@ -514,6 +524,9 @@ pub struct State {
     /// the worktree it's in, after an `@`. Earlier versions take that for a
     /// part of its name and wait for it.
     pub sessions: BTreeMap<PathBuf, BTreeSet<String>>,
+    /// When the last session in a worktree ended, by its path. Since 0.3.20,
+    /// also by the path, an `@` and the worktree, because two can have had the
+    /// same path. Earlier versions never look that one up.
     pub released: BTreeMap<PathBuf, (Identity, u64)>,
     /// When the last session event came that couldn't be read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -521,6 +534,15 @@ pub struct State {
     pub last_run: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto: Option<Auto>,
+}
+/// Where `released` keeps the time for a worktree.
+fn released_as(t: &Tree) -> impl Iterator<Item = PathBuf> {
+    let own = t.itself().map(|tree| {
+        let mut key = t.path.clone().into_os_string();
+        key.push(format!("@{tree}"));
+        key.into()
+    });
+    [Some(t.path.clone()), own.ok()].into_iter().flatten()
 }
 impl State {
     /// The rule that allowed something, if it still stands.
@@ -530,10 +552,23 @@ impl State {
         self.rules.iter().cloned().chain(auto).find(|r| r.id == id)
     }
     pub fn release_time(&self, t: &Tree) -> Option<u64> {
-        self.released
-            .get(&t.path)
-            .filter(|(id, _)| id == &t.root_id)
-            .map(|(_, time)| *time)
+        let all = released_as(t).filter_map(|key| self.released.get(&key));
+        let own = all.filter(|(id, _)| *id == t.root_id);
+        own.map(|(_, time)| *time).max()
+    }
+    /// A session starts here, so the last end doesn't count any more. Any other
+    /// worktree keeps its own.
+    fn occupy(&mut self, t: &Tree) {
+        for key in released_as(t) {
+            if self.released.get(&key).is_some_and(|r| r.0 == t.root_id) {
+                self.released.remove(&key);
+            }
+        }
+    }
+    fn release(&mut self, t: &Tree, now: u64) {
+        for key in released_as(t) {
+            self.released.insert(key, (t.root_id.clone(), now));
+        }
     }
     /// The last time that a session here ended, or could have. An event that
     /// can't be read may be about any worktree.
@@ -546,11 +581,10 @@ impl State {
         let named = named.unwrap_or_else(|_| id.clone());
         if start {
             open.insert(named);
-            self.released.remove(&t.path);
+            self.occupy(t);
             self.freeze(Some(&t.id()));
         } else if open.remove(&named) | open.remove(&id) && !self.active(t) {
-            self.released
-                .insert(t.path.clone(), (t.root_id.clone(), now));
+            self.release(t, now);
         }
     }
     /// When something other than Botmop last changed this folder. Any change
@@ -591,8 +625,7 @@ impl State {
     /// A person says that every session in this worktree is over.
     pub fn clear_sessions(&mut self, t: &Tree, now: u64) {
         self.sessions.remove(&t.path);
-        self.released
-            .insert(t.path.clone(), (t.root_id.clone(), now));
+        self.release(t, now);
     }
     fn replay(&mut self, log: &File) -> Result<bool> {
         let mut events = vec![];
@@ -635,7 +668,8 @@ impl State {
         self.queue
             .retain(|p| tree.is_some_and(|id| id != p.target.tree.id()));
         for r in &mut self.receipts {
-            if r.phase == Phase::Staged && tree.is_none_or(|id| id == r.tree.id()) {
+            let ours = r.phase == Phase::Staged && r.known().is_ok();
+            if ours && tree.is_none_or(|id| id == r.tree.id()) {
                 r.phase = Phase::Held;
             }
         }

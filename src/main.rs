@@ -1492,9 +1492,19 @@ fn discard(cli: &Cli, id: &str) -> Result<()> {
     } else if receipt.output.is_some() {
         println!("Botmop has no copy left to restore. Look for {id} in Trash if you need it.");
     } else {
-        println!(
-            "Nothing is left to delete. This closes {id}, so restore can look for its commit."
-        );
+        match receipt.in_place() {
+            true => println!("The worktree is back in its folder, so this only closes {id}."),
+            false => println!(
+                "Nothing is left to delete. This closes {id}, so restore can look for its commit."
+            ),
+        }
+        if let Ok(Some(kept)) = copies::of(&dir, receipt) {
+            println!(
+                "Botmop keeps the copy of {} until {}.",
+                console::local_files(&kept),
+                console::date(botmop::now() + copies::limit(&dir)? * DAY)
+            );
+        }
     }
     if !confirm(&format!("DISCARD {id}"))? {
         return Ok(());
@@ -1796,7 +1806,10 @@ fn execute(cli: Cli) -> Result<()> {
             for r in state.receipts.iter().rev() {
                 let read = copies::of(&dir, r);
                 // A restore that hasn't put back every local file isn't done.
-                let unfinished = copies::unfinished(&dir, r);
+                // Nor is one that waits for a decision about them.
+                let waits = matches!(&read, Ok(Some(kept)) if kept.undecided());
+                let waits = waits && r.phase == journal::Phase::Removed;
+                let unfinished = waits || copies::unfinished(&dir, r);
                 // The lines about automatic cleanup already name this one.
                 if on && r.auto() && r.phase == journal::Phase::Staged {
                     continue;
@@ -1858,7 +1871,14 @@ fn execute(cli: Cli) -> Result<()> {
                         None
                     }
                 };
-                if r.phase == journal::Phase::Removed
+                if waits && let Some(kept) = &kept {
+                    println!(
+                        "         {}  ·  not all of them went back  ·  kept until you decide",
+                        console::local_files(kept)
+                    );
+                    println!("         Get them with botmop restore {}", r.id);
+                    println!("         Delete the copy with botmop discard {}", r.id);
+                } else if r.phase == journal::Phase::Removed
                     && let Some(kept) = &kept
                 {
                     println!(
@@ -1901,6 +1921,19 @@ fn execute(cli: Cli) -> Result<()> {
                             "         Its removal had begun, so some builds and packages may be gone"
                         );
                     }
+                    let partly =
+                        r.phase == journal::Phase::Removing && r.in_place() && kept.is_some();
+                    if partly {
+                        println!(
+                            "         The worktree is back in its folder, but not all of its local files are"
+                        );
+                        println!("         Put back the rest with botmop restore {}", r.id);
+                        println!(
+                            "         If you don't need the rest, close this with botmop discard {}",
+                            r.id
+                        );
+                        println!("         The copy then goes at its time limit");
+                    }
                     let source = r.source();
                     if !disk::vacant(&left) && !disk::vacant(&source) {
                         println!(
@@ -1908,10 +1941,11 @@ fn execute(cli: Cli) -> Result<()> {
                             console::human_path(&source)
                         );
                     }
-                    if !disk::vacant(&left) || r.phase == journal::Phase::Intent || r.in_place() {
+                    let there = r.phase == journal::Phase::Intent || r.in_place();
+                    if !disk::vacant(&left) || (there && !partly) {
                         println!("         Put it back with botmop restore {}", r.id);
                     }
-                    if maintenance::leftover(&dir, r).is_ok() {
+                    if !partly && maintenance::leftover(&dir, r).is_ok() {
                         println!("         Finish the cleanup with botmop discard {}", r.id);
                     }
                 }

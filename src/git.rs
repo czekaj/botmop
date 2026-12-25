@@ -116,12 +116,16 @@ fn tips_by(repo: &Path, until: Option<Instant>) -> Result<String> {
         &["for-each-ref", format, "refs/heads", "refs/remotes"],
     )?;
     // for-each-ref silently omits a dangling symbolic ref.
-    if let Ok(target) = run(repo, &["symbolic-ref", "-q", "refs/remotes/origin/HEAD"]) {
-        ensure!(
+    match run(repo, &["symbolic-ref", "-q", "refs/remotes/origin/HEAD"]) {
+        Ok(target) => ensure!(
             origin_head(&listed)
                 .is_some_and(|name| target.trim() == format!("refs/remotes/origin/{name}")),
             "Missing or changed origin default branch"
-        );
+        ),
+        // Git had no time to answer, so there may well be one.
+        Err(e) if until.is_some_and(|until| until <= Instant::now()) => return Err(e),
+        // Most projects without an origin have none.
+        Err(_) => {}
     }
     if !listed
         .lines()
@@ -644,6 +648,12 @@ impl Heads {
             ..tree.clone()
         })
     }
+}
+/// Where the worktrees and branches of a project were at one time.
+pub struct Listing {
+    repo: PathBuf,
+    heads: Heads,
+    tips: String,
 }
 fn parse(repo: &Path, record: &str) -> Result<Tree> {
     let field = |key: &str| field(record, key);
@@ -1202,21 +1212,27 @@ impl Comparisons {
         }
     }
 
-    /// List a project's worktrees and branches again, so the next answers
-    /// are about its commits as they are now.
+    /// List a project's worktrees and branches as they are now. `renew` makes
+    /// the next answers go by it.
     ///
     /// The worktrees come first. A commit that is made between the two
     /// listings is then on its branch in the second one, and the branch
     /// decides.
-    pub fn relist(&self, repo: &Path) -> Result<Heads> {
+    pub fn list(&self, repo: &Path) -> Result<Listing> {
         let until = Some(Instant::now() + self.patience);
-        let heads = Heads::read_by(repo, until)?;
-        let listed = tips_by(repo, until)?;
+        Ok(Listing {
+            repo: repo.into(),
+            heads: Heads::read_by(repo, until)?,
+            tips: tips_by(repo, until)?,
+        })
+    }
+    /// Go by this listing from now on.
+    pub fn renew(&self, new: Listing) -> Result<Heads> {
         self.refs
             .lock()
             .map_err(|_| anyhow::anyhow!("Git scan interrupted"))?
-            .insert(repo.into(), Arc::new(OnceLock::from(Some(listed))));
-        Ok(heads)
+            .insert(new.repo, Arc::new(OnceLock::from(Some(new.tips))));
+        Ok(new.heads)
     }
 
     pub fn history(&self, tree: &Tree) -> Result<Option<History>> {

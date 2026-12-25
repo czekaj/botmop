@@ -868,13 +868,9 @@ fn put_back(j: &mut Journal, i: usize, now: u64) -> Result<Vec<PathBuf>> {
     let tree = j.data.receipts[i].tree.id();
     let kept = j.data.pins.contains(&tree);
     let result = put_in_place(j, i, now);
-    let r = &j.data.receipts[i];
-    let back = r.phase == Phase::Restored;
-    // It can be back without all of its local files. The next check goes on
-    // with one that the setting took. Any other stays kept, because only this
-    // worktree may get the rest, and botmop restore does that.
-    let waits = !r.auto() && copies::unfinished(&j.dir, r);
-    if back && !waits && !kept && j.data.pins.remove(&tree) {
+    // It can be back without all of its local files. The next check goes on.
+    let back = j.data.receipts[i].phase == Phase::Restored;
+    if back && !kept && j.data.pins.remove(&tree) {
         j.save()?;
     }
     result.map(Came::packages)

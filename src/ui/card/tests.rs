@@ -161,7 +161,8 @@ fn a_review_reads_the_commits_again_and_says_when_it_can_not() {
     assert_eq!(note(&reads, &rows, merged), checking);
     // What is known stays while Git looks.
     let coupons = "claude/coupons";
-    assert_eq!(note(&reads, &rows, coupons).as_deref(), Some(ONLY_HERE));
+    let newer = Some(format!("{ONLY_HERE}  ·  Checking for newer ones…"));
+    assert_eq!(note(&reads, &rows, coupons), newer);
     wait(&mut reads);
     assert_eq!(note(&reads, &rows, merged).as_deref(), Some(ONLY_HERE));
     assert_eq!(loose_note(&reads).as_deref(), Some(ONLY_HERE));
@@ -186,6 +187,41 @@ fn a_review_reads_the_commits_again_and_says_when_it_can_not() {
     wait(&mut reads);
     assert_eq!(note(&reads, &rows, merged), None);
     assert_eq!(note(&reads, &rows, coupons).as_deref(), Some(ONLY_HERE));
+}
+
+/// Someone left the review while Git was slow, made a commit and opened it again.
+#[test]
+#[allow(clippy::disallowed_methods)] // Every file is in the sample computer's own folder.
+fn a_listing_for_an_earlier_review_changes_nothing() {
+    let c = Computer::new(Kind::Systemd);
+    let rows = rows(&c);
+    let trees: Vec<_> = rows.iter().map(|r| &r.tree).collect();
+    let mut reads = reader(20);
+    let merged = "claude/checkout";
+    let row = |r: &&Row| r.tree.branch.as_deref() == Some(merged);
+    let path = rows.iter().find(row).unwrap().tree.path.clone();
+    let project = c.root.join("dev/atlas");
+    let early = reads.cache.list(&project).unwrap();
+    std::fs::write(path.join("late"), "new").unwrap();
+    c.git(&path, &["add", "."]);
+    c.git(&path, &["commit", "-qm", "Add a file"]);
+    reads.refresh(&trees);
+    wait(&mut reads);
+    assert_eq!(note(&reads, &rows, merged).as_deref(), Some(ONLY_HERE));
+
+    // The answer to the first review comes only now.
+    let all = trees.iter().map(|t| (*t).clone()).collect();
+    let answer = Answer::Listed(Some(early), all, reads.round - 1);
+    reads.tx.send(answer).unwrap();
+    reads.running += 1;
+    wait(&mut reads);
+    assert_eq!(note(&reads, &rows, merged).as_deref(), Some(ONLY_HERE));
+    let now = git::list(&project)
+        .unwrap()
+        .map(Result::unwrap)
+        .find(|t| t.path == path)
+        .unwrap();
+    assert_eq!(reads.cache.history(&now).unwrap().unwrap().ahead, 1);
 }
 
 #[test]
