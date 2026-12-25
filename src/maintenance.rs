@@ -20,7 +20,7 @@ use crate::{
     progress::{self, Size, State as Fate, Step as Doing},
     provider::Provider,
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 pub use auto::{BEGUN, Goes, Looked, Step, first, goes_on, hand_over, preview, turn_off};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -1061,10 +1061,7 @@ fn remove_reviewed(j: &mut Journal, plan: Checkout, host: &dyn Host, now: u64) -
         let seen = host.snapshot();
         progress::go_on()?;
         let stop = AtomicBool::new(false);
-        let mut installs = BTreeSet::new();
-        let note = |_: &Path, rel: &Path, m: &Metadata, _| {
-            installs.extend((m.is_dir() && copies::install(rel)).then(|| rel.to_owned()));
-        };
+        let note = |_: &Path, _: &Path, _: &Metadata, _| {};
         let (reasons, _, stamp, _) = inventory::worktree(t, &options, state, &seen, &stop, note)?;
         if let Some(reason) = reasons.first() {
             bail!("{}", policy::describe(reason))
@@ -1073,21 +1070,9 @@ fn remove_reviewed(j: &mut Journal, plan: Checkout, host: &dyn Host, now: u64) -
             stamp.as_ref() == Some(&plan.digest),
             "Files changed since review"
         );
-        // The installs go whatever is in them, and the copy has only what Botmop
-        // can tell apart.
-        let untracked = t.untracked()?;
-        installs.retain(|rel| copies::deleted(&untracked, rel) && artifact::unconfirmed(t, rel));
-        progress::go_on()?;
-        Ok(installs.into_iter().collect::<Vec<_>>())
+        Ok(())
     };
-    let unsure = j.apart(look)??;
-    // Nothing brings back what the copy leaves out, so whoever agreed has to have
-    // known. A download that confirmed it can have left its cache since.
-    if let Some(text) = unconfirmed(&unsure).filter(|_| !plan.warned) {
-        bail!(
-            "{text}, so nothing was removed. Start Botmop again to see what can be lost before you confirm"
-        )
-    }
+    j.apart(look)??;
     progress::step(Doing::Merge);
     let history = t.history()?.context("No base branch available")?;
     ensure!(
@@ -1106,19 +1091,27 @@ fn remove_reviewed(j: &mut Journal, plan: Checkout, host: &dyn Host, now: u64) -
     // match the review once more at the end.
     let (dir, id) = (j.dir.clone(), j.new_id());
     let rebuilt = |rel: &Path| copies::rebuilt(t, rel);
-    let saved = copies::save(&dir, &id, t, &rebuilt, now, &mut || j.make_way())
+    let copied = copies::save(&dir, &id, t, &rebuilt, now, &mut || j.make_way())
         .context("Nothing was removed, because Botmop couldn't copy the files Git doesn't have")?;
-    // Whoever agreed to the page counts on these. What it compared them with can
-    // be gone by now, such as a download in a cache.
-    let lacking = copies::lacking(saved.as_ref(), t, &plan.promised);
-    if !matches!(lacking, Ok(None)) {
-        copies::remove(&dir, &id).ok();
-    }
-    if let Some(place) = lacking? {
-        bail!(
+    // Nothing brings back what the copy leaves out. Whoever agreed counts on what
+    // the page named, and has to have known about the rest. What the page compared
+    // the installs with can be gone by now, such as a download in a cache.
+    let stop = match copies::lacking(copied.saved.as_ref(), t, &plan.promised) {
+        Err(e) => {
+            Some(e.context("Nothing was removed, because Botmop couldn't check its copy of your files"))
+        }
+        Ok(Some(place)) => Some(anyhow!(
             "Nothing was removed, because Botmop can't copy your changes to {} any more. Copy them somewhere else, then start Botmop again",
             place.display()
-        )
+        )),
+        Ok(None) if plan.warned => None,
+        Ok(None) => unconfirmed(&copied.unsure).map(|text| anyhow!(
+            "{text}, so nothing was removed. Start Botmop again to see what can be lost before you confirm"
+        )),
+    };
+    if let Some(e) = stop {
+        copies::remove(&dir, &id).ok();
+        return Err(e);
     }
     if let Some(code) = j.data.held(t) {
         bail!("{}", policy::describe(code))
@@ -1141,7 +1134,7 @@ fn remove_reviewed(j: &mut Journal, plan: Checkout, host: &dyn Host, now: u64) -
         },
         now,
     )?;
-    j.data.receipts[i].unsure = unsure;
+    j.data.receipts[i].unsure = copied.unsure;
     let id = j.data.receipts[i].id.clone();
     j.mark(i, Phase::Held, now)?;
     let staged = j.stage(&id);
@@ -1299,14 +1292,12 @@ fn purge_this(j: &mut Journal, i: usize, ctx: &Contexts<'_>) -> Result<()> {
     progress::step(Doing::Copy);
     let dir = j.dir.clone();
     let way = &mut || j.make_way();
-    let saved = copies::save(&dir, &r.id, &current, &rebuilt, ctx.now, way)?;
-    copies::complete(saved.as_ref(), &extras.ignored, &caches)?;
+    let copied = copies::save(&dir, &r.id, &current, &rebuilt, ctx.now, way)?;
+    copies::complete(copied.saved.as_ref(), &extras.ignored, &caches)?;
     // The copy also has the packages that Botmop wasn't sure of, where it could
     // tell which ones those are.
-    let left = |rel: &PathBuf| artifact::unconfirmed(&current, rel);
-    let unsure = j.data.receipts[i].unsure.iter().filter(|rel| left(rel));
-    let unsure = unsure.cloned().collect();
-    j.data.receipts[i].unsure = unsure;
+    let left = |rel: &PathBuf| copied.unsure.contains(rel);
+    j.data.receipts[i].unsure.retain(left);
     // Scheduled removal covers only the generated folders in the rule.
     let before = disk::settled(&j.dir)?;
     progress::step(Doing::Delete);

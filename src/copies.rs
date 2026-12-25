@@ -289,11 +289,35 @@ pub(crate) fn install(rel: &Path) -> bool {
     let mut around = rel.iter().rev().skip(1);
     rel.ends_with("node_modules") && !around.any(|part| part == "node_modules")
 }
-/// Whether a removal deletes this install and a copy has only what may be
-/// someone's own in it. Git has the ones that a project keeps for its tests, so
-/// they aren't in any `untracked` folder. A copy has all that Yarn unplugged.
-pub(crate) fn deleted(untracked: &[PathBuf], install: &Path) -> bool {
-    !unplugged(install) && untracked.iter().any(|top| install.starts_with(top))
+/// What Git doesn't have in a worktree, so that a removal deletes it for good.
+pub(crate) struct Untracked(BTreeSet<PathBuf>);
+impl Untracked {
+    pub(crate) fn of(t: &Tree) -> Result<Self> {
+        Ok(Self(t.untracked()?.into_iter().collect()))
+    }
+    pub(crate) fn has(&self, rel: &Path) -> bool {
+        rel.ancestors().any(|p| self.0.contains(p))
+    }
+    /// Whether a copy can leave out some of this install that a removal deletes.
+    /// What was `found` in it then has only what a removal deletes. Git can have
+    /// a whole install that a project keeps for its tests, or one package that
+    /// someone changed and committed.
+    pub(crate) fn takes(&self, install: &Path, found: &mut Vec<Entry>) -> bool {
+        // A copy has all that Yarn unplugged.
+        if unplugged(install) {
+            found.clear();
+            return false;
+        }
+        if self.has(install) {
+            return true;
+        }
+        found.retain(|e| self.has(&install.join(&e.relative)));
+        // Of the rest, the copy leaves out only these.
+        found.iter().any(|e| {
+            let mut around = e.relative.iter().rev().skip(1);
+            around.any(|part| part == "node_modules")
+        })
+    }
 }
 /// The files and links in an install.
 pub(crate) fn listed(install: &Path) -> Result<Vec<Entry>> {
@@ -307,27 +331,35 @@ pub(crate) fn listed(install: &Path) -> Result<Vec<Entry>> {
     }
     Ok(found)
 }
-/// What may be someone's own in this folder, which is an install or can hold
-/// some: packages they changed, and what they put beside the packages.
-fn patches(t: &Tree, rel: &Path) -> Result<Vec<PathBuf>> {
-    let mut found = vec![];
+/// The installs in this folder, which can be one, or a part of one that Git has
+/// the rest of.
+fn installs(t: &Tree, rel: &Path) -> Result<BTreeSet<PathBuf>> {
+    let mut found = BTreeSet::new();
     let mut walk = walkdir::WalkDir::new(t.path.join(rel)).into_iter();
     while let Some(e) = walk.next() {
-        let install = e.ok().filter(|e| e.file_type().is_dir());
-        let Some(install) = install.filter(|e| e.file_name() == "node_modules") else {
+        let folder = e.ok().filter(|e| e.file_type().is_dir());
+        let Some(folder) = folder.filter(|e| e.file_name() == "node_modules") else {
             continue;
         };
         walk.skip_current_dir();
-        let rel = install.path().strip_prefix(&t.path)?;
-        let patches = rel.join(PATCHES);
-        if !disk::vacant(&t.path.join(&patches)) {
-            found.push(patches);
-        }
-        let entries = listed(install.path())?;
-        let own = edited::search(t, rel, &entries, true).own.into_iter();
-        found.extend(own.map(|own| own.place));
+        let rel = folder.path().strip_prefix(&t.path)?;
+        let whole = rel.ancestors().find(|p| install(p));
+        found.extend(whole.map(Path::to_owned));
     }
     Ok(found)
+}
+/// What may be someone's own in an install: packages they changed, and what they
+/// put beside the packages. Also whether something else may be.
+fn own(t: &Tree, untracked: &Untracked, install: &Path) -> Result<(Vec<PathBuf>, bool)> {
+    let mut entries = listed(&t.path.join(install))?;
+    let takes = untracked.takes(install, &mut entries);
+    let found = artifact::own(t, install, &entries, true);
+    let mut places: Vec<_> = found.own.into_iter().map(|own| own.place).collect();
+    let patches = install.join(PATCHES);
+    if !disk::vacant(&t.path.join(&patches)) {
+        places.push(patches);
+    }
+    Ok((places, takes && found.unsure))
 }
 
 /// The folders that say they are a cache, among files that a rule takes along.
@@ -387,8 +419,8 @@ pub fn complete(saved: Option<&Saved>, found: &Manifest, caches: &BTreeSet<PathB
     Ok(())
 }
 
-/// The first of these places in the worktree that the copy doesn't have as a
-/// whole.
+/// The first of these places in the worktree that has something which neither the
+/// copy nor Git does.
 pub(crate) fn lacking<'a>(
     saved: Option<&Saved>,
     t: &Tree,
@@ -396,13 +428,15 @@ pub(crate) fn lacking<'a>(
 ) -> Result<Option<&'a Path>> {
     let items = saved.iter().flat_map(|s| &s.items);
     let copied: BTreeSet<_> = items.map(|i| i.path.as_path()).collect();
+    let untracked = Untracked::of(t)?;
     for place in places {
         for e in walkdir::WalkDir::new(t.path.join(place)) {
             let e = e?;
             let kind = e.file_type();
             // A socket or a pipe holds nothing, so the copy leaves it out.
             let holds = kind.is_dir() || kind.is_file() || kind.is_symlink();
-            if holds && !copied.contains(e.path().strip_prefix(&t.path)?) {
+            let rel = e.path().strip_prefix(&t.path)?;
+            if holds && !copied.contains(rel) && untracked.has(rel) {
                 return Ok(Some(place));
             }
         }
@@ -410,10 +444,17 @@ pub(crate) fn lacking<'a>(
     Ok(None)
 }
 
+/// What came of a copy.
+#[derive(Debug)]
+pub struct Copied {
+    /// None when there was nothing to keep.
+    pub saved: Option<Saved>,
+    /// The installs that can hold something of someone's own that it left out.
+    pub unsure: Vec<PathBuf>,
+}
 /// Copy what Git doesn't have and nothing can rebuild. Nothing may be removed
-/// before this succeeds. Returns None when there is nothing to keep. `way` comes
-/// before each file and can end this. Whatever ends it, nothing was removed, so
-/// what was copied until then goes.
+/// before this succeeds. `way` comes before each file and can end this. Whatever
+/// ends it, nothing was removed, so what was copied until then goes.
 pub fn save(
     dir: &Path,
     id: &str,
@@ -421,7 +462,7 @@ pub fn save(
     rebuilt: &dyn Fn(&Path) -> bool,
     now: u64,
     way: &mut dyn FnMut() -> Result<()>,
-) -> Result<Option<Saved>> {
+) -> Result<Copied> {
     let to = folder(dir, id);
     // A removal that stopped before it began can leave a copy of files that
     // this worktree still has. Any other copy may be the last one.
@@ -454,7 +495,7 @@ fn copy(
     rebuilt: &dyn Fn(&Path) -> bool,
     now: u64,
     way: &mut dyn FnMut() -> Result<()>,
-) -> Result<Option<Saved>> {
+) -> Result<Copied> {
     let worktree = t.itself()?;
     let to = folder(dir, id);
     let mut items = vec![];
@@ -474,16 +515,23 @@ fn copy(
     }
     // Nothing makes any part of those again. A restore needs the folders that
     // lead to them too, because Git doesn't have those.
+    let untracked = Untracked::of(t)?;
+    let mut known = BTreeMap::new();
     for folder in skipped {
-        let patches = patches(t, &folder)?;
-        if patches.is_empty() {
-            continue;
+        let installs = installs(t, &folder)?;
+        for install in &installs {
+            if !known.contains_key(install) {
+                known.insert(install.clone(), own(t, &untracked, install)?);
+            }
         }
-        gather(t, &folder, &mut items, &mut |rel, _| {
-            let part = |p: &PathBuf| p.starts_with(rel) || rel.starts_with(p);
-            !patches.iter().any(part)
-        })?;
+        let places = || installs.iter().flat_map(|install| &known[install].0);
+        let part = |rel: &Path| places().any(|p| p.starts_with(rel) || rel.starts_with(p));
+        if part(&folder) {
+            gather(t, &folder, &mut items, &mut |rel, _| !part(rel))?;
+        }
     }
+    let unsure = known.into_iter().filter(|(_, (_, unsure))| *unsure);
+    let unsure = unsure.map(|(install, _)| install).collect();
     let around = around(t, &items)?;
     let mut saved = Saved {
         at: now,
@@ -497,7 +545,8 @@ fn copy(
     };
     // An empty folder can matter too, such as one a program writes into.
     if saved.items.is_empty() {
-        return Ok(None);
+        let saved = None;
+        return Ok(Copied { saved, unsure });
     }
     for item in &mut saved.items {
         way()?;
@@ -546,7 +595,8 @@ fn copy(
             folder.display()
         );
     }
-    Ok(Some(saved))
+    let saved = Some(saved);
+    Ok(Copied { saved, unsure })
 }
 /// Add a file or a folder of the worktree with everything in it, except for what
 /// `skip` leaves out.

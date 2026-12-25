@@ -91,7 +91,8 @@ pub(super) fn program(
         let Ok(mut zip) = disk::regular_file(&path) else {
             continue;
         };
-        if !matches(&zip, &sum)? {
+        // Nor does one that can't be read through.
+        if !matches(&zip, &sum).unwrap_or(false) {
             continue;
         }
         let Ok(list) = list(&mut zip) else {

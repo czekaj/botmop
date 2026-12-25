@@ -390,16 +390,21 @@ fn it_names_the_packages_that_the_store_could_not_confirm() {
     let mut s = Sample::new();
     s.at(4 * DAY + HOUR);
     s.turn_on();
-    let mut j = open(&s.ui.world).unwrap();
-    j.data.receipts[0].unsure = vec!["node_modules".into()];
-    j.save().unwrap();
-    drop(j);
-    s.reopen();
-    s.ui.open();
+    // This worktree has no packages, so a run finds nothing to note itself.
+    let note = |s: &mut Sample| {
+        let mut j = open(&s.ui.world).unwrap();
+        j.data.receipts[0].unsure = vec!["node_modules".into()];
+        j.save().unwrap();
+        drop(j);
+        s.reopen();
+        s.ui.open();
+    };
+    note(&mut s);
     s.says("couldn't confirm every package file in atlas / claude/checkout.");
     s.hourly();
     s.hourly();
     assert_eq!(s.state().receipts[0].phase, Phase::Removed);
+    note(&mut s);
     s.shows(&["Botmop couldn't confirm every file in node_modules, so"]);
     s.press("u");
     s.says(
@@ -602,7 +607,9 @@ fn turning_off_names_local_files_that_did_not_come_back() {
     let r = j.data.receipts[0].clone();
     let staged = j.stage(&r.id);
     let tree = git::lookup(&r.tree.repo, &staged).unwrap();
-    let saved = copies::save(&j.dir, &r.id, &tree, &|_| false, r.changed, &mut || Ok(())).unwrap();
+    let saved = copies::save(&j.dir, &r.id, &tree, &|_| false, r.changed, &mut || Ok(()))
+        .unwrap()
+        .saved;
     assert!(saved.is_some());
     j.data.receipts[0].phase = Phase::Removing;
     j.save().unwrap();
