@@ -657,6 +657,14 @@ impl Tree {
     pub fn id(&self) -> String {
         format!("W{}", crate::id(self.admin.as_os_str().as_encoded_bytes()))
     }
+    /// Tells the worktree apart from any other, also after it moved. Another
+    /// one at the same path has the same `id`, but not this.
+    pub fn itself(&self) -> Result<String> {
+        Ok(crate::id(&serde_json::to_vec(&(
+            &self.admin_id,
+            &self.root_id,
+        ))?))
+    }
     /// Whether this is the same worktree, also after a commit or on another
     /// branch.
     pub fn same(&self, other: &Self) -> bool {

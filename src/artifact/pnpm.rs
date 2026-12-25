@@ -156,6 +156,9 @@ impl Install {
                 !sample(e) || own && packages.holds(&modules, &place),
                 "sensitive_file"
             );
+            if e.link.is_some() && disk::shortcut(&e.relative) {
+                continue;
+            }
             if let Some(to) = &e.link {
                 let to = land(place.parent().context("unsafe_entry")?, to);
                 let to = to.context("unsafe_entry")?;

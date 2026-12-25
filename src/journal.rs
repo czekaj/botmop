@@ -432,7 +432,13 @@ pub struct State {
     pub queue: Vec<Pending>,
     pub watches: BTreeMap<String, Watch>,
     pub receipts: Vec<Receipt>,
+    /// The open sessions at each worktree's path. Since 0.3.20, each also names
+    /// the worktree it's in, after an `@`. Earlier versions take that for a
+    /// part of its name and wait for it.
     pub sessions: BTreeMap<PathBuf, BTreeSet<String>>,
+    /// When the last session in a worktree ended, by its path. Since 0.3.20,
+    /// also by the path, an `@` and the worktree, because two can have had the
+    /// same path. Earlier versions never look that one up.
     pub released: BTreeMap<PathBuf, (Identity, u64)>,
     /// When the last session event came that couldn't be read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -440,6 +446,15 @@ pub struct State {
     pub last_run: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto: Option<Auto>,
+}
+/// Where `released` keeps the time for a worktree.
+fn released_as(t: &Tree) -> impl Iterator<Item = PathBuf> {
+    let own = t.itself().map(|tree| {
+        let mut key = t.path.clone().into_os_string();
+        key.push(format!("@{tree}"));
+        key.into()
+    });
+    [Some(t.path.clone()), own.ok()].into_iter().flatten()
 }
 impl State {
     /// The rule that allowed something, if it still stands.
@@ -449,10 +464,23 @@ impl State {
         self.rules.iter().cloned().chain(auto).find(|r| r.id == id)
     }
     pub fn release_time(&self, t: &Tree) -> Option<u64> {
-        self.released
-            .get(&t.path)
-            .filter(|(id, _)| id == &t.root_id)
-            .map(|(_, time)| *time)
+        let all = released_as(t).filter_map(|key| self.released.get(&key));
+        let own = all.filter(|(id, _)| *id == t.root_id);
+        own.map(|(_, time)| *time).max()
+    }
+    /// A session starts here, so the last end doesn't count any more. Any other
+    /// worktree keeps its own.
+    fn occupy(&mut self, t: &Tree) {
+        for key in released_as(t) {
+            if self.released.get(&key).is_some_and(|r| r.0 == t.root_id) {
+                self.released.remove(&key);
+            }
+        }
+    }
+    fn release(&mut self, t: &Tree, now: u64) {
+        for key in released_as(t) {
+            self.released.insert(key, (t.root_id.clone(), now));
+        }
     }
     /// The last time that a session here ended, or could have. An event that
     /// can't be read may be about any worktree.
@@ -460,14 +488,15 @@ impl State {
         self.release_time(t).max(self.damaged)
     }
     pub fn session(&mut self, t: &Tree, id: String, start: bool, now: u64) {
-        let active = self.sessions.entry(t.path.clone()).or_default();
+        let open = self.sessions.entry(t.path.clone()).or_default();
+        let named = t.itself().map(|tree| format!("{id}@{tree}"));
+        let named = named.unwrap_or_else(|_| id.clone());
         if start {
-            active.insert(id);
-            self.released.remove(&t.path);
+            open.insert(named);
+            self.occupy(t);
             self.freeze(Some(&t.id()));
-        } else if active.remove(&id) && active.is_empty() {
-            self.released
-                .insert(t.path.clone(), (t.root_id.clone(), now));
+        } else if open.remove(&named) | open.remove(&id) && !self.active(t) {
+            self.release(t, now);
         }
     }
     /// When something other than Botmop last changed this folder. Any change
@@ -481,14 +510,34 @@ impl State {
         });
         own.unwrap_or_else(|| disk::latest(folder))
     }
-    pub fn active(&self, path: &Path) -> bool {
-        self.sessions.get(path).is_some_and(|s| !s.is_empty())
+    /// Whether a session is open in this worktree, as far as hooks told. One
+    /// that started in a worktree which Botmop removed since doesn't count for
+    /// the next one at its path. Any other counts, also when it doesn't say
+    /// which worktree it's in.
+    pub fn active(&self, t: &Tree) -> bool {
+        self.active_at(&t.path, t)
+    }
+    /// As `active`, for sessions recorded at the path where the worktree was or
+    /// will be.
+    pub fn active_at(&self, path: &Path, t: &Tree) -> bool {
+        let here = t.itself().ok();
+        let sessions = self.sessions.get(path).into_iter().flatten();
+        let mut within = sessions.map(|s| s.split_once('@').map(|(_, tree)| tree));
+        within.any(|tree| tree.is_none_or(|tree| here.as_deref() == Some(tree) || !self.gone(tree)))
+    }
+    /// Whether Botmop removed this worktree. The one that a restore makes from
+    /// the commit is another one.
+    fn gone(&self, tree: &str) -> bool {
+        self.receipts.iter().any(|r| {
+            r.output.is_none()
+                && (r.phase == Phase::Removed || (r.phase == Phase::Restored && r.remade.is_some()))
+                && r.tree.itself().is_ok_and(|of| of == tree)
+        })
     }
     /// A person says that every session in this worktree is over.
     pub fn clear_sessions(&mut self, t: &Tree, now: u64) {
         self.sessions.remove(&t.path);
-        self.released
-            .insert(t.path.clone(), (t.root_id.clone(), now));
+        self.release(t, now);
     }
     fn replay(&mut self, log: &File) -> Result<bool> {
         let mut events = vec![];
@@ -513,7 +562,7 @@ impl State {
         if self.pins.contains(&t.id()) {
             return Some("kept");
         }
-        if self.active(&t.path) {
+        if self.active(t) {
             return Some("session_open");
         }
         if self

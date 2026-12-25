@@ -592,6 +592,26 @@ fn turning_off_names_local_files_that_did_not_come_back() {
 }
 
 #[test]
+fn turning_off_names_the_builds_that_had_begun_to_go() {
+    let mut s = Sample::new();
+    let checkout = s.path("atlas", "checkout");
+    s.at(4 * DAY + HOUR);
+    s.turn_on();
+    // A check stopped right after it deleted a build folder.
+    let mut j = open(&s.ui.world).unwrap();
+    let r = &mut j.data.receipts[0];
+    let retire = r.retirement.as_mut().unwrap();
+    retire.generated.insert("dist".into(), "gone".into());
+    r.phase = Phase::Removing;
+    j.save().unwrap();
+    drop(j);
+    s.press("xy");
+    s.shows(&["Automatic cleanup is off. 1 worktree went back."]);
+    s.says("had begun to delete dist, so install and build again");
+    assert!(!s.ui.on() && checkout.join("page.txt").is_file());
+}
+
+#[test]
 fn a_moved_program_is_named_and_one_key_repairs_it() {
     let mut s = Sample::new();
     s.turn_on();
@@ -988,7 +1008,7 @@ fn one_that_could_not_come_back_stays_on_offer() {
     let mut j = Journal::open_to_undo(s.dir()).unwrap();
     let id = j.data.receipts.last().unwrap().id.clone();
     let e = maintenance::restore(&mut j, &id, s.now.load(Relaxed)).unwrap_err();
-    assert!(e.to_string().contains("occupied"), "{e:#}");
+    assert!(e.to_string().contains("Something else is at"), "{e:#}");
     drop(j);
     s.gate.open();
     s.settle();

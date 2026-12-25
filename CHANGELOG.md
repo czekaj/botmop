@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.20
+
+- Get local files back only in the worktree that `botmop restore` checked. If another folder takes its place meanwhile, that one gets nothing, restore stops and the copy stays.
+- Restore thousands of local folders without slowing down. Each new folder used to take longer than the one before. A folder also gets its own settings back when restore was stopped just as it made it.
+- Get a worktree back when its scheduled removal stops partway. It used to stay set aside as “Held”, and the log didn’t say how to bring it back. Botmop now puts it back in its folder and names the builds and packages that had begun to go. When something else is in that folder, the log and `botmop status` say so and give you the command, such as `botmop restore R000001`.
+- Use a removed worktree’s path again without its last session in the way. A session that started just before the removal used to hold every new worktree there until you ran `botmop clear-sessions`.
+- Let a finished worktree go when its `node_modules/.cache` holds a link to a shared folder. Projects put one there to share a browser download between checkouts, and it used to keep the worktree and its install. Botmop deletes only the link and never opens what it points to, so the shared folder stays as it is. A link that leaves the install from any other place still keeps it.
+
 ## 0.3.19
 
 - Remove a finished worktree that Finder left a `.DS_Store` in. Finder writes one when someone opens the folder, and a rule without `--copy-ignored` used to keep the worktree because of it. Automatic cleanup and every other rule did too when only your personal Git settings ignore the file. Botmop checks that the file starts the way Finder’s does, and copies it like your other local files. It treats a link or another file with that name as before. Rules you approved in 0.1.0 still refuse every ignored file.

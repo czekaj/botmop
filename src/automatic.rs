@@ -11,7 +11,7 @@ use botmop::{
     job::{self, Job, Kind, Scheduler},
     journal::{self, Auto, Check, Journal, Phase, Receipt, Rule, State, Waiting},
     maintenance::{self, Back, Host, Looked, Step, System},
-    policy::{self, DAY},
+    policy::{self, DAY, list},
     provider::{Github, Provider},
     report,
 };
@@ -435,14 +435,6 @@ fn by_hand(hooks: &Hooks, why: &str) -> String {
         ),
     }
 }
-/// Names as in a sentence.
-fn list(names: &[String]) -> String {
-    match names {
-        [] => String::new(),
-        [one] => one.clone(),
-        [all @ .., last] => format!("{} and {last}", all.join(", ")),
-    }
-}
 
 /// What turning it on leaves to say.
 #[derive(Debug, Default)]
@@ -535,7 +527,8 @@ pub struct Off {
     pub held: Vec<String>,
     /// The line for cron, which only the person can delete.
     pub cron: Option<String>,
-    /// What it did about old hooks.
+    /// Builds and packages that are gone from what went back, and what it did
+    /// about old hooks.
     pub notes: Vec<String>,
 }
 impl Off {
@@ -586,16 +579,21 @@ pub fn turn_off(w: &World) -> Result<Off> {
     };
     let before = aside(&j);
     let cron = Job::load(&w.dir).filter(|job| job.kind == Kind::Cron);
-    let mut log = job::turn_off(&mut j, (w.now)(), &w.system)?;
+    let log = job::turn_off(&mut j, (w.now)(), &w.system)?;
     let left = aside(&j);
     // A worktree can also be back without all of its local files.
-    log.retain(|line| line.contains("  Held"));
+    let stays = ["  Held", "  Stopped partway"];
+    let stays = |line: &String| stays.iter().any(|word| line.contains(word));
+    let (held, mut notes): (Vec<_>, Vec<_>) = log.into_iter().partition(stays);
+    // One that went back can still miss builds and packages.
+    notes.retain(|line| line.contains(maintenance::BEGUN));
+    notes.extend(drop_hooks(w, &mut j));
     Ok(Off {
         back: before.saturating_sub(left),
         left,
-        held: log,
+        held,
         cron: cron.filter(|_| job::idle(&j.data)).map(|job| job.cron()),
-        notes: drop_hooks(w, &mut j),
+        notes,
     })
 }
 /// Whether an earlier setup left hooks that no rule needs.
@@ -709,17 +707,7 @@ pub fn came_back(name: &str, back: &Back, late: bool) -> String {
             ),
         };
     }
-    let mut lost: Vec<_> = back.lost.iter().map(|p| p.display().to_string()).collect();
-    if lost.len() > 3 {
-        let more = lost.len() - 2;
-        lost.truncate(2);
-        lost.push(format!("{more} more folders"));
-    }
-    if back.caches {
-        lost.push("its caches".into());
-    }
-    if !lost.is_empty() {
-        let lost = list(&lost);
+    if let Some(lost) = maintenance::begun(&back.lost, back.caches) {
         return format!(
             "Brought back {name}{files}, but the cleanup had begun to delete {lost}. Install and build again. Botmop keeps it from now on."
         );
