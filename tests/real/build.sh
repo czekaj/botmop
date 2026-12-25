@@ -23,6 +23,27 @@ npm run build
 npm run build:own
 # The tests only need the builds.
 rm -rf node_modules
+# A package that someone is about to patch, in both of Bun's layouts. Yarn has
+# no such step, and people edit the package where it is.
+cp -a /real/bun /real/bun-isolated
+cp -a /real/bun /real/yarn
+cd /real/yarn
+yarn install --non-interactive
+cd /real/bun
+bun install --linker hoisted
+bun patch is-odd
+cd /real/bun-isolated
+bun install --linker isolated
+bun patch is-odd
+# Electron downloads its program the first time it starts. This is the one for
+# a Mac, which has links in it. It doesn't run here, but everything is in place
+# by then.
+cd /real/electron
+npm install --no-audit --no-fund
+ELECTRON_INSTALL_PLATFORM=darwin ELECTRON_INSTALL_ARCH=arm64 \
+  node node_modules/electron/cli.js --version || true
+test -f node_modules/electron/path.txt
+node /real/smaller.js
 # The same workspace as the next one, installed twice before. The first
 # install kept the packages in the store and linked to them there. The next
 # ones keep them beside the links, and the last one updates vue. pnpm leaves

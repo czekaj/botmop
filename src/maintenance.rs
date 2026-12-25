@@ -4,7 +4,7 @@ use crate::removal::Method;
 use crate::{
     activity::Activity,
     arrival::Arrival,
-    artifact::Kind,
+    artifact::{self, Kind},
     carried,
     chats::Chats,
     clock::Awake,
@@ -21,9 +21,10 @@ use crate::{
     provider::Provider,
 };
 use anyhow::{Context, Result, bail, ensure};
-pub use auto::{BEGUN, Goes, Looked, Step, first, goes_on, hand_over, preview, put_back, turn_off};
+pub use auto::{BEGUN, Goes, Looked, Step, first, goes_on, hand_over, preview, turn_off};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fs::Metadata,
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering::Relaxed},
 };
@@ -813,7 +814,7 @@ struct Ready {
     /// What the check saw of its files, to compare with the next look.
     seen: String,
     generated: BTreeMap<PathBuf, String>,
-    /// Those of them that can hold a file that pnpm's store couldn't confirm.
+    /// Those of them that can hold someone's own file in a package.
     unsure: Vec<PathBuf>,
     bytes: Option<u64>,
     size: Size,
@@ -959,6 +960,10 @@ pub struct Checkout {
     digest: String,
     bytes: u64,
     size: Size,
+    /// What the page that asked said would be copied.
+    promised: Vec<PathBuf>,
+    /// Whether it warned that something else may not be.
+    warned: bool,
 }
 impl Checkout {
     /// Freeze the files and base already displayed. Opening the confirmation
@@ -975,6 +980,8 @@ impl Checkout {
             digest: row.stamp.clone()?,
             bytes: row.usage.estimate(),
             size: Size::from(&row.usage),
+            promised: row.promised.clone(),
+            warned: row.left_out,
         })
     }
     /// For the list that a person watches.
@@ -1054,16 +1061,33 @@ fn remove_reviewed(j: &mut Journal, plan: Checkout, host: &dyn Host, now: u64) -
         let seen = host.snapshot();
         progress::go_on()?;
         let stop = AtomicBool::new(false);
-        inventory::worktree(t, &options, state, &seen, &stop, |_, _, _, _| {})
+        let mut installs = BTreeSet::new();
+        let note = |_: &Path, rel: &Path, m: &Metadata, _| {
+            installs.extend((m.is_dir() && copies::install(rel)).then(|| rel.to_owned()));
+        };
+        let (reasons, _, stamp, _) = inventory::worktree(t, &options, state, &seen, &stop, note)?;
+        if let Some(reason) = reasons.first() {
+            bail!("{}", policy::describe(reason))
+        }
+        ensure!(
+            stamp.as_ref() == Some(&plan.digest),
+            "Files changed since review"
+        );
+        // The installs go whatever is in them, and the copy has only what Botmop
+        // can tell apart.
+        let untracked = t.untracked()?;
+        installs.retain(|rel| copies::deleted(&untracked, rel) && artifact::unconfirmed(t, rel));
+        progress::go_on()?;
+        Ok(installs.into_iter().collect::<Vec<_>>())
     };
-    let (reasons, _, stamp, _) = j.apart(look)??;
-    if let Some(reason) = reasons.first() {
-        bail!("{}", policy::describe(reason))
+    let unsure = j.apart(look)??;
+    // Nothing brings back what the copy leaves out, so whoever agreed has to have
+    // known. A download that confirmed it can have left its cache since.
+    if let Some(text) = unconfirmed(&unsure).filter(|_| !plan.warned) {
+        bail!(
+            "{text}, so nothing was removed. Start Botmop again to see what can be lost before you confirm"
+        )
     }
-    ensure!(
-        stamp.as_ref() == Some(&plan.digest),
-        "Files changed since review"
-    );
     progress::step(Doing::Merge);
     let history = t.history()?.context("No base branch available")?;
     ensure!(
@@ -1082,8 +1106,20 @@ fn remove_reviewed(j: &mut Journal, plan: Checkout, host: &dyn Host, now: u64) -
     // match the review once more at the end.
     let (dir, id) = (j.dir.clone(), j.new_id());
     let rebuilt = |rel: &Path| copies::rebuilt(t, rel);
-    copies::save(&dir, &id, t, &rebuilt, now, &mut || j.make_way())
+    let saved = copies::save(&dir, &id, t, &rebuilt, now, &mut || j.make_way())
         .context("Nothing was removed, because Botmop couldn't copy the files Git doesn't have")?;
+    // Whoever agreed to the page counts on these. What it compared them with can
+    // be gone by now, such as a download in a cache.
+    let lacking = copies::lacking(saved.as_ref(), t, &plan.promised);
+    if !matches!(lacking, Ok(None)) {
+        copies::remove(&dir, &id).ok();
+    }
+    if let Some(place) = lacking? {
+        bail!(
+            "Nothing was removed, because Botmop can't copy your changes to {} any more. Copy them somewhere else, then start Botmop again",
+            place.display()
+        )
+    }
     if let Some(code) = j.data.held(t) {
         bail!("{}", policy::describe(code))
     }
@@ -1105,6 +1141,7 @@ fn remove_reviewed(j: &mut Journal, plan: Checkout, host: &dyn Host, now: u64) -
         },
         now,
     )?;
+    j.data.receipts[i].unsure = unsure;
     let id = j.data.receipts[i].id.clone();
     j.mark(i, Phase::Held, now)?;
     let staged = j.stage(&id);
@@ -1251,6 +1288,10 @@ fn purge_this(j: &mut Journal, i: usize, ctx: &Contexts<'_>) -> Result<()> {
         j.data.receipts[i].phase == Phase::Staged && disk::vacant(&t.path),
         "original path reused"
     );
+    j.apart(|_| {
+        let mut installs = retire.generated.keys();
+        installs.try_for_each(|rel| artifact::still_confirmed(&staged.join(rel)))
+    })??;
     // The main checkout has some of these files too, but may not have them for
     // long. Nothing else has the other ignored ones.
     let caches = copies::caches(&current, &extras.ignored);
@@ -1260,6 +1301,12 @@ fn purge_this(j: &mut Journal, i: usize, ctx: &Contexts<'_>) -> Result<()> {
     let way = &mut || j.make_way();
     let saved = copies::save(&dir, &r.id, &current, &rebuilt, ctx.now, way)?;
     copies::complete(saved.as_ref(), &extras.ignored, &caches)?;
+    // The copy also has the packages that Botmop wasn't sure of, where it could
+    // tell which ones those are.
+    let left = |rel: &PathBuf| artifact::unconfirmed(&current, rel);
+    let unsure = j.data.receipts[i].unsure.iter().filter(|rel| left(rel));
+    let unsure = unsure.cloned().collect();
+    j.data.receipts[i].unsure = unsure;
     // Scheduled removal covers only the generated folders in the rule.
     let before = disk::settled(&j.dir)?;
     progress::step(Doing::Delete);
@@ -1271,6 +1318,9 @@ fn purge_this(j: &mut Journal, i: usize, ctx: &Contexts<'_>) -> Result<()> {
         let folder = staged.join(rel);
         let frozen = j.apart(|_| disk::manifest(&folder))??;
         ensure!(frozen.matches(digest), "generated_files_changed");
+        // Copying and deleting the rest took a while, and only the download can
+        // bring Electron's program back.
+        j.apart(|_| artifact::still_confirmed(&folder))??;
         check_unused(j, ctx.processes, &r, &current, ended, ctx.now)?;
         merged()?;
         disk::discard(&folder, &frozen, &mut || j.make_way())?;
@@ -1407,14 +1457,18 @@ fn removable(row: &inventory::Row) -> Result<()> {
     Ok(())
 }
 /// The build and package folders here that passed their check, and the installs
-/// among them that can hold a file that pnpm's store couldn't confirm.
-fn verified(row: inventory::Row) -> (BTreeMap<PathBuf, String>, Vec<PathBuf>) {
+/// among them that can hold someone's own file in a package. An install that
+/// does hold one keeps the worktree, and this says so.
+fn verified(row: inventory::Row) -> Result<(BTreeMap<PathBuf, String>, Vec<PathBuf>)> {
+    for reason in [artifact::CHANGED, artifact::electron::MISSING] {
+        ensure!(!row.outputs.iter().any(|o| o.reason == reason), reason);
+    }
     let ready = row.outputs.into_iter().filter(|o| o.reason == "ready");
     let targets: Vec<_> = ready.filter_map(|o| o.target).collect();
     let unsure = targets.iter().filter(|t| t.unsure());
     let unsure = unsure.map(|t| t.rel.clone()).collect();
     let all = targets.into_iter().map(|t| (t.rel, t.digest));
-    (all.collect(), unsure)
+    Ok((all.collect(), unsure))
 }
 /// The line for a worktree that is in its undo hour from now on.
 fn staged(r: &Receipt) -> String {
@@ -1553,7 +1607,7 @@ fn run_rule(
                 }
                 bytes = Some(row.usage.estimate());
                 size = Size::from(&row.usage);
-                (generated, unsure) = verified(row);
+                (generated, unsure) = verified(row)?;
             }
             let look = |_: &State| -> Result<(String, Proof)> {
                 let digest = read_files(t, t.owner, &generated, rule, Reading::Full)?.digest;
@@ -2113,16 +2167,21 @@ fn position(j: &Journal, id: &str) -> Result<usize> {
 pub struct Back {
     /// How many local files came from the copy.
     pub files: usize,
+    /// The ones in an install, by their packages. The next install can undo what
+    /// someone changed there.
+    pub packages: Vec<PathBuf>,
     /// It was back already.
     pub before: bool,
     /// The branch that it's on, when it had to be made again from its commit.
     pub branch: Option<String>,
+    /// It had to be made again, so what no copy has is gone.
+    pub remade: bool,
     /// The build and package folders that had begun to go.
     pub lost: Vec<PathBuf>,
     /// Other caches may have begun to go too.
     pub caches: bool,
-    /// The installs that went, or had begun to, that can have held a file that
-    /// pnpm's store couldn't confirm.
+    /// The installs that went, or had begun to, that can have held someone's
+    /// own file in a package.
     pub unsure: Vec<PathBuf>,
 }
 /// Put something back where it was, because a person asks for it. Botmop keeps
@@ -2145,8 +2204,8 @@ pub fn restore(j: &mut Journal, id: &str, now: u64) -> Result<Back> {
         j.data.receipts[i].wanted = false;
         j.save()?;
     }
-    let files = match came? {
-        Came::Now(files) => files,
+    let (files, packages) = match came? {
+        Came::Now(files, packages) => (files, packages),
         // A check may have put it back just now, without a pin.
         Came::Before(there) => {
             if j.data.pins.insert(there.id()) {
@@ -2160,6 +2219,7 @@ pub fn restore(j: &mut Journal, id: &str, now: u64) -> Result<Back> {
     };
     let mut back = Back {
         files,
+        packages,
         ..Back::default()
     };
     if r.phase == Phase::Removed {
@@ -2169,7 +2229,9 @@ pub fn restore(j: &mut Journal, id: &str, now: u64) -> Result<Back> {
     if back.branch.is_none() {
         (back.lost, back.caches) = lost(&r);
     }
-    back.unsure.clone_from(&j.data.receipts[i].unsure);
+    let r = &j.data.receipts[i];
+    back.remade = r.remade.is_some();
+    back.unsure.clone_from(&r.unsure);
     Ok(back)
 }
 /// The build and package folders that a cleanup had begun to delete, once what
@@ -2208,16 +2270,29 @@ pub fn begun(lost: &[PathBuf], caches: bool) -> Option<String> {
     }
     (!lost.is_empty()).then(|| policy::list(&lost))
 }
-/// Say which installs can hold a file that pnpm's store couldn't confirm, if
+/// Say which installs can hold a file that npm or pnpm didn't put there, if
 /// there are any. Such a file may be someone's own.
 pub fn unconfirmed(installs: &[PathBuf]) -> Option<String> {
     let all = begun(installs, false)?;
-    Some(format!("pnpm's store couldn't confirm every file in {all}"))
+    Some(format!("Botmop couldn't confirm every file in {all}"))
 }
-/// The same about installs that are gone.
-pub fn missing(installs: &[PathBuf]) -> Option<String> {
+/// The same once they went, or had begun to. When what no copy has is `gone`, it
+/// doesn't come back. In a worktree that went back as it was, nobody knows
+/// whether the removal had come to such a file.
+pub fn missing(installs: &[PathBuf], gone: bool) -> Option<String> {
     let text = unconfirmed(installs)?;
-    Some(format!("{text}, so files you added there don't come back"))
+    let end = match gone {
+        true => "don't come back unless Botmop copied them",
+        false => "may be gone",
+    };
+    Some(format!("{text}, so files you added or changed there {end}"))
+}
+/// Say which packages came back that the next install can put back as they were.
+pub fn undone(packages: &[PathBuf]) -> Option<String> {
+    let all = begun(packages, false)?;
+    Some(format!(
+        "Save any changes in {all} first, because an install can undo them"
+    ))
 }
 /// The branch of a worktree that Botmop makes again.
 fn recovered(id: &str) -> String {
@@ -2231,17 +2306,35 @@ fn finish_undo(j: &mut Journal, i: usize, now: u64) -> String {
     if r.phase == Phase::Restored && !copies::unfinished(&j.dir, r) {
         return format!("{id}  Brought back {path}");
     }
-    match put_in_place(j, i, now) {
-        Ok(_) => format!("{id}  Brought back {path}"),
-        Err(e) => format!("{id}  Held · {e:#}"),
-    }
+    let packages = match put_in_place(j, i, now) {
+        Ok(came) => came.packages(),
+        Err(e) => return format!("{id}  Held · {e:#}"),
+    };
+    let told = told(&packages, &j.data.receipts[i]);
+    format!("{id}  Brought back {path}{told}")
+}
+/// What a line in the log says about the packages that came back, and about the
+/// installs that may have held more.
+fn told(packages: &[PathBuf], r: &Receipt) -> String {
+    let missing = missing(&r.unsure, r.remade.is_some());
+    let told = [undone(packages), missing].into_iter().flatten();
+    told.map(|text| format!(" · {text}")).collect()
 }
 /// How something came to be in its place.
 enum Came {
-    /// With so many local files from the copy.
-    Now(usize),
+    /// With so many local files from the copy, and the packages that the copy has.
+    Now(usize, Vec<PathBuf>),
     /// It was there already, in this worktree.
     Before(Box<Tree>),
+}
+impl Came {
+    /// The packages that came from the copy.
+    fn packages(self) -> Vec<PathBuf> {
+        match self {
+            Self::Now(_, packages) => packages,
+            Self::Before(_) => vec![],
+        }
+    }
 }
 fn put_in_place(j: &mut Journal, i: usize, now: u64) -> Result<Came> {
     j.usable()?;
@@ -2263,9 +2356,13 @@ fn put_in_place(j: &mut Journal, i: usize, now: u64) -> Result<Came> {
 fn returned(j: &mut Journal, i: usize, now: u64) -> Result<()> {
     let r = &mut j.data.receipts[i];
     if !r.unsure.is_empty() {
-        // Only an install that went is still worth a note.
-        let (gone, again) = (lost(r).0, r.remade.is_some());
-        r.unsure.retain(|rel| again || gone.contains(rel));
+        // Only an install that went is still worth a note. A removal by hand
+        // didn't note what was in them, so one that began to delete may have
+        // taken a file from any of them.
+        let by_hand = r.retirement.as_ref().is_some_and(|r| r.grant.is_none());
+        let any = r.remade.is_some() || by_hand && r.phase == Phase::Removing;
+        let gone = lost(r).0;
+        r.unsure.retain(|rel| any || gone.contains(rel));
     }
     j.mark(i, Phase::Restored, now)
 }
@@ -2281,7 +2378,10 @@ fn recover(j: &mut Journal, i: usize, r: &Receipt, now: u64) -> Result<Came> {
             )
         })
     };
-    let kept = r.output.is_none() && read()?.is_some();
+    // The copy goes once everything is back.
+    let copy = if r.output.is_none() { read()? } else { None };
+    let packages = copy.as_ref().map_or(vec![], |copy| copy.packages());
+    let kept = copy.is_some();
     let from = counts_from(r, now);
     if kept && matches!(r.phase, Phase::Removed | Phase::Removing | Phase::Restored) {
         // A restore that stops partway still leaves the copy its full time. This
@@ -2290,14 +2390,14 @@ fn recover(j: &mut Journal, i: usize, r: &Receipt, now: u64) -> Result<Came> {
     }
     if r.phase == Phase::Restored && kept {
         // The worktree came back before, but not all of its local files.
-        return local_files(j, id, &r.tree, from).map(Came::Now);
+        return local_files(j, id, &r.tree, from).map(|files| Came::Now(files, packages));
     }
     if r.phase == Phase::Restored {
         return still_back(r).map(|there| Came::Before(there.into()));
     }
     bring_back(j, i, now)?;
     if !kept {
-        return Ok(Came::Now(0));
+        return Ok(Came::Now(0, vec![]));
     }
     if r.phase == Phase::Intent {
         // People went on using this worktree, so a file can be gone since. The
@@ -2307,7 +2407,7 @@ fn recover(j: &mut Journal, i: usize, r: &Receipt, now: u64) -> Result<Came> {
         // Nothing was deleted, so the worktree has the files themselves. A
         // copy that can't go now goes when it's too old.
         copies::remove(&j.dir, id).ok();
-        return Ok(Came::Now(0));
+        return Ok(Came::Now(0, vec![]));
     }
     let files = local_files(j, id, &r.tree, from)?;
     if from != now && copies::of(&j.dir, r)?.is_some() {
@@ -2318,7 +2418,10 @@ fn recover(j: &mut Journal, i: usize, r: &Receipt, now: u64) -> Result<Came> {
     if j.data.receipts[i].pending() {
         returned(j, i, now)?;
     }
-    Ok(Came::Now(files))
+    // A worktree that people went on using has its own packages.
+    let ours = r.phase != Phase::Intent || files > 0;
+    let packages = packages.into_iter().filter(|_| ours).collect();
+    Ok(Came::Now(files, packages))
 }
 /// Make sure that what came back before is still what is there. Someone may have
 /// made another worktree in its place since, or built the folder again.

@@ -961,6 +961,7 @@ fn bring_back(w: &World, chosen: &[Asked]) -> Result<After> {
                 if back
                     == (Back {
                         files: back.files,
+                        remade: back.remade,
                         ..Back::default()
                     }) =>
             {
@@ -1593,7 +1594,7 @@ impl On {
         if history {
             let chosen = aside.iter().chain(&removed).nth(self.index);
             let unsure = chosen.and_then(|r| match r.phase {
-                Phase::Removed => maintenance::missing(&r.unsure),
+                Phase::Removed => maintenance::missing(&r.unsure, true),
                 _ => maintenance::unconfirmed(&r.unsure),
             });
             let (text, style) = match unsure {

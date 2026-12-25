@@ -22,7 +22,7 @@
 //! computers, pnpm gives each file of its store another name in the install.
 //! Only that name goes when the install is cleaned, and the store keeps the
 //! file.
-use super::{caches, hex, json, leftover, sample, typescript};
+use super::{CHANGED, caches, hex, json, leftover, npm, sample, typescript};
 use crate::{
     disk::{self, Entry, Manifest},
     git::Tree,
@@ -44,8 +44,6 @@ const UNREADABLE: &str = "old_install_record";
 /// A store outside the install that the record doesn't name plainly, or a
 /// package in it that can't be read.
 const SHARED: &str = "shared_store";
-/// A file in a package that pnpm's store doesn't list for it.
-const CHANGED: &str = "changed_package";
 /// What to say when the store couldn't answer for every file. It may be gone,
 /// or from another version of pnpm, or pnpm may have tidied it up.
 pub(crate) const UNSURE: &str =
@@ -61,6 +59,13 @@ const TASK_RUNS: &str = ".pnpm-task-run-state-v1";
 /// The most a record of one run may hold. Each script it ran takes a line.
 const TASK_RUN: u64 = 1024 * 1024;
 
+/// When the install in this `node_modules` ended. pnpm writes its record and the
+/// copy of the lockfile then, and nothing else after them.
+pub(super) fn end(modules: &Path) -> Result<disk::Time> {
+    let written = |file| modules.join(file).symlink_metadata();
+    let end = disk::written(&written(".modules.yaml")?);
+    Ok(end.max(disk::written(&written(".pnpm/lock.yaml")?)))
+}
 /// The pnpm install that a `node_modules` folder belongs to.
 pub(super) struct Install {
     /// The project with the lockfile, whose `node_modules` holds the packages.
@@ -107,6 +112,86 @@ impl Install {
                 _ => false,
             }
     }
+    /// What pnpm recorded, with the lockfile the packages have to match, the
+    /// store it took them from, under its own name also when a link leads
+    /// there, and when the install ended.
+    fn read<'a>(
+        &self,
+        t: &'a Tree,
+        lockfile: &Path,
+    ) -> Result<(Packages<'a>, PathBuf, disk::Time)> {
+        let modules = self.modules();
+        let record = json(&modules.join(".modules.yaml"))
+            .ok()
+            .context(UNREADABLE)?;
+        let store = record["virtualStoreDir"].as_str().map(Path::new);
+        let store = store.context(UNREADABLE)?;
+        ensure!(
+            record["layoutVersion"] == 5 && record["nodeLinker"] == "isolated",
+            UNREADABLE
+        );
+        let local = store == Path::new(".pnpm") || store == modules.join(".pnpm");
+        let links = if local {
+            None
+        } else {
+            Some(shared_store(&record, &modules, store).context(SHARED)?)
+        };
+        let packages = Packages {
+            t,
+            store: modules.join(".pnpm"),
+            links,
+            expected: Lockfile::read(lockfile)?,
+            installed: Lockfile::read(&modules.join(".pnpm/lock.yaml"))?,
+            folders: BTreeMap::new(),
+            projects: BTreeMap::new(),
+            indexes: BTreeMap::new(),
+            listings: BTreeMap::new(),
+            sure: true,
+        };
+        let home = Path::new(record["storeDir"].as_str().unwrap_or_default());
+        let home = Some(home).filter(|p| p.is_absolute());
+        let home = home.and_then(|p| p.canonicalize().ok()).unwrap_or_default();
+        Ok((packages, home, end(&modules)?))
+    }
+    /// Whether a package in this `node_modules` has a file that the store
+    /// can't confirm: one it doesn't list, one written after the install or
+    /// one it has no answer for. It may be somebody's own. A worktree that a
+    /// person removes takes the install along whatever is in it, so nothing
+    /// else counts here, nor whether the project asks for the same packages.
+    pub(super) fn unconfirmed(t: &Tree, modules: &Path, found: &[Entry]) -> Result<bool> {
+        let install = Self {
+            workspace: modules.parent().context(UNREADABLE)?.into(),
+        };
+        let (mut packages, home, end) = install.read(t, &modules.join(".pnpm/lock.yaml"))?;
+        for e in found.iter().filter(|e| !e.directory) {
+            let (package, store) = match parts(&e.relative)[..] {
+                [".pnpm", dir, "node_modules", ..] if dir != "node_modules" => {
+                    let folder = packages.store.join(dir);
+                    (packages.package(&folder)?, home.clone())
+                }
+                [".pnpm-store", version, "links", ref below @ ..] if numbered(version) => {
+                    let store = modules.join(".pnpm-store").join(version);
+                    let (package, full, version) =
+                        linked(&store.join("links"), below).context("unknown_package")?;
+                    (packages.unpacked(&package, &full, version)?, store)
+                }
+                _ => continue,
+            };
+            let place = modules.join(&e.relative);
+            // A package's scripts can leave files beside it.
+            let Ok(below) = place.strip_prefix(&package.at) else {
+                continue;
+            };
+            if npm::linked(e, below) {
+                continue;
+            }
+            let mut known = || packages.compare(&store, &package, &place, e.size).is_ok();
+            if e.link.is_some() || e.mtime > end || !known() {
+                return Ok(true);
+            }
+        }
+        Ok(!packages.sure)
+    }
     pub(super) fn check(
         &self,
         t: &Tree,
@@ -125,37 +210,7 @@ impl Install {
             let listed = t.tracked(&self.workspace.join("pnpm-workspace.yaml"));
             listed.ok().context("missing_install_record")?;
         }
-        let record = json(&modules.join(".modules.yaml"))
-            .ok()
-            .context(UNREADABLE)?;
-        let store = record["virtualStoreDir"].as_str().map(Path::new);
-        let store = store.context(UNREADABLE)?;
-        ensure!(
-            record["layoutVersion"] == 5 && record["nodeLinker"] == "isolated",
-            UNREADABLE
-        );
-        let local = store == Path::new(".pnpm") || store == modules.join(".pnpm");
-        let links = if local {
-            None
-        } else {
-            Some(shared_store(&record, &modules, store).context(SHARED)?)
-        };
-        let mut packages = Packages {
-            t,
-            store: modules.join(".pnpm"),
-            links,
-            expected: Lockfile::read(&lockfile)?,
-            installed: Lockfile::read(&modules.join(".pnpm/lock.yaml"))?,
-            folders: BTreeMap::new(),
-            projects: BTreeMap::new(),
-            indexes: BTreeMap::new(),
-            listings: BTreeMap::new(),
-            sure: true,
-        };
-        // The store, under its own name also when a link leads there.
-        let home = Path::new(record["storeDir"].as_str().unwrap_or_default());
-        let home = Some(home).filter(|p| p.is_absolute());
-        let home = home.and_then(|p| p.canonicalize().ok()).unwrap_or_default();
+        let (mut packages, home, end) = self.read(t, &lockfile)?;
         // A store in the install goes with it, so it keeps none of the files.
         let files = home.join("files").canonicalize();
         let keeps = home.is_absolute() && files.is_ok_and(|files| !files.starts_with(&modules));
@@ -173,11 +228,6 @@ impl Install {
                 && packages.installed.importers.contains(importer),
             "lock_mismatch"
         );
-        // pnpm writes its record and the copy of the lockfile as the install
-        // ends. It writes nothing else after them.
-        let written = |file| modules.join(file).symlink_metadata();
-        let end = disk::written(&written(".modules.yaml")?);
-        let end = end.max(disk::written(&written(".pnpm/lock.yaml")?));
         let caches = caches(t, pkg, root, meta, m)?;
         for e in m.entries.iter().skip(1) {
             let cached = || caches.iter().any(|dir| e.relative.starts_with(dir));

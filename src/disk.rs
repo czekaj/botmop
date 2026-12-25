@@ -515,6 +515,31 @@ pub struct Entry {
     pub identity: Identity,
     pub digest: String,
 }
+impl Entry {
+    /// What a look at a file or a folder says, without reading it or finding out
+    /// where a link points or where its other names are.
+    pub(crate) fn of(rel: &Path, m: &Metadata) -> Self {
+        Self {
+            relative: rel.into(),
+            directory: m.is_dir(),
+            link: None,
+            shared: false,
+            outside: false,
+            size: m.len(),
+            mtime: written(m),
+            identity: m.into(),
+            digest: String::new(),
+        }
+    }
+    /// The same, with where the link at `path` points if it is one.
+    pub(crate) fn at(path: &Path, rel: &Path, m: &Metadata) -> Result<Self> {
+        let link = m.is_symlink().then(|| read_link(path)).transpose()?;
+        Ok(Self {
+            link,
+            ..Self::of(rel, m)
+        })
+    }
+}
 #[derive(Debug, Default)]
 pub struct Manifest {
     pub entries: Vec<Entry>,

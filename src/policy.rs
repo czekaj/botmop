@@ -107,6 +107,9 @@ fn explain(code: &str) -> Option<&'static str> {
         "nested_repository" => "Holds another Git repository",
         "unknown_cache_file" => "Unrecognized cache contents",
         "extra_files" => "Extra files or directories",
+        "electron_download" => {
+            "Electron's download isn't in its cache, so Botmop can't check the program in the install"
+        }
         "unverified_packages" => "Has packages that Botmop can't verify",
         "missing_install_record" => "No npm or pnpm install record",
         "unknown_build" => "Cannot verify the build command",
@@ -118,10 +121,8 @@ fn explain(code: &str) -> Option<&'static str> {
         "browser_consumers" => "Browser installation has shared consumers",
         "lock_mismatch" => "Installed packages differ from the lockfile",
         "unknown_package" => "Unexpected package data",
-        "changed_package" => "Has a package file that pnpm didn't install or that changed since",
-        "store_changed" => {
-            "pnpm's store can't confirm every file any more. Choose it again to clean it"
-        }
+        "changed_package" => "Has a package file that was added or changed after the install",
+        "store_changed" => "Botmop can't confirm every file. Choose it again to clean it",
         "no_outputs" => "None of the folders Botmop cleans is here",
         "unsupported_kind" => "Its generated folders are of a kind Botmop doesn't clean",
         "filtered_out" => "Its folders are left out by --kind or --path",
@@ -209,6 +210,8 @@ mod tests {
             "default_days",
             // A folder of Codex.
             "archived_sessions",
+            // The setting for where Electron keeps its downloads.
+            "electron_config_cache",
             // Tables in the index of pnpm's store.
             "package_index",
             "package_index_alias",

@@ -476,17 +476,122 @@ pub enum Outcome {
 }
 
 /// What goes for good, and what a person can still bring back.
-fn review_notes(wide: bool, kept: &str) -> (&'static str, String) {
-    if wide {
-        (
-            "Deletes builds and packages. Branches stay.",
-            format!("Keeps other local files, such as .env, for {kept}."),
-        )
+fn review_notes(width: u16, kept: &str) -> (&'static str, String) {
+    let goes = match width {
+        61.. => "Deletes builds and everything in node_modules. Branches stay.",
+        44.. => "Deletes builds, node_modules. Branches stay.",
+        _ => "Deletes builds and node_modules.",
+    };
+    let stays = if width >= 60 {
+        format!("Keeps other local files, such as .env, for {kept}.")
     } else {
-        (
-            "Deletes builds. Branches stay.",
-            format!("Keeps local files for {kept}."),
-        )
+        format!("Keeps local files for {kept}.")
+    };
+    (goes, stays)
+}
+/// What happens to the packages someone is patching with pnpm or Bun. The rest
+/// of `node_modules` goes, so nobody would expect these to come back.
+pub(super) fn patches_note(rows: &[&Row], kept: &str) -> Option<String> {
+    let patches: Vec<_> = rows.iter().flat_map(|r| &r.patches).collect();
+    Some(match patches[..] {
+        [] => return None,
+        [one] => format!(
+            "Keeps your changes to {} for {kept}.",
+            safe(&one.display().to_string())
+        ),
+        _ => format!(
+            "Keeps your changes to {} packages for {kept}.",
+            patches.len()
+        ),
+    })
+}
+/// What someone has to know when a removal can leave out some of their changes in
+/// `node_modules`. The whole line has to fit, because nothing brings them back.
+pub(super) fn left_out_note(rows: &[&Row], width: u16) -> Option<&'static str> {
+    if !rows.iter().any(|r| r.left_out) {
+        return None;
+    }
+    let others = rows.iter().any(|r| !r.patches.is_empty());
+    Some(match (width, others) {
+        (78.., true) => {
+            "Your other edits in node_modules may not be copied and would be gone for good."
+        }
+        (78.., false) => "Your edits in node_modules may not be copied and would be gone for good.",
+        (49.., true) => "Other edits in node_modules may be gone for good.",
+        (44.., _) => "Edits in node_modules may be gone for good.",
+        _ => "Edits in node_modules may be lost.",
+    })
+}
+/// The page that asks before whole worktrees go.
+pub(super) struct Removal<'a> {
+    pub(super) rows: &'a [(&'a Row, &'a History)],
+    /// How long Botmop keeps the local files, such as `30 days`.
+    pub(super) kept: &'a str,
+    pub(super) notes: &'a [String],
+}
+impl Removal<'_> {
+    /// Returns how far the list can scroll.
+    pub(super) fn draw(&self, f: &mut Frame, area: Rect, t: Theme, offset: &mut usize) -> usize {
+        let Self { rows, kept, notes } = self;
+        let total = Usage::together(rows.iter().map(|(row, _)| &row.usage));
+        let noun = if rows.len() == 1 {
+            "worktree"
+        } else {
+            "worktrees"
+        };
+        let summary = format!("Remove {} {noun} · {}?", rows.len(), bytes(total));
+        header(f, area, t, "Remove worktrees", Line::default());
+        let (goes, stays) = review_notes(area.width, kept);
+        let found: Vec<_> = rows.iter().map(|(row, _)| *row).collect();
+        let patches = patches_note(&found, kept).map(|text| (text, t.muted));
+        let left_out = left_out_note(&found, area.width).map(|text| (text.into(), t.danger));
+        let notes = notes.iter().map(|text| (text.clone(), t.wait));
+        let more: Vec<_> = patches.into_iter().chain(left_out).chain(notes).collect();
+        let tall = area.height >= 16;
+        let [_, intro, content, _] = Layout::vertical([
+            Length(if tall { 3 } else { 2 }),
+            Length(if tall { 5 } else { 3 } + more.len() as u16),
+            Min(1),
+            Length(if tall { 2 } else { 1 }),
+        ])
+        .areas(area);
+        f.render_widget(span(summary, t.title), row(intro, 0));
+        let note = if tall { 2 } else { 1 };
+        f.render_widget(span(goes, t.danger), row(intro, note));
+        f.render_widget(span(stays, t.muted), row(intro, note + 1));
+        for (at, (text, style)) in (note + 2..).zip(more) {
+            let text = fit(&text, area.width.into());
+            f.render_widget(span(text, style), row(intro, at));
+        }
+        let lines = rows
+            .iter()
+            .map(|(r, h)| {
+                // The note above can't say which of them it means. A long path
+                // would push this out of the window if it came after that.
+                let lost = r.left_out && rows.len() > 1;
+                Line::from(vec![
+                    span(if lost { "edits may be lost  ·  " } else { "" }, t.danger),
+                    span(human_path(&r.tree.path), Style::default()),
+                    span(
+                        format!("  ·  {}  ·  {}", safe(&h.base), bytes(r.usage.estimate())),
+                        t.muted,
+                    ),
+                ])
+            })
+            .collect();
+        let last = scroll(f, content, t, lines, offset);
+        keys(
+            f,
+            area,
+            t,
+            &[
+                ("y", "remove"),
+                ("esc", "back"),
+                ("↑↓", if last > 0 { "scroll" } else { "" }),
+                ("q", "quit"),
+            ],
+        );
+        last
     }
 }
 /// The list is frozen while this screen is open. One confirmation covers the
@@ -498,61 +603,12 @@ fn checkout_review(
     notes: &[String],
 ) -> Result<form::Decision<Vec<Checkout>>> {
     use form::Decision::{Back, Cancel, Next};
-    let total = Usage::together(rows.iter().map(|(row, _)| &row.usage));
-    let noun = if rows.len() == 1 {
-        "worktree"
-    } else {
-        "worktrees"
-    };
-    let summary = format!("Remove {} {noun} · {}?", rows.len(), bytes(total));
-    let kept = days_label(copies::limit(&journal::location()?)?);
+    let kept = &days_label(copies::limit(&journal::location()?)?);
+    let page = Removal { rows, kept, notes };
     let mut offset = 0;
     loop {
         let mut last = 0;
-        let key = ui.key(|f, area, t| {
-            header(f, area, t, "Remove worktrees", Line::default());
-            let (goes, stays) = review_notes(area.width >= 60, &kept);
-            let tall = area.height >= 16;
-            let [_, intro, content, _] = Layout::vertical([
-                Length(if tall { 3 } else { 2 }),
-                Length(if tall { 5 } else { 3 } + notes.len() as u16),
-                Min(1),
-                Length(if tall { 2 } else { 1 }),
-            ])
-            .areas(area);
-            f.render_widget(span(&summary, t.title), row(intro, 0));
-            let note = if tall { 2 } else { 1 };
-            f.render_widget(span(goes, t.danger), row(intro, note));
-            f.render_widget(span(stays, t.muted), row(intro, note + 1));
-            for (at, text) in (note + 2..).zip(notes) {
-                let text = fit(text, area.width.into());
-                f.render_widget(span(text, t.wait), row(intro, at));
-            }
-            let lines = rows
-                .iter()
-                .map(|(r, h)| {
-                    Line::from(vec![
-                        span(human_path(&r.tree.path), Style::default()),
-                        span(
-                            format!("  ·  {}  ·  {}", safe(&h.base), bytes(r.usage.estimate())),
-                            t.muted,
-                        ),
-                    ])
-                })
-                .collect();
-            last = scroll(f, content, t, lines, &mut offset);
-            keys(
-                f,
-                area,
-                t,
-                &[
-                    ("y", "remove"),
-                    ("esc", "back"),
-                    ("↑↓", if last > 0 { "scroll" } else { "" }),
-                    ("q", "quit"),
-                ],
-            );
-        })?;
+        let key = ui.key(|f, area, t| last = page.draw(f, area, t, &mut offset))?;
         match key {
             Key::Char('y') => {
                 let plans = rows

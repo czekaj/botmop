@@ -1,6 +1,7 @@
 //! A path is a hint for discovery. Every candidate also needs repository
 //! evidence. A layout we can’t verify needs a separate choice in the browser.
 use crate::{
+    copies,
     disk::{self, Entry, Manifest, Time},
     git::{self, Tree},
 };
@@ -13,7 +14,13 @@ use std::{
     sync::Mutex,
 };
 
+pub(crate) mod edited;
+pub(crate) mod electron;
+pub(crate) mod npm;
 pub(crate) mod pnpm;
+
+/// A package holds a file that npm or pnpm didn't put there.
+pub(crate) const CHANGED: &str = "changed_package";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "snake_case")]
@@ -262,9 +269,53 @@ pub(crate) fn assess(t: &Tree, rel: &Path, kind: Kind) -> Result<(Manifest, Opti
             m.note = install.check(t, pkg, &root, &meta, &m)?;
             None
         }
-        None => contents(t, pkg, &root, kind, &meta, &m)?,
+        None => {
+            let review = contents(t, pkg, &root, kind, &meta, &m)?;
+            if kind == Kind::Npm {
+                m.note = match npm::dates(&root, &m)? {
+                    npm::Later::No => None,
+                    npm::Later::Perhaps => {
+                        // The copy of a worktree has the packages in question, unless
+                        // there are too many for that.
+                        let found = edited::search(t, rel, &m.entries, false);
+                        ensure!(!found.unsure, "unverified_packages");
+                        Some(npm::UNSURE)
+                    }
+                    npm::Later::Yes => bail!(CHANGED),
+                };
+            }
+            review
+        }
     };
     Ok((m, review))
+}
+/// What may be somebody's own in a `node_modules` folder with these files and
+/// links, and whether a copy of the worktree's local files leaves some out. The
+/// page that asks to confirm a removal goes by this, without `reading`. So does
+/// the removal, and it has to find nothing that the page kept quiet about.
+pub(crate) fn own(t: &Tree, install: &Path, found: &[Entry], reading: bool) -> edited::Found {
+    let mut own = edited::search(t, install, found, reading);
+    let modules = t.path.join(install);
+    // pnpm's store confirms the files of its packages.
+    if modules.join(".modules.yaml").is_file() {
+        own.unsure = pnpm::Install::unconfirmed(t, &modules, found).unwrap_or(true);
+    }
+    own
+}
+/// Whether a `node_modules` folder can hold a file of somebody's own that a copy
+/// of the worktree's local files leaves out.
+pub(crate) fn unconfirmed(t: &Tree, install: &Path) -> bool {
+    let found = copies::listed(&t.path.join(install));
+    found.map_or(true, |found| own(t, install, &found, true).unsure)
+}
+/// Make sure that Electron's program in an install that was set aside can still
+/// be compared with its download. The cache may have lost that since.
+pub(crate) fn still_confirmed(folder: &Path) -> Result<()> {
+    // pnpm's store confirms the files of its packages.
+    if !folder.ends_with("node_modules") || folder.join(".modules.yaml").is_file() {
+        return Ok(());
+    }
+    electron::confirmed(folder, &disk::outline(folder)?.entries)
 }
 /// A file named like a sample of the settings that a package reads. It can go
 /// with an install only when it is right in the folder of one of its packages.
@@ -304,7 +355,7 @@ fn contents(
             declared(t, pkg, meta, &["vitest"])?;
             return vitest(root, m);
         }
-        Kind::Npm => npm(t, pkg, root, meta, m)?,
+        Kind::Npm => installed(t, pkg, root, meta, m)?,
         Kind::Browsers => browsers(root, pkg, m)?,
         Kind::Swift => swift(t, pkg, root, m)?,
         Kind::Newer(_) => bail!("unexpected_path"),
@@ -1093,7 +1144,8 @@ fn caches<'a>(
     Ok(found)
 }
 
-fn npm(t: &Tree, pkg: &Path, root: &Path, meta: &Value, m: &Manifest) -> Result<()> {
+/// Check an npm install against npm's own record of it and the lockfile.
+fn installed(t: &Tree, pkg: &Path, root: &Path, meta: &Value, m: &Manifest) -> Result<()> {
     let lock = pkg.join("package-lock.json");
     t.tracked(&lock)?;
     let expected = json(&lock)?;
@@ -1163,7 +1215,7 @@ fn npm(t: &Tree, pkg: &Path, root: &Path, meta: &Value, m: &Manifest) -> Result<
             continue;
         }
         if let Some(target) = &e.link {
-            if !disk::shortcut(&e.relative) {
+            if electron::part(&e.relative).is_none() && !disk::shortcut(&e.relative) {
                 command(e, target, pkgs).context("unsafe_entry")?;
             }
             continue;
@@ -1171,13 +1223,19 @@ fn npm(t: &Tree, pkg: &Path, root: &Path, meta: &Value, m: &Manifest) -> Result<
         if typescript(root, e) || leftover(t, pkg, root, meta, e)? {
             continue;
         }
-        ensure!(e.mtime <= end, "later_writes");
+        ensure!(
+            electron::part(&e.relative).is_some() || e.mtime <= end,
+            "later_writes"
+        );
         if e.relative == Path::new(".package-lock.json") {
             continue;
         }
         let key = Path::new("node_modules").join(&e.relative);
         ensure!(key.ancestors().any(listed), "unknown_package");
     }
+    // This reads the whole program, so it's only for an install that can go. A
+    // scan needs it as well, because automatic cleanup goes by what one says.
+    electron::confirmed(root, &m.entries)?;
     Ok(())
 }
 

@@ -225,7 +225,7 @@ fn look_through(
     let latest = chat.max(j.session_end(t)).unwrap_or(0);
     let latest = latest.max(row.usage.latest);
     let size = Size::from(&row.usage);
-    let (generated, unsure) = verified(row);
+    let (generated, unsure) = verified(row)?;
     progress::step(Doing::Tracked);
     // Moving it reads every file, and compares with what this saw.
     let seen = read_files(t, t.owner, &generated, rule, Reading::Quick)?.seen();
@@ -836,8 +836,12 @@ pub(super) fn undo(j: &mut Journal, i: usize, why: Option<&anyhow::Error>, now: 
     let why = why.map_or(String::new(), |e| format!(" · {}", policy::reason(e)));
     let result = put_back(j, i, now);
     let phase = &j.data.receipts[i].phase;
+    let mut packages = vec![];
     let mut said = match result {
-        Ok(()) => format!("{id}  Put back {path}{why}"),
+        Ok(back) => {
+            packages = back;
+            format!("{id}  Put back {path}{why}")
+        }
         Err(e) => {
             // Nothing had gone from one that is held.
             let word = match phase {
@@ -853,16 +857,14 @@ pub(super) fn undo(j: &mut Journal, i: usize, why: Option<&anyhow::Error>, now: 
         if let Some(folders) = begun(&gone, caches) {
             said += &format!(" · {BEGUN} {folders}, so install and build again");
         }
-        if let Some(text) = missing(&j.data.receipts[i].unsure) {
-            said += &format!(" · {text}");
-        }
+        said += &told(&packages, &j.data.receipts[i]);
     }
     said
 }
 /// Put a worktree that the setting took back in its place. Someone who brings
 /// one back also keeps it from then on. This doesn't, so the setting or its rule
-/// can take it again later.
-pub fn put_back(j: &mut Journal, i: usize, now: u64) -> Result<()> {
+/// can take it again later. Returns the packages that came from its copy.
+fn put_back(j: &mut Journal, i: usize, now: u64) -> Result<Vec<PathBuf>> {
     let tree = j.data.receipts[i].tree.id();
     let kept = j.data.pins.contains(&tree);
     let result = put_in_place(j, i, now);
@@ -871,7 +873,7 @@ pub fn put_back(j: &mut Journal, i: usize, now: u64) -> Result<()> {
     if back && !kept && j.data.pins.remove(&tree) {
         j.save()?;
     }
-    result.map(drop)
+    result.map(Came::packages)
 }
 /// Put back what older rules had taken, before the setting stands in for them.
 /// It decides about those worktrees from then on. Returns what couldn't go

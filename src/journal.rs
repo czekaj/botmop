@@ -54,12 +54,14 @@ impl Target {
     pub fn path(&self) -> PathBuf {
         self.tree.path.join(&self.rel)
     }
-    /// Whether it can hold a file that pnpm's store couldn't confirm.
+    /// Whether it's an install that can hold someone's own file in a package.
     pub fn unsure(&self) -> bool {
-        self.note == Some(crate::artifact::pnpm::UNSURE)
+        use crate::artifact::{npm, pnpm};
+        [Some(npm::UNSURE), Some(pnpm::UNSURE)].contains(&self.note)
     }
     /// Whether someone who approved this knew as much as a later look `found`.
-    /// Its files are the same, but pnpm's store may be gone since.
+    /// Its files are the same, but pnpm's store may be gone since, or an earlier
+    /// Botmop didn't check them as closely.
     pub fn informed(&self, found: &Self) -> Result<()> {
         ensure!(self.unsure() || !found.unsure(), "store_changed");
         Ok(())
@@ -105,7 +107,7 @@ pub struct Pending {
     /// The Botmop that wrote this. Versions up to 0.3.20 didn't say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
-    /// Whoever approved it knew that pnpm's store couldn't confirm every file.
+    /// Whoever approved it knew that Botmop couldn't confirm every file.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unsure: bool,
 }
@@ -446,8 +448,8 @@ pub struct Receipt {
     /// The Botmop that last wrote this. Versions up to 0.3.20 didn't say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
-    /// The installs in it that can hold a file that pnpm's store couldn't
-    /// confirm. Once this is restored, only those that went.
+    /// The installs in it that can hold someone's own file in a package. Once
+    /// this is restored, only those that went.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unsure: Vec<PathBuf>,
 }

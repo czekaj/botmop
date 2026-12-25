@@ -1,0 +1,9 @@
+{
+  "name": "sample-bun",
+  "version": "1.0.0",
+  "private": true,
+  "dependencies": {
+    "@vue/shared": "3.5.22",
+    "is-odd": "3.0.1"
+  }
+}

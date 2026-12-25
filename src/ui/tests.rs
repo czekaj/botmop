@@ -197,6 +197,9 @@ fn sample(reason: &str, owner: Owner) -> Row {
         other_bytes: 0,
         other_folders: vec![],
         filtered: 0,
+        patches: vec![],
+        promised: vec![],
+        left_out: false,
         history: None,
     }
 }
@@ -1139,6 +1142,17 @@ fn installs_are_offered_on_the_cleanup_screen_and_join_it_when_asked_for() {
     let view = draw(&picker, 100);
     let words = "↻ The store couldn't confirm every file. Reinstalling may need downloads.";
     assert!(view.contains(words), "{view}");
+    // An install that waits for its app says so too, whoever made it.
+    for note in [
+        "A package file may have changed after the install. Reinstalling may need downloads.",
+        "pnpm's store couldn't confirm every file. Reinstalling may need downloads.",
+    ] {
+        let mut waits = passed.target.clone().unwrap();
+        waits.note = Some(note);
+        let view = draw(&cleanup::Folders::new(&[], &[waits], vec![], false), 100);
+        let words = "After the app quits. Botmop couldn't confirm every file.";
+        assert!(view.contains(words), "{view}");
+    }
 
     // The person unselected the cache, and the install would remove it after
     // all. So their choices stay as they are: the install joins unselected,
@@ -1789,6 +1803,84 @@ fn finished_batch_respects_the_live_filter_omissions_and_open_card() {
     assert_eq!(list.finished(&rows)[0].0.id, "squash");
 }
 
+/// Nobody expects anything in `node_modules` to come back, so the page that
+/// asks says what happens to a package someone is patching there.
+#[test]
+fn the_removal_page_says_what_happens_to_packages_someone_changed() {
+    let mut rows = [sample("ready", Owner::Git), sample("ready", Owner::Git)];
+    let history = history(0, 3);
+    let notes = ["Some chats couldn't be read".to_string()];
+    let page = |rows: &[Row], width, height| {
+        let rows: Vec<_> = rows.iter().map(|r| (r, &history)).collect();
+        let page = browser::Removal {
+            rows: &rows,
+            kept: "30 days",
+            notes: &notes,
+        };
+        let theme = Theme::palette(false, true, false);
+        render(width, height, |f| {
+            page.draw(f, f.area(), theme, &mut 0);
+        })
+    };
+    let sizes = [(48, 12), (80, 19), (112, 30)];
+    // Everything in `node_modules` goes, and each size says so.
+    let goes = [
+        "Deletes builds, node_modules. Branches stay.",
+        "Deletes builds and everything in node_modules. Branches stay.",
+        "Deletes builds and everything in node_modules. Branches stay.",
+    ];
+    for ((width, height), goes) in sizes.into_iter().zip(goes) {
+        let view = page(&rows, width, height);
+        assert!(view.contains(goes), "{view}");
+        assert!(!view.contains("your changes"), "{view}");
+        assert!(view.contains(&notes[0]), "{view}");
+    }
+    rows[1].patches = vec!["@vue/shared@3.5.22".into()];
+    let one = "Keeps your changes to @vue/shared@3.5.22 for 30 days.";
+    for (width, height) in sizes {
+        let view = page(&rows, width, height);
+        // The name stays even where the line is cut.
+        let shown = one.chars().take(usize::from(width) - 1);
+        assert!(view.contains(&shown.collect::<String>()), "{view}");
+        for label in ["Remove 2 worktrees", &notes[0], "/site", "y remove"] {
+            assert!(view.contains(label), "{width}×{height} lost {label}");
+        }
+    }
+    rows[0].patches = vec!["vue@3.5.22".into()];
+    for (width, height) in sizes {
+        let view = page(&rows, width, height);
+        assert!(
+            view.contains("Keeps your changes to 2 packages for 30 days."),
+            "{view}"
+        );
+    }
+    // Nothing brings the others back, so no size may cut that line off.
+    rows[0].left_out = true;
+    let others = [
+        "Edits in node_modules may be gone for good.",
+        "Your other edits in node_modules may not be copied and would be gone for good.",
+        "Your other edits in node_modules may not be copied and would be gone for good.",
+    ];
+    for ((width, height), text) in sizes.into_iter().zip(others) {
+        let view = page(&rows, width, height);
+        for label in [text, "Keeps your changes to 2", &notes[0], "/site"] {
+            assert!(
+                view.contains(label),
+                "{width}×{height} lost {label}: {view}"
+            );
+        }
+    }
+    let view = page(&rows, 112, 30);
+    assert_eq!(view.matches("edits may be lost").count(), 1, "{view}");
+    for row in &mut rows {
+        row.patches.clear();
+    }
+    let view = page(&rows, 80, 19);
+    let text = "Your edits in node_modules may not be copied and would be gone for good.";
+    assert!(view.contains(text), "{view}");
+    let view = page(&rows[..1], 112, 30);
+    assert!(!view.contains("edits may be lost"), "{view}");
+}
 #[test]
 fn responsive_browser_uses_the_window_and_keeps_primary_actions() {
     let theme = Theme::palette(true, true, false);

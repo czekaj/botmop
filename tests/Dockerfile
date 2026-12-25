@@ -3,7 +3,7 @@
 
 # Real output from the tools Botmop recognizes.
 FROM node:22-slim AS real
-RUN npm install --global --no-audit --no-fund pnpm@12.16.1
+RUN npm install --global --no-audit --no-fund pnpm@12.16.1 bun@1.5.0
 COPY tests/real /real
 RUN sh /real/build.sh
 
@@ -26,6 +26,8 @@ RUN apt-get update \
 USER dev
 WORKDIR /work
 COPY --from=real --chown=dev /real /real
+COPY --from=real --chown=dev /root/.bun/install/cache /home/dev/.bun/install/cache
+COPY --from=real --chown=dev /root/.cache/electron /home/dev/.cache/electron
 COPY --from=swift --chown=dev /real/swift /real/swift
 COPY --from=swift --chown=dev /real/swift-native /real/swift-native
 COPY --from=swift --chown=dev /real/swift-caches /real/swift-caches

@@ -668,6 +668,8 @@ fn remove(plans: Vec<maintenance::Checkout>, at: u64, motion: bool) -> Result<()
                     if let Some(kept) = copies::load(&j.dir, &id)? {
                         said.push(format!("Kept {} for {days}", console::local_files(&kept)));
                     }
+                    let gone = j.data.receipts.iter().find(|r| r.id == id);
+                    said.extend(gone.and_then(|r| maintenance::missing(&r.unsure, true)));
                 }
                 Err(e) if e.to_string() == progress::STOPPED => break,
                 Err(e) => {
@@ -1833,7 +1835,8 @@ fn execute(cli: Cli) -> Result<()> {
                 }
                 let unsure = match r.phase {
                     journal::Phase::Removed | journal::Phase::Restored => {
-                        maintenance::missing(&r.unsure)
+                        let gone = r.phase == journal::Phase::Removed || r.remade.is_some();
+                        maintenance::missing(&r.unsure, gone)
                     }
                     // The Trash still has all of it.
                     journal::Phase::Trashed => None,

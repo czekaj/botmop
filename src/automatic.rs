@@ -687,7 +687,7 @@ pub fn deletion(facts: &Facts, aside: &[&Receipt]) -> String {
     }
     if !names.is_empty() {
         lines.push(format!(
-            "pnpm's store couldn't confirm every package file in {}.",
+            "Botmop couldn't confirm every package file in {}.",
             list(&names)
         ));
     }
@@ -710,10 +710,12 @@ pub fn came_back(name: &str, back: &Back, late: bool) -> String {
     if back.before {
         return format!("{name} is already back. Botmop keeps it from now on.");
     }
-    let unsure = maintenance::missing(&back.unsure);
+    let unsure = maintenance::missing(&back.unsure, back.remade);
     let unsure = unsure.map_or(String::new(), |text| format!(" {text}."));
+    let first = maintenance::undone(&back.packages);
+    let first = first.map_or(String::new(), |text| format!("{text}. "));
+    let again = format!("{first}Install and build again.");
     if let Some(branch) = &back.branch {
-        let again = "Install and build again.";
         return match late {
             true => format!(
                 "Too late for {name} as it was, because the cleanup had just deleted it. Botmop made it again from its last commit{files}, on branch {branch}. {again}{unsure}"
@@ -725,11 +727,16 @@ pub fn came_back(name: &str, back: &Back, late: bool) -> String {
     }
     if let Some(lost) = maintenance::begun(&back.lost, back.caches) {
         return format!(
-            "Brought back {name}{files}, but the cleanup had begun to delete {lost}. Install and build again. Botmop keeps it from now on.{unsure}"
+            "Brought back {name}{files}, but the cleanup had begun to delete {lost}. {again} Botmop keeps it from now on.{unsure}"
         );
     }
-    // A restore that goes on with local files doesn't know what went before.
-    format!("Brought back {name}{files}. Botmop keeps it from now on.{unsure}")
+    // A removal by hand that stopped partway, or a restore that did, can't tell
+    // which folders had begun to go.
+    let again = match back.packages.is_empty() && back.unsure.is_empty() {
+        true => String::new(),
+        false => format!(" {again}"),
+    };
+    format!("Brought back {name}{files}.{again} Botmop keeps it from now on.{unsure}")
 }
 /// When `left` worktrees have their turn that a person stopped before that.
 pub fn rest(facts: &Facts, left: usize) -> Option<String> {

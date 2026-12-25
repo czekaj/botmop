@@ -3,8 +3,8 @@
 //! folder with a record beside the files. The journal doesn't mention it,
 //! because an earlier Botmop would drop that and leave the copy forever.
 use crate::{
-    artifact::{self, Kind},
-    disk::{self, Held, Manifest},
+    artifact::{self, Kind, edited},
+    disk::{self, Entry, Held, Manifest},
     git::Tree,
     journal::{self, Phase, Receipt},
     policy::DAY,
@@ -28,6 +28,9 @@ const LOG: &str = "made.log";
 /// The largest record that restore and expiry read.
 const RECORD_LIMIT: u64 = 256 * 1024 * 1024;
 const FILES: &str = "files";
+/// Where `pnpm patch` puts a package to edit, inside `node_modules`. The edits
+/// are nowhere else until someone saves the patch.
+const PATCHES: &str = ".pnpm_patches";
 /// From when the time limit of a copy counts while nobody has decided about it,
 /// which is the start of the year 3000. Every version of Botmop keeps it then.
 pub const UNDECIDED: u64 = 32_503_680_000;
@@ -145,6 +148,21 @@ impl Saved {
         let held = |i: &&Item| !matches!(i.content, Content::Folder);
         self.items.iter().filter(held).count()
     }
+    /// The packages in an install that it has, and what someone put beside them.
+    /// Most package managers undo such changes with the next install.
+    pub fn packages(&self) -> Vec<PathBuf> {
+        let held = self.items.iter();
+        let held = held.filter(|i| !matches!(i.content, Content::Folder));
+        let files = held.map(|i| i.path.as_path());
+        // pnpm and Yarn leave these as they are.
+        let files = files.filter(|p| !unplugged(p) && !p.iter().any(|part| part == PATCHES));
+        let all: BTreeSet<_> = files
+            .filter_map(|p| p.ancestors().find(|p| edited::package(p)))
+            .collect();
+        let inside = |p: &Path| p.ancestors().skip(1).any(|around| all.contains(around));
+        let all = all.iter().filter(|p| !inside(p));
+        all.map(|p| p.to_path_buf()).collect()
+    }
     /// Folders, which a copy can hold without any file in them.
     pub fn folders(&self) -> usize {
         let folder = |i: &&Item| matches!(i.content, Content::Folder);
@@ -248,6 +266,70 @@ pub fn rebuilt(t: &Tree, rel: &Path) -> bool {
             || Kind::at(rel).is_some_and(|kind| artifact::verify(t, rel, kind).is_ok()))
 }
 
+/// The package that `pnpm patch` put in this folder for someone to edit, such as
+/// `vue@3.5.22` or `@vue/shared@3.5.22`.
+pub(crate) fn patch(rel: &Path) -> Option<PathBuf> {
+    let mut parts = rel.iter().skip_while(|p| *p != "node_modules").skip(1);
+    if parts.next()? != PATCHES {
+        return None;
+    }
+    let package: PathBuf = parts.collect();
+    let scoped = package.to_str()?.starts_with('@');
+    (package.iter().count() == 1 + usize::from(scoped)).then_some(package)
+}
+
+/// Whether this is where Yarn unpacks a package that someone asked for with
+/// `yarn unplug`, to look at it or edit it. Yarn otherwise reads packages from
+/// their archives, and leaves one it unpacked as it is.
+pub(crate) fn unplugged(rel: &Path) -> bool {
+    rel.ancestors().any(|p| p.ends_with(".yarn/unplugged"))
+}
+/// Whether this folder is an install, and not a part of one.
+pub(crate) fn install(rel: &Path) -> bool {
+    let mut around = rel.iter().rev().skip(1);
+    rel.ends_with("node_modules") && !around.any(|part| part == "node_modules")
+}
+/// Whether a removal deletes this install and a copy has only what may be
+/// someone's own in it. Git has the ones that a project keeps for its tests, so
+/// they aren't in any `untracked` folder. A copy has all that Yarn unplugged.
+pub(crate) fn deleted(untracked: &[PathBuf], install: &Path) -> bool {
+    !unplugged(install) && untracked.iter().any(|top| install.starts_with(top))
+}
+/// The files and links in an install.
+pub(crate) fn listed(install: &Path) -> Result<Vec<Entry>> {
+    let mut found = vec![];
+    for e in walkdir::WalkDir::new(install).sort_by_file_name() {
+        let e = e?;
+        if e.file_type().is_file() || e.file_type().is_symlink() {
+            let below = e.path().strip_prefix(install)?;
+            found.push(Entry::at(e.path(), below, &e.metadata()?)?);
+        }
+    }
+    Ok(found)
+}
+/// What may be someone's own in this folder, which is an install or can hold
+/// some: packages they changed, and what they put beside the packages.
+fn patches(t: &Tree, rel: &Path) -> Result<Vec<PathBuf>> {
+    let mut found = vec![];
+    let mut walk = walkdir::WalkDir::new(t.path.join(rel)).into_iter();
+    while let Some(e) = walk.next() {
+        let install = e.ok().filter(|e| e.file_type().is_dir());
+        let Some(install) = install.filter(|e| e.file_name() == "node_modules") else {
+            continue;
+        };
+        walk.skip_current_dir();
+        let rel = install.path().strip_prefix(&t.path)?;
+        let patches = rel.join(PATCHES);
+        if !disk::vacant(&t.path.join(&patches)) {
+            found.push(patches);
+        }
+        let entries = listed(install.path())?;
+        let own = edited::search(t, rel, &entries, true).own.into_iter();
+        found.extend(own.map(|own| own.place));
+    }
+    Ok(found)
+}
+
 /// The folders that say they are a cache, among files that a rule takes along.
 /// A copy leaves these out, so the tag has to be the recorded one, not one
 /// that a program just wrote. Nothing makes a log or a test report in one
@@ -305,10 +387,33 @@ pub fn complete(saved: Option<&Saved>, found: &Manifest, caches: &BTreeSet<PathB
     Ok(())
 }
 
+/// The first of these places in the worktree that the copy doesn't have as a
+/// whole.
+pub(crate) fn lacking<'a>(
+    saved: Option<&Saved>,
+    t: &Tree,
+    places: &'a [PathBuf],
+) -> Result<Option<&'a Path>> {
+    let items = saved.iter().flat_map(|s| &s.items);
+    let copied: BTreeSet<_> = items.map(|i| i.path.as_path()).collect();
+    for place in places {
+        for e in walkdir::WalkDir::new(t.path.join(place)) {
+            let e = e?;
+            let kind = e.file_type();
+            // A socket or a pipe holds nothing, so the copy leaves it out.
+            let holds = kind.is_dir() || kind.is_file() || kind.is_symlink();
+            if holds && !copied.contains(e.path().strip_prefix(&t.path)?) {
+                return Ok(Some(place));
+            }
+        }
+    }
+    Ok(None)
+}
+
 /// Copy what Git doesn't have and nothing can rebuild. Nothing may be removed
 /// before this succeeds. Returns None when there is nothing to keep. `way` comes
-/// before each file and can end this. Then nothing was removed, so what was
-/// copied until then goes.
+/// before each file and can end this. Whatever ends it, nothing was removed, so
+/// what was copied until then goes.
 pub fn save(
     dir: &Path,
     id: &str,
@@ -317,21 +422,6 @@ pub fn save(
     now: u64,
     way: &mut dyn FnMut() -> Result<()>,
 ) -> Result<Option<Saved>> {
-    let result = copy(dir, id, t, rebuilt, now, way);
-    if matches!(&result, Err(e) if e.to_string() == journal::BROUGHT_BACK) {
-        remove(dir, id)?;
-    }
-    result
-}
-fn copy(
-    dir: &Path,
-    id: &str,
-    t: &Tree,
-    rebuilt: &dyn Fn(&Path) -> bool,
-    now: u64,
-    way: &mut dyn FnMut() -> Result<()>,
-) -> Result<Option<Saved>> {
-    let worktree = t.itself()?;
     let to = folder(dir, id);
     // A removal that stopped before it began can leave a copy of files that
     // this worktree still has. Any other copy may be the last one.
@@ -350,46 +440,49 @@ fn copy(
         );
     }
     remove(dir, id)?;
+    let result = copy(dir, id, t, rebuilt, now, way);
+    if result.is_err() {
+        // One that can't go now goes when it's too old.
+        remove(dir, id).ok();
+    }
+    result
+}
+fn copy(
+    dir: &Path,
+    id: &str,
+    t: &Tree,
+    rebuilt: &dyn Fn(&Path) -> bool,
+    now: u64,
+    way: &mut dyn FnMut() -> Result<()>,
+) -> Result<Option<Saved>> {
+    let worktree = t.itself()?;
+    let to = folder(dir, id);
     let mut items = vec![];
+    let mut skipped = vec![];
     for top in t.untracked()? {
-        let mut walk = walkdir::WalkDir::new(t.path.join(top))
-            .follow_root_links(false)
-            .sort_by_file_name()
-            .into_iter();
-        while let Some(e) = walk.next() {
-            let e = e?;
-            let (rel, m) = (e.path().strip_prefix(&t.path)?, e.metadata()?);
-            // Every package manager fills this folder again. A socket or a pipe
-            // that a stopped server left behind holds nothing.
-            let holds = m.is_dir() || m.is_file() || m.is_symlink();
-            if !holds || rel.ends_with("node_modules") || rebuilt(rel) {
-                if m.is_dir() {
-                    walk.skip_current_dir();
-                }
-                continue;
+        gather(t, &top, &mut items, &mut |rel, m| {
+            // Every package manager fills this folder again, except for what
+            // someone changed or added in it. A link to another
+            // checkout's folder has none of this worktree's. Yarn puts each
+            // package it unplugs below a folder with the same name.
+            let again = !unplugged(rel) && (rel.ends_with("node_modules") || rebuilt(rel));
+            if again && m.is_dir() {
+                skipped.push(rel.to_owned());
             }
-            ensure!(
-                disk::valid_path(rel) && m.dev() == t.root_id.dev && m.uid() == disk::uid(),
-                "Cannot copy {}",
-                rel.display()
-            );
-            let content = if m.is_dir() {
-                Content::Folder
-            } else if m.is_symlink() {
-                Content::Link(disk::read_link(e.path())?)
-            } else {
-                Content::File {
-                    bytes: m.len(),
-                    digest: String::new(),
-                }
-            };
-            items.push(Item {
-                path: rel.into(),
-                mode: m.mode() & 0o7777,
-                group: Some(m.gid()),
-                content,
-            });
+            again
+        })?;
+    }
+    // Nothing makes any part of those again. A restore needs the folders that
+    // lead to them too, because Git doesn't have those.
+    for folder in skipped {
+        let patches = patches(t, &folder)?;
+        if patches.is_empty() {
+            continue;
         }
+        gather(t, &folder, &mut items, &mut |rel, _| {
+            let part = |p: &PathBuf| p.starts_with(rel) || rel.starts_with(p);
+            !patches.iter().any(part)
+        })?;
     }
     let around = around(t, &items)?;
     let mut saved = Saved {
@@ -423,10 +516,7 @@ fn copy(
     }
     disk::private_folder(&to)?;
     // Restore and expiry couldn't read a larger record, so nothing may go.
-    if let Err(e) = fits(&saved, RECORD_LIMIT) {
-        remove(dir, id)?;
-        return Err(e);
-    }
+    fits(&saved, RECORD_LIMIT)?;
     journal::store(&to, RECORD, &saved)?;
     // The copy has to outlast a crash before anything goes: each folder in
     // it, the record's name, and the folders that hold the copy.
@@ -457,6 +547,53 @@ fn copy(
         );
     }
     Ok(Some(saved))
+}
+/// Add a file or a folder of the worktree with everything in it, except for what
+/// `skip` leaves out.
+fn gather(
+    t: &Tree,
+    top: &Path,
+    items: &mut Vec<Item>,
+    skip: &mut dyn FnMut(&Path, &fs::Metadata) -> bool,
+) -> Result<()> {
+    let mut walk = walkdir::WalkDir::new(t.path.join(top))
+        .follow_root_links(false)
+        .sort_by_file_name()
+        .into_iter();
+    while let Some(e) = walk.next() {
+        let e = e?;
+        let (rel, m) = (e.path().strip_prefix(&t.path)?, e.metadata()?);
+        // A socket or a pipe that a stopped server left behind holds nothing.
+        let holds = m.is_dir() || m.is_file() || m.is_symlink();
+        if !holds || skip(rel, &m) {
+            if m.is_dir() {
+                walk.skip_current_dir();
+            }
+            continue;
+        }
+        ensure!(
+            disk::valid_path(rel) && m.dev() == t.root_id.dev && m.uid() == disk::uid(),
+            "Cannot copy {}",
+            rel.display()
+        );
+        let content = if m.is_dir() {
+            Content::Folder
+        } else if m.is_symlink() {
+            Content::Link(disk::read_link(e.path())?)
+        } else {
+            Content::File {
+                bytes: m.len(),
+                digest: String::new(),
+            }
+        };
+        items.push(Item {
+            path: rel.into(),
+            mode: m.mode() & 0o7777,
+            group: Some(m.gid()),
+            content,
+        });
+    }
+    Ok(())
 }
 /// The worktree and each folder above an item that the copy doesn't have.
 fn around(t: &Tree, items: &[Item]) -> Result<Vec<Around>> {
