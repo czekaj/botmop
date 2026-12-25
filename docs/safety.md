@@ -48,7 +48,7 @@ A [merged PR rule](rules.md#merged-pull-requests) covers one folder of worktrees
 | Its work is merged: one merged PR matches its branch and last commit, or that commit has been in the target branch on this computer for three days, [whichever the rule asks for](rules.md#choose-how-you-merge) | It has another commit, no matching PR or local merge, a merge that was undone, or no branch |
 | Every recorded session in it ended, at least one of them since you approved the rule | A session is open, or none was recorded |
 | Nothing changed for the idle period you approved, no chat used it, and no program is using it | Something changed, a [chat](#chats) used it or is open there, or a program runs in it or has a file open there |
-| Everything in it is in Git, can be rebuilt, or exactly matches the main checkout | It has a local change, an untracked file, an ignored file that Botmop doesn’t recognize and the rule doesn’t [copy first](rules.md#copy-other-ignored-files), [another Git repository](#nested-repositories), or a Swift `.build` folder with a dependency’s repository that doesn’t pass [its check](#supported-outputs) |
+| Everything in it is in Git, can be rebuilt, exactly matches the main checkout or is [Finder’s `.DS_Store`](#finder-files) | It has a local change, an untracked file, an ignored file that Botmop doesn’t recognize and the rule doesn’t [copy first](rules.md#copy-other-ignored-files), [another Git repository](#nested-repositories), or a Swift `.build` folder with a dependency’s repository that doesn’t pass [its check](#supported-outputs) |
 | It isn’t locked in Git or pinned in Botmop | It is locked or pinned |
 
 Ordinary worktrees need 24 quiet hours instead of a chosen number of days. They don’t need a recorded session, and a copy from the main checkout counts as an extra file there.
@@ -104,8 +104,8 @@ Botmop checks ignored, untracked directories in registered Git worktrees. Each p
 
 ## What blocks folder cleanup
 
-- **Git** reports local changes, untracked work, a lock, an operation in progress, notes from a merge or rebase that may not be finished, hidden index flags, submodules or unsupported settings.
-- **The Codex app** still manages the worktree. It keeps a record of the thread in the worktree’s folder inside `.git`, and while that record is there Botmop leaves the worktree to the app. Files covered by [Git’s ignore rules](https://git-scm.com/docs/gitignore), such as `.DS_Store`, don’t count as untracked work. A repository can override your personal excludes file. They still keep the [merged PR rule](rules.md#merged-pull-requests) from removing the worktree, and only the project’s own rules can mark a folder as generated.
+- **Git** reports local changes, untracked work, a lock, an operation in progress, notes from a merge or rebase that may not be finished, hidden index flags, submodules or unsupported settings. Files covered by [Git’s ignore rules](https://git-scm.com/docs/gitignore) don’t count as untracked work. A repository can override your personal excludes file. Ignored files still keep the [merged PR rule](rules.md#merged-pull-requests) from removing the worktree, except [Finder’s `.DS_Store`](#finder-files), and only the project’s own rules can mark a folder as generated.
+- **The Codex app** still manages the worktree. It keeps a record of the thread in the worktree’s folder inside `.git`, and while that record is there Botmop leaves the worktree to the app.
 - **Activity** includes a recorded open session, a [chat](#chats) that is open in the worktree and a program using it, such as a running agent. Botmop also skips pinned worktrees and those it can’t inspect.
 - **A recent chat** counts like a recent change, even when no file changed.
 - **Files** include unexpected symlinks and hard links, special files, another owner or a different volume. A link right inside [`node_modules/.cache`](#shared-links) is fine.
@@ -113,6 +113,16 @@ Botmop checks ignored, untracked directories in registered Git worktrees. Each p
 - <a id="local-data-names"></a>**Names that mean local data or credentials** include `.env` files, databases such as `notes.db`, keys and certificates, `.npmrc`, logs, backups, test results and folders called `secrets`, `coverage` or `.wrangler`. A sample of its settings that an npm or pnpm package ships, `.env.sample` or `.env.example` beside its `package.json`, can go with the install. So can a package’s own folders with such names, such as `Log`, when each file in them passes.
 - **Something changed** after review, such as the checkout, folder, parent directory, permissions, contents or PR.
 - **Staging failed.** Botmop needs private storage on the same volume. It won’t copy files across devices and delete the originals.
+
+<a id="finder-files"></a>**Finder’s `.DS_Store` doesn’t keep a finished worktree.** Finder writes this file when someone opens a folder, and it only stores how the folder looks. When Git ignores it, it goes with the worktree. Botmop copies it first, unless it is in a folder that [goes without a copy](#local-files), such as a build that passes Botmop’s checks. To count as Finder’s, it has to be a regular file of at most 16 MiB that starts with Finder’s signature. Anything else with that name, such as a link, is like any other ignored file: it keeps the worktree, unless the project ignores it and the rule or automatic cleanup [copies such files first](rules.md#copy-other-ignored-files).
+
+These still keep the worktree, with or without Finder’s file in them:
+
+- A `node_modules` folder that doesn’t pass Botmop’s checks.
+- A folder such as `secrets`, when the project ignores Finder’s file there and the rule or automatic cleanup [copies ignored files](rules.md#copy-other-ignored-files).
+- [Another Git repository](#nested-repositories).
+
+A [rule you approved in 0.1.0](rules.md#merged-pull-requests) refuses Finder’s file like every other ignored file.
 
 **Codex and Claude Code can stay open during interactive cleanup.** Scripted `botmop clean` runs skip worktrees held by an open agent app or queue eligible folders with `--when-quiet`. A worktree that has been idle long enough is eligible unless a program is using it, or a chat or recorded session there is still open. [Scheduled cleanup](rules.md#agent-sessions) of an agent’s worktree also needs a record that every session there ended. Botmop checks local processes, open files, working directories, recorded session events and the agents’ own records of their chats. Read the list before you confirm, because it can miss an agent that waits without any of these in the worktree. It can also miss custom app locations, other users and remote jobs. On Linux, it also finds your own programs in a container that shares the worktree. If Codex or Claude Code hides its open files on Linux, Botmop holds every worktree until it quits. Other programs that hide their files can go unnoticed. Avoid automation on shared machines, network mounts and untrusted repositories.
 
