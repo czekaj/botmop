@@ -1899,6 +1899,18 @@ fn execute(cli: Cli) -> Result<()> {
                             "         Its removal had begun, so some builds and packages may be gone"
                         );
                     }
+                    let partly =
+                        r.phase == journal::Phase::Removing && r.in_place() && kept.is_some();
+                    if partly {
+                        println!(
+                            "         The worktree is back in its folder, but not all of its local files are"
+                        );
+                        println!("         Put back the rest with botmop restore {}", r.id);
+                        println!(
+                            "         If you don't need the rest, close this with botmop discard {}",
+                            r.id
+                        );
+                    }
                     let source = r.source();
                     if !disk::vacant(&left) && !disk::vacant(&source) {
                         println!(
@@ -1906,10 +1918,11 @@ fn execute(cli: Cli) -> Result<()> {
                             console::human_path(&source)
                         );
                     }
-                    if !disk::vacant(&left) || r.phase == journal::Phase::Intent || r.in_place() {
+                    let there = r.phase == journal::Phase::Intent || r.in_place();
+                    if !disk::vacant(&left) || (there && !partly) {
                         println!("         Put it back with botmop restore {}", r.id);
                     }
-                    if maintenance::leftover(&dir, r).is_ok() {
+                    if !partly && maintenance::leftover(&dir, r).is_ok() {
                         println!("         Finish the cleanup with botmop discard {}", r.id);
                     }
                 }
