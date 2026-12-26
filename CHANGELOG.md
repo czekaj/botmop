@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.24
+
+- Keep an edit in a pnpm package that didn’t change the file’s size. After another `pnpm install`, Botmop used to miss it: automatic cleanup deleted it with the finished worktree, and the page that asks you to confirm a removal didn’t warn you. Botmop now [compares the file’s contents](https://github.com/czekaj/botmop/blob/main/docs/safety.md#pnpm) with the list in pnpm’s store when its date isn’t the one pnpm gave it.
+- Get what you changed in a pnpm install with `nodeLinker: hoisted` back when you remove its worktree, also when you installed again after your edit. Botmop now asks pnpm’s store about each file. The page used to warn you about every such install. It now [names the packages you changed](https://github.com/czekaj/botmop/blob/main/docs/safety.md#your-changes), and says nothing when you changed none.
+- Let a finished worktree go with a pnpm 10 install. Botmop now reads that version’s store and the command files it writes, so it can tell what is pnpm’s. Nearly every such worktree used to stay in automatic cleanup, and the page that asks you to confirm a removal always warned you.
+- Let a finished worktree go when only a saved patch is left in it. `pnpm patch-commit` leaves the folder that you edited in `node_modules`, and automatic cleanup used to keep the worktree because of it. Botmop now [checks that the patch is saved](https://github.com/czekaj/botmop/blob/main/docs/safety.md#pnpm-patches). A patch that you haven’t saved still keeps the worktree.
+- Remove a worktree on a Mac when a folder with an accent in its name holds a `node_modules` that you changed something in. Git and the disk can spell such a name in two ways. So the page didn’t show your change, and the removal stopped every time.
+- Close a cleanup for good with `botmop discard` when automatic cleanup put a worktree back without all of its files. For a day, each check used to go on with it.
+- Hear in your chat about a worktree that came back without all of its files, also when Botmop was stopped right after it put it back.
+
 ## 0.3.23
 
 - Get more of what you added or changed in `node_modules` back when you remove a worktree. Botmop now also copies a package you added yourself to a Bun install with the older lockfile, `bun.lockb`, and what you changed deeper in an install that has some of its packages in Git. Both used to go without a warning. When Bun’s cache lacks more than half of a large install’s packages, Botmop can’t tell which ones are yours, and the page that asks you to confirm warns you instead.

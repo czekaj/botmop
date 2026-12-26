@@ -3,6 +3,7 @@
 #![allow(clippy::disallowed_methods)]
 use botmop::{disposable, report::Channel};
 use std::{
+    collections::BTreeSet,
     fs,
     io::Write,
     os::unix::fs::MetadataExt,
@@ -157,4 +158,28 @@ fn only_a_complete_webhook_address_is_accepted() {
     ] {
         assert!(Channel::new(bad).is_err(), "{bad}");
     }
+}
+/// A run can stop right after it put a worktree back in part. So a report names
+/// each one until a check has told it, and then not again.
+#[test]
+fn a_worktree_that_is_back_in_part_is_told_once() {
+    let s = Setup::new();
+    // The command makes the private folder that this is kept in.
+    s.botmop(&["config", "reports"], URL);
+    s.sent();
+    let dir = s.state();
+    let load = || Channel::load(&dir).unwrap().unwrap();
+    let told = || load().told().clone();
+    let mut channel = load();
+    assert!(told().is_empty());
+    let one: BTreeSet<_> = ["R000001".to_string()].into();
+    // Nothing else is new, so this sends nothing and only takes a note.
+    let mut check = |partly| channel.deliver(&dir, "", partly, None).unwrap();
+    check(Some(one.clone()));
+    assert_eq!(told(), one);
+    // A check that couldn't look says nothing about it.
+    check(None);
+    assert_eq!(told(), one);
+    check(Some(BTreeSet::new()));
+    assert!(told().is_empty() && s.sent().is_empty());
 }

@@ -786,10 +786,11 @@ const PATIENCE: u64 = DAY;
 /// Whether a worktree that the setting took came back without all of its local
 /// files and its cleanup ended with that, as when a person asked for it. While
 /// one stays open, every check goes on with it. Nothing is left to do once
-/// someone deleted the worktree. After a day the copy stays for `botmop
-/// restore`.
+/// someone deleted the worktree or closed the cleanup. After a day the copy stays
+/// for `botmop restore`.
 pub(super) fn unfinished(j: &Journal, r: &Receipt, now: u64) -> bool {
     r.auto()
+        && !r.closed
         && r.phase == Phase::Restored
         && now.saturating_sub(r.created) < PATIENCE
         && !disk::vacant(&r.tree.path)
@@ -897,16 +898,19 @@ pub fn hand_over(j: &mut Journal, rules: &BTreeSet<String>, now: u64) -> Result<
     }
     Ok(held)
 }
+/// Whether turning the setting off puts something back for this one.
+pub fn left(dir: &Path, r: &Receipt) -> bool {
+    r.auto() && (r.pending() || !r.closed && copies::unfinished(dir, r))
+}
 /// Turn the setting off and put back whatever is in its undo hour.
 pub fn turn_off(j: &mut Journal, now: u64) -> Result<Vec<String>> {
     let mut log = vec![];
-    let back = |r: &Receipt| r.auto() && (r.pending() || copies::unfinished(&j.dir, r));
-    let all = j.data.receipts.iter().filter(|r| back(r));
+    let all = j.data.receipts.iter().filter(|r| left(&j.dir, r));
     progress::list(all.map(|r| Item::new(&r.tree, r.bytes.unwrap_or(0), Size::default())));
     for i in 0..j.data.receipts.len() {
         j.make_way()?;
         let r = &j.data.receipts[i];
-        if r.auto() && (r.pending() || copies::unfinished(&j.dir, r)) {
+        if left(&j.dir, r) {
             // One that can't go back stays aside for `botmop restore`.
             if r.phase == Phase::Staged {
                 j.mark(i, Phase::Held, now)?;

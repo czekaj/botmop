@@ -672,12 +672,20 @@ fn one_that_is_back_without_a_local_file_is_not_called_set_aside() {
     drop(j);
     c.cut_off();
     c.hourly();
-    let text = botmop::report::changes(&before, &c.state());
-    assert_eq!(botmop::report::changes(&removing, &c.state()), text);
-    // It says so once.
+    let changes = |before, told: &[&str]| {
+        let told = told.iter().map(|id| id.to_string()).collect();
+        botmop::report::changes(before, &told, &c.state())
+    };
+    let text = changes(&before, &[]);
+    assert_eq!(changes(&removing, &[]), text);
+    // It says so once. A run can have stopped right after it put the worktree
+    // back, and then the next one says so.
     let now = botmop::report::before(&c.state());
     c.hourly();
-    assert_eq!(botmop::report::changes(&now, &c.state()), "");
+    assert_eq!(changes(&now, &["R000001"]), "");
+    assert_eq!(changes(&now, &[]), text);
+    let partly = botmop::report::partly(&c.state());
+    assert!(partly.iter().eq(["R000001"]));
     let title = "**Botmop put back 1 worktree without all of its files** · see `botmop status`";
     assert!(text.starts_with(title), "{text}");
     let line = "- `atlas / checkout` · `botmop restore R000001`";
@@ -716,6 +724,56 @@ fn one_that_is_back_without_a_local_file_is_not_called_set_aside() {
         "{error}"
     );
     assert!(error.contains("botmop discard R000001"), "{error}");
+}
+
+/// Whoever closes one of those has decided about it, also on the day it came back.
+/// The copy still has the file for `botmop restore`.
+#[test]
+fn discard_ends_a_cleanup_that_is_back_in_part() {
+    let c = Computer::new(Kind::Systemd);
+    let checkout = c.path("atlas", "checkout");
+    fs::write(checkout.join("test.log"), "passed").unwrap();
+    c.at(4 * DAY + HOUR);
+    turn_on(&c);
+    c.cut_off();
+    c.hourly();
+    let mut j = open(&c.world()).unwrap();
+    assert!(maintenance::left(&j.dir, &j.data.receipts[0]));
+    let now = c.now.load(Relaxed);
+    let host = c.world().host;
+    maintenance::discard(&mut j, "R000001", &*host, now).unwrap();
+    drop(j);
+    let ended = |c: &Computer| {
+        let r = c.state().receipts[0].clone();
+        assert!(r.closed && r.phase == Phase::Restored, "{r:?}");
+        assert!(!maintenance::left(&c.dir(), &r));
+        assert!(copies::unfinished(&c.dir(), &r));
+    };
+    ended(&c);
+    // The worktree is still a finished one, so the next check sets it aside
+    // again. That is a cleanup of its own.
+    c.hourly();
+    ended(&c);
+    assert_eq!(c.state().receipts[1].phase, Phase::Staged);
+    let said = give(&c, PERSON, |w, s| off(w, s, false));
+    assert!(said.error.is_none(), "{:?}", said.error);
+    assert!(
+        !said.out.contains("not everything went back"),
+        "{}",
+        said.out
+    );
+    ended(&c);
+    // The file that was in the way is still the person's.
+    let mine = checkout.join("test.log");
+    assert_eq!(fs::read_to_string(&mine).unwrap(), "someone's");
+    // They can still change their mind, and then it's open until that is done.
+    let mut j = open(&c.world()).unwrap();
+    maintenance::restore(&mut j, "R000001", now).unwrap_err();
+    assert!(!j.data.receipts[0].closed);
+    fs::remove_file(&mine).unwrap();
+    maintenance::restore(&mut j, "R000001", now).unwrap();
+    assert_eq!(fs::read_to_string(&mine).unwrap(), "passed");
+    assert!(!maintenance::left(&j.dir, &j.data.receipts[0]));
 }
 
 #[test]

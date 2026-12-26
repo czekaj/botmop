@@ -295,8 +295,10 @@ pub(crate) fn assess(t: &Tree, rel: &Path, kind: Kind) -> Result<(Manifest, Opti
 pub(crate) fn own(t: &Tree, install: &Path, found: &[Entry], reading: bool) -> edited::Found {
     let mut own = edited::search(t, install, found, reading);
     let modules = t.path.join(install);
-    // pnpm's store confirms the files of its packages.
-    if modules.join(".modules.yaml").is_file() {
+    // pnpm's store confirms the files of its packages. The search looked at those
+    // that are in there themselves.
+    let links = modules.parent().is_some_and(|dir| !edited::hoisted(dir));
+    if modules.join(".modules.yaml").is_file() && links {
         own.unsure |= pnpm::Install::unconfirmed(t, &modules, found).unwrap_or(true);
     }
     own

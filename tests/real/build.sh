@@ -52,6 +52,39 @@ ELECTRON_INSTALL_PLATFORM=darwin ELECTRON_INSTALL_ARCH=arm64 \
   node node_modules/electron/cli.js --version || true
 test -f node_modules/electron/path.txt
 node /real/smaller.js
+# A smaller workspace with a patch that someone made and saved, which leaves the
+# folder they edited in the install. pnpm 12 keeps its store there too. pnpm 10
+# has another kind of list in its store, and gives the store's files another
+# name here.
+patch_and_save() {
+  "$@" patch is-odd
+  echo '// patched' >> node_modules/.pnpm_patches/is-odd@3.0.1/index.js
+  "$@" patch-commit node_modules/.pnpm_patches/is-odd@3.0.1
+}
+cp -a /real/pnpm /real/pnpm-patched
+cd /real/pnpm-patched
+sed -i 's/"vite": "8.4.5"/"is-odd": "3.0.1"/' package.json
+sed -i 's/"vite": "8.4.5"/"is-number": "7.0.0"/' packages/web/package.json
+cp -a . /real/pnpm-ten
+cp -a . /real/pnpm-hoisted
+pnpm install --ignore-scripts --no-frozen-lockfile
+patch_and_save pnpm
+cd /real/pnpm-ten
+printf 'packages:\n  - "packages/*"\nstoreDir: /real/pnpm-ten-store\npackageImportMethod: hardlink\n' > pnpm-workspace.yaml
+pnpm10 install --ignore-scripts --no-frozen-lockfile
+patch_and_save pnpm10
+# The same without links between packages, where one project has another version
+# of a package. pnpm 10 copies its files here, so they have the install's date.
+cd /real/pnpm-hoisted
+echo 'nodeLinker: hoisted' >> pnpm-workspace.yaml
+sed -i 's/"is-number": "7.0.0"/"is-odd": "0.1.2"/' packages/web/package.json
+cp -a . /real/pnpm-ten-hoisted
+pnpm install --ignore-scripts --no-frozen-lockfile
+cd /real/pnpm-ten-hoisted
+printf 'packages:\n  - "packages/*"\nstoreDir: /real/pnpm-ten-store\npackageImportMethod: copy\nnodeLinker: hoisted\n' > pnpm-workspace.yaml
+pnpm10 install --ignore-scripts --no-frozen-lockfile
+test -d /real/pnpm-hoisted/packages/web/node_modules/is-odd
+test -d /real/pnpm-ten-hoisted/packages/web/node_modules/is-odd
 # The same workspace as the next one, installed twice before. The first
 # install kept the packages in the store and linked to them there. The next
 # ones keep them beside the links, and the last one updates vue. pnpm leaves

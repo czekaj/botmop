@@ -10,7 +10,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io::Write,
     path::Path,
     process::{Command, Stdio},
@@ -29,6 +29,10 @@ pub struct Channel {
     /// Report a failure that repeats every hour only once.
     #[serde(default)]
     failure: Option<String>,
+    /// The cleanups that a report said are back in part. A run can stop right
+    /// after it put a worktree back, and then only a later one can say so.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    partly: BTreeSet<String>,
 }
 impl Channel {
     pub fn new(url: &str) -> Result<Self> {
@@ -50,6 +54,7 @@ impl Channel {
             url: url.into(),
             unsent: String::new(),
             failure: None,
+            partly: BTreeSet::new(),
         })
     }
     pub fn host(&self) -> &str {
@@ -109,16 +114,29 @@ impl Channel {
         Ok(())
     }
 
+    /// The cleanups that a report already said are back in part.
+    pub fn told(&self) -> &BTreeSet<String> {
+        &self.partly
+    }
     /// Send what happened in one scheduled check. An empty report sends nothing.
-    pub fn deliver(&mut self, dir: &Path, changes: &str, failure: Option<String>) -> Result<()> {
+    /// `partly` has the cleanups that are back in part now, unless the check
+    /// couldn't see them.
+    pub fn deliver(
+        &mut self,
+        dir: &Path,
+        changes: &str,
+        partly: Option<BTreeSet<String>>,
+        failure: Option<String>,
+    ) -> Result<()> {
         let repeated = self.failure == failure;
+        let partly = partly.unwrap_or_else(|| self.partly.clone());
         let news = failure.as_deref().filter(|_| !repeated).unwrap_or_default();
         let text = [self.unsent.as_str(), changes, news]
             .into_iter()
             .filter(|s| !s.is_empty())
             .collect::<Vec<_>>()
             .join("\n\n");
-        if text.is_empty() && repeated {
+        if text.is_empty() && repeated && partly == self.partly {
             return Ok(());
         }
         let text = fit(&text);
@@ -128,7 +146,7 @@ impl Channel {
             self.send(&text)
         };
         self.unsent = if sent.is_ok() { String::new() } else { text };
-        self.failure = failure;
+        (self.failure, self.partly) = (failure, partly);
         self.save(dir)?;
         sent
     }
@@ -158,6 +176,12 @@ pub fn before(state: &State) -> Before {
         .collect()
 }
 
+/// The cleanups whose worktree is back in part.
+pub fn partly(state: &State) -> BTreeSet<String> {
+    let all = state.receipts.iter().filter(|r| r.partly_back());
+    all.map(|r| r.id.clone()).collect()
+}
+
 /// Full paths contain the person's account name, so name only the repository,
 /// the worktree and the folder inside it.
 fn name(r: &Receipt) -> String {
@@ -175,14 +199,16 @@ fn count(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
 }
 
-/// Describe every receipt that changed since `before`.
-pub fn changes(before: &Before, state: &State) -> String {
+/// Describe every receipt that changed since `before`, and each one that is back
+/// in part unless a report `told` that already.
+pub fn changes(before: &Before, told: &BTreeSet<String>, state: &State) -> String {
     let (mut cleaned, mut trashed, mut retired) = (vec![], vec![], vec![]);
     let (mut staged, mut held) = (vec![], vec![]);
     let (mut freed, mut waiting, mut partly) = (vec![], vec![], vec![]);
     for r in &state.receipts {
         let partly_back = r.partly_back();
-        if before.get(&r.id) == Some(&(r.phase.clone(), partly_back)) {
+        let same = before.get(&r.id) == Some(&(r.phase.clone(), partly_back));
+        if same && (!partly_back || told.contains(&r.id)) {
             continue;
         }
         let size = r.output.as_ref().map_or(0, |o| o.bytes);

@@ -2,9 +2,9 @@
 //!
 //! The next install brings the packages back, but not what someone changed in
 //! one or put beside them. Only npm and pnpm write down which packages they
-//! installed, and only pnpm knows the files of each. For the others this goes by
-//! the lockfile and by dates. It looks for whatever a copy should have, so a
-//! wrong guess costs some space for a while.
+//! installed, and only pnpm knows the files of each, as long as its store has
+//! them. For the others this goes by the lockfile and by dates. It looks for
+//! whatever a copy should have, so a wrong guess costs some space for a while.
 use super::{
     electron::{self, Program},
     json,
@@ -85,7 +85,7 @@ fn filled<'a>(t: &Tree, install: &'a Path) -> Option<(&'a Path, Manager)> {
 }
 
 /// Whether pnpm put the packages themselves in there.
-fn hoisted(project: &Path) -> bool {
+pub(super) fn hoisted(project: &Path) -> bool {
     let record = project.join("node_modules/.modules.yaml");
     let text = disk::read(&record, 64 * 1024 * 1024).unwrap_or_default();
     // Some versions write it as JSON.
@@ -93,10 +93,12 @@ fn hoisted(project: &Path) -> bool {
     text.retain(|c| !"\"' ".contains(c));
     text.contains("nodeLinker:hoisted")
 }
+/// Nobody changes more packages than this at once.
+pub(super) const MANY: usize = 20;
 /// Nobody changes this many packages, and most of an install with them. It was
 /// something else, such as a lockfile from another install.
 pub(super) fn most(some: usize, all: usize) -> bool {
-    some > 20 && some * 2 > all
+    some > MANY && some * 2 > all
 }
 
 /// What may be someone's own in this `node_modules`, from what is in it. Only a
@@ -135,15 +137,39 @@ fn look(t: &Tree, install: &Path, found: &[Entry], reading: bool) -> Option<Foun
                 .collect();
         }
         Manager::Hoisted => {
-            // The files have their dates from pnpm's store, so only the end of the
-            // install says something about them.
             let end = pnpm::end(&dir.join("node_modules")).ok()?;
-            unsure = all > 0;
-            (packages, _) = asked(there, &dir.join("pnpm-lock.yaml"));
-            let after = npm::after(&packages, npm::nanoseconds(end), found);
-            changed = (after.into_iter())
-                .map(|(name, later)| note(name, later))
-                .collect();
+            let below = around.strip_prefix(project).ok()?;
+            let record = pnpm::Hoisted::read(&dir).ok();
+            packages = match &record {
+                // A package that came in another one's download goes by that one.
+                Some(record) => {
+                    let put = |(name, _): &(String, Value)| record.has(&below.join(name));
+                    there.into_iter().filter(put).collect()
+                }
+                None => asked(there, &dir.join("pnpm-lock.yaml")).0,
+            };
+            let edits = record.map(|r| r.edits(t, &dir, below, &packages, found));
+            // Without pnpm's store, only the end of the install says something
+            // about the files. They have their dates from there.
+            let after = || npm::after(&packages, npm::nanoseconds(end), found);
+            match edits {
+                Some(Ok(edits)) => {
+                    let place = |name: &&str| around.join(name);
+                    let open = edits.open.iter();
+                    unknown = open.map(|name| (place(name), false)).collect();
+                    compared = edits.changed.iter().map(|n| (place(n), true)).collect();
+                    changed = (after().into_iter())
+                        .filter(|(name, _)| edits.open.contains(name))
+                        .map(|(name, later)| note(name, later))
+                        .collect();
+                }
+                _ => {
+                    unsure = all > 0;
+                    changed = (after().into_iter())
+                        .map(|(name, later)| note(name, later))
+                        .collect();
+                }
+            }
         }
         Manager::Unlisted => {
             let bun = bun(&dir);

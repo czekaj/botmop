@@ -1,6 +1,7 @@
 //! pnpm's index of its store lists every file of each package it unpacked,
-//! with its size and the hash of its contents. It is an SQLite database, `index.db`, that any pnpm on the
-//! computer may be writing to.
+//! with its size, the hash of its contents and when pnpm last checked it. pnpm 10
+//! writes a JSON file for each package. Later versions have an SQLite database,
+//! `index.db`, that any pnpm on the computer may be writing to.
 //!
 //! SQLite can't open such a database without either taking a lock and making
 //! files beside it, or leaving out what pnpm wrote last. So this reads the two
@@ -16,9 +17,9 @@ use serde_json::{Map, Value};
 use std::{
     cell::{self, OnceCell},
     collections::{BTreeMap, BTreeSet},
-    fs::File,
+    fs::{self, File},
     os::unix::fs::FileExt,
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 /// The most that pnpm's newest writes may hold. It moves them into the
@@ -46,12 +47,60 @@ const LISTS: usize = 2 * 1024 * 1024 * 1024;
 /// What an object takes besides its names and values.
 const OBJECT: usize = 640;
 
+/// What a file of a package can hold.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct Contents {
+    pub(super) size: u64,
+    /// Their SHA-512, in hexadecimal.
+    pub(super) hash: String,
+    /// When pnpm last made sure that the store's file has them, in milliseconds.
+    /// pnpm 12 doesn't say so for what a script or a patch changed.
+    pub(super) checked: Option<u64>,
+}
+impl Contents {
+    fn of(file: &Value) -> Option<Self> {
+        let size = file["size"].as_f64();
+        let size = size.filter(|n| *n >= 0.0 && n.fract() == 0.0)?;
+        // pnpm 10 writes the hash as a lockfile does.
+        let checksum = || hexadecimal(file["integrity"].as_str()?);
+        let hash = file["digest"].as_str().map(str::to_owned);
+        Some(Self {
+            size: size as u64,
+            hash: hash.or_else(checksum).unwrap_or_default(),
+            checked: file["checkedAt"].as_f64().map(|at| at as u64),
+        })
+    }
+}
+/// The hash in a checksum such as `sha512-…`, in hexadecimal.
+fn hexadecimal(checksum: &str) -> Option<String> {
+    let text = checksum.strip_prefix("sha512-")?.strip_suffix("==")?;
+    let six = |b| match b {
+        b'A'..=b'Z' => Some(b - b'A'),
+        b'a'..=b'z' => Some(b - b'a' + 26),
+        b'0'..=b'9' => Some(b - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    };
+    let (mut bytes, mut held, mut bits) = (vec![], 0_u32, 0);
+    for b in text.bytes() {
+        held = held << 6 | u32::from(six(b)?);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            bytes.push((held >> bits) as u8);
+            held &= (1 << bits) - 1;
+        }
+    }
+    (bytes.len() == 64).then(|| crate::hex(&bytes))
+}
+
 /// The files that pnpm unpacked for a package.
 #[derive(Debug, Default)]
 pub(super) struct Listing {
-    /// Each file by its path in the package, with the sizes and hashes it can
-    /// have: as downloaded, and as the package's own scripts left it.
-    files: BTreeMap<String, BTreeSet<(u64, String)>>,
+    /// Each file by its path in the package, with what it can hold: as
+    /// downloaded, and as the package's own scripts or a patch left it.
+    files: BTreeMap<String, BTreeSet<Contents>>,
     /// pnpm recorded what scripts or a patch changed in the package.
     pub(super) recorded: bool,
     /// The package runs scripts when it is installed, and pnpm recorded no
@@ -59,23 +108,44 @@ pub(super) struct Listing {
     pub(super) unrecorded: bool,
 }
 impl Listing {
-    /// Whether the package has this file, with this size. Where two names that
-    /// differ only in case are one file, it has the first one's name and the
-    /// last one's contents. `same` says whether that other name leads to it.
-    pub(super) fn holds(&self, path: &str, size: u64, same: impl Fn(&str) -> bool) -> bool {
-        let has = |files: &BTreeSet<(u64, String)>| files.iter().any(|(n, _)| *n == size);
-        let other = |(name, files): (&String, &BTreeSet<(u64, String)>)| {
-            has(files) && name.eq_ignore_ascii_case(path) && same(name)
-        };
-        self.files.get(path).is_some_and(has) || self.files.iter().any(other)
+    /// What the package's file with this path and size can hold. Nothing when it
+    /// has no such file. `same` is for `others`.
+    pub(super) fn holds(
+        &self,
+        path: &str,
+        size: u64,
+        same: impl Fn(&str) -> bool,
+    ) -> Vec<Contents> {
+        let own = self.files.get(path).into_iter().flatten();
+        let own: Vec<_> = own.filter(|c| c.size == size).cloned().collect();
+        if own.is_empty() {
+            return self.others(path, size, same);
+        }
+        own
+    }
+    /// The same by the names that differ from this one only in case. Where those
+    /// are one file, it has the first one's name and the last one's contents.
+    /// `same` says whether another name leads to it.
+    pub(super) fn others(
+        &self,
+        path: &str,
+        size: u64,
+        same: impl Fn(&str) -> bool,
+    ) -> Vec<Contents> {
+        let other = |name: &str| name != path && name.eq_ignore_ascii_case(path) && same(name);
+        let files = self.files.iter().filter(|(name, _)| other(name));
+        let all = files.flat_map(|(_, all)| all);
+        all.filter(|c| c.size == size).cloned().collect()
     }
     /// The hashes that this file can have.
     pub(super) fn hashes(&self, path: &str) -> impl Iterator<Item = &str> {
         let files = self.files.get(path).into_iter().flatten();
-        files.map(|(_, hash)| hash.as_str())
+        files.map(|c| c.hash.as_str())
     }
     fn read(row: &[u8], room: &mut usize) -> Option<Self> {
-        let row = Unpack::all(row, room)?;
+        Self::of(&Unpack::all(row, room)?)
+    }
+    fn of(row: &Value) -> Option<Self> {
         let mut found = Self::default();
         found.add(row["files"].as_object()?)?;
         let changes = row["sideEffects"].as_object();
@@ -97,17 +167,143 @@ impl Listing {
     }
     fn add(&mut self, files: &Map<String, Value>) -> Option<()> {
         for (path, file) in files {
-            let size = file["size"].as_f64();
-            let size = size.filter(|n| *n >= 0.0 && n.fract() == 0.0)?;
-            let hash = file["digest"].as_str().unwrap_or_default();
             let files = self.files.entry(path.clone()).or_default();
-            files.insert((size as u64, hash.into()));
+            files.insert(Contents::of(file)?);
         }
         Some(())
     }
+    /// Add what another row says about the same package.
+    fn join(&mut self, other: Self) {
+        for (path, files) in other.files {
+            self.files.entry(path).or_default().extend(files);
+        }
+        self.recorded |= other.recorded;
+        self.unrecorded |= other.unrecorded;
+    }
 }
 
-/// The index of one store.
+/// Every file of a package with what it holds.
+pub(super) type Whole = BTreeMap<String, Contents>;
+/// The package as it was downloaded, and as each of these patches left it, as far
+/// as pnpm recorded that.
+fn versions(row: &Value, patches: &BTreeSet<String>) -> Option<Vec<Whole>> {
+    let whole = |files: &Value| -> Option<Whole> {
+        let files = files.as_object()?.iter();
+        let files = files.map(|(path, file)| Some((path.clone(), Contents::of(file)?)));
+        files.collect()
+    };
+    let first = whole(&row["files"])?;
+    let mut all = vec![first.clone()];
+    for (made, change) in row["sideEffects"].as_object().into_iter().flatten() {
+        // Such as `linux;x64;node24;patch=<hash>`.
+        let patch = made.split(';').find_map(|part| part.strip_prefix("patch="));
+        if !patch.is_some_and(|hash| patches.contains(hash)) {
+            continue;
+        }
+        let mut files = first.clone();
+        for gone in change["deleted"].as_array().into_iter().flatten() {
+            files.remove(gone.as_str()?);
+        }
+        if change["added"].is_object() {
+            files.extend(whole(&change["added"])?);
+        }
+        all.push(files);
+    }
+    Some(all)
+}
+
+/// What a store says about its packages.
+pub(super) enum Store {
+    Old(Files),
+    New(Index),
+}
+impl Store {
+    /// The lists in this version's folder of a store, such as `store/v11`.
+    pub(super) fn open(store: &Path) -> Option<Self> {
+        let old = store.join("index");
+        if store.ends_with("v10") && old.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+            let packages = OnceCell::new();
+            return Some(Self::Old(Files { at: old, packages }));
+        }
+        Index::open(store).map(Self::New)
+    }
+    /// The files of a package such as `vue@3.5.22`, from the download with
+    /// this checksum.
+    pub(super) fn listed(&self, integrity: &str, package: &str) -> Option<Listing> {
+        match self {
+            Self::Old(files) => Listing::of(&Files::row(&files.place(integrity, package)?)?),
+            Self::New(index) => index.listed(integrity, package),
+        }
+    }
+    /// The files of a package that no lockfile lists any more, so nothing
+    /// says which download it came from. Any that the store has will do.
+    pub(super) fn earlier(&self, package: &str) -> Option<Listing> {
+        match self {
+            Self::Old(files) => files.earlier(package),
+            Self::New(index) => index.earlier(package),
+        }
+    }
+    /// The package from this download, and as each of these patches left it.
+    pub(super) fn versions(
+        &self,
+        integrity: &str,
+        package: &str,
+        patches: &BTreeSet<String>,
+    ) -> Option<Vec<Whole>> {
+        let row = match self {
+            Self::Old(files) => Files::row(&files.place(integrity, package)?),
+            Self::New(index) => Unpack::all(&index.row(integrity, package)?, &mut { ROOM }),
+        };
+        versions(&row?, patches)
+    }
+}
+
+/// The index of pnpm 10, a folder with a file for each package, such as
+/// `05/7ab9…-esbuild@0.25.0.json`. Its name begins with the first half of the
+/// download's checksum.
+pub(super) struct Files {
+    at: PathBuf,
+    /// Those of each package, by its name and version.
+    packages: OnceCell<Option<BTreeMap<String, Vec<PathBuf>>>>,
+}
+impl Files {
+    /// How a file name has a package's name and version.
+    fn name(package: &str) -> String {
+        package.replace(['\\', '/', ':', '*', '?', '"', '<', '>', '|'], "+")
+    }
+    fn place(&self, integrity: &str, package: &str) -> Option<PathBuf> {
+        let hash = hexadecimal(integrity)?;
+        let file = format!("{}-{}.json", &hash[2..64], Self::name(package));
+        Some(self.at.join(&hash[..2]).join(file))
+    }
+    fn row(place: &Path) -> Option<Value> {
+        serde_json::from_slice(&disk::read(place, ROW as u64).ok()?).ok()
+    }
+    fn earlier(&self, package: &str) -> Option<Listing> {
+        let packages = self.packages.get_or_init(|| self.packages());
+        let mut all = Listing::default();
+        for place in packages.as_ref()?.get(&Self::name(package))? {
+            all.join(Listing::of(&Self::row(place)?)?);
+        }
+        Some(all)
+    }
+    fn packages(&self) -> Option<BTreeMap<String, Vec<PathBuf>>> {
+        let mut packages: BTreeMap<_, Vec<_>> = BTreeMap::new();
+        for folder in fs::read_dir(&self.at).ok()? {
+            for file in fs::read_dir(folder.ok()?.path()).into_iter().flatten() {
+                let place = file.ok()?.path();
+                let name = place.file_name()?.to_str()?;
+                let package = name.get(62..).and_then(|rest| rest.strip_prefix('-'));
+                if let Some(package) = package.and_then(|rest| rest.strip_suffix(".json")) {
+                    packages.entry(package.into()).or_default().push(place);
+                }
+            }
+        }
+        Some(packages)
+    }
+}
+
+/// The index of later versions.
 pub(super) struct Index {
     pages: Pages,
     /// Where the lists of files start.
@@ -122,8 +318,7 @@ pub(super) struct Index {
 }
 type Packages = BTreeMap<String, Vec<Vec<u8>>>;
 impl Index {
-    /// The index in this version's folder of a store, such as `store/v11`.
-    pub(super) fn open(store: &Path) -> Option<Self> {
+    fn open(store: &Path) -> Option<Self> {
         let pages = Pages::open(&store.join("index.db"))?;
         let tables = pages.tables()?;
         Some(Self {
@@ -134,19 +329,17 @@ impl Index {
             room: cell::Cell::new(LISTS),
         })
     }
-    /// The files of a package such as `vue@3.5.22`, from the download with
-    /// this checksum.
-    pub(super) fn listed(&self, integrity: &str, package: &str) -> Option<Listing> {
+    fn listed(&self, integrity: &str, package: &str) -> Option<Listing> {
+        self.list([self.row(integrity, package)])
+    }
+    fn row(&self, integrity: &str, package: &str) -> Option<Vec<u8>> {
         let key = format!("{integrity}\t{package}");
-        let row = self.pages.find(self.rows, key.as_bytes()).or_else(|| {
+        self.pages.find(self.rows, key.as_bytes()).or_else(|| {
             let other = self.pages.find(self.aliases?, key.as_bytes())?;
             self.pages.find(self.rows, &other)
-        });
-        self.list([row])
+        })
     }
-    /// The files of a package that no lockfile lists any more, so nothing
-    /// says which download it came from. Any that the store has will do.
-    pub(super) fn earlier(&self, package: &str) -> Option<Listing> {
+    fn earlier(&self, package: &str) -> Option<Listing> {
         let packages = self.packages.get_or_init(|| self.packages());
         let keys = packages.as_ref()?.get(package)?;
         self.list(keys.iter().map(|key| self.pages.find(self.rows, key)))
@@ -157,12 +350,7 @@ impl Index {
         let mut room = most;
         let mut all = Listing::default();
         let read = rows.into_iter().try_for_each(|row| {
-            let found = Listing::read(&row?, &mut room)?;
-            for (path, files) in found.files {
-                all.files.entry(path).or_default().extend(files);
-            }
-            all.recorded |= found.recorded;
-            all.unrecorded |= found.unrecorded;
+            all.join(Listing::read(&row?, &mut room)?);
             Some(())
         });
         self.room.set(self.room.get() - (most - room));
@@ -623,7 +811,6 @@ impl<'a> Unpack<'a> {
 mod tests {
     use super::*;
     use rusqlite::Connection;
-    use std::{fs, path::PathBuf};
 
     /// A store in a disposable folder, with an open connection to its index,
     /// as a pnpm that is still running has. Closing it would tidy up.
@@ -949,9 +1136,10 @@ mod tests {
         let index = Index::open(&store.dir).unwrap();
         let sizes = |found: Option<Listing>| {
             let found = found.unwrap();
-            let holds = |path: &str, size| found.holds(path, size, |_| false);
+            let holds = |path: &str, size| !found.holds(path, size, |_| false).is_empty();
             assert!(holds("README.md", 256) && !holds("readme.md", 256));
-            assert!(found.holds("readme.md", 256, |name| name == "README.md"));
+            let other = found.holds("readme.md", 256, |name| name == "README.md");
+            assert!(other.len() == 1 && other[0].hash == "cd");
             assert!(!holds("README.md", 5) && !holds("notes.txt", 5));
             assert!(!found.recorded && !found.unrecorded);
             assert!(found.hashes("README.md").eq(["cd"]) && found.hashes("x").next().is_none());
@@ -1021,13 +1209,14 @@ mod tests {
         let effects = b"\xadrequiresBuild\xc3\xabsideEffects\x81\xa5linux\x81\xa5added\x81\xa5bin/x\x81\xa4size\x07";
         let built = list(3, effects);
         assert!(built.recorded && !built.unrecorded);
-        let holds = |size| built.holds("bin/x", size, |_| false);
+        let holds = |size| !built.holds("bin/x", size, |_| false).is_empty();
         assert!(holds(5) && !holds(6) && holds(7));
         // Some tools write a whole number like one with a fraction. A size that
         // really has one is damaged.
         let size = |bytes: &[u8]| {
             let row = [b"\x81\xa5files\x81\xa1x\x81\xa4size\xcb".as_slice(), bytes].concat();
-            Listing::read(&row, &mut { ROOM }).map(|found| found.holds("x", 3, |_| false))
+            Listing::read(&row, &mut { ROOM })
+                .map(|found| !found.holds("x", 3, |_| false).is_empty())
         };
         assert_eq!(size(&3_f64.to_be_bytes()), Some(true));
         for wrong in [3.7, -3.0, f64::NAN, f64::INFINITY] {
@@ -1043,5 +1232,94 @@ mod tests {
         ] {
             assert!(Listing::read(row, &mut { ROOM }).is_none());
         }
+    }
+
+    #[test]
+    fn a_checksum_reads_as_the_hash_that_pnpm_names_files_by() {
+        // Of nothing at all.
+        let empty = "sha512-z4PhNX7vuL3xVChQ1m2AB9Yg5AULVxXcg/SpIdNs6c5H0NE8XYXysP+DGNKHfuwvY7kxvUdBeoGlODJ6+SfaPg==";
+        let hash = "cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce\
+                    47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e";
+        assert_eq!(hexadecimal(empty).as_deref(), Some(hash));
+        for other in [
+            "",
+            "sha512-",
+            "sha512-AAAA==",
+            "sha1-2jmj7l5rSw0yVb/vlWAYkK/YBwk=",
+            &empty.replace('z', "_"),
+            &empty[..empty.len() - 2],
+        ] {
+            assert_eq!(hexadecimal(other), None, "{other}");
+        }
+    }
+
+    /// pnpm 10 has a file for each package.
+    #[test]
+    fn the_lists_of_pnpm_10_say_what_later_ones_do() {
+        let tmp = crate::disposable::folder().unwrap();
+        let store = tmp.path().join("v10");
+        let sum = |c: char| format!("sha512-{}==", c.to_string().repeat(86));
+        let hash = |c: char| hexadecimal(&sum(c)).unwrap();
+        let add = |download: char, name: &str, row: &str| {
+            let hash = hash(download);
+            let folder = store.join("index").join(&hash[..2]);
+            fs::create_dir_all(&folder).unwrap();
+            fs::write(folder.join(format!("{}-{name}.json", &hash[2..64])), row).unwrap();
+        };
+        let file = |c: char, size: u64| {
+            let sum = sum(c);
+            format!(r#"{{"checkedAt":1700000000000,"integrity":"{sum}","mode":420,"size":{size}}}"#)
+        };
+        let row = |more: &str| {
+            let (index, about) = (file('A', 3), file('Q', 4));
+            format!(r#"{{"name":"x","files":{{"index.js":{index},"old.js":{about}}}{more}}}"#)
+        };
+        assert!(super::Store::open(&store).is_none());
+        add('g', "@a+b@1.0.0", &row(""));
+        let patched = format!(
+            r#","sideEffects":{{"linux;x64;node24;patch=01ab":{{"added":{{"index.js":{}}},"deleted":["old.js"]}}}}"#,
+            file('w', 5)
+        );
+        add('w', "c@2.0.0", &row(&patched));
+        add('A', "d@3.0.0", "not a list");
+        let lists = super::Store::open(&store).unwrap();
+        let same = |_: &str| false;
+        let one = lists.listed(&sum('g'), "@a/b@1.0.0").unwrap();
+        let known = Contents {
+            size: 3,
+            hash: hash('A'),
+            checked: Some(1_700_000_000_000),
+        };
+        assert_eq!(one.holds("index.js", 3, same), [known]);
+        assert!(one.holds("index.js", 5, same).is_empty());
+        assert!(one.holds("mine.js", 3, same).is_empty());
+        assert!(!one.recorded && !one.unrecorded);
+        // Another download of that version isn't this one.
+        assert!(lists.listed(&sum('w'), "@a/b@1.0.0").is_none());
+        assert!(lists.listed("sha1-AAAA", "@a/b@1.0.0").is_none());
+        assert!(lists.listed(&sum('A'), "d@3.0.0").is_none());
+        // Nothing says which download an earlier install had.
+        assert!(lists.earlier("@a/b@1.0.0").is_some());
+        assert!(lists.earlier("a@1.0.0").is_none() && lists.earlier("d@3.0.0").is_none());
+
+        let two = lists.listed(&sum('w'), "c@2.0.0").unwrap();
+        assert!(two.recorded);
+        assert_eq!(two.holds("index.js", 5, same)[0].hash, hash('w'));
+        let patches = |all: &[&str]| all.iter().map(|hash| hash.to_string()).collect();
+        let versions = |all: &[&str]| lists.versions(&sum('w'), "c@2.0.0", &patches(all));
+        let sizes = |all: &Whole| -> Vec<_> {
+            let one = |(name, c): (&String, &Contents)| (name.clone(), c.size);
+            all.iter().map(one).collect()
+        };
+        let (index, old) = ("index.js".to_string(), "old.js".to_string());
+        let first = vec![(index.clone(), 3), (old, 4)];
+        // Only a patch that the project has counts.
+        for others in [&[][..], &["02cd"]] {
+            let found = versions(others).unwrap();
+            assert!(found.iter().map(sizes).eq(std::iter::once(first.clone())));
+        }
+        let found = versions(&["01ab", "02cd"]).unwrap();
+        let found: Vec<_> = found.iter().map(sizes).collect();
+        assert_eq!(found, [first, vec![(index, 5)]]);
     }
 }

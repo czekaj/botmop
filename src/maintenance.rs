@@ -21,7 +21,7 @@ use crate::{
     provider::Provider,
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
-pub use auto::{BEGUN, Goes, Looked, Step, first, goes_on, hand_over, preview, turn_off};
+pub use auto::{BEGUN, Goes, Looked, Step, first, goes_on, hand_over, left, preview, turn_off};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::Metadata,
@@ -197,6 +197,7 @@ fn clean_one(
         remade: None,
         awake: None,
         wanted: false,
+        closed: false,
         version: None,
         left: None,
         bytes: None,
@@ -1208,6 +1209,7 @@ fn move_checkout(j: &mut Journal, t: &Tree, mut retirement: Retirement, now: u64
         remade: None,
         awake: None,
         wanted: false,
+        closed: false,
         version: None,
         left: None,
         bytes: None,
@@ -1459,7 +1461,8 @@ fn removable(row: &inventory::Row) -> Result<()> {
 /// among them that can hold someone's own file in a package. An install that
 /// does hold one keeps the worktree, and this says so.
 fn verified(row: inventory::Row) -> Result<(BTreeMap<PathBuf, String>, Vec<PathBuf>)> {
-    for reason in [artifact::CHANGED, artifact::electron::MISSING] {
+    use artifact::{CHANGED, electron::MISSING, pnpm::UNSAVED};
+    for reason in [CHANGED, MISSING, UNSAVED] {
         ensure!(!row.outputs.iter().any(|o| o.reason == reason), reason);
     }
     let ready = row.outputs.into_iter().filter(|o| o.reason == "ready");
@@ -2089,6 +2092,7 @@ pub fn discard(j: &mut Journal, id: &str, p: &dyn Host, now: u64) -> Result<()> 
         }
         // Another worktree in that place isn't the one that this was about.
         let there = r.in_place() || (r.output.is_some() && r.untouched(&j.dir));
+        j.data.receipts[i].closed = there;
         return match there {
             true => returned(j, i, now),
             false => j.mark(i, Phase::Removed, now),
@@ -2195,6 +2199,10 @@ pub fn restore(j: &mut Journal, id: &str, now: u64) -> Result<Back> {
         if r.output.is_none() {
             j.data.pins.insert(r.tree.id());
         }
+        j.save()?;
+    }
+    if r.closed {
+        j.data.receipts[i].closed = false;
         j.save()?;
     }
     let came = put_in_place(j, i, now);
