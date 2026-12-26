@@ -190,14 +190,22 @@ pub(crate) struct Review {
     pub detail: String,
 }
 pub fn verify(t: &Tree, rel: &Path, kind: Kind) -> Result<Manifest> {
-    let (manifest, review) = assess(t, rel, kind)?;
+    let (manifest, review) = assess(t, rel, kind, true)?;
     if let Some(reason) = review {
         bail!(reason.code)
     }
     Ok(manifest)
 }
 
-pub(crate) fn assess(t: &Tree, rel: &Path, kind: Kind) -> Result<(Manifest, Option<Review>)> {
+/// Check a folder that a tool can make again. Without `reading`, some packages of
+/// an install go by the dates of their files, which is enough for a look at many
+/// worktrees. Nothing may go before a check that reads them.
+pub(crate) fn assess(
+    t: &Tree,
+    rel: &Path,
+    kind: Kind,
+    reading: bool,
+) -> Result<(Manifest, Option<Review>)> {
     ensure!(
         Kind::at(rel) == Some(kind) && !rel.is_absolute() && disk::valid_path(rel),
         "unexpected_path"
@@ -265,7 +273,7 @@ pub(crate) fn assess(t: &Tree, rel: &Path, kind: Kind) -> Result<(Manifest, Opti
     );
     let review = match &pnpm {
         Some(install) => {
-            m.note = install.check(t, pkg, &root, &meta, &m)?;
+            m.note = install.check(t, pkg, &root, &meta, &m, reading)?;
             None
         }
         None => {
@@ -289,9 +297,10 @@ pub(crate) fn assess(t: &Tree, rel: &Path, kind: Kind) -> Result<(Manifest, Opti
     Ok((m, review))
 }
 /// What may be somebody's own in a `node_modules` folder with these files and
-/// links, and whether a copy of the worktree's local files leaves some out. The
-/// page that asks to confirm a removal goes by this, without `reading`. So does
-/// the removal, and it has to find nothing that the page kept quiet about.
+/// links, and whether a copy of the worktree's local files leaves some out. A scan
+/// goes without `reading` everything. The page that asks to confirm a removal
+/// reads what the scan left `unread`, and the removal reads all of it again. That
+/// has to find nothing that the page kept quiet about.
 pub(crate) fn own(t: &Tree, install: &Path, found: &[Entry], reading: bool) -> edited::Found {
     let mut own = edited::search(t, install, found, reading);
     let modules = t.path.join(install);
@@ -299,7 +308,12 @@ pub(crate) fn own(t: &Tree, install: &Path, found: &[Entry], reading: bool) -> e
     // that are in there themselves.
     let links = modules.parent().is_some_and(|dir| !edited::hoisted(dir));
     if modules.join(".modules.yaml").is_file() && links {
-        own.unsure |= pnpm::Install::unconfirmed(t, &modules, found).unwrap_or(true);
+        match pnpm::Install::confirm(t, &modules, found, reading) {
+            Ok(pnpm::Files::Fine) => {}
+            Ok(pnpm::Files::Unread) => own.unread = true,
+            // One that can't be read isn't confirmed either.
+            Ok(pnpm::Files::Open) | Err(_) => own.unsure = true,
+        }
     }
     own
 }

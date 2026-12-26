@@ -225,7 +225,7 @@ fn look_through(
     let latest = chat.max(j.session_end(t)).unwrap_or(0);
     let latest = latest.max(row.usage.latest);
     let size = Size::from(&row.usage);
-    let (generated, unsure) = verified(row)?;
+    let generated = verified(row)?;
     progress::step(Doing::Tracked);
     // Moving it reads every file, and compares with what this saw.
     let seen = read_files(t, t.owner, &generated, rule, Reading::Quick)?.seen();
@@ -233,7 +233,6 @@ fn look_through(
         proof,
         seen,
         generated,
-        unsure,
         bytes,
         size,
         latest,

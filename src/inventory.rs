@@ -1,6 +1,6 @@
 use crate::{
     activity::Activity,
-    artifact::{self, Kind, Review},
+    artifact::{self, Kind, Review, edited},
     carried, copies,
     disk::{self, Copies, Entry, Manifest, Usage},
     git::{self, History, Tree},
@@ -26,6 +26,10 @@ pub struct Options {
     pub days: u64,
     pub unattended: bool,
     pub downloads: bool,
+    /// Read every file of an install that is checked, instead of taking some by
+    /// their dates. That takes a moment for each, so only a list that someone
+    /// can clean from right away needs it.
+    pub reading: bool,
     pub kinds: Vec<Kind>,
     pub paths: Vec<PathBuf>,
     /// Look past what an agent tool copied from the main checkout. Only for a
@@ -39,6 +43,7 @@ impl Default for Options {
             days: 3,
             unattended: false,
             downloads: false,
+            reading: false,
             kinds: vec![],
             paths: vec![],
             carried: false,
@@ -97,6 +102,10 @@ pub struct Row {
     /// person can remove.
     #[serde(skip)]
     pub left_out: Vec<PathBuf>,
+    /// The installs with files that the scan took by their dates. The page that
+    /// asks to confirm a removal reads them first, with `read_installs`.
+    #[serde(skip)]
+    pub unread: Vec<PathBuf>,
     /// Its commits, compared with the main branch. A scan leaves this out:
     /// `Report::read_commits` fills it in for a report that names them.
     #[serde(rename = "commits", skip_serializing_if = "Option::is_none")]
@@ -198,6 +207,7 @@ impl Row {
             patches: vec![],
             promised: vec![],
             left_out: vec![],
+            unread: vec![],
             history: None,
         }
     }
@@ -800,7 +810,7 @@ pub(crate) fn worktree(
     let mut checked = Checked::new();
     if matches!(reasons.first().map(String::as_str), None | Some("app_open")) {
         for (path, kind) in lenders {
-            let found = artifact::assess(t, &path, kind);
+            let found = artifact::assess(t, &path, kind, options.reading);
             checked.insert(path, found.map_err(|e| policy::code(&e)));
         }
         if checked.values().all(|found| matches!(found, Ok((_, None)))) {
@@ -840,8 +850,7 @@ fn examine(
     let mut sizes: BTreeMap<PathBuf, u64> = BTreeMap::new();
     let mut groups: BTreeMap<PathBuf, (Kind, Usage)> = BTreeMap::new();
     let mut stack: Vec<(PathBuf, Kind)> = vec![];
-    let (mut patches, mut promised) = (vec![], vec![]);
-    let mut left_out = vec![];
+    let mut own = Own::default();
     // What is in each install, and whether that is all.
     let mut installs: Vec<(PathBuf, Vec<Entry>, bool)> = vec![];
     let (reasons, latest, stamp, mut checked) =
@@ -850,7 +859,7 @@ fn examine(
                 installs.push((rel.into(), vec![], true));
             }
             if m.is_dir() && copies::patch(rel).is_some() {
-                promised.push(rel.to_owned());
+                own.promised.push(rel.to_owned());
             }
             if let Some(kind) = enter(&mut stack, rel, m.is_dir()) {
                 groups.insert(rel.into(), (kind, Usage::default()));
@@ -896,21 +905,21 @@ fn examine(
         true => Some(copies::Untracked::of(t)?),
         false => None,
     };
-    promised.retain(|patch| untracked.as_ref().is_some_and(|u| u.has(patch)));
-    patches.extend(promised.iter().filter_map(|rel| copies::patch(rel)));
+    own.promised
+        .retain(|patch| untracked.as_ref().is_some_and(|u| u.has(patch)));
+    let patches = own.promised.iter().filter_map(|rel| copies::patch(rel));
+    own.patches.extend(patches);
+    let mut unread = vec![];
     let installs = installs.into_iter().filter(|_| untracked.is_some());
     for (install, mut found, whole) in installs {
         let takes = untracked
             .as_ref()
             .is_some_and(|u| u.takes(&install, &mut found));
         let found = artifact::own(t, &install, &found, false);
-        if takes && (found.unsure || !whole) {
-            left_out.push(install);
-        }
-        // A guess is copied, but isn't news.
-        for own in found.own.into_iter().filter(|own| own.sure) {
-            patches.push(own.name());
-            promised.push(own.place);
+        if found.unread {
+            unread.push(install);
+        } else {
+            own.note(install, found, takes, whole);
         }
     }
     usage.latest = latest;
@@ -964,7 +973,7 @@ fn examine(
             let total = entire(&u);
             let found = match known {
                 Some(Ok(found)) => Ok(found),
-                _ => artifact::assess(t, &path, kind),
+                _ => artifact::assess(t, &path, kind, options.reading),
             };
             match found.and_then(|found| assessed(t, &path, kind, total.estimate(), found)) {
                 Ok((mut plan, Some(code))) => {
@@ -1025,11 +1034,61 @@ fn examine(
         other_bytes,
         other_folders,
         filtered,
-        patches,
-        promised,
-        left_out,
+        patches: own.patches,
+        promised: own.promised,
+        left_out: own.left_out,
+        unread,
         history: None,
     })
+}
+/// What someone has of their own in the installs of a worktree, as its row names
+/// it.
+#[derive(Default)]
+struct Own {
+    patches: Vec<PathBuf>,
+    promised: Vec<PathBuf>,
+    left_out: Vec<PathBuf>,
+}
+impl Own {
+    /// Add what was `found` in an install. A removal `takes` some of it without
+    /// a copy, and `whole` says that the look saw all of it.
+    fn note(&mut self, install: PathBuf, found: edited::Found, takes: bool, whole: bool) {
+        if takes && (found.unsure || !whole) {
+            self.left_out.push(install);
+        }
+        // A guess is copied, but isn't news.
+        for own in found.own.into_iter().filter(|own| own.sure) {
+            self.patches.push(own.name());
+            self.promised.push(own.place);
+        }
+    }
+}
+impl Row {
+    /// Read the installs that the scan left unread, so that a page can say what a
+    /// removal would delete before anyone agrees to it. The removal goes by the
+    /// same rule. Fails only when someone stops it, and then the row is as it was.
+    pub fn read_installs(&mut self) -> Result<()> {
+        let mut own = Own::default();
+        for install in &self.unread {
+            let look = || -> Result<(edited::Found, bool)> {
+                let mut found = copies::listed(&self.tree.path.join(install))?;
+                let takes = copies::Untracked::of(&self.tree)?.takes(install, &mut found);
+                Ok((artifact::own(&self.tree, install, &found, true), takes))
+            };
+            let looked = look();
+            progress::go_on()?;
+            match looked {
+                Ok((found, takes)) => own.note(install.clone(), found, takes, true),
+                // Nobody can tell what is in this one.
+                Err(_) => own.left_out.push(install.clone()),
+            }
+        }
+        self.unread.clear();
+        self.patches.append(&mut own.patches);
+        self.promised.append(&mut own.promised);
+        self.left_out.append(&mut own.left_out);
+        Ok(())
+    }
 }
 pub fn verify(t: &Tree, rel: &Path, kind: Kind, bytes: u64) -> Result<Target> {
     let (plan, review) = assess(t, rel, kind, bytes)?;
@@ -1038,13 +1097,14 @@ pub fn verify(t: &Tree, rel: &Path, kind: Kind, bytes: u64) -> Result<Target> {
     }
     Ok(plan)
 }
+/// Check a folder right before it goes, or before a page asks about it.
 pub(crate) fn assess(
     t: &Tree,
     rel: &Path,
     kind: Kind,
     bytes: u64,
 ) -> Result<(Target, Option<&'static str>)> {
-    assessed(t, rel, kind, bytes, artifact::assess(t, rel, kind)?)
+    assessed(t, rel, kind, bytes, artifact::assess(t, rel, kind, true)?)
 }
 /// The plan for a folder from what its check found.
 fn assessed(

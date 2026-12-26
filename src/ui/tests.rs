@@ -200,6 +200,7 @@ fn sample(reason: &str, owner: Owner) -> Row {
         patches: vec![],
         promised: vec![],
         left_out: vec![],
+        unread: vec![],
         history: None,
     }
 }

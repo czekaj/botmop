@@ -410,6 +410,7 @@ fn show(cli: &Cli) -> Result<()> {
         days: scope.days.unwrap_or(3),
         unattended: matches!(cli.cmd, Some(Cmd::Clean { .. })),
         downloads: scope.downloads,
+        reading: scope.downloads,
         kinds: scope.kind.clone(),
         paths: scope.path.clone(),
         carried: false,

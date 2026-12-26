@@ -8,8 +8,9 @@
 //! or to a project of the workspace, every command runs a file its package
 //! names, and nothing was written after the install ended. Each file of a
 //! package also has to be one that pnpm's store lists for it, as far as the
-//! store still can say. Its date tells whether it still is, and where that
-//! says nothing, its contents do. Botmop reads pnpm's files and never runs pnpm.
+//! store still can say. A look at many worktrees goes by its size and date, and
+//! reads it where those say nothing. Before anything goes, Botmop compares what
+//! every file holds. It reads pnpm's files and never runs pnpm.
 //!
 //! pnpm leaves the packages of earlier installs beside the ones it needs,
 //! and deletes them itself about a week later. Neither lockfile lists one,
@@ -37,6 +38,7 @@ use std::{
     fs::Metadata,
     os::unix::fs::{FileExt, MetadataExt},
     path::{Component, Path, PathBuf},
+    sync::Mutex,
 };
 
 mod index;
@@ -65,6 +67,9 @@ const TASK_RUN: u64 = 1024 * 1024;
 const PATCHES: &str = ".pnpm_patches";
 /// Someone's edits are in there, and no patch has them.
 pub(crate) const UNSAVED: &str = "pnpm_patch";
+/// A package isn't as the store lists it, and it may not have been a person who
+/// changed it. Or it's from a version of pnpm that Botmop can't check.
+pub(crate) const UNCONFIRMED: &str = "unconfirmed_packages";
 const MILLISECOND: i128 = 1_000_000;
 
 /// When the install in this `node_modules` ended. pnpm writes its record and the
@@ -90,8 +95,11 @@ enum Answer {
     /// It is as pnpm left it. If its date can't show that, `settle` still looks
     /// at its contents.
     Fine,
-    /// The store can't tell.
+    /// The store has no list of the package.
     Open,
+    /// It isn't as the store lists it. The package's own scripts, a patch or an
+    /// earlier pnpm can be why, or somebody changed it.
+    Doubt,
     /// Somebody changed or added it.
     Changed,
 }
@@ -101,6 +109,25 @@ pub(super) struct Edits<'a> {
     pub changed: BTreeSet<&'a str>,
     /// The store can't tell for these.
     pub open: BTreeSet<&'a str>,
+    /// Some files went by their dates alone.
+    pub unread: bool,
+}
+/// Whether an install's files are as pnpm left them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Files {
+    Fine,
+    /// As far as their dates say. Nobody read them.
+    Unread,
+    /// The store can't confirm all of them.
+    Open,
+}
+/// What `settle` found out.
+#[derive(Default)]
+struct Settled {
+    /// The packages with a file that isn't as pnpm left it.
+    other: Vec<(PathBuf, Answer)>,
+    /// It left out files that only reading them can settle.
+    unread: bool,
 }
 /// Where pnpm put each package itself, with `nodeLinker: hoisted`.
 pub(super) struct Hoisted {
@@ -141,6 +168,7 @@ impl Hoisted {
         around: &Path,
         packages: &'a Map<String, Value>,
         found: &[Entry],
+        reading: bool,
     ) -> Result<Edits<'a>> {
         let Self {
             home,
@@ -148,6 +176,7 @@ impl Hoisted {
             places,
         } = self;
         let mut store = Packages::new(t, PathBuf::new(), None, Lockfile::default(), installed);
+        store.reading = reading;
         let (mut names, mut answers) = (BTreeMap::new(), BTreeMap::new());
         let mut note = |name, answer: Answer| {
             let worst = answers.entry(name).or_insert(answer);
@@ -164,14 +193,18 @@ impl Hoisted {
             let place = root.join("node_modules").join(&e.relative);
             note(name, store.compare(&home, &package, &place, e));
         }
-        for (package, answer) in store.settle()? {
+        let settled = store.settle()?;
+        for (package, answer) in settled.other {
             note(names[&package], answer);
         }
-        let mut edits = Edits::default();
+        let mut edits = Edits {
+            unread: settled.unread,
+            ..Edits::default()
+        };
         for (name, answer) in answers {
             match answer {
                 Answer::Fine => continue,
-                Answer::Open => edits.open.insert(name),
+                Answer::Open | Answer::Doubt => edits.open.insert(name),
                 Answer::Changed => edits.changed.insert(name),
             };
         }
@@ -260,11 +293,17 @@ impl Install {
     /// has no answer for. It may be somebody's own. A worktree that a
     /// person removes takes the install along whatever is in it, so nothing
     /// else counts here, nor whether the project asks for the same packages.
-    pub(super) fn unconfirmed(t: &Tree, modules: &Path, found: &[Entry]) -> Result<bool> {
+    pub(super) fn confirm(
+        t: &Tree,
+        modules: &Path,
+        found: &[Entry],
+        reading: bool,
+    ) -> Result<Files> {
         let install = Self {
             workspace: modules.parent().context(UNREADABLE)?.into(),
         };
         let (mut packages, home, _) = install.read(t, &modules.join(".pnpm/lock.yaml"))?;
+        packages.reading = reading;
         for e in found.iter().filter(|e| !e.directory) {
             let (package, store) = match parts(&e.relative)[..] {
                 [".pnpm", dir, "node_modules", ..] if dir != "node_modules" => {
@@ -288,10 +327,15 @@ impl Install {
                 continue;
             }
             if packages.compare(&store, &package, &place, e) != Answer::Fine {
-                return Ok(true);
+                return Ok(Files::Open);
             }
         }
-        Ok(!packages.settle()?.is_empty())
+        let settled = packages.settle()?;
+        Ok(match settled.other.is_empty() {
+            false => Files::Open,
+            true if settled.unread => Files::Unread,
+            true => Files::Fine,
+        })
     }
     pub(super) fn check(
         &self,
@@ -300,6 +344,7 @@ impl Install {
         root: &Path,
         meta: &Value,
         m: &Manifest,
+        reading: bool,
     ) -> Result<Option<&'static str>> {
         let modules = self.modules();
         let lockfile = self.workspace.join("pnpm-lock.yaml");
@@ -312,6 +357,7 @@ impl Install {
             listed.ok().context("missing_install_record")?;
         }
         let (mut packages, home, end) = self.read(t, &lockfile)?;
+        packages.reading = reading;
         // A store in the install goes with it, so it keeps none of the files.
         let files = home.join("files").canonicalize();
         let keeps = home.is_absolute() && files.is_ok_and(|files| !files.starts_with(&modules));
@@ -319,8 +365,8 @@ impl Install {
         let mut stored = BTreeSet::new();
         // What `pnpm patch` put there, by the package it is for.
         let mut patches: BTreeMap<_, Vec<_>> = BTreeMap::new();
-        // Whether the store could answer for every file so far.
-        let mut sure = true;
+        // The worst of the answers so far.
+        let mut worst = Answer::Fine;
         // The project's own part of both lockfiles.
         let below = pkg.strip_prefix(&self.workspace)?;
         let importer = if own {
@@ -386,6 +432,8 @@ impl Install {
                     ensure!(state["lastValidatedTimestamp"].is_number(), UNREADABLE);
                     Some(false)
                 }
+                // Up to version 10.12.
+                [".pnpm-workspace-state.json"] => anyhow::bail!(UNCONFIRMED),
                 // pnpm records here the scripts it runs across the workspace,
                 // so that a run that stopped can carry on.
                 [TASK_RUNS, name] => {
@@ -403,7 +451,9 @@ impl Install {
                     let of = |p: &Path| crate::copies::patch(&Path::new("node_modules").join(p));
                     let package = above.find_map(|p| Some((p, of(p)?)));
                     let (folder, package) = package.context("unknown_package")?;
-                    patches.entry((folder, package)).or_default().push(e);
+                    let files = patches.entry((folder, package)).or_default();
+                    // Finder leaves these by itself, and a patch has none.
+                    files.extend((!finders(&e.relative)).then_some(e));
                     Some(false)
                 }
                 [".pnpm", "node_modules", ".bin", command] => {
@@ -431,11 +481,8 @@ impl Install {
             let timed = known.context("unknown_package")?;
             ensure!(!timed || e.mtime <= end, "later_writes");
             if let Some((package, store)) = inside {
-                match packages.compare(&store, &package, &place, e) {
-                    Answer::Fine => {}
-                    Answer::Open => sure = false,
-                    Answer::Changed => anyhow::bail!(CHANGED),
-                }
+                worst = packages.compare(&store, &package, &place, e).max(worst);
+                ensure!(worst != Answer::Changed, CHANGED);
                 let keeps = keeps && store == home;
                 if e.outside && keeps && packages.stored(&store, &package, &place, e) {
                     stored.insert((e.identity.dev, e.identity.ino));
@@ -446,10 +493,12 @@ impl Install {
             let saved = packages.saved(&home, &package, folder, root, &files)?;
             ensure!(saved, UNSAVED);
         }
-        for (_, answer) in packages.settle()? {
-            ensure!(answer != Answer::Changed, CHANGED);
-            sure = false;
+        for (_, answer) in packages.settle()?.other {
+            worst = answer.max(worst);
         }
+        ensure!(worst != Answer::Changed, CHANGED);
+        // Nobody is there to say whose work it is.
+        ensure!(worst != Answer::Doubt, UNCONFIRMED);
         // Any other file with a name elsewhere, wherever it is in the install.
         // A package's script can give one of the store's files another name,
         // as esbuild's does with its program.
@@ -460,13 +509,17 @@ impl Install {
                 if package { SHARED } else { "unsafe_entry" }
             );
         }
-        Ok(match sure {
-            false => Some(UNSURE),
-            true => (!stored.is_empty()).then_some(STORED),
+        Ok(match worst {
+            Answer::Fine => (!stored.is_empty()).then_some(STORED),
+            _ => Some(UNSURE),
         })
     }
 }
 
+/// A file that Finder leaves in each folder it shows.
+fn finders(rel: &Path) -> bool {
+    rel.ends_with(".DS_Store")
+}
 /// A store's folder for one version of its layout, such as `v11`.
 fn numbered(name: &str) -> bool {
     name.strip_prefix('v')
@@ -614,7 +667,7 @@ struct Package {
     listed: bool,
 }
 
-/// A file with the size that the store lists, and a date that says nothing.
+/// A file with the size that the store lists, for `settle` to read.
 struct Doubt {
     place: PathBuf,
     size: u64,
@@ -629,7 +682,7 @@ struct Doubt {
 #[derive(Default)]
 struct Doubts {
     files: Vec<Doubt>,
-    /// Others of its files have their dates from the store.
+    /// Others of its files have their dates from the store, so nobody read those.
     apart: bool,
 }
 
@@ -655,6 +708,9 @@ struct Packages<'a> {
     listings: BTreeMap<PathBuf, Option<Listing>>,
     /// The files to `settle`, by the package's folder.
     doubts: BTreeMap<PathBuf, Doubts>,
+    /// Whether to read every file, also where its date says enough for a quick
+    /// look.
+    reading: bool,
 }
 impl<'a> Packages<'a> {
     fn new(
@@ -675,6 +731,7 @@ impl<'a> Packages<'a> {
             indexes: BTreeMap::new(),
             listings: BTreeMap::new(),
             doubts: BTreeMap::new(),
+            reading: false,
         }
     }
     /// The package in one folder of the store, such as
@@ -840,9 +897,8 @@ impl<'a> Packages<'a> {
     }
     /// Check a package's file or link against what the store lists for the
     /// package. One that isn't listed, or not with this size, is somebody's own.
-    /// So is one with other contents. Reading every file would take far longer
-    /// than the rest of the check, so only the ones whose dates say nothing are
-    /// read, once `settle` has all of them.
+    /// So is one with other contents, which `settle` reads once it has all of
+    /// them. A quick look leaves out the ones whose dates say enough.
     ///
     /// The store can't always say. Then the file goes by its place and time,
     /// and the person who chooses the install gets to know.
@@ -862,7 +918,7 @@ impl<'a> Packages<'a> {
         // when pnpm didn't record it.
         let patched = package_name(&package.id).is_some_and(|n| self.installed.patches(n));
         let otherwise = match listing.unrecorded || patched && !listing.recorded {
-            true => Answer::Open,
+            true => Answer::Doubt,
             false => Answer::Changed,
         };
         let rel = place.strip_prefix(&package.at).unwrap_or(place);
@@ -872,7 +928,7 @@ impl<'a> Packages<'a> {
         let known = listing.holds(name, e.size, same(&package.at, place));
         if !known.is_empty() {
             let doubts = self.doubts.entry(package.at.clone()).or_default();
-            if dated(store, &known, e) {
+            if !self.reading && dated(store, &known, e) {
                 doubts.apart = true;
             } else {
                 doubts.files.push(Doubt {
@@ -886,72 +942,67 @@ impl<'a> Packages<'a> {
             return Answer::Fine;
         }
         // pnpm adds the commands of the packages that this one needs.
-        let command = || {
-            let folder = rel.parent();
-            folder.is_some_and(|dir| dir.ends_with("node_modules/.bin")) && shim(place).is_some()
-        };
+        let folder = rel.parent();
+        if folder.is_some_and(|dir| dir.ends_with("node_modules/.bin")) {
+            if shim(place).is_some() {
+                return Answer::Fine;
+            }
+            if older(place) {
+                return Answer::Doubt;
+            }
+        }
         // Versions before 12 take a Windows line ending off the first line of
         // a command. The store still has it as it was.
         let shorter = || {
             let mut files = listing.hashes(name).flat_map(|hash| by_hash(store, hash));
             script(place) && files.any(|from| shortened(&from, place, e.size))
         };
-        match command() || shorter() {
+        match shorter() {
             true => Answer::Fine,
             false => otherwise,
         }
     }
-    /// Read the files whose dates say nothing about them. Returns the packages
-    /// with one that isn't as pnpm left it.
+    /// Compare what the files hold with what the store lists for them. One that
+    /// can't be read isn't confirmed.
     ///
     /// Where pnpm copies its files, as on some Linux computers, each has the
     /// date of the install. Nobody changes as many packages as such an install
-    /// writes at once, so a package that came whole and with many others is fine
-    /// as it is.
-    fn settle(&mut self) -> Result<Vec<(PathBuf, Answer)>> {
+    /// writes at once, so a quick look takes a package that came whole and with
+    /// many others as it is. It says that it left files `unread`, and nothing may
+    /// go before a look that reads them all.
+    fn settle(&mut self) -> Result<Settled> {
         let all = std::mem::take(&mut self.doubts);
-        let mut dates: Vec<_> = all
+        let mut doubts: Vec<_> = all.iter().collect();
+        let mut unread = false;
+        if !self.reading {
+            let whole = whole(&all);
+            doubts.retain(|(package, _)| !whole.contains(package.as_path()));
+            unread = !whole.is_empty() || all.values().any(|doubts| doubts.apart);
+        }
+        let files = doubts
             .iter()
-            .flat_map(|(package, doubts)| doubts.files.iter().map(move |d| (d.at, package)))
-            .collect();
-        dates.sort_unstable();
-        // From when to when pnpm wrote without a pause, and how many packages.
-        let mut runs = vec![];
-        for run in dates.chunk_by(|a, b| b.0 - a.0 < npm::PAUSE) {
-            let packages: BTreeSet<_> = run.iter().map(|(_, package)| package).collect();
-            runs.push((run[0].0..=run[run.len() - 1].0, packages.len()));
-        }
-        let whole = |doubts: &Doubts| {
-            let at = |(run, packages): &&(std::ops::RangeInclusive<i128>, usize)| {
-                *packages > edited::MANY && doubts.files.iter().all(|d| run.contains(&d.at))
+            .flat_map(|(at, doubts)| doubts.files.iter().map(move |d| (at.as_path(), d)));
+        let files: Vec<_> = files.collect();
+        let mut other = BTreeMap::new();
+        for ((at, d), hash) in files.iter().zip(read(&files)?) {
+            let twins = |hash: &str| {
+                let name = d.place.strip_prefix(at).ok()?.to_str()?;
+                let listing = self.listings.get(*at)?.as_ref()?;
+                let mut twins = listing.others(name, d.size, same(at, &d.place)).into_iter();
+                Some(twins.any(|c| c.hash == hash))
             };
-            !doubts.apart && runs.iter().find(at).is_some()
-        };
-        let mut found = vec![];
-        for (at, doubts) in &all {
-            if whole(doubts) {
-                continue;
-            }
-            let mut worst = Answer::Fine;
-            for d in &doubts.files {
-                let hash = sha512(&d.place)?;
-                let listing = self.listings.get(at).and_then(Option::as_ref);
-                let twins = || {
-                    let name = d.place.strip_prefix(at).ok()?.to_str()?;
-                    let same = same(at, &d.place);
-                    Some(listing?.others(name, d.size, same))
-                };
-                let fine = d.hashes.contains(&hash)
-                    || (twins().into_iter().flatten()).any(|c| c.hash == hash);
-                if !fine {
-                    worst = worst.max(d.otherwise);
-                }
-            }
-            if worst != Answer::Fine {
-                found.push((at.clone(), worst));
-            }
+            let answer = match hash {
+                None => Answer::Doubt,
+                Some(hash) if d.hashes.contains(&hash) || twins(&hash) == Some(true) => continue,
+                Some(_) => d.otherwise,
+            };
+            let worst = other.entry(at.to_path_buf()).or_insert(answer);
+            *worst = answer.max(*worst);
         }
-        Ok(found)
+        Ok(Settled {
+            other: other.into_iter().collect(),
+            unread,
+        })
     }
     /// Whether someone saved the patch that they made in this `folder` of
     /// `.pnpm_patches`, or never changed anything in it. pnpm records what each
@@ -979,6 +1030,9 @@ impl<'a> Packages<'a> {
         let Some(mut versions) = index.and_then(|i| i.versions(from, id, &patches)) else {
             return Ok(false);
         };
+        for all in &mut versions {
+            all.retain(|name, _| !finders(Path::new(name)));
+        }
         let sizes: Option<BTreeMap<_, _>> = files
             .iter()
             .map(|e| Some((e.relative.strip_prefix(folder).ok()?.to_str()?, e.size)))
@@ -995,6 +1049,7 @@ impl<'a> Packages<'a> {
             if versions.is_empty() {
                 break;
             }
+            progress::expect(sizes[name]);
             let hash = sha512(&root.join(folder).join(name))?;
             versions.retain(|all| all[*name].hash == hash);
         }
@@ -1034,9 +1089,11 @@ impl<'a> Packages<'a> {
     /// is in the packages.
     fn command(&mut self, home: &Path, shim: &Path, command: &str) -> Result<bool> {
         const UNSAFE: &str = "unsafe_entry";
-        let (file, old) = self::shim(shim).context(UNSAFE)?;
+        let Some((file, old)) = self::shim(shim) else {
+            anyhow::bail!(if older(shim) { UNCONFIRMED } else { UNSAFE });
+        };
         self.open(home);
-        ensure!(!old || self.indexes[home].is_some(), UNSAFE);
+        ensure!(!old || self.indexes[home].is_some(), UNCONFIRMED);
         let package = self.folder(&file, false)?;
         ensure!(package.listed, "lock_mismatch");
         let folder = package.at;
@@ -1073,6 +1130,12 @@ fn shim(place: &Path) -> Option<(PathBuf, bool)> {
     let old = OldShim::read(&text)?;
     let file = behind(&find(old.file)?);
     old.runs(&file).then_some((file, true))
+}
+/// Whether this begins like a command from pnpm. Versions such as 10.8 go on in
+/// other words than `OLD_SHIM`.
+fn older(place: &Path) -> bool {
+    let text = disk::read(place, 64 * 1024).unwrap_or_default();
+    text.starts_with(b"#!/bin/sh\nbasedir=$(dirname ")
 }
 /// The same file by the folder that its package is in. pnpm 10 names it by the link
 /// to that folder beside the command.
@@ -1194,10 +1257,69 @@ fn dated(store: &Path, known: &[Contents], e: &Entry) -> bool {
         })
     })
 }
+/// The packages that came whole and with many others, by the dates of their files.
+fn whole(all: &BTreeMap<PathBuf, Doubts>) -> BTreeSet<&Path> {
+    let mut dates: Vec<_> = all
+        .iter()
+        .flat_map(|(package, doubts)| doubts.files.iter().map(move |d| (d.at, package)))
+        .collect();
+    dates.sort_unstable();
+    // From when to when pnpm wrote without a pause, and how many packages.
+    let mut runs = vec![];
+    for run in dates.chunk_by(|a, b| b.0 - a.0 < npm::PAUSE) {
+        let packages: BTreeSet<_> = run.iter().map(|(_, package)| package).collect();
+        runs.push((run[0].0..=run[run.len() - 1].0, packages.len()));
+    }
+    let whole = |doubts: &Doubts| {
+        let at = |(run, packages): &&(std::ops::RangeInclusive<i128>, usize)| {
+            *packages > edited::MANY && doubts.files.iter().all(|d| run.contains(&d.at))
+        };
+        !doubts.apart && runs.iter().find(at).is_some()
+    };
+    let all = all.iter().filter(|(_, doubts)| whole(doubts));
+    all.map(|(package, _)| package.as_path()).collect()
+}
+/// The hash of what each of these files holds, or nothing for one that can't be
+/// read. Several are read at a time. Fails only when someone stops it.
+fn read(files: &[(&Path, &Doubt)]) -> Result<Vec<Option<String>>> {
+    const PART: usize = 32;
+    progress::expect(files.iter().map(|(_, d)| d.size).sum());
+    let mut hashes = vec![None; files.len()];
+    let readers = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let readers = readers.min(8).min(files.len().div_ceil(PART));
+    let parts = Mutex::new(files.chunks(PART).zip(hashes.chunks_mut(PART)));
+    let shown = progress::share();
+    let read = || -> Result<()> {
+        loop {
+            let part = parts.lock().expect("a reader panicked").next();
+            let Some((files, hashes)) = part else {
+                return Ok(());
+            };
+            for ((_, d), hash) in files.iter().zip(hashes) {
+                *hash = sha512(&d.place).ok();
+                progress::go_on()?;
+            }
+        }
+    };
+    std::thread::scope(|scope| {
+        let start = |_| {
+            scope.spawn(|| {
+                let _shown = shown.show();
+                read()
+            })
+        };
+        let all: Vec<_> = (1..readers).map(start).collect();
+        let here = read();
+        let done = all
+            .into_iter()
+            .map(|t| t.join().expect("a reader panicked"));
+        done.fold(here, Result::and)
+    })?;
+    Ok(hashes)
+}
 fn sha512(place: &Path) -> Result<String> {
     let file = disk::regular_file(place)?;
     let m = file.metadata()?;
-    progress::expect(m.len());
     let mut hash = Sha512::new();
     disk::read_through(file, &m, &mut |part| hash.update(part))?;
     Ok(crate::hex(&hash.finalize()))

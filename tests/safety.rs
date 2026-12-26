@@ -282,6 +282,35 @@ impl Fixture {
         self.store_moved(&own, &home);
         home
     }
+    /// Have pnpm's list say that a package has an install script, as that of
+    /// esbuild does. pnpm runs one only in a project that allows it, and then it
+    /// notes what the script changed.
+    fn scripted(&self, package: &str) {
+        let index = self.tree.path.join("node_modules/.pnpm-store/v11/index.db");
+        if index.exists() {
+            // The second of the row's values, which come after their names.
+            let values = |script: u8| [b"\xa6sha512".as_slice(), &[script]].concat();
+            let (no, yes) = (values(0xc2), values(0xc3));
+            let index = rusqlite::Connection::open(index).unwrap();
+            let key = format!("%\t{package}");
+            let find = "SELECT data FROM package_index WHERE key LIKE ?1";
+            let mut row: Vec<u8> = index.query_row(find, [&key], |row| row.get(0)).unwrap();
+            let at = row.windows(no.len()).position(|part| part == no).unwrap();
+            row.splice(at..at + no.len(), yes);
+            let write = "UPDATE package_index SET data = ?2 WHERE key LIKE ?1";
+            index.execute(write, (&key, row)).unwrap();
+            return;
+        }
+        let store = self.tree.repo.with_file_name("both");
+        let end = format!("-{package}.json");
+        let files = walkdir::WalkDir::new(store.join("pnpm-ten-store/v10/index")).into_iter();
+        let mut files = files.map(|e| e.unwrap().into_path());
+        let list = files.find(|p| p.to_str().unwrap().ends_with(&end)).unwrap();
+        let text = fs::read_to_string(&list).unwrap();
+        let other = text.replace("\"requiresBuild\":false", "\"requiresBuild\":true");
+        assert_ne!(text, other);
+        fs::write(&list, other).unwrap();
+    }
     /// Keep timestamps, because some checks compare them.
     fn copy(&self, from: &Path, rel: &Path) {
         let parent = self.tree.path.join(rel).parent().unwrap().to_owned();
@@ -360,7 +389,14 @@ impl Fixture {
         assert!(!self.tree.path.join(path).exists());
     }
     fn review(&self) -> Option<maintenance::Checkout> {
-        maintenance::Checkout::review(&self.inspect(), &self.tree.history().ok()??, 3)
+        maintenance::Checkout::review(&self.page(), &self.tree.history().ok()??, 3)
+    }
+    /// What the page that asks to confirm a removal goes by. It reads the installs
+    /// that the scan took by their dates.
+    fn page(&self) -> inventory::Row {
+        let mut row = self.inspect();
+        row.read_installs().unwrap();
+        row
     }
     fn inspect(&self) -> inventory::Row {
         inventory::inspect(
@@ -379,6 +415,7 @@ impl Fixture {
         let options = Options {
             at: self.now,
             downloads: true,
+            reading: true,
             ..Default::default()
         };
         inventory::inspect(&self.tree, &options, &self.j.data, &Activity::default()).unwrap()
@@ -2142,7 +2179,7 @@ fn there_and_back_warned(f: &mut Fixture) -> (maintenance::Back, bool) {
     f.tree = f.tree.refresh().unwrap();
     let base = ["update-ref", "refs/remotes/origin/main", "agent/fix"];
     git(&f.tree.repo, &base);
-    let warned = !f.inspect().left_out.is_empty();
+    let warned = !f.page().left_out.is_empty();
     let plan = f.review().unwrap();
     let id = maintenance::remove_checkout(&mut f.j, plan, &Idle, f.now).unwrap();
     assert!(disk::vacant(&f.tree.path));
@@ -2370,7 +2407,7 @@ fn a_removal_by_hand_stops_when_the_page_did_not_warn_of_what_it_finds() {
         assert!(f.j.data.receipts.is_empty());
         assert!(copies::load(&f.j.dir, "R000001").unwrap().is_none());
         // The page warns the next time, and then the worktree can go.
-        assert!(f.inspect().patches.is_empty());
+        assert!(f.page().patches.is_empty());
         let back = there_and_back(&mut f);
         warned.insert(0, "node_modules".into());
         assert!(
@@ -2412,7 +2449,7 @@ fn a_removal_by_hand_brings_back_an_electron_that_someone_changed() {
         };
         change(&f);
         let named: &[PathBuf] = if changed { &["electron".into()] } else { &[] };
-        assert_eq!(f.inspect().patches, named, "{case}");
+        assert_eq!(f.page().patches, named, "{case}");
         let read = |f: &Fixture, name: &str| fs::read(f.tree.path.join(APP).join(name)).ok();
         let before = [read(&f, "Info.plist"), read(&f, FFMPEG)];
         let back = there_and_back(&mut f);
@@ -2505,7 +2542,7 @@ fn electron_is_compared_with_its_download_wherever_it_is() {
                 assert_eq!(f.install_reason("node_modules"), reason, "{case}");
             }
             let named: &[PathBuf] = if changed { &["electron".into()] } else { &[] };
-            assert_eq!(f.inspect().patches, named, "{case}");
+            assert_eq!(f.page().patches, named, "{case}");
             let back = there_and_back(&mut f);
             assert!(back.unsure.is_empty(), "{case}");
             let packages: &[PathBuf] = if changed { &[place.into()] } else { &[] };
@@ -2661,7 +2698,7 @@ fn a_removal_by_hand_brings_back_what_someone_changed_in_an_npm_install() {
         };
         change(&f);
         let named: Vec<_> = named.iter().map(PathBuf::from).collect();
-        assert_eq!(f.inspect().patches, named, "{case}");
+        assert_eq!(f.page().patches, named, "{case}");
         let modules = f.tree.path.join("node_modules");
         let read = || {
             (
@@ -2735,7 +2772,7 @@ fn a_removal_by_hand_looks_at_each_install_of_a_workspace() {
             f.put(&format!("{web}/{late}"), "{ }");
         }
         let named: Vec<_> = named.split_terminator(' ').map(PathBuf::from).collect();
-        assert_eq!(f.inspect().patches, named, "{case} {late}");
+        assert_eq!(f.page().patches, named, "{case} {late}");
         let back = there_and_back(&mut f);
         assert!(f.tree.path.join(sample).exists());
         assert_eq!(f.tree.path.join(web).exists(), !late.is_empty(), "{case}");
@@ -2800,7 +2837,7 @@ fn a_pnpm_patch_comes_back_with_a_removed_worktree() {
     assert_eq!(f.install_reason("node_modules"), "unknown_package");
 
     // The page that asks names each package.
-    let mut patches = f.inspect().patches;
+    let mut patches = f.page().patches;
     patches.sort();
     let named = [
         "@vue/shared@3.5.22",
@@ -2890,10 +2927,10 @@ fn a_package_that_someone_changed_in_a_bun_or_yarn_install_comes_back() {
             return;
         };
         // Nobody changed anything yet, so nothing would be lost.
-        assert!(f.inspect().patches.is_empty());
+        assert!(f.page().patches.is_empty());
         let file = format!("{folder}/index.js");
         edit(&f, &file);
-        assert_eq!(f.inspect().patches, [PathBuf::from("is-odd")]);
+        assert_eq!(f.page().patches, [PathBuf::from("is-odd")]);
         let edited = fs::read_to_string(f.tree.path.join(&file)).unwrap();
 
         let base = ["update-ref", "refs/remotes/origin/main", "agent/fix"];
@@ -2944,7 +2981,7 @@ fn an_edit_right_after_bun_patch_comes_back_too() {
             file.unwrap().set_modified(*date.as_ref().unwrap()).unwrap();
         }
         let named: &[PathBuf] = if own { &["is-odd".into()] } else { &[] };
-        assert_eq!(f.inspect().patches, named, "{case}");
+        assert_eq!(f.page().patches, named, "{case}");
         let before = fs::read(f.tree.path.join(index)).unwrap();
         there_and_back(&mut f);
         let after = fs::read(f.tree.path.join(index)).ok();
@@ -3069,13 +3106,13 @@ fn a_removal_by_hand_looks_at_an_install_inside_a_build_folder() {
         age(&f.put(&format!("dist/node_modules/vue/{file}"), "{}"));
     }
     f.put("dist/node_modules/vue/index.js", "mine");
-    assert_eq!(f.inspect().patches, [PathBuf::from("vue")]);
+    assert_eq!(f.page().patches, [PathBuf::from("vue")]);
     let back = there_and_back(&mut f);
     assert_eq!(back.packages, [PathBuf::from("dist/node_modules/vue")]);
     // Nothing says what is in this one, and the page knows that too.
     let mut f = Fixture::new();
     f.put("dist/node_modules/vue/index.js", "mine");
-    assert!(f.inspect().patches.is_empty());
+    assert!(f.page().patches.is_empty());
     let back = there_and_back(&mut f);
     assert_eq!(back.unsure, [PathBuf::from("dist/node_modules")]);
 }
@@ -3103,7 +3140,7 @@ fn a_late_file_in_a_bun_package_with_a_script_is_copied_without_a_word() {
     for late in ["built/out.node", "@me/fixed/index.js", "electron/dist/app"] {
         f.put(&format!("node_modules/{late}"), "late");
     }
-    assert_eq!(f.inspect().patches, [PathBuf::from("@me/fixed")]);
+    assert_eq!(f.page().patches, [PathBuf::from("@me/fixed")]);
     let base = ["update-ref", "refs/remotes/origin/main", "agent/fix"];
     git(&f.tree.repo, &base);
     let plan = f.review().unwrap();
@@ -3134,7 +3171,7 @@ fn a_package_that_the_lockfile_does_not_have_comes_back() {
         ] {
             age(&f.put(&format!("node_modules/{name}/package.json"), "{}"));
         }
-        assert_eq!(f.inspect().patches, [PathBuf::from("odd")], "{lock}");
+        assert_eq!(f.page().patches, [PathBuf::from("odd")], "{lock}");
         there_and_back(&mut f);
         let back = |name: &str| f.tree.path.join("node_modules").join(name).exists();
         assert!(back("odd/package.json") && !back("is-odd") && !back("alias"));
@@ -3188,7 +3225,7 @@ fn a_removal_by_hand_warns_when_it_cannot_read_the_lockfile() {
     // This is more than Botmop reads.
     let lock = fs::File::create(f.tree.path.join("bun.lock")).unwrap();
     lock.set_len(65 * 1024 * 1024).unwrap();
-    assert!(f.inspect().patches.is_empty());
+    assert!(f.page().patches.is_empty());
     let back = there_and_back(&mut f);
     assert_eq!(back.unsure, [PathBuf::from("node_modules")]);
 }
@@ -3257,7 +3294,7 @@ fn a_removal_by_hand_looks_at_an_install_that_git_has_a_part_of() {
     }
     let folder = f.tree.path.join("node_modules/mine");
     std::os::unix::fs::symlink("../ours", folder.join("node_modules")).unwrap();
-    assert_eq!(f.inspect().patches, [PathBuf::from("mine")]);
+    assert_eq!(f.page().patches, [PathBuf::from("mine")]);
     let back = there_and_back(&mut f);
     assert!(back.unsure.is_empty());
     assert!(mine.iter().all(|file| folder.join(file).is_file()));
@@ -3279,7 +3316,7 @@ fn a_removal_by_hand_looks_at_an_install_that_git_has_a_part_of() {
             age(&f.put(own, "mine"));
         }
         let named: Vec<_> = named.iter().map(PathBuf::from).collect();
-        assert_eq!(f.inspect().patches, named, "{own}");
+        assert_eq!(f.page().patches, named, "{own}");
         let back = there_and_back(&mut f);
         assert_eq!(!back.unsure.is_empty(), unsure, "{own}");
         assert!(f.tree.path.join(OURS).exists());
@@ -3337,7 +3374,7 @@ fn an_install_that_differs_as_a_whole_is_not_copied() {
             f.put("node_modules/stub/index.js", "mine");
             named = vec![PathBuf::from("p7"), "stub".into()];
         }
-        assert_eq!(f.inspect().patches, named, "{case}");
+        assert_eq!(f.page().patches, named, "{case}");
         let back = there_and_back(&mut f);
         let modules = Path::new("node_modules");
         let places: Vec<_> = named.iter().map(|name| modules.join(name)).collect();
@@ -3405,10 +3442,17 @@ fn installed_later(f: &Fixture) {
 }
 /// What someone can do in a package, all before the last install.
 type Edit = (&'static str, fn(&Path));
-const EDITS: [Edit; 4] = [
+const EDITS: [Edit; 5] = [
     ("a letter", |package| same_size(package, 60)),
     ("a letter, with an old date", |package| {
         same_size(package, -9_000_000)
+    }),
+    ("a letter, with the date it had", |package| {
+        let file = package.join("index.js");
+        let had = file.metadata().unwrap().modified().unwrap();
+        same_size(package, 0);
+        let file = fs::File::options().write(true).open(file).unwrap();
+        file.set_modified(had).unwrap();
     }),
     ("a line", |package| {
         let file = package.join("index.js");
@@ -3434,7 +3478,7 @@ fn an_edit_in_a_pnpm_10_install_keeps_it_and_a_removal_by_hand_warns() {
             let mut outputs = f.downloads().outputs.into_iter();
             let one = outputs.find(|o| o.path == Path::new("node_modules"));
             let one = one.unwrap();
-            let warned = !f.inspect().left_out.is_empty();
+            let warned = !f.page().left_out.is_empty();
             (one.reason, one.target.and_then(|t| t.note), warned)
         };
         let Some(mut f) = Fixture::smaller("pnpm-ten", sharing) else {
@@ -3460,7 +3504,144 @@ fn an_edit_in_a_pnpm_10_install_keeps_it_and_a_removal_by_hand_warns() {
         // Without the lists, nothing says so.
         let f = Fixture::smaller("pnpm-ten", sharing).unwrap();
         f.store_moved(Path::new("pnpm-ten-store"), Path::new("gone"));
-        assert_eq!(found(&f), ("unsafe_entry".to_string(), None, true));
+        assert_eq!(found(&f), ("unconfirmed_packages".to_string(), None, true));
+    }
+}
+/// Where pnpm copies its files, or another tool copies the whole folder, every
+/// file has a date from that moment. A scan takes them as they are. The page that
+/// asks, the removal and automatic cleanup read them first.
+#[test]
+fn an_edit_from_the_moment_of_a_large_copy_shows_before_anything_goes() {
+    const IS_ODD: &str = "node_modules/.pnpm/is-odd@3.0.1/node_modules/is-odd";
+    for edited in [false, true] {
+        let Some(mut f) = Fixture::smaller("pnpm-ten", true) else {
+            return;
+        };
+        if edited {
+            same_size(&f.tree.path.join(IS_ODD), 0);
+        }
+        let modules = f.tree.path.join("node_modules");
+        let at = std::time::SystemTime::now() - Duration::from_secs(60);
+        for e in walkdir::WalkDir::new(modules.join(".pnpm")) {
+            let e = e.unwrap();
+            if e.file_type().is_file() {
+                // A copy has names of its own.
+                let copy = e.path().with_file_name("copy");
+                fs::copy(e.path(), &copy).unwrap();
+                fs::rename(&copy, e.path()).unwrap();
+                let file = fs::File::options().write(true).open(e.path()).unwrap();
+                file.set_modified(at).unwrap();
+            }
+        }
+        installed_later(&f);
+        let options = Options {
+            at: f.now,
+            downloads: true,
+            ..Default::default()
+        };
+        let quick = inventory::inspect(&f.tree, &options, &f.j.data, &Activity::default());
+        let quick = quick.unwrap();
+        let install = [PathBuf::from("node_modules")];
+        assert_eq!(
+            (&quick.unread[..], &quick.left_out[..]),
+            (&install[..], &[][..])
+        );
+        assert!(quick.outputs.iter().all(|o| o.reason == "ready"));
+        let history = f.tree.history().unwrap().unwrap();
+        assert!(maintenance::Checkout::review(&quick, &history, 3).is_none());
+
+        assert_eq!(f.page().left_out, &install[..usize::from(edited)]);
+        let verdict = if edited { "changed_package" } else { "ready" };
+        assert_eq!(f.install_reason("node_modules"), verdict);
+        let back = there_and_back(&mut f);
+        assert_eq!(back.unsure, &install[..usize::from(edited)]);
+    }
+}
+/// Nobody can say what is in a file that can't be read.
+#[test]
+fn a_package_file_that_cannot_be_read_warns_or_stops_a_removal() {
+    for project in ["pnpm-ten", "pnpm-hoisted"] {
+        let Some(mut f) = Fixture::smaller(project, true) else {
+            return;
+        };
+        let package = match project {
+            "pnpm-ten" => "node_modules/.pnpm/is-odd@3.0.1/node_modules/is-odd",
+            _ => "node_modules/is-odd",
+        };
+        let file = f.tree.path.join(package).join("index.js");
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o0)).unwrap();
+        let base = ["update-ref", "refs/remotes/origin/main", "agent/fix"];
+        git(&f.tree.repo, &base);
+        assert_ne!(f.install_reason("node_modules"), "ready");
+        let warned = !f.page().left_out.is_empty();
+        assert_eq!(warned, project == "pnpm-ten");
+        if !warned {
+            // The copy would have it, and that is what stops here.
+            let plan = f.review().unwrap();
+            let stopped = maintenance::remove_checkout(&mut f.j, plan, &Idle, f.now);
+            let stopped = format!("{:#}", stopped.unwrap_err());
+            assert!(stopped.starts_with("Nothing was removed"), "{stopped}");
+            assert!(file.exists() && f.j.data.receipts.is_empty());
+        }
+    }
+}
+/// The commands that versions such as 10.8 write begin in other words, and one
+/// of their own files has another name. Botmop can't check those installs, and it
+/// doesn't say that someone changed them.
+#[test]
+fn an_install_from_an_earlier_pnpm_10_stays_without_blaming_anyone() {
+    const LATER: &str = "    *CYGWIN*|*MINGW*|*MSYS*)
+        if command -v cygpath > /dev/null 2>&1; then
+            basedir=`cygpath -w \"$basedir\"`
+        fi
+    ;;
+";
+    const EARLIER: &str = "    *CYGWIN*) basedir=`cygpath -w \"$basedir\"`;;\n";
+    let commands = |f: &Fixture| {
+        for e in walkdir::WalkDir::new(f.tree.path.join("node_modules")) {
+            let e = e.unwrap();
+            let command = e.path().parent().unwrap().ends_with(".bin");
+            if command && e.file_type().is_file() {
+                let text = fs::read_to_string(e.path()).unwrap();
+                assert!(text.contains(LATER), "{text}");
+                kept_time(e.path(), &text.replace(LATER, EARLIER));
+            }
+        }
+        // This install has none of its own in a package.
+        let vue = f.tree.path.join("node_modules/vue");
+        if vue.is_dir() {
+            let start = "#!/bin/sh\nbasedir=$(dirname \"$0\")\n";
+            let command = f.put("node_modules/vue/node_modules/.bin/parser", start);
+            dated_from(&command, &vue.join("package.json"), 0);
+        }
+    };
+    let state = |f: &Fixture| {
+        let modules = f.tree.path.join("node_modules");
+        let [later, earlier] = ["-v1", ""].map(|v| format!(".pnpm-workspace-state{v}.json"));
+        fs::rename(modules.join(later), modules.join(earlier)).unwrap();
+    };
+    for (case, earlier) in [
+        ("commands", &commands as &dyn Fn(&Fixture)),
+        ("state", &state),
+    ] {
+        let Some(mut f) = Fixture::smaller("pnpm-ten", true) else {
+            return;
+        };
+        move_to_agent(&mut f);
+        earlier(&f);
+        assert_eq!(f.install_reason("node_modules"), "unconfirmed_packages");
+        finish(&mut f);
+        let provider = Local {
+            merged: f.now,
+            failed: AtomicBool::new(false),
+        };
+        let log = maintenance::run(&mut f.j, &Idle, &provider, f.now).unwrap();
+        let why = "Has packages that Botmop can't confirm with pnpm's store";
+        assert!(log.join("\n").ends_with(why), "{case}: {log:?}");
+
+        let f = Fixture::smaller("pnpm-ten-hoisted", false).unwrap();
+        earlier(&f);
+        assert!(f.page().patches.is_empty(), "{case}");
     }
 }
 /// With `nodeLinker: hoisted`, pnpm puts the packages themselves in there. Its
@@ -3488,7 +3669,7 @@ fn a_hoisted_pnpm_install_brings_back_what_someone_changed() {
                 installed_later(&f);
                 let changed = held(&place);
                 let name = place.file_name().unwrap();
-                assert_eq!(f.inspect().patches, [Path::new(name)], "{case}");
+                assert_eq!(f.page().patches, [Path::new(name)], "{case}");
                 let back = there_and_back(&mut f);
                 assert!(back.unsure.is_empty(), "{case}: {back:?}");
                 assert_eq!(back.packages, [Path::new(package)], "{case}");
@@ -3515,8 +3696,14 @@ fn a_run_takes_a_worktree_with_a_saved_pnpm_patch() {
     const PATCH: &str = "node_modules/.pnpm_patches/is-odd@3.0.1";
     const PACKAGE: &str = "node_modules/.pnpm/is-odd@3.0.1/node_modules/is-odd";
     type Change = fn(&Fixture);
-    let cases: [(&str, bool, Change); 8] = [
+    let cases: [(&str, bool, Change); 10] = [
         ("as saved", true, |_| ()),
+        ("a file that Finder left", true, |f| {
+            f.put(&format!("{PATCH}/.DS_Store"), FINDER);
+        }),
+        ("a package with a script", true, |f| {
+            f.scripted("is-number@6.0.0")
+        }),
         ("as saved, before another install", true, installed_later),
         ("nothing changed yet", true, |f| {
             let from = f.tree.path.join(PACKAGE).join("index.js");
@@ -3573,8 +3760,8 @@ fn a_run_takes_a_worktree_with_a_saved_pnpm_patch() {
             }
             assert_eq!(!f.tree.path.exists(), goes, "{project}: {case}: {log:?}");
             if !goes {
-                let why = "Has a pnpm patch that isn't saved. Save it with pnpm patch-commit";
-                assert!(log.join("\n").ends_with(why), "{log:?}");
+                let why = "Has a pnpm patch that isn't saved. Save it with pnpm patch-commit.";
+                assert!(log.join("\n").contains(why), "{log:?}");
                 assert!(f.j.data.receipts.is_empty());
                 continue;
             }
@@ -3583,37 +3770,53 @@ fn a_run_takes_a_worktree_with_a_saved_pnpm_patch() {
         }
     }
 }
-/// A letter that someone changed in a package before the last install keeps a
-/// finished worktree, with each kind of list that pnpm has.
+/// Whatever someone changed in a package before the last install keeps a finished
+/// worktree, with each kind of list that pnpm has. The package can have an install
+/// script that pnpm didn't run. Then nobody can say that the script did it.
 #[test]
-fn a_run_keeps_a_worktree_with_an_edit_of_the_same_size() {
+fn a_run_keeps_a_worktree_with_an_edit_in_a_pnpm_package() {
+    const IS_NUMBER: &str = "node_modules/.pnpm/is-number@6.0.0/node_modules/is-number";
+    let letters = EDITS
+        .into_iter()
+        .filter(|(edit, _)| edit.starts_with("a letter"));
+    let cases = letters.map(|edit| (false, edit));
+    let cases: Vec<_> = cases.chain(EDITS.map(|edit| (true, edit))).collect();
     for project in ["pnpm-patched", "pnpm-ten"] {
-        let Some(mut f) = Fixture::smaller(project, true) else {
-            return;
-        };
-        let from = f.tree.path.clone();
-        move_to_agent(&mut f);
-        if project == "pnpm-patched" {
-            f.store_moved(&from, &f.tree.path);
+        for &(script, (edit, make)) in &cases {
+            let Some(mut f) = Fixture::smaller(project, true) else {
+                return;
+            };
+            let from = f.tree.path.clone();
+            move_to_agent(&mut f);
+            if project == "pnpm-patched" {
+                f.store_moved(&from, &f.tree.path);
+            }
+            if script {
+                f.scripted("is-number@6.0.0");
+            }
+            let package = f.tree.path.join(IS_NUMBER);
+            make(&package);
+            let mine = held(&package);
+            installed_later(&f);
+            finish(&mut f);
+            let provider = Local {
+                merged: f.now,
+                failed: AtomicBool::new(false),
+            };
+            let mut log = vec![];
+            for hour in CHECKS {
+                let at = f.now + hour * HOUR;
+                log.extend(maintenance::run(&mut f.j, &Idle, &provider, at).unwrap());
+            }
+            let why = match script {
+                false => "Has a package file that was added or changed after the install",
+                true => "Has packages that Botmop can't confirm with pnpm's store",
+            };
+            let case = format!("{project}, script {script}: {edit}");
+            assert!(log.join("\n").contains(why), "{case}: {log:?}");
+            assert!(f.j.data.receipts.is_empty(), "{case}");
+            assert_eq!(held(&package), mine, "{case}");
         }
-        let package = "node_modules/.pnpm/is-number@6.0.0/node_modules/is-number";
-        let package = f.tree.path.join(package);
-        same_size(&package, 60);
-        installed_later(&f);
-        finish(&mut f);
-        let provider = Local {
-            merged: f.now,
-            failed: AtomicBool::new(false),
-        };
-        for hour in CHECKS {
-            let at = f.now + hour * HOUR;
-            let log = maintenance::run(&mut f.j, &Idle, &provider, at).unwrap();
-            let why = "Has a package file that was added or changed after the install";
-            assert!(log.join("\n").ends_with(why), "{project}: {log:?}");
-        }
-        assert!(f.j.data.receipts.is_empty());
-        let text = fs::read_to_string(package.join("index.js")).unwrap();
-        assert!(text.contains("'use STRICT'"));
     }
 }
 /// A letter with an accent can be one character or two. On a Mac, Git gives such a
@@ -3639,7 +3842,7 @@ fn a_removal_by_hand_finds_a_change_below_a_folder_with_an_accent_in_its_name() 
     for file in &mine {
         f.put(file, "mine");
     }
-    assert_eq!(f.inspect().patches, [Path::new("a")]);
+    assert_eq!(f.page().patches, [Path::new("a")]);
     let back = there_and_back(&mut f);
     assert!(back.unsure.is_empty(), "{back:?}");
     assert_eq!(back.packages, [Path::new(&modules).join("a")]);
@@ -3661,7 +3864,7 @@ fn a_patch_behind_a_link_to_another_checkout_stays_there() {
     fs::write(f.tree.repo.join(".git/info/exclude"), "node_modules\n").unwrap();
     let base = ["update-ref", "refs/remotes/origin/main", "agent/fix"];
     git(&f.tree.repo, &base);
-    assert!(f.inspect().patches.is_empty());
+    assert!(f.page().patches.is_empty());
     let plan = f.review().unwrap();
     let id = maintenance::remove_checkout(&mut f.j, plan, &Idle, f.now).unwrap();
     assert!(copies::load(&f.j.dir, &id).unwrap().is_none());
@@ -3747,7 +3950,7 @@ fn a_removal_by_hand_says_which_install_can_have_had_someones_own_file() {
         f.tree = f.tree.refresh().unwrap();
         let base = ["update-ref", "refs/remotes/origin/main", "agent/fix"];
         git(&f.tree.repo, &base);
-        assert_eq!(!f.inspect().left_out.is_empty(), own, "{case}");
+        assert_eq!(!f.page().left_out.is_empty(), own, "{case}");
         let plan = f.review().unwrap();
         let id = maintenance::remove_checkout(&mut f.j, plan, &Idle, f.now).unwrap();
         let unsure = if own { &install[..] } else { &[] };
@@ -4276,7 +4479,8 @@ fn a_file_that_the_pnpm_store_does_not_list_keeps_the_install() {
     fs::remove_file(&kept).unwrap();
     fs::hard_link(&script, &kept).unwrap();
     assert_eq!(found(), ready);
-    // A patch explains a changed file only in the package that it is for.
+    // A patch can explain a changed file only in the package that it is for. When
+    // pnpm has no record of it, nobody can tell.
     let listed = f.tree.path.join(vue).join("index.js");
     let before = fs::read_to_string(&listed).unwrap();
     kept_time(&listed, &format!("{before}// patched\n"));
@@ -4284,7 +4488,7 @@ fn a_file_that_the_pnpm_store_does_not_list_keeps_the_install() {
     let text = fs::read_to_string(&lock).unwrap();
     for (package, expected) in [
         (&*vite, changed.clone()),
-        ("vue@3.5.22", ("ready".into(), unsure)),
+        ("vue@3.5.22", ("unconfirmed_packages".into(), None)),
     ] {
         let patch = format!("\n\npatchedDependencies:\n  {package}: 01ab\n");
         kept_time(&lock, &format!("{}{patch}", text.trim_end()));

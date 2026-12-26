@@ -277,6 +277,7 @@ pub(super) fn brief(code: &str, row: &Row, report: &Report) -> String {
         "sensitive_file" => "Local data inside",
         "unsafe_entry" => "Links or odd files",
         "changed_package" => "Package changed",
+        "unconfirmed_packages" => "Unverified files",
         "not_ignored" => "Not ignored by Git",
         "tracked_output" => "Holds tracked files",
         "no_swift_package" => "No Package.swift",

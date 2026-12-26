@@ -818,8 +818,6 @@ struct Ready {
     /// What the check saw of its files, to compare with the next look.
     seen: String,
     generated: BTreeMap<PathBuf, String>,
-    /// Those of them that can hold someone's own file in a package.
-    unsure: Vec<PathBuf>,
     bytes: Option<u64>,
     size: Size,
     /// When something last used it.
@@ -833,6 +831,22 @@ fn stage_checkout(
     ctx: &Contexts<'_>,
 ) -> Result<usize> {
     j.on(None, |j| stage_this(j, t, rule, ready, ctx))
+}
+/// The look at the installs went by the dates of some packages. Check them once
+/// more and read those too, before anything moves. Returns the installs that can
+/// hold someone's own file in a package. One that does hold one stays.
+fn confirmed(t: &Tree, generated: &BTreeMap<PathBuf, String>) -> Result<Vec<PathBuf>> {
+    let mut unsure = vec![];
+    for (rel, digest) in generated {
+        if Kind::at(rel) == Some(Kind::Npm) {
+            let found = inventory::verify(t, rel, Kind::Npm, 0)?;
+            ensure!(found.digest == *digest, "merge or files changed");
+            if found.unsure() {
+                unsure.push(rel.clone());
+            }
+        }
+    }
+    Ok(unsure)
 }
 /// Read every file in full and look for the merge. Both take a while, and
 /// neither changes what the other finds. Nothing may go on before both are done.
@@ -871,7 +885,6 @@ fn stage_this(
         proof,
         seen,
         generated,
-        unsure,
         bytes,
         ..
     } = ready;
@@ -891,6 +904,7 @@ fn stage_this(
     ensure!(merged? == proof, "merge or files changed");
     let files = files?;
     ensure!(files.matches(&seen), "merge or files changed");
+    let unsure = j.apart(|_| confirmed(t, &generated))??;
     let Files {
         outline, digest, ..
     } = files;
@@ -971,9 +985,10 @@ pub struct Checkout {
 }
 impl Checkout {
     /// Freeze the files and base already displayed. Opening the confirmation
-    /// needs no second scan, even for a large batch.
+    /// needs no second scan, even for a large batch. It only reads the installs
+    /// that the scan left unread, and nobody can agree to one before that.
     pub fn review(row: &inventory::Row, history: &git::History, days: u64) -> Option<Self> {
-        if !row.finished(history) {
+        if !row.finished(history) || !row.unread.is_empty() {
             return None;
         }
         Some(Self {
@@ -1457,20 +1472,20 @@ fn removable(row: &inventory::Row) -> Result<()> {
     }
     Ok(())
 }
-/// The build and package folders here that passed their check, and the installs
-/// among them that can hold someone's own file in a package. An install that
-/// does hold one keeps the worktree, and this says so.
-fn verified(row: inventory::Row) -> Result<(BTreeMap<PathBuf, String>, Vec<PathBuf>)> {
-    use artifact::{CHANGED, electron::MISSING, pnpm::UNSAVED};
-    for reason in [CHANGED, MISSING, UNSAVED] {
+/// The build and package folders here that passed their check. An install with
+/// someone's own file in a package keeps the worktree, and this says so.
+fn verified(row: inventory::Row) -> Result<BTreeMap<PathBuf, String>> {
+    use artifact::{
+        CHANGED,
+        electron::MISSING,
+        pnpm::{UNCONFIRMED, UNSAVED},
+    };
+    for reason in [CHANGED, MISSING, UNSAVED, UNCONFIRMED] {
         ensure!(!row.outputs.iter().any(|o| o.reason == reason), reason);
     }
     let ready = row.outputs.into_iter().filter(|o| o.reason == "ready");
-    let targets: Vec<_> = ready.filter_map(|o| o.target).collect();
-    let unsure = targets.iter().filter(|t| t.unsure());
-    let unsure = unsure.map(|t| t.rel.clone()).collect();
-    let all = targets.into_iter().map(|t| (t.rel, t.digest));
-    Ok((all.collect(), unsure))
+    let targets = ready.filter_map(|o| o.target);
+    Ok(targets.map(|t| (t.rel, t.digest)).collect())
 }
 /// The line for a worktree that is in its undo hour from now on.
 fn staged(r: &Receipt) -> String {
@@ -1589,7 +1604,6 @@ fn run_rule(
                 }
             };
             let mut generated = BTreeMap::new();
-            let mut unsure = vec![];
             let mut bytes = None;
             let mut size = Size::default();
             let mut latest = 0;
@@ -1609,7 +1623,7 @@ fn run_rule(
                 }
                 bytes = Some(row.usage.estimate());
                 size = Size::from(&row.usage);
-                (generated, unsure) = verified(row)?;
+                generated = verified(row)?;
             }
             let look = |_: &State| -> Result<(String, Proof)> {
                 let digest = read_files(t, t.owner, &generated, rule, Reading::Full)?.digest;
@@ -1654,7 +1668,6 @@ fn run_rule(
                     proof,
                     seen: digest,
                     generated,
-                    unsure,
                     bytes,
                     size,
                     latest,

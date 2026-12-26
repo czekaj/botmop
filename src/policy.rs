@@ -122,7 +122,10 @@ fn explain(code: &str) -> Option<&'static str> {
         "browser_consumers" => "Browser installation has shared consumers",
         "lock_mismatch" => "Installed packages differ from the lockfile",
         "unknown_package" => "Unexpected package data",
-        "pnpm_patch" => "Has a pnpm patch that isn't saved. Save it with pnpm patch-commit",
+        "pnpm_patch" => {
+            "Has a pnpm patch that isn't saved. Save it with pnpm patch-commit. Then you can delete its folder in node_modules/.pnpm_patches"
+        }
+        "unconfirmed_packages" => "Has packages that Botmop can't confirm with pnpm's store",
         "changed_package" => "Has a package file that was added or changed after the install",
         "store_changed" => "Botmop can't confirm every file. Choose it again to clean it",
         "no_outputs" => "None of the folders Botmop cleans is here",
