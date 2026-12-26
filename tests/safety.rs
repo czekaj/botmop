@@ -3704,7 +3704,7 @@ fn a_run_takes_a_worktree_with_a_saved_pnpm_patch() {
     const PACKAGE: &str = "node_modules/.pnpm/is-odd@3.0.1/node_modules/is-odd";
     const SAVED: &str = "patches/is-odd.patch";
     type Change = fn(&Fixture);
-    let cases: [(&str, bool, Change); 13] = [
+    let cases: [(&str, bool, Change); 14] = [
         ("as saved", true, |_| ()),
         ("a patch with the line endings of Windows", true, |f| {
             let patch = f.tree.path.join(SAVED);
@@ -3731,6 +3731,10 @@ fn a_run_takes_a_worktree_with_a_saved_pnpm_patch() {
         }),
         ("another file", false, |f| {
             f.put(&format!("{PATCH}/mine.js"), "mine");
+        }),
+        ("a link", false, |f| {
+            let link = f.tree.path.join(PATCH).join("mine");
+            symlink("../../.pnpm/is-odd@3.0.1/node_modules/is-odd", link).unwrap();
         }),
         ("a file less", false, |f| {
             fs::remove_file(f.tree.path.join(PATCH).join("README.md")).unwrap();

@@ -394,6 +394,8 @@ impl Install {
                 continue;
             }
             if let Some(to) = &e.link {
+                // Packages come without links, so nobody saved this one.
+                ensure!(!own || !e.relative.starts_with(PATCHES), UNSAVED);
                 let to = land(place.parent().context("unsafe_entry")?, to);
                 let to = to.context("unsafe_entry")?;
                 // In a store kept inside the install, packages link to the
