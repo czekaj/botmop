@@ -32,7 +32,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use serde_json::{Map, Value};
-use sha2::{Digest, Sha512};
+use sha2::{Digest, Sha256, Sha512};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::Metadata,
@@ -489,8 +489,12 @@ impl Install {
                 }
             }
         }
+        let kept = match patches.is_empty() {
+            true => BTreeSet::new(),
+            false => kept(t)?,
+        };
         for ((folder, package), files) in patches {
-            let saved = packages.saved(&home, &package, folder, root, &files)?;
+            let saved = packages.saved(&home, &package, folder, root, &files, &kept)?;
             ensure!(saved, UNSAVED);
         }
         for (_, answer) in packages.settle()?.other {
@@ -516,6 +520,26 @@ impl Install {
     }
 }
 
+/// The hashes of the patches that Git tracks here, as pnpm's lockfile names them:
+/// of the text, with the line endings of Unix.
+fn kept(t: &Tree) -> Result<BTreeSet<String>> {
+    let mut files = t.files(&t.path)?;
+    files.retain(|file| file.extension().is_some_and(|kind| kind == "patch"));
+    let hash = |file: PathBuf| {
+        let mut text = disk::read(&t.path.join(file), LOCKFILE).ok()?;
+        let mut last = 0;
+        let windows = |i: usize, text: &[u8]| text[i] == b'\r' && text.get(i + 1) == Some(&b'\n');
+        for i in 0..text.len() {
+            if !windows(i, &text) {
+                text[last] = text[i];
+                last += 1;
+            }
+        }
+        text.truncate(last);
+        Some(crate::hex(&Sha256::digest(&text)))
+    };
+    Ok(files.into_iter().filter_map(hash).collect())
+}
 /// A file that Finder leaves in each folder it shows.
 fn finders(rel: &Path) -> bool {
     rel.ends_with(".DS_Store")
@@ -915,13 +939,14 @@ impl<'a> Packages<'a> {
             return Answer::Open;
         };
         // What a package's own scripts or a patch changed isn't in the list
-        // when pnpm didn't record it.
+        // when pnpm didn't record it. Python writes its files again by itself.
+        let rel = place.strip_prefix(&package.at).unwrap_or(place);
         let patched = package_name(&package.id).is_some_and(|n| self.installed.patches(n));
-        let otherwise = match listing.unrecorded || patched && !listing.recorded {
+        let made = listing.unrecorded || patched && !listing.recorded;
+        let otherwise = match made || npm::compiled(rel) {
             true => Answer::Doubt,
             false => Answer::Changed,
         };
-        let rel = place.strip_prefix(&package.at).unwrap_or(place);
         let Some(name) = rel.to_str() else {
             return otherwise;
         };
@@ -1007,7 +1032,8 @@ impl<'a> Packages<'a> {
     /// Whether someone saved the patch that they made in this `folder` of
     /// `.pnpm_patches`, or never changed anything in it. pnpm records what each
     /// patch that it applied made of a package. The lockfile that Git tracks has
-    /// to name the patch, or a new install wouldn't apply it.
+    /// to name the patch, or a new install wouldn't apply it. It names the patch
+    /// by its hash, and the file with it has to be one of those that Git `kept`.
     fn saved(
         &mut self,
         store: &Path,
@@ -1015,6 +1041,7 @@ impl<'a> Packages<'a> {
         folder: &Path,
         root: &Path,
         files: &[&Entry],
+        kept: &BTreeSet<String>,
     ) -> Result<bool> {
         let id = package.to_str().context("unknown_package")?;
         let name = package_name(id).context("unknown_package")?;
@@ -1025,7 +1052,8 @@ impl<'a> Packages<'a> {
         };
         let hashes = |lock: &Lockfile| lock.patched.get(name).cloned().unwrap_or_default();
         let (ours, theirs) = (hashes(&self.installed), hashes(&self.expected));
-        let patches = ours.intersection(&theirs).cloned().collect();
+        let patches = ours.intersection(&theirs).filter(|p| kept.contains(*p));
+        let patches = patches.cloned().collect();
         let index = self.indexes[store].as_ref();
         let Some(mut versions) = index.and_then(|i| i.versions(from, id, &patches)) else {
             return Ok(false);

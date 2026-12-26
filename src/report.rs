@@ -120,7 +120,7 @@ impl Channel {
     }
     /// Send what happened in one scheduled check. An empty report sends nothing.
     /// `partly` has the cleanups that are back in part now, unless the check
-    /// couldn't see them.
+    /// couldn't see them. A later report names the ones that didn't fit in this.
     pub fn deliver(
         &mut self,
         dir: &Path,
@@ -129,17 +129,19 @@ impl Channel {
         failure: Option<String>,
     ) -> Result<()> {
         let repeated = self.failure == failure;
-        let partly = partly.unwrap_or_else(|| self.partly.clone());
+        let mut partly = partly.unwrap_or_else(|| self.partly.clone());
         let news = failure.as_deref().filter(|_| !repeated).unwrap_or_default();
         let text = [self.unsent.as_str(), changes, news]
             .into_iter()
             .filter(|s| !s.is_empty())
             .collect::<Vec<_>>()
             .join("\n\n");
+        let all = text;
+        let text = fit(&all);
+        partly.retain(|id| told(id, &self.partly, &all, &text));
         if text.is_empty() && repeated && partly == self.partly {
             return Ok(());
         }
-        let text = fit(&text);
         let sent = if text.is_empty() {
             Ok(())
         } else {
@@ -152,6 +154,18 @@ impl Channel {
     }
 }
 
+/// Whether a report has named the cleanup: this `text` does, or an earlier one did.
+/// It can be in `all` of the news and still not fit in the text.
+fn told(id: &str, earlier: &BTreeSet<String>, all: &str, text: &str) -> bool {
+    match all.contains(&undo(id)) {
+        true => text.contains(&undo(id)),
+        false => earlier.contains(id),
+    }
+}
+/// The command that a report gives for a cleanup, which nothing else in it has.
+fn undo(id: &str) -> String {
+    format!("`botmop restore {id}`")
+}
 fn fit(text: &str) -> String {
     if text.chars().count() <= LIMIT {
         return text.into();
@@ -226,10 +240,10 @@ pub fn changes(before: &Before, told: &BTreeSet<String>, state: &State) -> Strin
             Phase::Staged => {
                 let unsure = crate::maintenance::unconfirmed(&r.unsure).map(|s| safe(&s));
                 let unsure = unsure.map_or(String::new(), |s| format!(" · {s}"));
-                staged.push(format!("{line}{unsure} · `botmop restore {}`", r.id));
+                staged.push(format!("{line}{unsure} · {}", undo(&r.id)));
             }
             _ if partly_back => {
-                partly.push(format!("{line} · `botmop restore {}`", r.id));
+                partly.push(format!("{line} · {}", undo(&r.id)));
             }
             Phase::Intent | Phase::Held | Phase::Removing => held.push(line),
             Phase::Restored => {}
@@ -320,4 +334,23 @@ fn short(text: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_worktree_that_a_long_report_leaves_out_is_for_the_next_one() {
+        let ids: Vec<_> = (1..=60).map(|n| format!("R{n:06}")).collect();
+        let lines = ids.iter().map(|id| format!("- `app` · {}", undo(id)));
+        let all = lines.collect::<Vec<_>>().join("\n");
+        let text = fit(&all);
+        let earlier = BTreeSet::from(["R000060".to_string(), "R000070".into()]);
+        let told = |id: &str| told(id, &earlier, &all, &text);
+        assert!(told("R000001") && !told("R000059"));
+        // It was left out again, so it isn't news that anyone saw.
+        assert!(!told("R000060"));
+        assert!(told("R000070") && !told("R000080"));
+    }
 }

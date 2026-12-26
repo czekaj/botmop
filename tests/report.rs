@@ -170,12 +170,20 @@ fn a_worktree_that_is_back_in_part_is_told_once() {
     let dir = s.state();
     let load = || Channel::load(&dir).unwrap().unwrap();
     let told = || load().told().clone();
-    let mut channel = load();
     assert!(told().is_empty());
     let one: BTreeSet<_> = ["R000001".to_string()].into();
-    // Nothing else is new, so this sends nothing and only takes a note.
+    // As a report that named it leaves the file.
+    let file = dir.join("webhook.json");
+    let mut saved: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    saved["partly"] = serde_json::json!(one);
+    fs::write(&file, saved.to_string()).unwrap();
+    assert_eq!(told(), one);
+    let mut channel = load();
+    // Nothing else is new, so this sends nothing.
     let mut check = |partly| channel.deliver(&dir, "", partly, None).unwrap();
-    check(Some(one.clone()));
+    // No report named the second one, so it's no news that anyone heard.
+    let two = one.iter().cloned().chain(["R000002".to_string()]);
+    check(Some(two.collect()));
     assert_eq!(told(), one);
     // A check that couldn't look says nothing about it.
     check(None);

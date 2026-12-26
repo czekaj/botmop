@@ -65,7 +65,14 @@ pub(super) fn package<'a>(packages: &'a Map<String, Value>, place: &Path) -> Opt
 /// Finder writes one when someone only looks at a folder, and Python the other
 /// when a package's script runs node-gyp.
 fn nobodys(e: &Entry) -> bool {
-    e.relative.ends_with(".DS_Store") || e.relative.extension().is_some_and(|kind| kind == "pyc")
+    finders(e) || compiled(&e.relative)
+}
+fn finders(e: &Entry) -> bool {
+    e.relative.ends_with(".DS_Store")
+}
+/// Whether Python wrote this file, from a program beside it.
+pub(super) fn compiled(rel: &Path) -> bool {
+    rel.extension().is_some_and(|kind| kind == "pyc")
 }
 /// The files beside the packages, in places that only a person makes. Tools begin
 /// the names of theirs with a dot.
@@ -95,7 +102,7 @@ pub(super) fn packaged<'a, 'e>(
     // The files of a folder come one after the other.
     let mut last: Option<(&Path, Option<&'a str>)> = None;
     found.iter().filter_map(move |e| {
-        if e.directory || nobodys(e) || electron::part(&e.relative).is_some() {
+        if e.directory || finders(e) || electron::part(&e.relative).is_some() {
             return None;
         }
         // A link can be a package itself, so only the folder says which one it's in.
@@ -122,7 +129,8 @@ fn files<'a>(packages: &'a Map<String, Value>, found: &[Entry]) -> Vec<File<'a>>
             to,
         }
     };
-    let mut files: Vec<_> = packaged(packages, found).map(file).collect();
+    let files = packaged(packages, found).filter(|(_, e)| !nobodys(e));
+    let mut files: Vec<_> = files.map(file).collect();
     files.sort_by_key(|f| f.to);
     files
 }

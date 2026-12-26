@@ -1257,7 +1257,7 @@ mod tests {
     #[test]
     fn the_lists_of_pnpm_10_say_what_later_ones_do() {
         let tmp = crate::disposable::folder().unwrap();
-        let store = tmp.path().join("v10");
+        let store = tmp.path().canonicalize().unwrap().join("v10");
         let sum = |c: char| format!("sha512-{}==", c.to_string().repeat(86));
         let hash = |c: char| hexadecimal(&sum(c)).unwrap();
         let add = |download: char, name: &str, row: &str| {

@@ -279,11 +279,11 @@ pub(crate) fn spelled(root: &Path, names: Vec<PathBuf>) -> Vec<PathBuf> {
                 let all = fs::read_dir(&folder).into_iter().flatten().flatten();
                 all.map(|e| (e.file_name(), e.ino())).collect()
             });
-            let number = || folder.join(part).symlink_metadata().ok().map(|m| m.ino());
-            let own = match all.contains_key(part) {
-                true => None,
-                false => number(),
-            };
+            if all.contains_key(part) {
+                place.push(part);
+                continue;
+            }
+            let own = folder.join(part).symlink_metadata().ok().map(|m| m.ino());
             let mut named = all.iter().filter(|(_, number)| Some(**number) == own);
             // Two names of one file say nothing about which one Git meant.
             match (named.next(), named.next()) {

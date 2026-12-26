@@ -3677,6 +3677,13 @@ fn a_hoisted_pnpm_install_brings_back_what_someone_changed() {
                 assert!(!f.tree.path.join("node_modules/nanoid").exists());
             }
         }
+        // Python writes such a file by itself, so it comes back and isn't news.
+        let mut f = Fixture::smaller(project, false).unwrap();
+        let python = f.put("node_modules/vue/x.cpython-313.pyc", "mine");
+        installed_later(&f);
+        assert!(f.page().patches.is_empty(), "{project}");
+        assert!(there_and_back(&mut f).unsure.is_empty(), "{project}");
+        assert_eq!(fs::read(&python).unwrap(), b"mine", "{project}");
         // Without the store, nobody can tell.
         let mut f = Fixture::smaller(project, false).unwrap();
         let record = f.tree.path.join("node_modules/.modules.yaml");
@@ -3695,9 +3702,16 @@ fn a_hoisted_pnpm_install_brings_back_what_someone_changed() {
 fn a_run_takes_a_worktree_with_a_saved_pnpm_patch() {
     const PATCH: &str = "node_modules/.pnpm_patches/is-odd@3.0.1";
     const PACKAGE: &str = "node_modules/.pnpm/is-odd@3.0.1/node_modules/is-odd";
+    const SAVED: &str = "patches/is-odd.patch";
     type Change = fn(&Fixture);
-    let cases: [(&str, bool, Change); 10] = [
+    let cases: [(&str, bool, Change); 13] = [
         ("as saved", true, |_| ()),
+        ("a patch with the line endings of Windows", true, |f| {
+            let patch = f.tree.path.join(SAVED);
+            let text = fs::read_to_string(&patch).unwrap();
+            fs::write(&patch, text.replace('\n', "\r\n")).unwrap();
+            git(&f.tree.path, &["commit", "-am", "Other line endings"]);
+        }),
         ("a file that Finder left", true, |f| {
             f.put(&format!("{PATCH}/.DS_Store"), FINDER);
         }),
@@ -3728,6 +3742,14 @@ fn a_run_takes_a_worktree_with_a_saved_pnpm_patch() {
             let (_, after) = rest.split_once("\n\n").unwrap();
             fs::write(&lock, format!("{before}{after}")).unwrap();
             git(&f.tree.path, &["commit", "-am", "Another lockfile"]);
+        }),
+        ("a patch that Git doesn't have", false, |f| {
+            git(&f.tree.path, &["rm", SAVED]);
+            git(&f.tree.path, &["commit", "-m", "No patch"]);
+        }),
+        ("another patch in its place", false, |f| {
+            fs::write(f.tree.path.join(SAVED), "another patch").unwrap();
+            git(&f.tree.path, &["commit", "-am", "Another patch"]);
         }),
     ];
     for project in ["pnpm-patched", "pnpm-ten"] {
@@ -4429,6 +4451,11 @@ fn a_file_that_the_pnpm_store_does_not_list_keeps_the_install() {
             assert_eq!(found(), changed, "{}", file.display());
             fs::remove_file(&file).unwrap();
         }
+        // Python writes one by itself, so nobody gets blamed for it.
+        let python = f.put(&format!("{vue}/x.cpython-313.pyc"), "mine");
+        age(&python);
+        assert_eq!(found(), ("unconfirmed_packages".into(), None));
+        fs::remove_file(&python).unwrap();
         let listed = f.tree.path.join(vue).join("index.js");
         let before = fs::read_to_string(&listed).unwrap();
         kept_time(&listed, &format!("{before}// mine\n"));
