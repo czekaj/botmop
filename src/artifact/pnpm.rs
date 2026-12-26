@@ -8,7 +8,9 @@
 //! or to a project of the workspace, every command runs a file its package
 //! names, and nothing was written after the install ended. Each file of a
 //! package also has to be one that pnpm's store lists for it, as far as the
-//! store still can say. Botmop reads pnpm's files and never runs pnpm.
+//! store still can say. A look at many worktrees goes by its size and date, and
+//! reads it where those say nothing. Before anything goes, Botmop compares what
+//! every file holds. It reads pnpm's files and never runs pnpm.
 //!
 //! pnpm leaves the packages of earlier installs beside the ones it needs,
 //! and deletes them itself about a week later. Neither lockfile lists one,
@@ -22,22 +24,25 @@
 //! computers, pnpm gives each file of its store another name in the install.
 //! Only that name goes when the install is cleaned, and the store keeps the
 //! file.
-use super::{CHANGED, caches, hex, json, leftover, npm, sample, typescript};
+use super::{CHANGED, caches, edited, hex, json, leftover, npm, sample, typescript};
 use crate::{
     disk::{self, Entry, Manifest},
     git::Tree,
+    progress,
 };
 use anyhow::{Context, Result, ensure};
-use serde_json::Value;
+use serde_json::{Map, Value};
+use sha2::{Digest, Sha256, Sha512};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::Metadata,
     os::unix::fs::{FileExt, MetadataExt},
     path::{Component, Path, PathBuf},
+    sync::Mutex,
 };
 
 mod index;
-use index::{Index, Listing};
+use index::{Contents, Listing, Store};
 
 /// A record that is missing parts, or that a pnpm Botmop doesn't know wrote.
 const UNREADABLE: &str = "old_install_record";
@@ -58,6 +63,14 @@ const SCRIPT: u64 = 64 * 1024 * 1024;
 const TASK_RUNS: &str = ".pnpm-task-run-state-v1";
 /// The most a record of one run may hold. Each script it ran takes a line.
 const TASK_RUN: u64 = 1024 * 1024;
+/// The folder where `pnpm patch` puts a package for someone to edit.
+const PATCHES: &str = ".pnpm_patches";
+/// Someone's edits are in there, and no patch has them.
+pub(crate) const UNSAVED: &str = "pnpm_patch";
+/// A package isn't as the store lists it, and it may not have been a person who
+/// changed it. Or it's from a version of pnpm that Botmop can't check.
+pub(crate) const UNCONFIRMED: &str = "unconfirmed_packages";
+const MILLISECOND: i128 = 1_000_000;
 
 /// When the install in this `node_modules` ended. pnpm writes its record and the
 /// copy of the lockfile then, and nothing else after them.
@@ -66,6 +79,139 @@ pub(super) fn end(modules: &Path) -> Result<disk::Time> {
     let end = disk::written(&written(".modules.yaml")?);
     Ok(end.max(disk::written(&written(".pnpm/lock.yaml")?)))
 }
+/// The store that an install took its packages from, also when a link leads
+/// there. Nothing when the record doesn't name one that is there.
+fn home(record: &Value) -> PathBuf {
+    let store = Path::new(record["storeDir"].as_str().unwrap_or_default());
+    let store = Some(store).filter(|p| p.is_absolute());
+    store
+        .and_then(|p| p.canonicalize().ok())
+        .unwrap_or_default()
+}
+
+/// What pnpm's store says about a file in a package.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Answer {
+    /// It is as pnpm left it. If its date can't show that, `settle` still looks
+    /// at its contents.
+    Fine,
+    /// The store has no list of the package.
+    Open,
+    /// It isn't as the store lists it. The package's own scripts, a patch or an
+    /// earlier pnpm can be why, or somebody changed it.
+    Doubt,
+    /// Somebody changed or added it.
+    Changed,
+}
+/// What the store says about the packages of an install that aren't fine.
+#[derive(Default)]
+pub(super) struct Edits<'a> {
+    pub changed: BTreeSet<&'a str>,
+    /// The store can't tell for these.
+    pub open: BTreeSet<&'a str>,
+    /// Some files went by their dates alone.
+    pub unread: bool,
+}
+/// Whether an install's files are as pnpm left them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Files {
+    Fine,
+    /// As far as their dates say. Nobody read them.
+    Unread,
+    /// The store can't confirm all of them.
+    Open,
+}
+/// What `settle` found out.
+#[derive(Default)]
+struct Settled {
+    /// The packages with a file that isn't as pnpm left it.
+    other: Vec<(PathBuf, Answer)>,
+    /// It left out files that only reading them can settle.
+    unread: bool,
+}
+/// Where pnpm put each package itself, with `nodeLinker: hoisted`.
+pub(super) struct Hoisted {
+    home: PathBuf,
+    installed: Lockfile,
+    /// The package in each folder, from the project with the lockfile.
+    places: BTreeMap<PathBuf, String>,
+}
+impl Hoisted {
+    pub(super) fn read(project: &Path) -> Result<Self> {
+        let modules = project.join("node_modules");
+        let record = json(&modules.join(".modules.yaml"))?;
+        let places = record["hoistedLocations"].as_object();
+        let mut all = BTreeMap::new();
+        for (package, places) in places.context(UNREADABLE)? {
+            // Such as `vue@3.5.22(typescript@5.9.2)`.
+            let id = package.split('(').next().unwrap_or(package);
+            for place in places.as_array().context(UNREADABLE)? {
+                all.insert(place.as_str().context(UNREADABLE)?.into(), id.into());
+            }
+        }
+        Ok(Self {
+            home: home(&record),
+            installed: Lockfile::read(&modules.join(".pnpm/lock.yaml"))?,
+            places: all,
+        })
+    }
+    /// Whether pnpm put a package in this folder.
+    pub(super) fn has(&self, folder: &Path) -> bool {
+        self.places.contains_key(folder)
+    }
+    /// The packages with a file that isn't as pnpm left it. `around` is the
+    /// folder with this `node_modules`, from the project with the lockfile.
+    pub(super) fn edits<'a>(
+        self,
+        t: &Tree,
+        project: &Path,
+        around: &Path,
+        packages: &'a Map<String, Value>,
+        found: &[Entry],
+        reading: bool,
+    ) -> Result<Edits<'a>> {
+        let Self {
+            home,
+            installed,
+            places,
+        } = self;
+        let mut store = Packages::new(t, PathBuf::new(), None, Lockfile::default(), installed);
+        store.reading = reading;
+        let (mut names, mut answers) = (BTreeMap::new(), BTreeMap::new());
+        let mut note = |name, answer: Answer| {
+            let worst = answers.entry(name).or_insert(answer);
+            *worst = answer.max(*worst);
+        };
+        let root = project.join(around);
+        for (name, e) in npm::packaged(packages, found) {
+            let package = Package {
+                at: root.join(name),
+                id: places[&around.join(name)].clone(),
+                listed: true,
+            };
+            names.insert(package.at.clone(), name);
+            let place = root.join("node_modules").join(&e.relative);
+            note(name, store.compare(&home, &package, &place, e));
+        }
+        let settled = store.settle()?;
+        for (package, answer) in settled.other {
+            note(names[&package], answer);
+        }
+        let mut edits = Edits {
+            unread: settled.unread,
+            ..Edits::default()
+        };
+        for (name, answer) in answers {
+            match answer {
+                Answer::Fine => continue,
+                Answer::Open | Answer::Doubt => edits.open.insert(name),
+                Answer::Changed => edits.changed.insert(name),
+            };
+        }
+        Ok(edits)
+    }
+}
+
 /// The pnpm install that a `node_modules` folder belongs to.
 pub(super) struct Install {
     /// The project with the lockfile, whose `node_modules` holds the packages.
@@ -109,6 +255,7 @@ impl Install {
                 [".pnpm-store", v, "files", dir] => numbered(v) && e.directory && hex(dir, 2),
                 [".pnpm-store", v, "links", .., name] => numbered(v) && named(name),
                 [".pnpm", dir, "node_modules", .., name] => dir != "node_modules" && named(name),
+                [PATCHES, _, .., name] => named(name),
                 _ => false,
             }
     }
@@ -136,33 +283,27 @@ impl Install {
         } else {
             Some(shared_store(&record, &modules, store).context(SHARED)?)
         };
-        let packages = Packages {
-            t,
-            store: modules.join(".pnpm"),
-            links,
-            expected: Lockfile::read(lockfile)?,
-            installed: Lockfile::read(&modules.join(".pnpm/lock.yaml"))?,
-            folders: BTreeMap::new(),
-            projects: BTreeMap::new(),
-            indexes: BTreeMap::new(),
-            listings: BTreeMap::new(),
-            sure: true,
-        };
-        let home = Path::new(record["storeDir"].as_str().unwrap_or_default());
-        let home = Some(home).filter(|p| p.is_absolute());
-        let home = home.and_then(|p| p.canonicalize().ok()).unwrap_or_default();
-        Ok((packages, home, end(&modules)?))
+        let expected = Lockfile::read(lockfile)?;
+        let installed = Lockfile::read(&modules.join(".pnpm/lock.yaml"))?;
+        let packages = Packages::new(t, modules.join(".pnpm"), links, expected, installed);
+        Ok((packages, home(&record), end(&modules)?))
     }
     /// Whether a package in this `node_modules` has a file that the store
-    /// can't confirm: one it doesn't list, one written after the install or
-    /// one it has no answer for. It may be somebody's own. A worktree that a
+    /// can't confirm: one it doesn't list, one with other contents or one it
+    /// has no answer for. It may be somebody's own. A worktree that a
     /// person removes takes the install along whatever is in it, so nothing
     /// else counts here, nor whether the project asks for the same packages.
-    pub(super) fn unconfirmed(t: &Tree, modules: &Path, found: &[Entry]) -> Result<bool> {
+    pub(super) fn confirm(
+        t: &Tree,
+        modules: &Path,
+        found: &[Entry],
+        reading: bool,
+    ) -> Result<Files> {
         let install = Self {
             workspace: modules.parent().context(UNREADABLE)?.into(),
         };
-        let (mut packages, home, end) = install.read(t, &modules.join(".pnpm/lock.yaml"))?;
+        let (mut packages, home, _) = install.read(t, &modules.join(".pnpm/lock.yaml"))?;
+        packages.reading = reading;
         for e in found.iter().filter(|e| !e.directory) {
             let (package, store) = match parts(&e.relative)[..] {
                 [".pnpm", dir, "node_modules", ..] if dir != "node_modules" => {
@@ -185,12 +326,16 @@ impl Install {
             if npm::linked(e, below) {
                 continue;
             }
-            let mut known = || packages.compare(&store, &package, &place, e.size).is_ok();
-            if e.link.is_some() || e.mtime > end || !known() {
-                return Ok(true);
+            if packages.compare(&store, &package, &place, e) != Answer::Fine {
+                return Ok(Files::Open);
             }
         }
-        Ok(!packages.sure)
+        let settled = packages.settle()?;
+        Ok(match settled.other.is_empty() {
+            false => Files::Open,
+            true if settled.unread => Files::Unread,
+            true => Files::Fine,
+        })
     }
     pub(super) fn check(
         &self,
@@ -199,6 +344,7 @@ impl Install {
         root: &Path,
         meta: &Value,
         m: &Manifest,
+        reading: bool,
     ) -> Result<Option<&'static str>> {
         let modules = self.modules();
         let lockfile = self.workspace.join("pnpm-lock.yaml");
@@ -211,11 +357,16 @@ impl Install {
             listed.ok().context("missing_install_record")?;
         }
         let (mut packages, home, end) = self.read(t, &lockfile)?;
+        packages.reading = reading;
         // A store in the install goes with it, so it keeps none of the files.
         let files = home.join("files").canonicalize();
         let keeps = home.is_absolute() && files.is_ok_and(|files| !files.starts_with(&modules));
         // The files that the store has as well, by their volume and number.
         let mut stored = BTreeSet::new();
+        // What `pnpm patch` put there, by the package it is for.
+        let mut patches: BTreeMap<_, Vec<_>> = BTreeMap::new();
+        // The worst of the answers so far.
+        let mut worst = Answer::Fine;
         // The project's own part of both lockfiles.
         let below = pkg.strip_prefix(&self.workspace)?;
         let importer = if own {
@@ -243,6 +394,8 @@ impl Install {
                 continue;
             }
             if let Some(to) = &e.link {
+                // Packages come without links, so nobody saved this one.
+                ensure!(!own || !e.relative.starts_with(PATCHES), UNSAVED);
                 let to = land(place.parent().context("unsafe_entry")?, to);
                 let to = to.context("unsafe_entry")?;
                 // In a store kept inside the install, packages link to the
@@ -271,7 +424,7 @@ impl Install {
             // Whether the file belongs here, and if so whether pnpm wrote it
             // before the install ended.
             let known = match parts(&e.relative).as_slice() {
-                [".bin", command] => Some(packages.command(&place, command)?),
+                [".bin", command] => Some(packages.command(&home, &place, command)?),
                 _ if !own => None,
                 [".modules.yaml"] | [".pnpm", "lock.yaml"] => Some(true),
                 // pnpm notes here each time it finds the install up to date,
@@ -281,14 +434,32 @@ impl Install {
                     ensure!(state["lastValidatedTimestamp"].is_number(), UNREADABLE);
                     Some(false)
                 }
+                // Up to version 10.12.
+                [".pnpm-workspace-state.json"] => anyhow::bail!(UNCONFIRMED),
                 // pnpm records here the scripts it runs across the workspace,
                 // so that a run that stopped can carry on.
                 [TASK_RUNS, name] => {
                     task_run(&place, name).context("unknown_package")?;
                     Some(false)
                 }
+                // pnpm leaves these in place once someone saved the patch.
+                [PATCHES, "state.json"] => {
+                    let state = json(&place).ok().context("unknown_package")?;
+                    ensure!(state.is_object(), "unknown_package");
+                    Some(false)
+                }
+                [PATCHES, ..] => {
+                    let mut above = e.relative.ancestors().skip(1);
+                    let of = |p: &Path| crate::copies::patch(&Path::new("node_modules").join(p));
+                    let package = above.find_map(|p| Some((p, of(p)?)));
+                    let (folder, package) = package.context("unknown_package")?;
+                    let files = patches.entry((folder, package)).or_default();
+                    // Finder leaves these by itself, and a patch has none.
+                    files.extend((!finders(&e.relative)).then_some(e));
+                    Some(false)
+                }
                 [".pnpm", "node_modules", ".bin", command] => {
-                    Some(packages.command(&place, command)?)
+                    Some(packages.command(&home, &place, command)?)
                 }
                 [".pnpm", dir, "node_modules", ..] if *dir != "node_modules" => {
                     let folder = packages.store.join(dir);
@@ -312,13 +483,28 @@ impl Install {
             let timed = known.context("unknown_package")?;
             ensure!(!timed || e.mtime <= end, "later_writes");
             if let Some((package, store)) = inside {
-                packages.compare(&store, &package, &place, e.size)?;
+                worst = packages.compare(&store, &package, &place, e).max(worst);
+                ensure!(worst != Answer::Changed, CHANGED);
                 let keeps = keeps && store == home;
                 if e.outside && keeps && packages.stored(&store, &package, &place, e) {
                     stored.insert((e.identity.dev, e.identity.ino));
                 }
             }
         }
+        let kept = match patches.is_empty() {
+            true => BTreeSet::new(),
+            false => kept(t)?,
+        };
+        for ((folder, package), files) in patches {
+            let saved = packages.saved(&home, &package, folder, root, &files, &kept)?;
+            ensure!(saved, UNSAVED);
+        }
+        for (_, answer) in packages.settle()?.other {
+            worst = answer.max(worst);
+        }
+        ensure!(worst != Answer::Changed, CHANGED);
+        // Nobody is there to say whose work it is.
+        ensure!(worst != Answer::Doubt, UNCONFIRMED);
         // Any other file with a name elsewhere, wherever it is in the install.
         // A package's script can give one of the store's files another name,
         // as esbuild's does with its program.
@@ -329,13 +515,37 @@ impl Install {
                 if package { SHARED } else { "unsafe_entry" }
             );
         }
-        Ok(match packages.sure {
-            false => Some(UNSURE),
-            true => (!stored.is_empty()).then_some(STORED),
+        Ok(match worst {
+            Answer::Fine => (!stored.is_empty()).then_some(STORED),
+            _ => Some(UNSURE),
         })
     }
 }
 
+/// The hashes of the patches that Git tracks here, as pnpm's lockfile names them:
+/// of the text, with the line endings of Unix.
+fn kept(t: &Tree) -> Result<BTreeSet<String>> {
+    let mut files = t.files(&t.path)?;
+    files.retain(|file| file.extension().is_some_and(|kind| kind == "patch"));
+    let hash = |file: PathBuf| {
+        let mut text = disk::read(&t.path.join(file), LOCKFILE).ok()?;
+        let mut last = 0;
+        let windows = |i: usize, text: &[u8]| text[i] == b'\r' && text.get(i + 1) == Some(&b'\n');
+        for i in 0..text.len() {
+            if !windows(i, &text) {
+                text[last] = text[i];
+                last += 1;
+            }
+        }
+        text.truncate(last);
+        Some(crate::hex(&Sha256::digest(&text)))
+    };
+    Ok(files.into_iter().filter_map(hash).collect())
+}
+/// A file that Finder leaves in each folder it shows.
+fn finders(rel: &Path) -> bool {
+    rel.ends_with(".DS_Store")
+}
 /// A store's folder for one version of its layout, such as `v11`.
 fn numbered(name: &str) -> bool {
     name.strip_prefix('v')
@@ -483,6 +693,25 @@ struct Package {
     listed: bool,
 }
 
+/// A file with the size that the store lists, for `settle` to read.
+struct Doubt {
+    place: PathBuf,
+    size: u64,
+    /// Its date, in nanoseconds.
+    at: i128,
+    /// The hash of its contents if it's fine is one of these.
+    hashes: Vec<String>,
+    /// What to say when it isn't.
+    otherwise: Answer,
+}
+/// Those of one package.
+#[derive(Default)]
+struct Doubts {
+    files: Vec<Doubt>,
+    /// Others of its files have their dates from the store, so nobody read those.
+    apart: bool,
+}
+
 /// What both lockfiles say, and what has been found to match them.
 struct Packages<'a> {
     t: &'a Tree,
@@ -500,13 +729,37 @@ struct Packages<'a> {
     /// Each folder a link leads to that may be a project of the workspace.
     projects: BTreeMap<PathBuf, bool>,
     /// The index of each store that lists some of the packages.
-    indexes: BTreeMap<PathBuf, Option<Index>>,
+    indexes: BTreeMap<PathBuf, Option<Store>>,
     /// What the store lists for each package, by the package's folder.
     listings: BTreeMap<PathBuf, Option<Listing>>,
-    /// Whether the store could answer for every file so far.
-    sure: bool,
+    /// The files to `settle`, by the package's folder.
+    doubts: BTreeMap<PathBuf, Doubts>,
+    /// Whether to read every file, also where its date says enough for a quick
+    /// look.
+    reading: bool,
 }
-impl Packages<'_> {
+impl<'a> Packages<'a> {
+    fn new(
+        t: &'a Tree,
+        store: PathBuf,
+        links: Option<PathBuf>,
+        expected: Lockfile,
+        installed: Lockfile,
+    ) -> Self {
+        Self {
+            t,
+            store,
+            links,
+            expected,
+            installed,
+            folders: BTreeMap::new(),
+            projects: BTreeMap::new(),
+            indexes: BTreeMap::new(),
+            listings: BTreeMap::new(),
+            doubts: BTreeMap::new(),
+            reading: false,
+        }
+    }
     /// The package in one folder of the store, such as
     /// `.pnpm/vue@3.5.22/node_modules/vue`, once it is the one that the
     /// folder names.
@@ -668,51 +921,169 @@ impl Packages<'_> {
         self.projects.insert(dir.into(), known);
         known
     }
-    /// Check a package's file against what the store lists for the package. A
-    /// file of another size, or one that isn't listed, is somebody's own. Its
-    /// contents aren't compared, because reading every file takes far longer
-    /// than the rest of the check.
+    /// Check a package's file or link against what the store lists for the
+    /// package. One that isn't listed, or not with this size, is somebody's own.
+    /// So is one with other contents, which `settle` reads once it has all of
+    /// them. A quick look leaves out the ones whose dates say enough.
     ///
     /// The store can't always say. Then the file goes by its place and time,
     /// and the person who chooses the install gets to know.
-    fn compare(&mut self, store: &Path, package: &Package, place: &Path, size: u64) -> Result<()> {
+    fn compare(&mut self, store: &Path, package: &Package, place: &Path, e: &Entry) -> Answer {
         if !self.listings.contains_key(&package.at) {
             let found = self.listing(store, package);
             self.listings.insert(package.at.clone(), found);
         }
+        if e.link.is_some() {
+            // Packages come without links.
+            return Answer::Changed;
+        }
+        let Some(listing) = &self.listings[&package.at] else {
+            return Answer::Open;
+        };
+        // What a package's own scripts or a patch changed isn't in the list
+        // when pnpm didn't record it. Python writes its files again by itself.
         let rel = place.strip_prefix(&package.at).unwrap_or(place);
-        let listing = self.listings[&package.at].as_ref();
-        // Two names that differ only in case are one file on most Macs.
-        let same = |name: &str| {
-            let find = |path: &Path| path.symlink_metadata().map(|m| (m.dev(), m.ino()));
-            matches!((find(&package.at.join(name)), find(place)), (Ok(a), Ok(b)) if a == b)
+        let patched = package_name(&package.id).is_some_and(|n| self.installed.patches(n));
+        let made = listing.unrecorded || patched && !listing.recorded;
+        let otherwise = match made || npm::compiled(rel) {
+            true => Answer::Doubt,
+            false => Answer::Changed,
         };
-        let known = |l: &Listing| rel.to_str().is_some_and(|rel| l.holds(rel, size, same));
-        let known = listing.is_some_and(known);
+        let Some(name) = rel.to_str() else {
+            return otherwise;
+        };
+        let known = listing.holds(name, e.size, same(&package.at, place));
+        if !known.is_empty() {
+            let doubts = self.doubts.entry(package.at.clone()).or_default();
+            if !self.reading && dated(store, &known, e) {
+                doubts.apart = true;
+            } else {
+                doubts.files.push(Doubt {
+                    place: place.into(),
+                    size: e.size,
+                    at: npm::nanoseconds(e.mtime),
+                    hashes: known.into_iter().map(|c| c.hash).collect(),
+                    otherwise,
+                });
+            }
+            return Answer::Fine;
+        }
         // pnpm adds the commands of the packages that this one needs.
-        let command = || {
-            let folder = rel.parent();
-            folder.is_some_and(|dir| dir.ends_with("node_modules/.bin")) && shim(place).is_some()
-        };
+        let folder = rel.parent();
+        if folder.is_some_and(|dir| dir.ends_with("node_modules/.bin")) {
+            if shim(place).is_some() {
+                return Answer::Fine;
+            }
+            if older(place) {
+                return Answer::Doubt;
+            }
+        }
         // Versions before 12 take a Windows line ending off the first line of
         // a command. The store still has it as it was.
         let shorter = || {
-            let mut files = listing.into_iter().flat_map(|l| {
-                let hashes = rel.to_str().into_iter().flat_map(|rel| l.hashes(rel));
-                hashes.flat_map(|hash| by_hash(store, hash))
-            });
-            script(place) && files.any(|from| shortened(&from, place, size))
+            let mut files = listing.hashes(name).flat_map(|hash| by_hash(store, hash));
+            script(place) && files.any(|from| shortened(&from, place, e.size))
         };
-        if known || listing.is_some() && command() || shorter() {
-            return Ok(());
+        match shorter() {
+            true => Answer::Fine,
+            false => otherwise,
         }
-        // What a package's own scripts or a patch changed isn't in the list
-        // when pnpm didn't record it.
-        let patched = package_name(&package.id).is_some_and(|n| self.installed.patched.contains(n));
-        let open = |l: &Listing| l.unrecorded || patched && !l.recorded;
-        ensure!(listing.is_none_or(open), CHANGED);
-        self.sure = false;
-        Ok(())
+    }
+    /// Compare what the files hold with what the store lists for them. One that
+    /// can't be read isn't confirmed.
+    ///
+    /// Where pnpm copies its files, as on some Linux computers, each has the
+    /// date of the install. Nobody changes as many packages as such an install
+    /// writes at once, so a quick look takes a package that came whole and with
+    /// many others as it is. It says that it left files `unread`, and nothing may
+    /// go before a look that reads them all.
+    fn settle(&mut self) -> Result<Settled> {
+        let all = std::mem::take(&mut self.doubts);
+        let mut doubts: Vec<_> = all.iter().collect();
+        let mut unread = false;
+        if !self.reading {
+            let whole = whole(&all);
+            doubts.retain(|(package, _)| !whole.contains(package.as_path()));
+            unread = !whole.is_empty() || all.values().any(|doubts| doubts.apart);
+        }
+        let files = doubts
+            .iter()
+            .flat_map(|(at, doubts)| doubts.files.iter().map(move |d| (at.as_path(), d)));
+        let files: Vec<_> = files.collect();
+        let mut other = BTreeMap::new();
+        for ((at, d), hash) in files.iter().zip(read(&files)?) {
+            let twins = |hash: &str| {
+                let name = d.place.strip_prefix(at).ok()?.to_str()?;
+                let listing = self.listings.get(*at)?.as_ref()?;
+                let mut twins = listing.others(name, d.size, same(at, &d.place)).into_iter();
+                Some(twins.any(|c| c.hash == hash))
+            };
+            let answer = match hash {
+                None => Answer::Doubt,
+                Some(hash) if d.hashes.contains(&hash) || twins(&hash) == Some(true) => continue,
+                Some(_) => d.otherwise,
+            };
+            let worst = other.entry(at.to_path_buf()).or_insert(answer);
+            *worst = answer.max(*worst);
+        }
+        Ok(Settled {
+            other: other.into_iter().collect(),
+            unread,
+        })
+    }
+    /// Whether someone saved the patch that they made in this `folder` of
+    /// `.pnpm_patches`, or never changed anything in it. pnpm records what each
+    /// patch that it applied made of a package. The lockfile that Git tracks has
+    /// to name the patch, or a new install wouldn't apply it. It names the patch
+    /// by its hash, and the file with it has to be one of those that Git `kept`.
+    fn saved(
+        &mut self,
+        store: &Path,
+        package: &Path,
+        folder: &Path,
+        root: &Path,
+        files: &[&Entry],
+        kept: &BTreeSet<String>,
+    ) -> Result<bool> {
+        let id = package.to_str().context("unknown_package")?;
+        let name = package_name(id).context("unknown_package")?;
+        self.open(store);
+        let from = self.expected.packages.get(id);
+        let Some(from) = from.and_then(|from| checksum(from)) else {
+            return Ok(false);
+        };
+        let hashes = |lock: &Lockfile| lock.patched.get(name).cloned().unwrap_or_default();
+        let (ours, theirs) = (hashes(&self.installed), hashes(&self.expected));
+        let patches = ours.intersection(&theirs).filter(|p| kept.contains(*p));
+        let patches = patches.cloned().collect();
+        let index = self.indexes[store].as_ref();
+        let Some(mut versions) = index.and_then(|i| i.versions(from, id, &patches)) else {
+            return Ok(false);
+        };
+        for all in &mut versions {
+            all.retain(|name, _| !finders(Path::new(name)));
+        }
+        let sizes: Option<BTreeMap<_, _>> = files
+            .iter()
+            .map(|e| Some((e.relative.strip_prefix(folder).ok()?.to_str()?, e.size)))
+            .collect();
+        let Some(sizes) = sizes else {
+            return Ok(false);
+        };
+        let sized = |all: &index::Whole| {
+            let listed = all.iter().map(|(name, c)| (name.as_str(), c.size));
+            listed.eq(sizes.iter().map(|(name, size)| (*name, *size)))
+        };
+        versions.retain(sized);
+        for name in sizes.keys() {
+            if versions.is_empty() {
+                break;
+            }
+            progress::expect(sizes[name]);
+            let hash = sha512(&root.join(folder).join(name))?;
+            versions.retain(|all| all[*name].hash == hash);
+        }
+        Ok(!versions.is_empty())
     }
     /// Whether a package's file is one that the store keeps under the hash of
     /// its contents. Deleting its name here then leaves the store's.
@@ -728,10 +1099,13 @@ impl Packages<'_> {
             m.is_ok_and(|m| m.is_file() && (m.dev(), m.ino()) == (e.identity.dev, e.identity.ino))
         })
     }
-    fn listing(&mut self, store: &Path, package: &Package) -> Option<Listing> {
+    fn open(&mut self, store: &Path) {
         if !self.indexes.contains_key(store) {
-            self.indexes.insert(store.into(), Index::open(store));
+            self.indexes.insert(store.into(), Store::open(store));
         }
+    }
+    fn listing(&mut self, store: &Path, package: &Package) -> Option<Listing> {
+        self.open(store);
         let index = self.indexes.get(store)?.as_ref()?;
         if !package.listed {
             return index.earlier(&package.id);
@@ -740,11 +1114,16 @@ impl Packages<'_> {
         index.listed(from, &package.id)
     }
     /// A command in `.bin`. pnpm writes each as a short shell script that
-    /// runs a file of a package, and names that file in its last line. The
-    /// package has to name the file for this command.
-    fn command(&mut self, shim: &Path, command: &str) -> Result<bool> {
+    /// runs a file of a package. The package has to name the file for this
+    /// command. One from before pnpm 11 counts only with a store that can say what
+    /// is in the packages.
+    fn command(&mut self, home: &Path, shim: &Path, command: &str) -> Result<bool> {
         const UNSAFE: &str = "unsafe_entry";
-        let file = self::shim(shim).context(UNSAFE)?;
+        let Some((file, old)) = self::shim(shim) else {
+            anyhow::bail!(if older(shim) { UNCONFIRMED } else { UNSAFE });
+        };
+        self.open(home);
+        ensure!(!old || self.indexes[home].is_some(), UNCONFIRMED);
         let package = self.folder(&file, false)?;
         ensure!(package.listed, "lock_mismatch");
         let folder = package.at;
@@ -763,21 +1142,217 @@ impl Packages<'_> {
 }
 
 /// The file that a command in `.bin` runs, when the command is one of the
-/// short shell scripts that pnpm writes.
-fn shim(place: &Path) -> Option<PathBuf> {
+/// short shell scripts that pnpm writes, and whether that was pnpm 10 or
+/// earlier. Later ones name the file in their last line.
+fn shim(place: &Path) -> Option<(PathBuf, bool)> {
     let text = String::from_utf8(disk::read(place, 64 * 1024).ok()?).ok()?;
     let last = text.trim_end().lines().last()?;
-    let to = Path::new(last.strip_prefix("# cmd-shim-target=")?);
-    if !text.starts_with("#!/bin/sh\n") {
-        return None;
-    }
     // A command for a package of a shared store names its file by its whole
     // path.
-    if to.is_absolute() {
-        Some(to.to_owned()).filter(|p| disk::valid_path(p))
-    } else {
-        land(place.parent()?, to)
+    let find = |to: &str| match Path::new(to) {
+        to if to.is_absolute() => Some(to.to_owned()).filter(|p| disk::valid_path(p)),
+        to => land(place.parent()?, to),
+    };
+    if let Some(to) = last.strip_prefix("# cmd-shim-target=") {
+        let file = text.starts_with("#!/bin/sh\n").then(|| find(to))??;
+        return Some((file, false));
     }
+    let old = OldShim::read(&text)?;
+    let file = behind(&find(old.file)?);
+    old.runs(&file).then_some((file, true))
+}
+/// Whether this begins like a command from pnpm. Versions such as 10.8 go on in
+/// other words than `OLD_SHIM`.
+fn older(place: &Path) -> bool {
+    let text = disk::read(place, 64 * 1024).unwrap_or_default();
+    text.starts_with(b"#!/bin/sh\nbasedir=$(dirname ")
+}
+/// The same file by the folder that its package is in. pnpm 10 names it by the link
+/// to that folder beside the command.
+fn behind(file: &Path) -> PathBuf {
+    let link = file.ancestors().skip(1).find_map(|folder| {
+        let to = edited::package(folder).then(|| disk::read_link(folder).ok())??;
+        let package = land(folder.parent()?, &to)?;
+        Some(package.join(file.strip_prefix(folder).ok()?))
+    });
+    link.unwrap_or_else(|| file.to_owned())
+}
+/// How each command of pnpm 10 and earlier begins.
+const OLD_SHIM: &str = r#"#!/bin/sh
+basedir=$(dirname "$(echo "$0" | sed -e 's,\\,/,g')")
+
+case `uname` in
+    *CYGWIN*|*MINGW*|*MSYS*)
+        if command -v cygpath > /dev/null 2>&1; then
+            basedir=`cygpath -w "$basedir"`
+        fi
+    ;;
+esac
+
+"#;
+/// A command from pnpm 10 or earlier. It has no line that names its file, so all
+/// of it has to be as pnpm writes it.
+struct OldShim<'a> {
+    /// What runs the file, with its arguments, unless it runs by itself.
+    program: Option<(&'a str, &'a str)>,
+    /// From the folder of the command, or a whole path.
+    file: &'a str,
+}
+impl<'a> OldShim<'a> {
+    fn read(text: &'a str) -> Option<Self> {
+        let mut rest = text.strip_prefix(OLD_SHIM)?;
+        const PATHS: &str = "if [ -z \"$NODE_PATH\" ]; then\n  export NODE_PATH=\"";
+        if let Some(paths) = rest.strip_prefix(PATHS) {
+            let (paths, again) = paths.split_once("\"\nelse\n  export NODE_PATH=\"")?;
+            if paths.contains(['"', '$', '`', '\\', '\n']) {
+                return None;
+            }
+            let after = again.strip_prefix(paths)?;
+            rest = after.strip_prefix(":$NODE_PATH\"\nfi\n")?;
+        }
+        let named = |file: &'a str| {
+            let file = file.strip_prefix('"')?.strip_suffix('"')?;
+            let file = file.strip_prefix("$basedir/").unwrap_or(file);
+            (!file.contains(['"', '$', '`', '\\', '\n'])).then_some(file)
+        };
+        let Some(rest) = rest.strip_prefix("if [ -x \"$basedir/") else {
+            let file = rest.strip_suffix("   \"$@\"\nexit $?\n")?;
+            return Some(Self {
+                program: None,
+                file: named(file)?,
+            });
+        };
+        // The program beside the command when there is one, or else any.
+        let (program, rest) = rest.split_once("\" ]; then\n  exec \"$basedir/")?;
+        let rest = rest.strip_prefix(program)?.strip_prefix("\" ")?;
+        let (what, rest) = rest.split_once(" \"$@\"\nelse\n  exec ")?;
+        let again = rest.strip_prefix(program)?.strip_prefix(' ')?;
+        if again.strip_prefix(what)? != " \"$@\"\nfi\n" {
+            return None;
+        }
+        let at = what.strip_suffix('"')?.rfind('"')?;
+        let arguments = what[..at].strip_suffix(' ')?;
+        Some(Self {
+            program: Some((program, arguments)),
+            file: named(&what[at..])?,
+        })
+    }
+    /// Whether the file asks for this program and these arguments in its first
+    /// line, as pnpm took them from there. One without such a line goes by its
+    /// ending, and then there are none.
+    fn runs(&self, file: &Path) -> bool {
+        let Some((program, arguments)) = self.program else {
+            return true;
+        };
+        let mut start = [0; 4096];
+        let read = disk::regular_file(file).and_then(|f| Ok(f.read_at(&mut start, 0)?));
+        let start = String::from_utf8_lossy(&start[..read.unwrap_or_default()]);
+        let line = start.trim_start().lines().next().unwrap_or_default();
+        let Some(line) = line.trim_end_matches('\r').strip_prefix("#!") else {
+            return arguments.is_empty();
+        };
+        let mut line = line.trim_start();
+        if let Some(rest) = line.strip_prefix("/usr/bin/env") {
+            line = rest.trim_start();
+            line = line.strip_prefix("-S").map_or(line, str::trim_start);
+        }
+        line.strip_prefix(program) == Some(arguments)
+    }
+}
+
+/// Says whether another name in a package's folder leads to this file. Two names
+/// that differ only in case are one file on most Macs.
+fn same(package: &Path, place: &Path) -> impl Fn(&str) -> bool {
+    let find = |path: &Path| path.symlink_metadata().map(|m| (m.dev(), m.ino()));
+    move |name| matches!((find(&package.join(name)), find(place)), (Ok(a), Ok(b)) if a == b)
+}
+/// Whether a file's date shows that it is as pnpm left it. A file that shares its
+/// contents with the store's has the date of that one, and pnpm notes when it
+/// last checked those. It does so right after it writes them, so anything
+/// later is an edit. One from before that check can be an edit too, when pnpm
+/// had to write the store's file again. Then the two dates differ.
+fn dated(store: &Path, known: &[Contents], e: &Entry) -> bool {
+    let at = npm::nanoseconds(e.mtime);
+    let same = |file: PathBuf| {
+        let m = file.symlink_metadata();
+        m.is_ok_and(|m| m.is_file() && m.len() == e.size && disk::written(&m) == e.mtime)
+    };
+    known.iter().any(|c| {
+        // The check has only whole milliseconds.
+        let after = c.checked.map(|ms| at - i128::from(ms) * MILLISECOND);
+        after.is_some_and(|after| {
+            let written = after <= 2 * MILLISECOND;
+            let just = after >= -100 * MILLISECOND;
+            written && (just || by_hash(store, &c.hash).into_iter().any(same))
+        })
+    })
+}
+/// The packages that came whole and with many others, by the dates of their files.
+fn whole(all: &BTreeMap<PathBuf, Doubts>) -> BTreeSet<&Path> {
+    let mut dates: Vec<_> = all
+        .iter()
+        .flat_map(|(package, doubts)| doubts.files.iter().map(move |d| (d.at, package)))
+        .collect();
+    dates.sort_unstable();
+    // From when to when pnpm wrote without a pause, and how many packages.
+    let mut runs = vec![];
+    for run in dates.chunk_by(|a, b| b.0 - a.0 < npm::PAUSE) {
+        let packages: BTreeSet<_> = run.iter().map(|(_, package)| package).collect();
+        runs.push((run[0].0..=run[run.len() - 1].0, packages.len()));
+    }
+    let whole = |doubts: &Doubts| {
+        let at = |(run, packages): &&(std::ops::RangeInclusive<i128>, usize)| {
+            *packages > edited::MANY && doubts.files.iter().all(|d| run.contains(&d.at))
+        };
+        !doubts.apart && runs.iter().find(at).is_some()
+    };
+    let all = all.iter().filter(|(_, doubts)| whole(doubts));
+    all.map(|(package, _)| package.as_path()).collect()
+}
+/// The hash of what each of these files holds, or nothing for one that can't be
+/// read. Several are read at a time. Fails only when someone stops it.
+fn read(files: &[(&Path, &Doubt)]) -> Result<Vec<Option<String>>> {
+    const PART: usize = 32;
+    progress::expect(files.iter().map(|(_, d)| d.size).sum());
+    let mut hashes = vec![None; files.len()];
+    let readers = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let readers = readers.min(8).min(files.len().div_ceil(PART));
+    let parts = Mutex::new(files.chunks(PART).zip(hashes.chunks_mut(PART)));
+    let shown = progress::share();
+    let read = || -> Result<()> {
+        loop {
+            let part = parts.lock().expect("a reader panicked").next();
+            let Some((files, hashes)) = part else {
+                return Ok(());
+            };
+            for ((_, d), hash) in files.iter().zip(hashes) {
+                *hash = sha512(&d.place).ok();
+                progress::go_on()?;
+            }
+        }
+    };
+    std::thread::scope(|scope| {
+        let start = |_| {
+            scope.spawn(|| {
+                let _shown = shown.show();
+                read()
+            })
+        };
+        let all: Vec<_> = (1..readers).map(start).collect();
+        let here = read();
+        let done = all
+            .into_iter()
+            .map(|t| t.join().expect("a reader panicked"));
+        done.fold(here, Result::and)
+    })?;
+    Ok(hashes)
+}
+fn sha512(place: &Path) -> Result<String> {
+    let file = disk::regular_file(place)?;
+    let m = file.metadata()?;
+    let mut hash = Sha512::new();
+    disk::read_through(file, &m, &mut |part| hash.update(part))?;
+    Ok(crate::hex(&hash.finalize()))
 }
 
 /// Where a store keeps the file with this hash, which depends on whether it can
@@ -842,10 +1417,14 @@ struct Lockfile {
     /// Each package as `name@version`, with its `resolution` as pnpm wrote
     /// it. That is empty for one without any, or with two that differ.
     packages: BTreeMap<String, String>,
-    /// The names of those that the project changes with patches of its own.
-    patched: BTreeSet<String>,
+    /// The names of those that the project changes with patches of its own, with
+    /// the hash of each patch.
+    patched: BTreeMap<String, BTreeSet<String>>,
 }
 impl Lockfile {
+    fn patches(&self, name: &str) -> bool {
+        self.patched.contains_key(name)
+    }
     fn read(path: &Path) -> Result<Self> {
         let text = disk::read(path, LOCKFILE).ok().context(UNREADABLE)?;
         String::from_utf8(text)
@@ -866,6 +1445,8 @@ impl Lockfile {
         let mut package: Option<String> = None;
         let mut entries = false;
         let mut twice = BTreeSet::new();
+        // The package that the last patch is for.
+        let mut patch = None;
         for line in text.lines() {
             if line.trim().is_empty() {
                 continue;
@@ -915,8 +1496,20 @@ impl Lockfile {
                 // For some versions or for all. A name that doesn't read as one
                 // stands for no package, so its patch changes nothing here.
                 ("patchedDependencies", Some(entry)) => {
-                    let name = package_name(entry.trim_start_matches(['\'', '"']));
-                    found.patched.extend(name.map(String::from));
+                    patch = package_name(entry.trim_start_matches(['\'', '"']));
+                    let hashes = patch.map(|name| found.patched.entry(name.into()).or_default());
+                    // pnpm 10 writes the hash on a line of its own.
+                    let hash = entry.rsplit_once(": ").map(|(_, hash)| hash.to_owned());
+                    if let Some(hashes) = hashes {
+                        hashes.extend(hash);
+                    }
+                }
+                ("patchedDependencies", None) => {
+                    let hash = line.strip_prefix("    hash: ").map(str::to_owned);
+                    let hashes = patch.and_then(|name| found.patched.get_mut(name));
+                    if let Some(hashes) = hashes {
+                        hashes.extend(hash);
+                    }
                 }
                 ("packages", None) => {
                     let Some(resolution) = line.strip_prefix("    resolution: ") else {
@@ -1025,18 +1618,100 @@ snapshots:
             let text =
                 format!("{LOCK}\npatchedDependencies:\n{entries}\noverrides:\n  no@1.0.0: 1.0.1\n");
             let found = Lockfile::parse(&text).unwrap().patched;
-            found.into_iter().collect::<Vec<_>>().join(" ")
+            let found = found.into_iter().map(|(name, hashes)| {
+                let hashes: Vec<_> = hashes.into_iter().collect();
+                format!("{name}={}", hashes.join("+"))
+            });
+            found.collect::<Vec<_>>().join(" ")
         };
         // As pnpm 10 writes it, and as later versions do.
         let long = "  is-odd@3.0.1:\n    hash: 01ab\n    path: patches/is-odd@3.0.1.patch\n";
-        assert_eq!(patched(long), "is-odd");
+        assert_eq!(patched(long), "is-odd=01ab");
         let short = "  '@vue/shared@3.5.22': 01ab\n  vite: 02cd\n  a@>=1.0.0 <2.0.0: 03ef\n  \"b@*\": 04ab\n";
-        assert_eq!(patched(short), "@vue/shared a b vite");
+        assert_eq!(patched(short), "@vue/shared=01ab a=03ef b=04ab vite=02cd");
+        // A patch for each of two versions.
+        assert_eq!(patched("  a@1.0.0: 01ab\n  a@2.0.0: 02cd\n"), "a=01ab+02cd");
         assert_eq!(patched(""), "");
         assert_eq!(patched("  é\n  @\n  :\n"), "");
         assert!(Lockfile::parse(LOCK).unwrap().patched.is_empty());
         assert_eq!(package_name("vue@3.5.22"), Some("vue"));
         assert_eq!(package_name(""), None);
+    }
+
+    /// pnpm 10 puts no line at the end that names the file, so an edit anywhere
+    /// in the command shows.
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn a_command_of_pnpm_10_counts_only_as_pnpm_wrote_it() {
+        let paths = "if [ -z \"$NODE_PATH\" ]; then\n  export NODE_PATH=\"/a b/node_modules:/c\"\nelse\n  export NODE_PATH=\"/a b/node_modules:/c:$NODE_PATH\"\nfi\n";
+        let run = |program: &str, arguments: &str| {
+            let file = "\"$basedir/../vite/bin/vite.js\" \"$@\"";
+            format!(
+                "if [ -x \"$basedir/{program}\" ]; then\n  exec \"$basedir/{program}\" {arguments} {file}\nelse\n  exec {program} {arguments} {file}\nfi\n"
+            )
+        };
+        let read = |text: &str| {
+            let found = OldShim::read(text)?;
+            Some((found.program, found.file)).map(|(p, f)| format!("{p:?} {f}"))
+        };
+        let node = "Some((\"node\", \"\")) ../vite/bin/vite.js";
+        let whole = format!("{OLD_SHIM}{paths}{}", run("node", ""));
+        assert_eq!(read(&whole).as_deref(), Some(node));
+        let short = format!("{OLD_SHIM}{}", run("node", ""));
+        assert_eq!(read(&short).as_deref(), Some(node));
+        let more = format!("{OLD_SHIM}{paths}{}", run("node", " --flag=\"x\""));
+        let found = r#"Some(("node", " --flag=\"x\"")) ../vite/bin/vite.js"#;
+        assert_eq!(read(&more).as_deref(), Some(found));
+        let itself = format!("{OLD_SHIM}\"$basedir/../a/b\"   \"$@\"\nexit $?\n");
+        assert_eq!(read(&itself).as_deref(), Some("None ../a/b"));
+        for (from, to) in [
+            ("exec node ", "exec node --inspect "),
+            ("exec node ", "exec tsx "),
+            ("fi\n", "fi\n# mine\n"),
+            ("esac\n", "esac\necho mine\n"),
+            ("/c:$NODE_PATH", "/d:$NODE_PATH"),
+            ("/a b/", "$(mine)/"),
+            ("vite.js", "$(mine).js"),
+            ("exec \"$basedir/node\"", "exec \"$basedir/mine\""),
+        ] {
+            let other = whole.replace(from, to);
+            assert_ne!(other, whole, "{from}");
+            assert_eq!(read(&other), None, "{other}");
+        }
+        assert_eq!(read(""), None);
+        assert_eq!(read(OLD_SHIM), None);
+
+        // The program and its arguments come from the file's first line.
+        let tmp = crate::disposable::folder().unwrap();
+        let modules = tmp.path().canonicalize().unwrap().join("node_modules");
+        let package = modules.join(".pnpm/vite@1.0.0/node_modules/vite");
+        std::fs::create_dir_all(package.join("bin")).unwrap();
+        std::fs::create_dir_all(modules.join(".bin")).unwrap();
+        std::os::unix::fs::symlink(".pnpm/vite@1.0.0/node_modules/vite", modules.join("vite"))
+            .unwrap();
+        let file = package.join("bin/vite.js");
+        let command = modules.join(".bin/vite");
+        for (first, program, arguments, ours) in [
+            ("#!/usr/bin/env node", "node", "", true),
+            ("#!/usr/bin/env node\r", "node", "", true),
+            ("#! /usr/bin/node", "/usr/bin/node", "", true),
+            ("#!/usr/bin/env -S node --flag", "node", " --flag", true),
+            ("#!/usr/bin/env node --flag", "node", " --mine", false),
+            ("#!/usr/bin/env node", "node", " --mine", false),
+            ("#!/usr/bin/env node", "tsx", "", false),
+            ("import x", "node", "", true),
+            ("import x", "node", " --mine", false),
+        ] {
+            std::fs::write(&file, format!("{first}\nimport y\n")).unwrap();
+            let text = format!("{OLD_SHIM}{paths}{}", run(program, arguments));
+            std::fs::write(&command, text).unwrap();
+            // It names the file by the link beside it.
+            let expected = ours.then(|| (file.clone(), true));
+            assert_eq!(shim(&command), expected, "{first} {program}{arguments}");
+        }
+        std::fs::remove_file(&file).unwrap();
+        std::fs::write(&command, &whole).unwrap();
+        assert_eq!(shim(&command), Some((file, true)));
     }
 
     #[test]

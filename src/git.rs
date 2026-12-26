@@ -882,7 +882,8 @@ impl Tree {
     pub fn untracked(&self) -> Result<Vec<PathBuf>> {
         let list = run(&self.path, &["ls-files", "--others", "--directory", "-z"])?;
         let names = list.split_terminator('\0');
-        Ok(names.map(|s| s.trim_end_matches('/').into()).collect())
+        let names = names.map(|s| s.trim_end_matches('/').into()).collect();
+        Ok(disk::spelled(&self.path, names))
     }
     /// What the project's own rules ignore here. A folder with nothing else
     /// in it is one entry. Personal rules don't count.
@@ -900,7 +901,8 @@ impl Tree {
             ],
         )?;
         let names = list.split_terminator('\0');
-        Ok(names.map(|s| s.trim_end_matches('/').into()).collect())
+        let names = names.map(|s| s.trim_end_matches('/').into()).collect();
+        Ok(disk::spelled(&self.path, names))
     }
     /// Files that Git keeps with Unix line endings and writes here with Windows
     /// ones, because the project's attributes ask for that. A new checkout has

@@ -445,6 +445,10 @@ pub struct Receipt {
     /// so whoever finds it still pending can finish it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub wanted: bool,
+    /// Someone closed this with `botmop discard` while the copy still had local
+    /// files that aren't back, so nothing goes on with it by itself.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub closed: bool,
     /// The Botmop that last wrote this. Versions up to 0.3.20 didn't say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,

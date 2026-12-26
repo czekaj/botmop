@@ -11,7 +11,7 @@ use std::{
     io::Read,
     os::unix::{
         ffi::OsStringExt,
-        fs::{DirBuilderExt, MetadataExt, PermissionsExt},
+        fs::{DirBuilderExt, DirEntryExt, MetadataExt, PermissionsExt},
     },
     path::{Component, Path, PathBuf},
     sync::{
@@ -255,6 +255,48 @@ fn relative(to: &Path) -> bool {
 /// opens what it points to and deletes only the link.
 pub(crate) fn shortcut(rel: &Path) -> bool {
     rel.parent() == Some(Path::new(".cache"))
+}
+/// These names from Git, below `root`, as the disk has them. A letter with an
+/// accent can be one character or two. On a Mac, Git lists it as one, the disk
+/// keeps it as the folder was made, and both names lead to the same folder. A
+/// walk finds only the name on the disk.
+pub(crate) fn spelled(root: &Path, names: Vec<PathBuf>) -> Vec<PathBuf> {
+    if !cfg!(target_os = "macos") {
+        return names;
+    }
+    let ascii = |p: &Path| p.as_os_str().is_ascii();
+    // What is in each folder, by its number.
+    let mut folders: BTreeMap<PathBuf, BTreeMap<OsString, u64>> = BTreeMap::new();
+    let mut spell = |rel: PathBuf| {
+        let mut place = PathBuf::new();
+        for part in &rel {
+            let folder = root.join(&place);
+            if ascii(Path::new(part)) {
+                place.push(part);
+                continue;
+            }
+            let all = folders.entry(folder.clone()).or_insert_with(|| {
+                let all = fs::read_dir(&folder).into_iter().flatten().flatten();
+                all.map(|e| (e.file_name(), e.ino())).collect()
+            });
+            if all.contains_key(part) {
+                place.push(part);
+                continue;
+            }
+            let own = folder.join(part).symlink_metadata().ok().map(|m| m.ino());
+            let mut named = all.iter().filter(|(_, number)| Some(**number) == own);
+            // Two names of one file say nothing about which one Git meant.
+            match (named.next(), named.next()) {
+                (Some((name, _)), None) => place.push(name),
+                _ => place.push(part),
+            }
+        }
+        place
+    };
+    let names = names.into_iter();
+    names
+        .map(|rel| if ascii(&rel) { rel } else { spell(rel) })
+        .collect()
 }
 
 /// Matches the digest a manifest records for the same contents.

@@ -21,7 +21,7 @@ const SECOND: i128 = 1_000_000_000;
 /// npm doesn't stop for this long while it writes a package, unless it has to
 /// wait for the rest of the download. With a third of a processor to itself, it
 /// stopped for 1.7 seconds at most.
-const PAUSE: i128 = 3 * SECOND;
+pub(super) const PAUSE: i128 = 3 * SECOND;
 /// Nor does the whole install, unless its connection stopped. After that it
 /// also writes packages that it hadn't begun.
 const LONG: i128 = 10 * SECOND;
@@ -65,7 +65,14 @@ pub(super) fn package<'a>(packages: &'a Map<String, Value>, place: &Path) -> Opt
 /// Finder writes one when someone only looks at a folder, and Python the other
 /// when a package's script runs node-gyp.
 fn nobodys(e: &Entry) -> bool {
-    e.relative.ends_with(".DS_Store") || e.relative.extension().is_some_and(|kind| kind == "pyc")
+    finders(e) || compiled(&e.relative)
+}
+fn finders(e: &Entry) -> bool {
+    e.relative.ends_with(".DS_Store")
+}
+/// Whether Python wrote this file, from a program beside it.
+pub(super) fn compiled(rel: &Path) -> bool {
+    rel.extension().is_some_and(|kind| kind == "pyc")
 }
 /// The files beside the packages, in places that only a person makes. Tools begin
 /// the names of theirs with a dot.
@@ -86,13 +93,16 @@ pub(super) fn linked(e: &Entry, below: &Path) -> bool {
     let packaged = |p: &Path| p == Path::new("") || p.iter().any(|part| part == "node_modules");
     e.link.is_some() && packaged(below)
 }
-/// Every file and link that is in a package, by when it was finished. Electron's
-/// program has a check of its own.
-fn files<'a, 'e>(packages: &'a Map<String, Value>, found: &'e [Entry]) -> Vec<File<'a>> {
+/// Every file and link that is in a package, with that package. Electron's program
+/// has a check of its own.
+pub(super) fn packaged<'a, 'e>(
+    packages: &'a Map<String, Value>,
+    found: &'e [Entry],
+) -> impl Iterator<Item = (&'a str, &'e Entry)> {
     // The files of a folder come one after the other.
     let mut last: Option<(&Path, Option<&'a str>)> = None;
-    let file = |e: &'e Entry| {
-        if e.directory || nobodys(e) || electron::part(&e.relative).is_some() {
+    found.iter().filter_map(move |e| {
+        if e.directory || finders(e) || electron::part(&e.relative).is_some() {
             return None;
         }
         // A link can be a package itself, so only the folder says which one it's in.
@@ -103,19 +113,24 @@ fn files<'a, 'e>(packages: &'a Map<String, Value>, found: &'e [Entry]) -> Vec<Fi
         let look = || (folder, package(packages, &modules.join(folder)));
         let (_, package) = *last.insert(known.unwrap_or_else(look));
         let package = package?;
-        if linked(e, place.strip_prefix(package).ok()?) {
-            return None;
-        }
+        (!linked(e, place.strip_prefix(package).ok()?)).then_some((package, e))
+    })
+}
+/// The same by when each was finished.
+fn files<'a>(packages: &'a Map<String, Value>, found: &[Entry]) -> Vec<File<'a>> {
+    let file = |(package, e): (&'a str, &Entry)| {
         let to = nanoseconds(e.mtime);
-        Some(File {
+        let place = Path::new("node_modules").join(&e.relative);
+        File {
             package,
             described: place == Path::new(package).join("package.json"),
             size: e.size,
             from: to,
             to,
-        })
+        }
     };
-    let mut files: Vec<_> = found.iter().filter_map(file).collect();
+    let files = packaged(packages, found).filter(|(_, e)| !nobodys(e));
+    let mut files: Vec<_> = files.map(file).collect();
     files.sort_by_key(|f| f.to);
     files
 }

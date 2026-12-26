@@ -410,6 +410,7 @@ fn show(cli: &Cli) -> Result<()> {
         days: scope.days.unwrap_or(3),
         unattended: matches!(cli.cmd, Some(Cmd::Clean { .. })),
         downloads: scope.downloads,
+        reading: scope.downloads,
         kinds: scope.kind.clone(),
         paths: scope.path.clone(),
         carried: false,
@@ -1280,6 +1281,9 @@ fn run(structured: bool, still: bool) -> Result<()> {
     }
     let now = botmop::now();
     let mut changes = String::new();
+    let mut partly = None;
+    let told = Channel::load(&dir).ok().flatten();
+    let told = told.map_or_else(BTreeSet::new, |channel| channel.told().clone());
     // Close the journal before sending, so a slow connection can't hold up
     // another Botmop command.
     let result = Journal::open(dir.clone()).and_then(|mut j| {
@@ -1288,7 +1292,8 @@ fn run(structured: bool, still: bool) -> Result<()> {
         let run = live::work(shown, "Checking your worktrees", &Arc::default(), || {
             maintenance::check(&mut j, &System, &Github, now)
         });
-        changes = report::changes(&before, &j.data);
+        changes = report::changes(&before, &told, &j.data);
+        partly = Some(report::partly(&j.data));
         run
     });
     let error = result.as_ref().err().filter(|e| !report::busy(e));
@@ -1316,8 +1321,9 @@ fn run(structured: bool, still: bool) -> Result<()> {
         job::notice(&format!("Automatic cleanup needs a look. {why}."));
         failure.get_or_insert_with(|| report::problem(why));
     }
-    let sent = Channel::load(&dir)
-        .and_then(|channel| channel.map_or(Ok(()), |mut c| c.deliver(&dir, &changes, failure)));
+    let sent = Channel::load(&dir).and_then(|channel| {
+        channel.map_or(Ok(()), |mut c| c.deliver(&dir, &changes, partly, failure))
+    });
     if let Err(e) = sent {
         eprintln!("botmop · report not sent: {}", safe(&format!("{e:#}")));
     }

@@ -3,6 +3,7 @@
 #![allow(clippy::disallowed_methods)]
 use botmop::{disposable, report::Channel};
 use std::{
+    collections::BTreeSet,
     fs,
     io::Write,
     os::unix::fs::MetadataExt,
@@ -157,4 +158,36 @@ fn only_a_complete_webhook_address_is_accepted() {
     ] {
         assert!(Channel::new(bad).is_err(), "{bad}");
     }
+}
+/// A run can stop right after it put a worktree back in part. So a report names
+/// each one until a check has told it, and then not again.
+#[test]
+fn a_worktree_that_is_back_in_part_is_told_once() {
+    let s = Setup::new();
+    // The command makes the private folder that this is kept in.
+    s.botmop(&["config", "reports"], URL);
+    s.sent();
+    let dir = s.state();
+    let load = || Channel::load(&dir).unwrap().unwrap();
+    let told = || load().told().clone();
+    assert!(told().is_empty());
+    let one: BTreeSet<_> = ["R000001".to_string()].into();
+    // As a report that named it leaves the file.
+    let file = dir.join("webhook.json");
+    let mut saved: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    saved["partly"] = serde_json::json!(one);
+    fs::write(&file, saved.to_string()).unwrap();
+    assert_eq!(told(), one);
+    let mut channel = load();
+    // Nothing else is new, so this sends nothing.
+    let mut check = |partly| channel.deliver(&dir, "", partly, None).unwrap();
+    // No report named the second one, so it's no news that anyone heard.
+    let two = one.iter().cloned().chain(["R000002".to_string()]);
+    check(Some(two.collect()));
+    assert_eq!(told(), one);
+    // A check that couldn't look says nothing about it.
+    check(None);
+    assert_eq!(told(), one);
+    check(Some(BTreeSet::new()));
+    assert!(told().is_empty() && s.sent().is_empty());
 }

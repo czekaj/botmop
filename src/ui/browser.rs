@@ -10,12 +10,14 @@ use botmop::{
     inventory::{self, Report, Row, Scan},
     journal::{self, Target},
     maintenance::Checkout,
+    progress::{self as work, Progress, State, Step},
 };
 use projects::Group;
 use std::{
     cmp::Reverse,
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
+    sync::{Arc, atomic::Ordering::Relaxed},
 };
 use throbber_widgets_tui::ThrobberState;
 use unicode_width::UnicodeWidthStr;
@@ -594,15 +596,72 @@ impl Removal<'_> {
         last
     }
 }
+/// Read the installs that the scan left unread, and add those rows to the ones
+/// that were `read`. Whether that got to the end. It can take a while, so the
+/// screen shows how far it is.
+fn read_installs(
+    ui: &mut Ui,
+    rows: &[(&Row, &History)],
+    read: &mut BTreeMap<String, Row>,
+    motion: bool,
+) -> Result<bool> {
+    let unread = rows.iter().map(|(row, _)| *row);
+    let unread = unread.filter(|row| !row.unread.is_empty() && !read.contains_key(&row.id));
+    let mut unread: Vec<_> = unread.cloned().collect();
+    if unread.is_empty() {
+        return Ok(true);
+    }
+    let items = unread
+        .iter()
+        .map(|row| work::Item::new(&row.tree, row.usage.estimate(), (&row.usage).into()));
+    let progress = &Arc::new(Progress::new(items.collect()));
+    let words = super::progress::Words {
+        head: "Remove worktrees",
+        title: "Looking for your edits in node_modules".into(),
+        safe: "Nothing is removed before you confirm.".into(),
+    };
+    let whole = std::thread::scope(|scope| {
+        let reader = scope.spawn(|| {
+            let _shown = work::show(progress);
+            // Each one takes several cores already.
+            unread.iter_mut().all(|row| {
+                let turn = work::turn(&row.tree, None);
+                work::step(Step::Compare);
+                let read = row.read_installs().is_ok();
+                if read {
+                    turn.end(State::Checked);
+                }
+                read
+            })
+        });
+        let shown = super::progress::list(ui, motion, &words, progress, || !reader.is_finished());
+        // Whatever ended the screen, the reading ends with it.
+        progress.stop.store(true, Relaxed);
+        let whole = reader.join().expect("reading the installs panicked");
+        shown.map(|()| whole)
+    })?;
+    let done = unread.into_iter().filter(|row| row.unread.is_empty());
+    read.extend(done.map(|row| (row.id.clone(), row)));
+    Ok(whole)
+}
 /// The list is frozen while this screen is open. One confirmation covers the
 /// displayed count, even when the paths span more than one page.
 fn checkout_review(
     ui: &mut Ui,
     rows: &[(&Row, &History)],
+    read: &mut BTreeMap<String, Row>,
     days: u64,
     notes: &[String],
+    motion: bool,
 ) -> Result<form::Decision<Vec<Checkout>>> {
     use form::Decision::{Back, Cancel, Next};
+    if !read_installs(ui, rows, read, motion)? {
+        return Ok(Back);
+    }
+    let rows = rows
+        .iter()
+        .map(|&(row, h)| (read.get(&row.id).unwrap_or(row), h));
+    let rows = &rows.collect::<Vec<_>>();
     let kept = &days_label(copies::limit(&journal::location()?)?);
     let page = Removal { rows, kept, notes };
     let mut offset = 0;
@@ -660,8 +719,11 @@ fn show(
     let mut selected_project: Option<PathBuf> = None;
     let mut scan = Some(scan);
     let mut again = false;
+    // The rows whose installs were read for the page that asks.
+    let mut read = BTreeMap::new();
     loop {
         if std::mem::take(&mut again) {
+            read.clear();
             scan = Some(look()?);
             if let Some(auto) = &mut auto {
                 auto.gone.clear();
@@ -882,7 +944,8 @@ fn show(
                 if finished.is_empty() {
                     continue;
                 }
-                match checkout_review(&mut ui, &finished, report.days, &report.notes)? {
+                let (days, notes) = (report.days, &report.notes);
+                match checkout_review(&mut ui, &finished, &mut read, days, notes, motion)? {
                     form::Decision::Next(plan) => {
                         return Ok(Outcome::Remove(plan, report.scanned_at));
                     }

@@ -10,7 +10,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io::Write,
     path::Path,
     process::{Command, Stdio},
@@ -29,6 +29,10 @@ pub struct Channel {
     /// Report a failure that repeats every hour only once.
     #[serde(default)]
     failure: Option<String>,
+    /// The cleanups that a report said are back in part. A run can stop right
+    /// after it put a worktree back, and then only a later one can say so.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    partly: BTreeSet<String>,
 }
 impl Channel {
     pub fn new(url: &str) -> Result<Self> {
@@ -50,6 +54,7 @@ impl Channel {
             url: url.into(),
             unsent: String::new(),
             failure: None,
+            partly: BTreeSet::new(),
         })
     }
     pub fn host(&self) -> &str {
@@ -109,31 +114,58 @@ impl Channel {
         Ok(())
     }
 
+    /// The cleanups that a report already said are back in part.
+    pub fn told(&self) -> &BTreeSet<String> {
+        &self.partly
+    }
     /// Send what happened in one scheduled check. An empty report sends nothing.
-    pub fn deliver(&mut self, dir: &Path, changes: &str, failure: Option<String>) -> Result<()> {
+    /// `partly` has the cleanups that are back in part now, unless the check
+    /// couldn't see them. A later report names the ones that didn't fit in this.
+    pub fn deliver(
+        &mut self,
+        dir: &Path,
+        changes: &str,
+        partly: Option<BTreeSet<String>>,
+        failure: Option<String>,
+    ) -> Result<()> {
         let repeated = self.failure == failure;
+        let mut partly = partly.unwrap_or_else(|| self.partly.clone());
         let news = failure.as_deref().filter(|_| !repeated).unwrap_or_default();
         let text = [self.unsent.as_str(), changes, news]
             .into_iter()
             .filter(|s| !s.is_empty())
             .collect::<Vec<_>>()
             .join("\n\n");
-        if text.is_empty() && repeated {
+        let all = text;
+        let text = fit(&all);
+        partly.retain(|id| told(id, &self.partly, &all, &text));
+        if text.is_empty() && repeated && partly == self.partly {
             return Ok(());
         }
-        let text = fit(&text);
         let sent = if text.is_empty() {
             Ok(())
         } else {
             self.send(&text)
         };
         self.unsent = if sent.is_ok() { String::new() } else { text };
-        self.failure = failure;
+        (self.failure, self.partly) = (failure, partly);
         self.save(dir)?;
         sent
     }
 }
 
+/// Whether a report has named the cleanup: this `text` does, or an earlier one did.
+/// It can be in `all` of the news and still not fit in the text.
+fn told(id: &str, earlier: &BTreeSet<String>, all: &str, text: &str) -> bool {
+    match all.contains(&undo(id)) {
+        true => text.contains(&undo(id)),
+        false => earlier.contains(id),
+    }
+}
+/// The command that a report gives for a cleanup, which nothing else in it has.
+fn undo(id: &str) -> String {
+    format!("`botmop restore {id}`")
+}
 fn fit(text: &str) -> String {
     if text.chars().count() <= LIMIT {
         return text.into();
@@ -158,6 +190,12 @@ pub fn before(state: &State) -> Before {
         .collect()
 }
 
+/// The cleanups whose worktree is back in part.
+pub fn partly(state: &State) -> BTreeSet<String> {
+    let all = state.receipts.iter().filter(|r| r.partly_back());
+    all.map(|r| r.id.clone()).collect()
+}
+
 /// Full paths contain the person's account name, so name only the repository,
 /// the worktree and the folder inside it.
 fn name(r: &Receipt) -> String {
@@ -175,14 +213,16 @@ fn count(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
 }
 
-/// Describe every receipt that changed since `before`.
-pub fn changes(before: &Before, state: &State) -> String {
+/// Describe every receipt that changed since `before`, and each one that is back
+/// in part unless a report `told` that already.
+pub fn changes(before: &Before, told: &BTreeSet<String>, state: &State) -> String {
     let (mut cleaned, mut trashed, mut retired) = (vec![], vec![], vec![]);
     let (mut staged, mut held) = (vec![], vec![]);
     let (mut freed, mut waiting, mut partly) = (vec![], vec![], vec![]);
     for r in &state.receipts {
         let partly_back = r.partly_back();
-        if before.get(&r.id) == Some(&(r.phase.clone(), partly_back)) {
+        let same = before.get(&r.id) == Some(&(r.phase.clone(), partly_back));
+        if same && (!partly_back || told.contains(&r.id)) {
             continue;
         }
         let size = r.output.as_ref().map_or(0, |o| o.bytes);
@@ -200,10 +240,10 @@ pub fn changes(before: &Before, state: &State) -> String {
             Phase::Staged => {
                 let unsure = crate::maintenance::unconfirmed(&r.unsure).map(|s| safe(&s));
                 let unsure = unsure.map_or(String::new(), |s| format!(" · {s}"));
-                staged.push(format!("{line}{unsure} · `botmop restore {}`", r.id));
+                staged.push(format!("{line}{unsure} · {}", undo(&r.id)));
             }
             _ if partly_back => {
-                partly.push(format!("{line} · `botmop restore {}`", r.id));
+                partly.push(format!("{line} · {}", undo(&r.id)));
             }
             Phase::Intent | Phase::Held | Phase::Removing => held.push(line),
             Phase::Restored => {}
@@ -294,4 +334,23 @@ fn short(text: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_worktree_that_a_long_report_leaves_out_is_for_the_next_one() {
+        let ids: Vec<_> = (1..=60).map(|n| format!("R{n:06}")).collect();
+        let lines = ids.iter().map(|id| format!("- `app` · {}", undo(id)));
+        let all = lines.collect::<Vec<_>>().join("\n");
+        let text = fit(&all);
+        let earlier = BTreeSet::from(["R000060".to_string(), "R000070".into()]);
+        let told = |id: &str| told(id, &earlier, &all, &text);
+        assert!(told("R000001") && !told("R000059"));
+        // It was left out again, so it isn't news that anyone saw.
+        assert!(!told("R000060"));
+        assert!(told("R000070") && !told("R000080"));
+    }
 }

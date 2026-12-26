@@ -11,11 +11,13 @@ updates:
     allow:
       - dependency-type: all
     ignore:
-      # Version 3 is a rewrite from December 2026. It describes files with a type
-      # of its own that can't be turned into Rust's. The checks before Botmop
-      # deletes a folder compare both kinds of file details, so moving to it
-      # changes those checks. It also sets no limit on open folders any more.
-      # That needs a change and a review of its own.
+      # Botmop stays on version 2. Version 3 is a rewrite from December 2026. It
+      # was tried and brings nothing here: it is as fast, and Botmop already opens
+      # each file from the top without following links before it reads or deletes
+      # it. It keeps every folder on its way open, so a tree deeper than the limit
+      # on open files fails unless `max_open` is set. It also describes files with
+      # a type of its own, which the checks before a deletion would have to take.
+      # Look at this again when version 2 gets no more fixes.
       - dependency-name: walkdir
         versions: [">=3"]
       # crossterm still uses 0.3, so 0.4 would be built in a second time beside
