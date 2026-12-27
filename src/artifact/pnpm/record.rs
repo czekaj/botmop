@@ -246,6 +246,7 @@ virtualStoreDirMaxLength: 120
     #[allow(clippy::disallowed_methods)]
     fn a_record_has_to_say_where_the_store_is() {
         let tmp = crate::disposable::folder().unwrap();
+        let modules = tmp.path().canonicalize().unwrap();
         let line = "storeDir: '/home/it''s # mine/.pnpm-store/v10'\n";
         for (store, ours) in [
             (line, true),
@@ -256,8 +257,8 @@ virtualStoreDirMaxLength: 120
             let yaml = RECORD.replace(line, store);
             let json = parse(&yaml).unwrap().to_string();
             for text in [yaml, json] {
-                std::fs::write(tmp.path().join(".modules.yaml"), &text).unwrap();
-                assert_eq!(read(tmp.path()).is_ok(), ours, "{text}");
+                std::fs::write(modules.join(".modules.yaml"), &text).unwrap();
+                assert_eq!(read(&modules).is_ok(), ours, "{text}");
             }
         }
     }
