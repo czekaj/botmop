@@ -3467,13 +3467,17 @@ const EDITS: [Edit; 5] = [
         dated_from(&file, &package.join("package.json"), 60);
     }),
 ];
+/// The samples from pnpm 10.30.0 and from 10.28.2, which writes its record of the
+/// install as YAML.
+const PNPM_10: [&str; 2] = ["pnpm-ten", "pnpm-ten-yaml"];
 /// pnpm 10 keeps its lists in a file for each package, and they say as much as the
 /// database of later versions.
 #[test]
 fn an_edit_in_a_pnpm_10_install_keeps_it_and_a_removal_by_hand_warns() {
     const IS_ODD: &str = "node_modules/.pnpm/is-odd@3.0.1/node_modules/is-odd";
     const VUE: &str = "node_modules/.pnpm/vue@3.5.22/node_modules/vue";
-    for sharing in [true, false] {
+    let projects = PNPM_10.map(|project| [(project, true), (project, false)]);
+    for (project, sharing) in projects.into_iter().flatten() {
         let found = |f: &Fixture| {
             let mut outputs = f.downloads().outputs.into_iter();
             let one = outputs.find(|o| o.path == Path::new("node_modules"));
@@ -3481,28 +3485,32 @@ fn an_edit_in_a_pnpm_10_install_keeps_it_and_a_removal_by_hand_warns() {
             let warned = !f.page().left_out.is_empty();
             (one.reason, one.target.and_then(|t| t.note), warned)
         };
-        let Some(mut f) = Fixture::smaller("pnpm-ten", sharing) else {
+        let Some(mut f) = Fixture::smaller(project, sharing) else {
             return;
         };
         let links = f.tree.path.join(VUE).join("index.js").metadata();
         assert_eq!(links.unwrap().nlink(), if sharing { 2 } else { 1 });
         let note = "Frees little, because its files stay in pnpm's store.";
         let ready = ("ready".to_string(), sharing.then_some(note), false);
-        assert_eq!(found(&f), ready);
+        assert_eq!(found(&f), ready, "{project}");
         installed_later(&f);
         assert_eq!(found(&f), ready);
         assert!(there_and_back(&mut f).unsure.is_empty());
         for (edit, make) in EDITS {
-            let mut f = Fixture::smaller("pnpm-ten", sharing).unwrap();
+            let mut f = Fixture::smaller(project, sharing).unwrap();
             make(&f.tree.path.join(IS_ODD));
             installed_later(&f);
             let changed = ("changed_package".to_string(), None, true);
-            assert_eq!(found(&f), changed, "{edit} {sharing}");
+            assert_eq!(found(&f), changed, "{project}: {edit} {sharing}");
             let back = there_and_back(&mut f);
-            assert_eq!(back.unsure, [PathBuf::from("node_modules")], "{edit}");
+            assert_eq!(
+                back.unsure,
+                [PathBuf::from("node_modules")],
+                "{project}: {edit}"
+            );
         }
         // Without the lists, nothing says so.
-        let f = Fixture::smaller("pnpm-ten", sharing).unwrap();
+        let f = Fixture::smaller(project, sharing).unwrap();
         f.store_moved(Path::new("pnpm-ten-store"), Path::new("gone"));
         assert_eq!(found(&f), ("unconfirmed_packages".to_string(), None, true));
     }
@@ -3513,8 +3521,9 @@ fn an_edit_in_a_pnpm_10_install_keeps_it_and_a_removal_by_hand_warns() {
 #[test]
 fn an_edit_from_the_moment_of_a_large_copy_shows_before_anything_goes() {
     const IS_ODD: &str = "node_modules/.pnpm/is-odd@3.0.1/node_modules/is-odd";
-    for edited in [false, true] {
-        let Some(mut f) = Fixture::smaller("pnpm-ten", true) else {
+    let projects = PNPM_10.map(|project| [(project, false), (project, true)]);
+    for (project, edited) in projects.into_iter().flatten() {
+        let Some(mut f) = Fixture::smaller(project, true) else {
             return;
         };
         if edited {
@@ -3560,13 +3569,13 @@ fn an_edit_from_the_moment_of_a_large_copy_shows_before_anything_goes() {
 /// Nobody can say what is in a file that can't be read.
 #[test]
 fn a_package_file_that_cannot_be_read_warns_or_stops_a_removal() {
-    for project in ["pnpm-ten", "pnpm-hoisted"] {
+    for project in ["pnpm-ten", "pnpm-ten-yaml", "pnpm-hoisted"] {
         let Some(mut f) = Fixture::smaller(project, true) else {
             return;
         };
         let package = match project {
-            "pnpm-ten" => "node_modules/.pnpm/is-odd@3.0.1/node_modules/is-odd",
-            _ => "node_modules/is-odd",
+            "pnpm-hoisted" => "node_modules/is-odd",
+            _ => "node_modules/.pnpm/is-odd@3.0.1/node_modules/is-odd",
         };
         let file = f.tree.path.join(package).join("index.js");
         fs::set_permissions(&file, fs::Permissions::from_mode(0o0)).unwrap();
@@ -3574,7 +3583,7 @@ fn a_package_file_that_cannot_be_read_warns_or_stops_a_removal() {
         git(&f.tree.repo, &base);
         assert_ne!(f.install_reason("node_modules"), "ready");
         let warned = !f.page().left_out.is_empty();
-        assert_eq!(warned, project == "pnpm-ten");
+        assert_eq!(warned, project != "pnpm-hoisted");
         if !warned {
             // The copy would have it, and that is what stops here.
             let plan = f.review().unwrap();
@@ -3620,26 +3629,41 @@ fn an_install_from_an_earlier_pnpm_10_stays_without_blaming_anyone() {
         let [later, earlier] = ["-v1", ""].map(|v| format!(".pnpm-workspace-state{v}.json"));
         fs::rename(modules.join(later), modules.join(earlier)).unwrap();
     };
-    for (case, earlier) in [
-        ("commands", &commands as &dyn Fn(&Fixture)),
-        ("state", &state),
+    let record = |f: &Fixture| {
+        let record = f.tree.path.join("node_modules/.modules.yaml");
+        let text = fs::read_to_string(&record).unwrap();
+        let earlier = text.replace(
+            "\npackageManager: pnpm@10.28.2\n",
+            "\npackageManager: pnpm@10.8.0\n",
+        );
+        assert_ne!(text, earlier);
+        kept_time(&record, &earlier);
+    };
+    const RECORD: &str = "The install record is empty or from a version Botmop can't read";
+    const PACKAGES: &str = "Has packages that Botmop can't confirm with pnpm's store";
+    for (case, earlier, verdict, why) in [
+        (
+            "commands",
+            &commands as &dyn Fn(&Fixture),
+            "unconfirmed_packages",
+            PACKAGES,
+        ),
+        ("state", &state, "unconfirmed_packages", PACKAGES),
+        ("record", &record, "old_install_record", RECORD),
     ] {
         // Those versions write their record as YAML, as this one does.
         let Some(mut f) = Fixture::smaller("pnpm-ten-yaml", true) else {
             return;
         };
-        let record = f.tree.path.join("node_modules/.modules.yaml");
-        assert!(fs::read(&record).unwrap()[0] != b'{');
         move_to_agent(&mut f);
         earlier(&f);
-        assert_eq!(f.install_reason("node_modules"), "old_install_record");
+        assert_eq!(f.install_reason("node_modules"), verdict, "{case}");
         finish(&mut f);
         let provider = Local {
             merged: f.now,
             failed: AtomicBool::new(false),
         };
         let log = maintenance::run(&mut f.j, &Idle, &provider, f.now).unwrap();
-        let why = "The install record is empty or from a version Botmop can't read";
         assert!(log.join("\n").contains(why), "{case}: {log:?}");
         assert!(f.j.data.receipts.is_empty(), "{case}");
 
@@ -3648,13 +3672,49 @@ fn an_install_from_an_earlier_pnpm_10_stays_without_blaming_anyone() {
         assert!(f.page().patches.is_empty(), "{case}");
     }
 }
+/// Up to 10.28.2, pnpm writes its record as YAML. Botmop reads that only as pnpm
+/// writes it, and only when all of it is there. Otherwise the install stays, and a
+/// removal by hand warns.
+#[test]
+fn a_pnpm_record_that_is_cut_off_or_in_another_form_keeps_the_install() {
+    type Change = fn(&str) -> String;
+    let cases: [(&str, Change); 4] = [
+        ("half of it", |text| text[..text.len() / 2].into()),
+        ("without its last line", |text| {
+            let end = text.trim_end().rfind('\n').unwrap() + 1;
+            text[..end].into()
+        }),
+        ("with a comment", |text| format!("# mine\n{text}")),
+        ("with a name twice", |text| {
+            text.replace("\nstoreDir: ", "\nstoreDir: /gone\nstoreDir: ")
+        }),
+    ];
+    for (case, change) in cases {
+        for project in ["pnpm-ten-yaml", "pnpm-ten-yaml-hoisted"] {
+            let Some(mut f) = Fixture::smaller(project, false) else {
+                return;
+            };
+            assert!(f.page().left_out.is_empty(), "{project}");
+            let record = f.tree.path.join("node_modules/.modules.yaml");
+            let text = fs::read_to_string(&record).unwrap();
+            let other = change(&text);
+            assert_ne!(text, other);
+            kept_time(&record, &other);
+            let reason = f.install_reason("node_modules");
+            assert_eq!(reason, "old_install_record", "{project}: {case}");
+            assert!(!f.page().left_out.is_empty(), "{project}: {case}");
+            let back = there_and_back(&mut f);
+            assert_eq!(back.unsure, [PathBuf::from("node_modules")], "{case}");
+        }
+    }
+}
 /// With `nodeLinker: hoisted`, pnpm puts the packages themselves in there. Its
 /// store still has a list of what is in each, so the copy has the ones that
 /// someone changed, and nobody hears about an install that is as pnpm left it.
 #[test]
 fn a_hoisted_pnpm_install_brings_back_what_someone_changed() {
     const NESTED: &str = "packages/web/node_modules/is-odd";
-    for project in ["pnpm-hoisted", "pnpm-ten-hoisted"] {
+    for project in ["pnpm-hoisted", "pnpm-ten-hoisted", "pnpm-ten-yaml-hoisted"] {
         let Some(mut f) = Fixture::smaller(project, false) else {
             return;
         };
@@ -3692,10 +3752,10 @@ fn a_hoisted_pnpm_install_brings_back_what_someone_changed() {
         let mut f = Fixture::smaller(project, false).unwrap();
         let record = f.tree.path.join("node_modules/.modules.yaml");
         let text = fs::read_to_string(&record).unwrap();
-        kept_time(
-            &record,
-            &text.replace("\"storeDir\": \"", "\"storeDir\": \"/gone"),
-        );
+        let gone = text.replace("\"storeDir\": \"", "\"storeDir\": \"/gone");
+        let gone = gone.replace("\nstoreDir: ", "\nstoreDir: /gone");
+        assert_ne!(text, gone);
+        kept_time(&record, &gone);
         assert!(!there_and_back(&mut f).unsure.is_empty(), "{project}");
     }
 }
@@ -3760,7 +3820,7 @@ fn a_run_takes_a_worktree_with_a_saved_pnpm_patch() {
             git(&f.tree.path, &["commit", "-am", "Another patch"]);
         }),
     ];
-    for project in ["pnpm-patched", "pnpm-ten"] {
+    for project in ["pnpm-patched", "pnpm-ten", "pnpm-ten-yaml"] {
         for (case, goes, change) in cases {
             let Some(mut f) = Fixture::smaller(project, true) else {
                 return;
@@ -3811,7 +3871,7 @@ fn a_run_keeps_a_worktree_with_an_edit_in_a_pnpm_package() {
         .filter(|(edit, _)| edit.starts_with("a letter"));
     let cases = letters.map(|edit| (false, edit));
     let cases: Vec<_> = cases.chain(EDITS.map(|edit| (true, edit))).collect();
-    for project in ["pnpm-patched", "pnpm-ten"] {
+    for project in ["pnpm-patched", "pnpm-ten", "pnpm-ten-yaml"] {
         for &(script, (edit, make)) in &cases {
             let Some(mut f) = Fixture::smaller(project, true) else {
                 return;

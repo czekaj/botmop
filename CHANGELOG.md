@@ -2,6 +2,7 @@
 
 ## 0.3.25
 
+- **Let a finished worktree go with an install from pnpm 10.13 to 10.28.** Up to 10.28.2, pnpm writes its record of the install in another form, and Botmop couldn’t read that. So each such worktree stayed in automatic cleanup, and the page that asks you to confirm a removal always warned you. Botmop now reads this record too and [compares every file](https://github.com/czekaj/botmop/blob/main/docs/safety.md#pnpm) with the list in pnpm’s store before anything goes, as it does for newer versions. The page warns you only when a file gives it a reason. With `nodeLinker: hoisted`, a removal brings back [the packages you changed](https://github.com/czekaj/botmop/blob/main/docs/safety.md#your-changes), and automatic cleanup still keeps such an install. An install from an earlier version stays as before.
 - Keep an install when someone changed one of its pnpm 10 commands to start another program. Botmop missed that when the file that the command runs has no first line that names its program.
 - Hear in your chat that the hourly check failed, also when a long report had no room for it. Botmop took it for told and said nothing more while the same failure went on.
 - Hear in your chat about a worktree that came back without all of its files, also when an earlier report that it was set aside is still waiting to be sent.

@@ -42,6 +42,7 @@ use std::{
 };
 
 mod index;
+mod record;
 use index::{Contents, Listing, Store};
 
 /// A record that is missing parts, or that a pnpm Botmop doesn't know wrote.
@@ -139,7 +140,7 @@ pub(super) struct Hoisted {
 impl Hoisted {
     pub(super) fn read(project: &Path) -> Result<Self> {
         let modules = project.join("node_modules");
-        let record = json(&modules.join(".modules.yaml"))?;
+        let record = record::read(&modules)?;
         let places = record["hoistedLocations"].as_object();
         let mut all = BTreeMap::new();
         for (package, places) in places.context(UNREADABLE)? {
@@ -268,9 +269,7 @@ impl Install {
         lockfile: &Path,
     ) -> Result<(Packages<'a>, PathBuf, disk::Time)> {
         let modules = self.modules();
-        let record = json(&modules.join(".modules.yaml"))
-            .ok()
-            .context(UNREADABLE)?;
+        let record = record::read(&modules)?;
         let store = record["virtualStoreDir"].as_str().map(Path::new);
         let store = store.context(UNREADABLE)?;
         ensure!(
