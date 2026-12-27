@@ -348,13 +348,24 @@ fn private(text: &str) -> String {
             let path = Path::new(&word[start..]);
             match path.file_name() {
                 Some(last) if path.is_absolute() && valid_path(path) => {
-                    format!("{}{}", &word[..start], last.to_string_lossy())
+                    format!("{}{}", &word[..start], lasting(&last.to_string_lossy()))
                 }
                 _ => word.into(),
             }
         })
         .collect::<Vec<_>>()
         .join(" ")
+}
+/// The name of a file without the random part that Botmop's temporary ones have. With
+/// it, the same failure to write one would be news again every hour.
+fn lasting(name: &str) -> String {
+    let random = |s: &str| s.bytes().all(|b| b.is_ascii_alphanumeric());
+    match name.split_at_checked(".tmp123456".len()) {
+        Some((start, rest)) if start.strip_prefix(".tmp").is_some_and(random) => {
+            format!(".tmp{rest}")
+        }
+        _ => name.into(),
+    }
 }
 /// What a message says about a failure: the first of its reasons, when there are
 /// more than fit.
@@ -412,6 +423,24 @@ mod tests {
             assert!(mark(&other) != mark(&whole) && mark(&whole).len() < 100);
         }
         assert_eq!((brief(&few), mark(&few)), (few.clone(), few));
+    }
+    /// Botmop writes a file under a random name first. When it can't, the error has
+    /// that name, which is another one in each check.
+    #[test]
+    fn a_file_that_cannot_be_saved_is_the_same_failure_in_each_check() {
+        let fail = || {
+            // This makes no file, and one that is open for reading takes no text.
+            let open = |_: &Path| std::fs::File::open("/dev/null");
+            let file = tempfile::Builder::new().make_in("/gone/botmop", open);
+            let error = file.unwrap().write_all(b"x").unwrap_err();
+            (error.to_string(), failure(&error.into()))
+        };
+        let ((one, first), (two, second)) = (fail(), fail());
+        assert!(one != two && first == second, "{one} {two} {first}");
+        assert!(first.contains(" at path \".tmp\"\nRun"), "{first}");
+        for name in ["app", ".tmp", ".tmp-folder", ".tmpé12345"] {
+            assert_eq!(lasting(name), name);
+        }
     }
     /// A worktree that was set aside has the same line in a report as one that is
     /// back in part.
