@@ -65,26 +65,39 @@ cp -a /real/pnpm /real/pnpm-patched
 cd /real/pnpm-patched
 sed -i 's/"vite": "8.4.5"/"is-odd": "3.0.1"/' package.json
 sed -i 's/"vite": "8.4.5"/"is-number": "7.0.0"/' packages/web/package.json
-cp -a . /real/pnpm-ten
-cp -a . /real/pnpm-hoisted
+for project in pnpm-ten pnpm-ten-yaml pnpm-hoisted; do cp -a . "/real/$project"; done
 pnpm install --ignore-scripts --no-frozen-lockfile
 patch_and_save pnpm
+# Up to 10.28.2, pnpm 10 writes the record of the install in another form.
+ten() {
+  printf 'packages:\n  - "packages/*"\nstoreDir: /real/pnpm-ten-store\n' > pnpm-workspace.yaml
+  printf '%s\n' "$@" >> pnpm-workspace.yaml
+}
 cd /real/pnpm-ten
-printf 'packages:\n  - "packages/*"\nstoreDir: /real/pnpm-ten-store\npackageImportMethod: hardlink\n' > pnpm-workspace.yaml
+ten 'packageImportMethod: hardlink'
 pnpm10 install --ignore-scripts --no-frozen-lockfile
 patch_and_save pnpm10
+cd /real/pnpm-ten-yaml
+ten 'packageImportMethod: hardlink'
+pnpm1028 install --ignore-scripts --no-frozen-lockfile
+patch_and_save pnpm1028
+grep -qx 'nodeLinker: isolated' node_modules/.modules.yaml
 # The same without links between packages, where one project has another version
 # of a package. pnpm 10 copies its files here, so they have the install's date.
 cd /real/pnpm-hoisted
 echo 'nodeLinker: hoisted' >> pnpm-workspace.yaml
 sed -i 's/"is-number": "7.0.0"/"is-odd": "0.1.2"/' packages/web/package.json
-cp -a . /real/pnpm-ten-hoisted
+for project in pnpm-ten-hoisted pnpm-ten-yaml-hoisted; do cp -a . "/real/$project"; done
 pnpm install --ignore-scripts --no-frozen-lockfile
 cd /real/pnpm-ten-hoisted
-printf 'packages:\n  - "packages/*"\nstoreDir: /real/pnpm-ten-store\npackageImportMethod: copy\nnodeLinker: hoisted\n' > pnpm-workspace.yaml
+ten 'packageImportMethod: copy' 'nodeLinker: hoisted'
 pnpm10 install --ignore-scripts --no-frozen-lockfile
+cd /real/pnpm-ten-yaml-hoisted
+ten 'packageImportMethod: copy' 'nodeLinker: hoisted'
+pnpm1028 install --ignore-scripts --no-frozen-lockfile
 test -d /real/pnpm-hoisted/packages/web/node_modules/is-odd
 test -d /real/pnpm-ten-hoisted/packages/web/node_modules/is-odd
+test -d /real/pnpm-ten-yaml-hoisted/packages/web/node_modules/is-odd
 # The same workspace as the next one, installed twice before. The first
 # install kept the packages in the store and linked to them there. The next
 # ones keep them beside the links, and the last one updates vue. pnpm leaves

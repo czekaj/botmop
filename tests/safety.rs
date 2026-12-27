@@ -3587,7 +3587,7 @@ fn a_package_file_that_cannot_be_read_warns_or_stops_a_removal() {
 }
 /// The commands that versions such as 10.8 write begin in other words, and one
 /// of their own files has another name. Botmop can't check those installs, and it
-/// doesn't say that someone changed them.
+/// doesn't say that someone added or changed a file in them.
 #[test]
 fn an_install_from_an_earlier_pnpm_10_stays_without_blaming_anyone() {
     const LATER: &str = "    *CYGWIN*|*MINGW*|*MSYS*)
@@ -3624,22 +3624,26 @@ fn an_install_from_an_earlier_pnpm_10_stays_without_blaming_anyone() {
         ("commands", &commands as &dyn Fn(&Fixture)),
         ("state", &state),
     ] {
-        let Some(mut f) = Fixture::smaller("pnpm-ten", true) else {
+        // Those versions write their record as YAML, as this one does.
+        let Some(mut f) = Fixture::smaller("pnpm-ten-yaml", true) else {
             return;
         };
+        let record = f.tree.path.join("node_modules/.modules.yaml");
+        assert!(fs::read(&record).unwrap()[0] != b'{');
         move_to_agent(&mut f);
         earlier(&f);
-        assert_eq!(f.install_reason("node_modules"), "unconfirmed_packages");
+        assert_eq!(f.install_reason("node_modules"), "old_install_record");
         finish(&mut f);
         let provider = Local {
             merged: f.now,
             failed: AtomicBool::new(false),
         };
         let log = maintenance::run(&mut f.j, &Idle, &provider, f.now).unwrap();
-        let why = "Has packages that Botmop can't confirm with pnpm's store";
-        assert!(log.join("\n").ends_with(why), "{case}: {log:?}");
+        let why = "The install record is empty or from a version Botmop can't read";
+        assert!(log.join("\n").contains(why), "{case}: {log:?}");
+        assert!(f.j.data.receipts.is_empty(), "{case}");
 
-        let f = Fixture::smaller("pnpm-ten-hoisted", false).unwrap();
+        let f = Fixture::smaller("pnpm-ten-yaml-hoisted", false).unwrap();
         earlier(&f);
         assert!(f.page().patches.is_empty(), "{case}");
     }
