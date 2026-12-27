@@ -18,6 +18,9 @@ use std::{
 
 /// Discord allows 2,000 characters. Leave room for the closing line.
 const LIMIT: usize = 1900;
+/// As much of a reason as a report has room for. A failure that never fits in a
+/// message would be news again every hour.
+const REASON: usize = 1000;
 
 /// No Debug, so the address can't end up in an error message.
 #[derive(Serialize, Deserialize)]
@@ -329,13 +332,11 @@ pub fn failure(error: &anyhow::Error) -> String {
 }
 /// Explain what keeps automatic cleanup from checking some worktrees.
 pub fn problem(text: &str) -> String {
-    let text = short(text);
-    format!(
-        "**Automatic cleanup needs a look**\n{text}.\nRun `botmop` to see which worktrees wait."
-    )
+    let text = short(&format!("{text}."));
+    format!("**Automatic cleanup needs a look**\n{text}\nRun `botmop` to see which worktrees wait.")
 }
 fn short(text: &str) -> String {
-    safe(text)
+    let text = safe(text)
         .split(' ')
         .map(|word| {
             let start = word.find('/').unwrap_or(word.len());
@@ -348,7 +349,12 @@ fn short(text: &str) -> String {
             }
         })
         .collect::<Vec<_>>()
-        .join(" ")
+        .join(" ");
+    let Some((end, _)) = text.char_indices().nth(REASON) else {
+        return text;
+    };
+    let whole = text[..end].rfind(' ').unwrap_or(end);
+    format!("{} …", &text[..whole])
 }
 
 #[cfg(test)]
@@ -367,6 +373,20 @@ mod tests {
         // It was left out again, so it isn't news that anyone saw.
         assert!(!told("R000060"));
         assert!(told("R000070") && !told("R000080"));
+    }
+    /// The reasons of many projects are longer than a message.
+    #[test]
+    fn a_failure_with_many_reasons_fits_in_a_message() {
+        let one = |n| format!("Botmop can't check project-{n}. GitHub didn't answer");
+        let reasons = |n| (1..=n).map(one).collect::<Vec<_>>().join(". ");
+        let few = problem(&reasons(2));
+        assert!(few.contains("check project-2. GitHub didn't answer.\n"));
+        let many = reasons(60);
+        for text in [problem(&many), failure(&anyhow::anyhow!("{many}"))] {
+            assert_eq!(fit(&text), text);
+            assert!(text.contains("**\nBotmop can't check project-1. GitHub"));
+            assert!(text.contains(" …\nRun `botmop"));
+        }
     }
     /// A worktree that was set aside has the same line in a report as one that is
     /// back in part.
