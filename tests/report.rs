@@ -143,6 +143,25 @@ fn a_quiet_check_sends_nothing_and_a_repeated_failure_is_sent_once() {
     assert!(!s.botmop(&["run"], "").status.success());
     assert_eq!(s.sent().len(), 1);
 }
+/// A message has room for the first reasons only. When the ones it leaves out change,
+/// that is news too.
+#[test]
+fn a_long_failure_is_sent_again_only_when_a_reason_changes() {
+    let s = Setup::new();
+    assert!(s.botmop(&["config", "reports"], URL).status.success());
+    s.sent();
+    for (last, expected) in [("one", 1), ("one", 0), ("two", 1), ("two", 0)] {
+        // The error quotes it.
+        let text = format!("{}{last}", "reason ".repeat(200));
+        let journal = serde_json::json!({ "version": text }).to_string();
+        fs::write(s.state().join("journal.json"), journal).unwrap();
+        assert!(!s.botmop(&["run"], "").status.success());
+        let sent = s.sent();
+        assert_eq!(sent.len(), expected, "{last}: {sent:?}");
+        let ending = "reason …\nRun `botmop run` to try again.";
+        assert!(sent.iter().all(|m| m.ends_with(ending)), "{sent:?}");
+    }
+}
 /// A failure can come after so much other news that the message has no room for
 /// it. The next one has it, and then it isn't news any more.
 #[test]

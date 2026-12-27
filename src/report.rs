@@ -18,8 +18,8 @@ use std::{
 
 /// Discord allows 2,000 characters. Leave room for the closing line.
 const LIMIT: usize = 1900;
-/// As much of a reason as a report has room for. A failure that never fits in a
-/// message would be news again every hour.
+/// As much of a reason as a message has room for. A failure that never fits in one
+/// would be news again every hour.
 const REASON: usize = 1000;
 
 /// No Debug, so the address can't end up in an error message.
@@ -29,7 +29,7 @@ pub struct Channel {
     /// Waiting for a connection, such as right after a computer wakes up.
     #[serde(default)]
     unsent: String,
-    /// Report a failure that repeats every hour only once.
+    /// Report a failure that repeats every hour only once. This is its `mark`.
     #[serde(default)]
     failure: Option<String>,
     /// The cleanups that a report said are back in part. A run can stop right
@@ -131,9 +131,11 @@ impl Channel {
         partly: Option<BTreeSet<String>>,
         failure: Option<String>,
     ) -> Result<()> {
+        let short = failure.as_deref().map(brief).unwrap_or_default();
+        let failure = failure.as_deref().map(mark);
         let repeated = self.failure == failure;
         let mut partly = partly.unwrap_or_else(|| self.partly.clone());
-        let news = failure.as_deref().filter(|_| !repeated).unwrap_or_default();
+        let news = if repeated { "" } else { &short };
         let text = [self.unsent.as_str(), changes, news]
             .into_iter()
             .filter(|s| !s.is_empty())
@@ -143,7 +145,7 @@ impl Channel {
         let text = fit(&all);
         partly.retain(|id| told(id, &self.partly, &all, &text));
         // One that didn't fit is still news for the next report.
-        let failure = failure.filter(|news| text.contains(news) || !all.contains(news));
+        let failure = failure.filter(|_| text.contains(&short) || !all.contains(&short));
         if text.is_empty() && repeated && partly == self.partly {
             return Ok(());
         }
@@ -327,16 +329,19 @@ pub fn busy(error: &anyhow::Error) -> bool {
 }
 /// Explain a failed check without any folder names above the last one.
 pub fn failure(error: &anyhow::Error) -> String {
-    let reason = short(&format!("{error:#}"));
+    let reason = private(&format!("{error:#}"));
     format!("**Botmop’s scheduled check failed**\n{reason}\nRun `botmop run` to try again.")
 }
 /// Explain what keeps automatic cleanup from checking some worktrees.
 pub fn problem(text: &str) -> String {
-    let text = short(&format!("{text}."));
-    format!("**Automatic cleanup needs a look**\n{text}\nRun `botmop` to see which worktrees wait.")
+    let text = private(text);
+    format!(
+        "**Automatic cleanup needs a look**\n{text}.\nRun `botmop` to see which worktrees wait."
+    )
 }
-fn short(text: &str) -> String {
-    let text = safe(text)
+/// The text without any folder names above the last one of each path.
+fn private(text: &str) -> String {
+    safe(text)
         .split(' ')
         .map(|word| {
             let start = word.find('/').unwrap_or(word.len());
@@ -349,12 +354,26 @@ fn short(text: &str) -> String {
             }
         })
         .collect::<Vec<_>>()
-        .join(" ");
-    let Some((end, _)) = text.char_indices().nth(REASON) else {
-        return text;
+        .join(" ")
+}
+/// What a message says about a failure: the first of its reasons, when there are
+/// more than fit.
+fn brief(failure: &str) -> String {
+    let line = |line: &str| {
+        let Some((end, _)) = line.char_indices().nth(REASON) else {
+            return line.to_owned();
+        };
+        let whole = line[..end].rfind(' ').unwrap_or(end);
+        format!("{} …", &line[..whole])
     };
-    let whole = text[..end].rfind(' ').unwrap_or(end);
-    format!("{} …", &text[..whole])
+    failure.lines().map(line).collect::<Vec<_>>().join("\n")
+}
+/// Tells one failure from another, also by the reasons that a message leaves out.
+fn mark(failure: &str) -> String {
+    match brief(failure) == failure {
+        true => failure.into(),
+        false => blake3::hash(failure.as_bytes()).to_hex().to_string(),
+    }
 }
 
 #[cfg(test)]
@@ -382,11 +401,17 @@ mod tests {
         let few = problem(&reasons(2));
         assert!(few.contains("check project-2. GitHub didn't answer.\n"));
         let many = reasons(60);
-        for text in [problem(&many), failure(&anyhow::anyhow!("{many}"))] {
+        for whole in [problem(&many), failure(&anyhow::anyhow!("{many}"))] {
+            let text = brief(&whole);
             assert_eq!(fit(&text), text);
             assert!(text.contains("**\nBotmop can't check project-1. GitHub"));
             assert!(text.contains(" …\nRun `botmop"));
+            // Another reason at the end is news, and fits in the saved file.
+            let other = whole.replace("project-60", "project-61");
+            assert_eq!(brief(&other), text);
+            assert!(mark(&other) != mark(&whole) && mark(&whole).len() < 100);
         }
+        assert_eq!((brief(&few), mark(&few)), (few.clone(), few));
     }
     /// A worktree that was set aside has the same line in a report as one that is
     /// back in part.
