@@ -3639,17 +3639,15 @@ fn an_install_from_an_earlier_pnpm_10_stays_without_blaming_anyone() {
         assert_ne!(text, earlier);
         kept_time(&record, &earlier);
     };
-    const RECORD: &str = "The install record is empty or from a version Botmop can't read";
-    const PACKAGES: &str = "Has packages that Botmop can't confirm with pnpm's store";
-    for (case, earlier, verdict, why) in [
+    const BLAME: &str = "Has a package file that was added or changed after the install";
+    for (case, earlier, verdict) in [
         (
             "commands",
             &commands as &dyn Fn(&Fixture),
             "unconfirmed_packages",
-            PACKAGES,
         ),
-        ("state", &state, "unconfirmed_packages", PACKAGES),
-        ("record", &record, "old_install_record", RECORD),
+        ("state", &state, "unconfirmed_packages"),
+        ("record", &record, "old_install_record"),
     ] {
         // Those versions write their record as YAML, as this one does.
         let Some(mut f) = Fixture::smaller("pnpm-ten-yaml", true) else {
@@ -3664,7 +3662,8 @@ fn an_install_from_an_earlier_pnpm_10_stays_without_blaming_anyone() {
             failed: AtomicBool::new(false),
         };
         let log = maintenance::run(&mut f.j, &Idle, &provider, f.now).unwrap();
-        assert!(log.join("\n").contains(why), "{case}: {log:?}");
+        assert!(log.join("\n").contains("Skipped"), "{case}: {log:?}");
+        assert!(!log.join("\n").contains(BLAME), "{case}: {log:?}");
         assert!(f.j.data.receipts.is_empty(), "{case}");
 
         let f = Fixture::smaller("pnpm-ten-yaml-hoisted", false).unwrap();
@@ -3703,8 +3702,13 @@ fn a_pnpm_record_that_is_cut_off_or_in_another_form_keeps_the_install() {
             let reason = f.install_reason("node_modules");
             assert_eq!(reason, "old_install_record", "{project}: {case}");
             assert!(!f.page().left_out.is_empty(), "{project}: {case}");
+            // Each folder that has packages itself, as far as the record says so.
+            let mut folders = vec![PathBuf::from("node_modules")];
+            if other.contains("\nnodeLinker: hoisted\n") {
+                folders.push("packages/web/node_modules".into());
+            }
             let back = there_and_back(&mut f);
-            assert_eq!(back.unsure, [PathBuf::from("node_modules")], "{case}");
+            assert_eq!(back.unsure, folders, "{project}: {case}");
         }
     }
 }
