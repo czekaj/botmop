@@ -143,6 +143,33 @@ fn a_quiet_check_sends_nothing_and_a_repeated_failure_is_sent_once() {
     assert!(!s.botmop(&["run"], "").status.success());
     assert_eq!(s.sent().len(), 1);
 }
+/// A failure can come after so much other news that the message has no room for
+/// it. The next one has it, and then it isn't news any more.
+#[test]
+fn a_failure_that_did_not_fit_is_in_the_next_message() {
+    let s = Setup::new();
+    assert!(s.botmop(&["config", "reports"], URL).status.success());
+    s.sent();
+    let file = s.state().join("webhook.json");
+    let mut saved: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    // It waited for a connection.
+    let waiting = "- `app / fix` · 1 MB\n".repeat(90);
+    saved["unsent"] = waiting.clone().into();
+    fs::write(&file, saved.to_string()).unwrap();
+    fs::write(s.state().join("journal.json"), "broken").unwrap();
+    let run = || {
+        assert!(!s.botmop(&["run"], "").status.success());
+        s.sent()
+    };
+    let first = run();
+    assert_eq!(first.len(), 1);
+    assert!(first[0].starts_with(waiting.trim_end()) && !first[0].contains("to try again"));
+    let second = run();
+    assert_eq!(second.len(), 1);
+    assert!(second[0].starts_with("**Botmop’s scheduled check failed**"));
+    assert!(second[0].ends_with("Run `botmop run` to try again."));
+    assert!(run().is_empty());
+}
 #[test]
 fn only_a_complete_webhook_address_is_accepted() {
     assert_eq!(Channel::new(URL).unwrap().host(), "discord.example.invalid");

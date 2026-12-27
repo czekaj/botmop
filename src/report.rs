@@ -139,6 +139,8 @@ impl Channel {
         let all = text;
         let text = fit(&all);
         partly.retain(|id| told(id, &self.partly, &all, &text));
+        // One that didn't fit is still news for the next report.
+        let failure = failure.filter(|news| text.contains(news) || !all.contains(news));
         if text.is_empty() && repeated && partly == self.partly {
             return Ok(());
         }
@@ -154,15 +156,28 @@ impl Channel {
     }
 }
 
-/// Whether a report has named the cleanup: this `text` does, or an earlier one did.
-/// It can be in `all` of the news and still not fit in the text.
+/// Whether a report has said that the cleanup is back in part: this `text` does, or
+/// an earlier one did. It can be in `all` of the news and still not fit in the text.
 fn told(id: &str, earlier: &BTreeSet<String>, all: &str, text: &str) -> bool {
-    match all.contains(&undo(id)) {
-        true => text.contains(&undo(id)),
+    match back(all, id) {
+        true => back(text, id),
         false => earlier.contains(id),
     }
 }
-/// The command that a report gives for a cleanup, which nothing else in it has.
+/// How the title of the worktrees that are back in part begins.
+const BACK: &str = "**Botmop put back ";
+/// Whether the text names the cleanup below that title. One that was set aside has
+/// the same line below another title, also in a report that wasn't sent yet.
+fn back(text: &str, id: &str) -> bool {
+    let mut below = false;
+    text.lines().any(|line| {
+        if line.starts_with("**") {
+            below = line.starts_with(BACK);
+        }
+        below && line.ends_with(&undo(id))
+    })
+}
+/// The command that a report gives for a cleanup.
 fn undo(id: &str) -> String {
     format!("`botmop restore {id}`")
 }
@@ -282,7 +297,7 @@ pub fn changes(before: &Before, told: &BTreeSet<String>, state: &State) -> Strin
         ),
         (
             format!(
-                "**Botmop put back {} without all of its files** · see `botmop status`",
+                "{BACK}{} without all of its files** · see `botmop status`",
                 count(partly.len(), "worktree", "worktrees")
             ),
             partly,
@@ -343,8 +358,8 @@ mod tests {
     #[test]
     fn a_worktree_that_a_long_report_leaves_out_is_for_the_next_one() {
         let ids: Vec<_> = (1..=60).map(|n| format!("R{n:06}")).collect();
-        let lines = ids.iter().map(|id| format!("- `app` · {}", undo(id)));
-        let all = lines.collect::<Vec<_>>().join("\n");
+        let lines = ids.iter().map(|id| format!("- `app` · {}\n", undo(id)));
+        let all = format!("{BACK}60 worktrees**\n{}", lines.collect::<String>());
         let text = fit(&all);
         let earlier = BTreeSet::from(["R000060".to_string(), "R000070".into()]);
         let told = |id: &str| told(id, &earlier, &all, &text);
@@ -352,5 +367,29 @@ mod tests {
         // It was left out again, so it isn't news that anyone saw.
         assert!(!told("R000060"));
         assert!(told("R000070") && !told("R000080"));
+    }
+    /// A worktree that was set aside has the same line in a report as one that is
+    /// back in part.
+    #[test]
+    fn a_waiting_report_of_a_worktree_set_aside_does_not_say_that_it_is_back() {
+        let line = format!("- `app / fix` · {}", undo("R000001"));
+        let waiting = format!("**Botmop set aside 1 merged worktree** · undo\n{line}");
+        let back = format!("{BACK}1 worktree**\n{line}");
+        let all = format!("{waiting}\n\n{back}");
+        let told = |earlier: &[&str], text: &str| {
+            let earlier = earlier.iter().map(|id| id.to_string()).collect();
+            told("R000001", &earlier, &all, text)
+        };
+        assert!(told(&[], &all));
+        for earlier in [&[][..], &["R000001"]] {
+            assert!(!told(earlier, &waiting));
+            assert!(!told(
+                earlier,
+                &format!("{waiting}\n\n{BACK}1 worktree**\n")
+            ));
+        }
+        // Another title follows it as well.
+        let text = format!("{BACK}1 worktree**\n- `app` · x\n\n{waiting}");
+        assert!(!told(&[], &text));
     }
 }
