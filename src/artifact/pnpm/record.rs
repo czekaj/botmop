@@ -19,12 +19,19 @@ pub(super) fn read(modules: &Path) -> Result<Value> {
     let text = disk::read(&modules.join(".modules.yaml"), RECORD)
         .ok()
         .context(UNREADABLE)?;
-    if let Ok(record) = serde_json::from_slice(&text) {
-        return Ok(record);
-    }
-    let text = String::from_utf8(text).ok().context(UNREADABLE)?;
-    let record = parse(&text).context(UNREADABLE)?;
-    ensure!(known(&record), UNREADABLE);
+    let record = match serde_json::from_slice(&text) {
+        Ok(record) => record,
+        Err(_) => {
+            let text = String::from_utf8(text).ok().context(UNREADABLE)?;
+            let record = parse(&text).context(UNREADABLE)?;
+            ensure!(known(&record), UNREADABLE);
+            record
+        }
+    };
+    // pnpm always writes the whole path of its store. Without it, nothing could
+    // tell an edit in a package from what pnpm put there.
+    let store = record["storeDir"].as_str().map(Path::new);
+    ensure!(store.is_some_and(Path::is_absolute), UNREADABLE);
     Ok(record)
 }
 /// Whether a version of pnpm wrote this whose commands and store Botmop can check.
@@ -233,6 +240,26 @@ virtualStoreDirMaxLength: 120
         });
         assert_eq!(record, expected);
         assert!(known(&record));
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn a_record_has_to_say_where_the_store_is() {
+        let tmp = crate::disposable::folder().unwrap();
+        let line = "storeDir: '/home/it''s # mine/.pnpm-store/v10'\n";
+        for (store, ours) in [
+            (line, true),
+            ("", false),
+            ("storeDir: .pnpm-store/v10\n", false),
+            ("storeDir: {}\n", false),
+        ] {
+            let yaml = RECORD.replace(line, store);
+            let json = parse(&yaml).unwrap().to_string();
+            for text in [yaml, json] {
+                std::fs::write(tmp.path().join(".modules.yaml"), &text).unwrap();
+                assert_eq!(read(tmp.path()).is_ok(), ours, "{text}");
+            }
+        }
     }
 
     /// Wherever the file ends too early, something is missing.

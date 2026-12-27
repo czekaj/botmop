@@ -3677,7 +3677,7 @@ fn an_install_from_an_earlier_pnpm_10_stays_without_blaming_anyone() {
 #[test]
 fn a_pnpm_record_that_is_cut_off_or_in_another_form_keeps_the_install() {
     type Change = fn(&str) -> String;
-    let cases: [(&str, Change); 4] = [
+    let cases: [(&str, Change); 5] = [
         ("half of it", |text| text[..text.len() / 2].into()),
         ("without its last line", |text| {
             let end = text.trim_end().rfind('\n').unwrap() + 1;
@@ -3686,6 +3686,10 @@ fn a_pnpm_record_that_is_cut_off_or_in_another_form_keeps_the_install() {
         ("with a comment", |text| format!("# mine\n{text}")),
         ("with a name twice", |text| {
             text.replace("\nstoreDir: ", "\nstoreDir: /gone\nstoreDir: ")
+        }),
+        ("without its store", |text| {
+            let store = |line: &&str| line.starts_with("storeDir: ");
+            text.split_inclusive('\n').filter(|l| !store(l)).collect()
         }),
     ];
     for (case, change) in cases {
