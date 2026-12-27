@@ -3620,6 +3620,7 @@ fn an_install_from_an_earlier_pnpm_10_stays_without_blaming_anyone() {
         let [later, earlier] = ["-v1", ""].map(|v| format!(".pnpm-workspace-state{v}.json"));
         fs::rename(modules.join(later), modules.join(earlier)).unwrap();
     };
+    const BLAME: &str = "Has a package file that was added or changed after the install";
     for (case, earlier) in [
         ("commands", &commands as &dyn Fn(&Fixture)),
         ("state", &state),
@@ -3639,8 +3640,8 @@ fn an_install_from_an_earlier_pnpm_10_stays_without_blaming_anyone() {
             failed: AtomicBool::new(false),
         };
         let log = maintenance::run(&mut f.j, &Idle, &provider, f.now).unwrap();
-        let why = "The install record is empty or from a version Botmop can't read";
-        assert!(log.join("\n").contains(why), "{case}: {log:?}");
+        assert!(log.join("\n").contains("Skipped"), "{case}: {log:?}");
+        assert!(!log.join("\n").contains(BLAME), "{case}: {log:?}");
         assert!(f.j.data.receipts.is_empty(), "{case}");
 
         let f = Fixture::smaller("pnpm-ten-yaml-hoisted", false).unwrap();
