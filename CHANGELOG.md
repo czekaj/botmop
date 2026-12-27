@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.25
+
+- Keep an install when someone changed one of its pnpm 10 commands to start another program. Botmop missed that when the file that the command runs has no first line that names its program.
+- Hear in your chat that the hourly check failed, also when a long report had no room for it. Botmop took it for told and said nothing more while the same failure went on.
+- Hear in your chat about a worktree that came back without all of its files, also when an earlier report that it was set aside is still waiting to be sent.
+
 ## 0.3.24
 
 - **Stop automatic cleanup from deleting your edit in a pnpm package that has an install script, such as `esbuild`.** Versions up to 0.3.23 had this fault, with pnpm 11 and newer. pnpm runs such a script only when the project allows it, but Botmop took any changed or added file in the package for the script’s work. After another `pnpm install` it deleted the edit with the finished worktree and kept no copy. Its log only said that it couldn’t confirm every file. Any package that [isn’t as pnpm’s store lists it](https://github.com/czekaj/botmop/blob/main/docs/safety.md#pnpm-store-index) now keeps the worktree. So does one that its script really changed when pnpm made no note of it, as with `sideEffectsCache: false`. You can still remove such a worktree yourself, and the page warns you first.
