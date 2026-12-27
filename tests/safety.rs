@@ -3671,6 +3671,11 @@ fn an_install_from_an_earlier_pnpm_10_stays_without_blaming_anyone() {
         assert!(f.page().patches.is_empty(), "{case}");
     }
 }
+/// pnpm's record of an install without the line that says where its store is.
+fn without_store(text: &str) -> String {
+    let store = |line: &&str| line.trim_start_matches([' ', '"']).starts_with("storeDir");
+    text.split_inclusive('\n').filter(|l| !store(l)).collect()
+}
 /// Up to 10.28.2, pnpm writes its record as YAML. Botmop reads that only as pnpm
 /// writes it, and only when all of it is there. Otherwise the install stays, and a
 /// removal by hand warns.
@@ -3687,10 +3692,7 @@ fn a_pnpm_record_that_is_cut_off_or_in_another_form_keeps_the_install() {
         ("with a name twice", |text| {
             text.replace("\nstoreDir: ", "\nstoreDir: /gone\nstoreDir: ")
         }),
-        ("without its store", |text| {
-            let store = |line: &&str| line.starts_with("storeDir: ");
-            text.split_inclusive('\n').filter(|l| !store(l)).collect()
-        }),
+        ("without its store", without_store),
     ];
     for (case, change) in cases {
         for project in ["pnpm-ten-yaml", "pnpm-ten-yaml-hoisted"] {
@@ -3706,9 +3708,10 @@ fn a_pnpm_record_that_is_cut_off_or_in_another_form_keeps_the_install() {
             let reason = f.install_reason("node_modules");
             assert_eq!(reason, "old_install_record", "{project}: {case}");
             assert!(!f.page().left_out.is_empty(), "{project}: {case}");
-            // Each folder that has packages itself, as far as the record says so.
+            // Each folder that has packages itself, as far as the record says so. When
+            // it says where they are, the copy has all of a folder with only a few.
             let mut folders = vec![PathBuf::from("node_modules")];
-            if other.contains("\nnodeLinker: hoisted\n") {
+            if other.contains("\nnodeLinker: hoisted\n") && case != "without its store" {
                 folders.push("packages/web/node_modules".into());
             }
             let back = there_and_back(&mut f);
@@ -3756,15 +3759,51 @@ fn a_hoisted_pnpm_install_brings_back_what_someone_changed() {
         assert!(f.page().patches.is_empty(), "{project}");
         assert!(there_and_back(&mut f).unsure.is_empty(), "{project}");
         assert_eq!(fs::read(&python).unwrap(), b"mine", "{project}");
-        // Without the store, nobody can tell.
-        let mut f = Fixture::smaller(project, false).unwrap();
-        let record = f.tree.path.join("node_modules/.modules.yaml");
-        let text = fs::read_to_string(&record).unwrap();
-        let gone = text.replace("\"storeDir\": \"", "\"storeDir\": \"/gone");
-        let gone = gone.replace("\nstoreDir: ", "\nstoreDir: /gone");
-        assert_ne!(text, gone);
-        kept_time(&record, &gone);
-        assert!(!there_and_back(&mut f).unsure.is_empty(), "{project}");
+        // Without the store, nobody can tell, and the page warns. The record still says
+        // where the packages are, so the copy has all of a folder with only a few. An
+        // edit in there comes back whatever its date.
+        let gone = |text: &str| {
+            let text = text.replace("\"storeDir\": \"", "\"storeDir\": \"/gone");
+            text.replace("\nstoreDir: ", "\nstoreDir: /gone")
+        };
+        for (case, change) in [
+            ("gone", &gone as &dyn Fn(&str) -> _),
+            ("no", &without_store),
+        ] {
+            let case = format!("{project}, {case} store");
+            let stored = |f: &Fixture| {
+                let record = f.tree.path.join("node_modules/.modules.yaml");
+                let text = fs::read_to_string(&record).unwrap();
+                let other = change(&text);
+                assert_ne!(text, other);
+                kept_time(&record, &other);
+            };
+            let mut f = Fixture::smaller(project, false).unwrap();
+            stored(&f);
+            let place = f.tree.path.join(NESTED);
+            same_size(&place, -9_000_000);
+            let changed = held(&place);
+            let back = there_and_back(&mut f);
+            assert_eq!(back.unsure, [PathBuf::from("node_modules")], "{case}");
+            assert!(place.is_dir(), "{case}");
+            assert_eq!(held(&place), changed, "{case}");
+
+            // Nobody is there to read a warning, so automatic cleanup keeps it.
+            let mut f = Fixture::smaller(project, false).unwrap();
+            move_to_agent(&mut f);
+            stored(&f);
+            assert_eq!(f.install_reason("node_modules"), "old_install_record");
+            finish(&mut f);
+            let provider = Local {
+                merged: f.now,
+                failed: AtomicBool::new(false),
+            };
+            for hour in CHECKS {
+                let at = f.now + hour * HOUR;
+                maintenance::run(&mut f.j, &Idle, &provider, at).unwrap();
+            }
+            assert!(f.tree.path.join(NESTED).is_dir(), "{case}");
+        }
     }
 }
 /// `pnpm patch-commit` saves a patch in the project and leaves the folder that

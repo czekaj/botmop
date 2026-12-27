@@ -270,6 +270,7 @@ impl Install {
     ) -> Result<(Packages<'a>, PathBuf, disk::Time)> {
         let modules = self.modules();
         let record = record::read(&modules)?;
+        ensure!(record::names_store(&record), UNREADABLE);
         let store = record["virtualStoreDir"].as_str().map(Path::new);
         let store = store.context(UNREADABLE)?;
         ensure!(

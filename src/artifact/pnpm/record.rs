@@ -19,20 +19,20 @@ pub(super) fn read(modules: &Path) -> Result<Value> {
     let text = disk::read(&modules.join(".modules.yaml"), RECORD)
         .ok()
         .context(UNREADABLE)?;
-    let record = match serde_json::from_slice(&text) {
-        Ok(record) => record,
-        Err(_) => {
-            let text = String::from_utf8(text).ok().context(UNREADABLE)?;
-            let record = parse(&text).context(UNREADABLE)?;
-            ensure!(known(&record), UNREADABLE);
-            record
-        }
-    };
-    // pnpm always writes the whole path of its store. Without it, nothing could
-    // tell an edit in a package from what pnpm put there.
-    let store = record["storeDir"].as_str().map(Path::new);
-    ensure!(store.is_some_and(Path::is_absolute), UNREADABLE);
+    if let Ok(record) = serde_json::from_slice(&text) {
+        return Ok(record);
+    }
+    let text = String::from_utf8(text).ok().context(UNREADABLE)?;
+    let record = parse(&text).context(UNREADABLE)?;
+    ensure!(known(&record), UNREADABLE);
     Ok(record)
+}
+/// Whether the record says where pnpm's store is, as pnpm always does, with the
+/// whole path. Without it, nothing can tell an edit in a package from what pnpm put
+/// there. The record can still say where the packages are.
+pub(super) fn names_store(record: &Value) -> bool {
+    let store = record["storeDir"].as_str().map(Path::new);
+    store.is_some_and(Path::is_absolute)
 }
 /// Whether a version of pnpm wrote this whose commands and store Botmop can check.
 /// Those of earlier versions differ, and later ones write JSON. This also has to be
@@ -243,10 +243,7 @@ virtualStoreDirMaxLength: 120
     }
 
     #[test]
-    #[allow(clippy::disallowed_methods)]
-    fn a_record_has_to_say_where_the_store_is() {
-        let tmp = crate::disposable::folder().unwrap();
-        let modules = tmp.path().canonicalize().unwrap();
+    fn only_a_whole_path_says_where_the_store_is() {
         let line = "storeDir: '/home/it''s # mine/.pnpm-store/v10'\n";
         for (store, ours) in [
             (line, true),
@@ -254,12 +251,8 @@ virtualStoreDirMaxLength: 120
             ("storeDir: .pnpm-store/v10\n", false),
             ("storeDir: {}\n", false),
         ] {
-            let yaml = RECORD.replace(line, store);
-            let json = parse(&yaml).unwrap().to_string();
-            for text in [yaml, json] {
-                std::fs::write(modules.join(".modules.yaml"), &text).unwrap();
-                assert_eq!(read(&modules).is_ok(), ours, "{text}");
-            }
+            let record = parse(&RECORD.replace(line, store)).unwrap();
+            assert_eq!(names_store(&record), ours, "{store}");
         }
     }
 
