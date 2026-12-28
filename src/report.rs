@@ -16,8 +16,13 @@ use std::{
     process::{Command, Stdio},
 };
 
-/// Discord allows 2,000 characters. Leave room for the closing line.
+/// Discord allows 2,000 characters. Leave room for one more closing line.
 const LIMIT: usize = 1900;
+/// The closing line of a message that leaves something out.
+const REST: &str = "Run `botmop history` to see the rest.";
+/// The most messages that wait for a connection. All of them have to fit in the
+/// saved file.
+const WAITING: usize = 5;
 /// As much of a reason as a message has room for. A failure that never fits in one
 /// would be news again every hour.
 const REASON: usize = 1000;
@@ -26,7 +31,8 @@ const REASON: usize = 1000;
 #[derive(Serialize, Deserialize)]
 pub struct Channel {
     url: String,
-    /// Waiting for a connection, such as right after a computer wakes up.
+    /// Waiting for a connection, such as right after a computer wakes up. It can be
+    /// more than one message.
     #[serde(default)]
     unsent: String,
     /// Report a failure that repeats every hour only once. This is its `mark`.
@@ -123,7 +129,9 @@ impl Channel {
     }
     /// Send what happened in one scheduled check. An empty report sends nothing.
     /// `partly` has the cleanups that are back in part now, unless the check
-    /// couldn't see them. A later report names the ones that didn't fit in this.
+    /// couldn't see them. A later report names the ones that were left out of this.
+    /// What doesn't fit in one message goes in the next, and what can't be sent now
+    /// waits, also when it's over by the next check.
     pub fn deliver(
         &mut self,
         dir: &Path,
@@ -135,34 +143,27 @@ impl Channel {
         let failure = failure.as_deref().map(mark);
         let repeated = self.failure == failure;
         let mut partly = partly.unwrap_or_else(|| self.partly.clone());
-        let join = |parts: [&str; 2]| {
-            let parts = parts.into_iter().filter(|s| !s.is_empty());
-            parts.collect::<Vec<_>>().join("\n\n")
-        };
-        let news = join([&self.unsent, changes]);
-        let all = join([&news, if repeated { "" } else { &short }]);
-        // An earlier failure that waits here can have the same words as a new one, and
-        // other reasons. So the new one is in the text only with room for all of it.
-        let room = all.chars().count() <= LIMIT;
-        let text = fit(if room { &all } else { &news });
-        partly.retain(|id| told(id, &self.partly, &news, &text));
-        let cut = news.contains(&short) && !text.contains(&short);
-        let left = !room && (cut || !repeated);
-        if text.is_empty() && repeated && partly == self.partly {
+        let news = if repeated { "" } else { &short };
+        let all = [self.unsent.as_str(), changes, news]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let (mut waiting, whole) = messages(&all);
+        partly.retain(|id| told(id, &self.partly, &all, &waiting.join("\n\n")));
+        if all.is_empty() && repeated && partly == self.partly {
             return Ok(());
         }
-        let sent = if text.is_empty() {
-            Ok(())
-        } else {
-            self.send(&text)
-        };
-        // A failure that was left out waits for the next report, also when it's over by
-        // then. Without a connection, the earlier news keep that place.
-        (self.unsent, self.failure) = match sent {
-            Ok(()) if left => (short, failure),
-            Ok(()) => (String::new(), failure),
-            Err(_) => (text, failure.filter(|_| !left)),
-        };
+        let mut sent = Ok(());
+        while sent.is_ok() && !waiting.is_empty() {
+            sent = self.send(&waiting[0]);
+            if sent.is_ok() {
+                waiting.remove(0);
+            }
+        }
+        self.unsent = waiting.join("\n\n");
+        // A new failure comes last, so it's the first to be left out.
+        self.failure = failure.filter(|_| whole || repeated);
         self.partly = partly;
         self.save(dir)?;
         sent
@@ -194,19 +195,41 @@ fn back(text: &str, id: &str) -> bool {
 fn undo(id: &str) -> String {
     format!("`botmop restore {id}`")
 }
+/// The text in as few messages as its sections need, and whether all of them are in
+/// there. The first ones stay the same when more text comes after them.
+fn messages(text: &str) -> (Vec<String>, bool) {
+    let mut all: Vec<String> = vec![];
+    for section in text.split("\n\n").filter(|s| !s.is_empty()) {
+        let section = fit(section);
+        let size = |s: &str| s.chars().count();
+        match all.last_mut() {
+            Some(last) if size(last) + 2 + size(&section) <= LIMIT => {
+                *last = format!("{last}\n\n{section}");
+            }
+            _ => all.push(section),
+        }
+    }
+    let whole = all.len() <= WAITING;
+    all.truncate(WAITING);
+    if !whole && let Some(last) = all.last_mut() {
+        *last = format!("{last}\n\n{REST}");
+    }
+    (all, whole)
+}
+/// As many lines of a section as one message has room for.
 fn fit(text: &str) -> String {
     if text.chars().count() <= LIMIT {
         return text.into();
     }
     let mut out = String::new();
     for line in text.lines() {
-        if out.chars().count() + line.chars().count() >= LIMIT {
+        if out.chars().count() + line.chars().count() + REST.len() >= LIMIT {
             break;
         }
         out.push_str(line);
         out.push('\n');
     }
-    out + "Run `botmop history` to see the rest."
+    out + REST
 }
 
 /// The phase of each receipt, and whether its worktree is back in part. That can
@@ -368,10 +391,11 @@ fn private(text: &str) -> String {
 /// it, the same failure to write one would be news again every hour.
 fn lasting(name: &str) -> String {
     let random = |s: &str| s.bytes().all(|b| b.is_ascii_alphanumeric());
-    // An error can have a quote or a colon right after the name.
-    let over = |s: &str| s.bytes().all(|b| b.is_ascii_punctuation());
     match name.split_at_checked(".tmp123456".len()) {
-        Some((start, rest)) if start.strip_prefix(".tmp").is_some_and(random) && over(rest) => {
+        // The error of a temporary file has its path in quotes, so one follows the name.
+        Some((start, rest))
+            if rest.starts_with('"') && start.strip_prefix(".tmp").is_some_and(random) =>
+        {
             format!(".tmp{rest}")
         }
         _ => name.into(),
@@ -414,6 +438,33 @@ mod tests {
         assert!(!told("R000060"));
         assert!(told("R000070") && !told("R000080"));
     }
+    /// What waits for a connection is put together anew in each check.
+    #[test]
+    fn a_long_report_comes_in_messages_that_stay_the_same_while_they_wait() {
+        let section = |n: usize| format!("**Title {n}**{}", "\n- a line".repeat(80));
+        let sections = |n| (1..=n).map(section).collect::<Vec<_>>().join("\n\n");
+        let short = |all: &[String]| all.iter().all(|m| m.chars().count() < 2000);
+        // Two fit in a message.
+        let (all, whole) = messages(&sections(5));
+        assert!(whole && all.len() == 3 && short(&all));
+        assert_eq!(all.join("\n\n"), sections(5));
+        assert_eq!(messages(&all.join("\n\n")), (all, true));
+        let (more, _) = messages(&sections(6));
+        assert_eq!(more[..2], messages(&sections(5)).0[..2]);
+        // The last one of too many says so, and once is enough.
+        let (all, whole) = messages(&sections(11));
+        assert!(!whole && all.len() == WAITING && short(&all));
+        assert_eq!(all.join("\n\n"), format!("{}\n\n{REST}", sections(10)));
+        for next in ["", "\n\n**One more**"] {
+            let again = messages(&format!("{}{next}", all.join("\n\n")));
+            assert!(short(&again.0) && again.0[..4] == all[..4], "{next}");
+            assert!(again.0[4].starts_with(&all[4]), "{next}");
+        }
+        // One that is too long for a message ends in the same words each time.
+        let (long, whole) = messages(&"- a line\n".repeat(400));
+        assert!(whole && long.len() == 1 && long[0].ends_with(REST) && short(&long));
+        assert_eq!(messages(&long[0]).0, long);
+    }
     /// The reasons of many projects are longer than a message.
     #[test]
     fn a_failure_with_many_reasons_fits_in_a_message() {
@@ -452,7 +503,9 @@ mod tests {
             ".tmp-folder",
             ".tmpé12345",
             ".tmpbuildcache.json",
-            ".tmpAb12Cd.json",
+            ".tmpAb12Cd.json\"",
+            ".tmpAb12Cd-\"",
+            ".tmpAb12Cd",
         ];
         for name in ["app", ".tmp"].into_iter().chain(others) {
             assert_eq!(lasting(name), name);

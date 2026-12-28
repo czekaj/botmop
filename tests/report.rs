@@ -162,41 +162,51 @@ fn a_long_failure_is_sent_again_only_when_a_reason_changes() {
         assert!(sent.iter().all(|m| m.ends_with(ending)), "{sent:?}");
     }
 }
-/// Two long failures can have the same words in a message. When the first waited for
-/// a connection, the second is still news after it.
+/// Two long failures can have the same words in a message. When the first waits for a
+/// connection, the second waits too, also when everything works again by then.
 #[test]
-fn a_long_failure_that_waited_does_not_stand_for_the_next_one() {
-    let s = Setup::new();
-    assert!(s.botmop(&["config", "reports"], URL).status.success());
-    s.sent();
-    let refused = 22;
-    for (last, code, expected) in [
-        ("one", refused, 1),
-        ("two", refused, 1),
-        ("two", 0, 1),
-        ("two", 0, 1),
-        ("two", 0, 0),
-    ] {
-        s.curl(code);
-        let text = format!("{}{last}", "reason ".repeat(200));
-        let journal = serde_json::json!({ "version": text }).to_string();
-        fs::write(s.state().join("journal.json"), journal).unwrap();
-        assert!(!s.botmop(&["run"], "").status.success());
-        let sent = s.sent();
-        assert_eq!(sent.len(), expected, "{last} {code}: {sent:?}");
+fn each_failure_that_waited_for_a_connection_is_sent_once() {
+    for over in [false, true] {
+        let s = Setup::new();
+        assert!(s.botmop(&["config", "reports"], URL).status.success());
+        assert!(s.botmop(&["run"], "").status.success());
+        s.sent();
+        let journal = s.state().join("journal.json");
+        let good = fs::read(&journal).unwrap();
+        let fail = |last: &str| {
+            let text = format!("{}{last}", "reason ".repeat(200));
+            let broken = serde_json::json!({ "version": text }).to_string();
+            fs::write(&journal, broken).unwrap();
+        };
+        let run = |works: bool| {
+            assert_eq!(s.botmop(&["run"], "").status.success(), works);
+            s.sent()
+        };
+        s.curl(22);
+        for last in ["one", "two", "two"] {
+            fail(last);
+            // The first one is refused, so the second isn't tried.
+            assert_eq!(run(false).len(), 1, "{last}");
+        }
+        if over {
+            fs::write(&journal, good).unwrap();
+        }
+        s.curl(0);
+        let sent = run(over);
+        assert_eq!(sent.len(), 2, "{over}: {sent:?}");
         // Each message has one failure, and all that fits of it.
         for message in sent {
             assert_eq!(message.matches("check failed**").count(), 1, "{message}");
             assert!(message.ends_with("reason …\nRun `botmop run` to try again."));
         }
+        assert!(run(over).is_empty(), "{over}");
     }
 }
-/// A failure can come after so much other news that the message has no room for
-/// it. The next one has it, and then it isn't news any more.
+/// A failure can come after so much other news that the message has no room for it.
+/// Then it gets one of its own, now or once there is a connection.
 #[test]
-fn a_failure_that_did_not_fit_is_in_the_next_message() {
-    // Also when the next check finds nothing wrong.
-    for over in [false, true] {
+fn a_failure_that_does_not_fit_gets_a_message_of_its_own() {
+    for (refused, over) in [(false, false), (true, false), (true, true)] {
         let s = Setup::new();
         assert!(s.botmop(&["config", "reports"], URL).status.success());
         assert!(s.botmop(&["run"], "").status.success());
@@ -204,8 +214,7 @@ fn a_failure_that_did_not_fit_is_in_the_next_message() {
         let file = s.state().join("webhook.json");
         let saved = fs::read(&file).unwrap();
         let mut saved: serde_json::Value = serde_json::from_slice(&saved).unwrap();
-        // It waited for a connection.
-        let waiting = "- `app / fix` · 1 MB\n".repeat(90);
+        let waiting = ["- `app / fix` · 1 MB"; 90].join("\n");
         saved["unsent"] = waiting.clone().into();
         fs::write(&file, saved.to_string()).unwrap();
         let journal = s.state().join("journal.json");
@@ -215,17 +224,20 @@ fn a_failure_that_did_not_fit_is_in_the_next_message() {
             assert_eq!(s.botmop(&["run"], "").status.success(), works);
             s.sent()
         };
-        let first = run(false);
-        assert_eq!(first.len(), 1);
-        assert!(first[0].starts_with(waiting.trim_end()) && !first[0].contains("to try again"));
+        if refused {
+            s.curl(22);
+            assert_eq!(run(false), [waiting.as_str()]);
+            s.curl(0);
+        }
         if over {
             fs::write(&journal, good).unwrap();
         }
-        let second = run(over);
-        assert_eq!(second.len(), 1, "{over}");
-        assert!(second[0].starts_with("**Botmop’s scheduled check failed**"));
-        assert!(second[0].ends_with("Run `botmop run` to try again."));
-        assert!(run(over).is_empty(), "{over}");
+        let sent = run(over);
+        assert_eq!(sent.len(), 2, "{refused} {over}: {sent:?}");
+        assert_eq!(sent[0], waiting);
+        assert!(sent[1].starts_with("**Botmop’s scheduled check failed**"));
+        assert!(sent[1].ends_with("Run `botmop run` to try again."));
+        assert!(run(over).is_empty(), "{refused} {over}");
     }
 }
 #[test]

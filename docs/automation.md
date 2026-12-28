@@ -93,7 +93,7 @@ Paste the address when asked. Botmop sends a test message and saves the address 
 - **Messages contain** repository, worktree and folder names, sizes and the reason for a failure. Anyone in the channel can read them. Full paths stay on your computer.
 - **Quiet checks send nothing.** A failure that repeats every hour is reported once.
 - **Keep the address private.** Anyone who has it can post to the channel. Botmop stores it in its private state folder and never prints it.
-- **Cleanup doesn’t wait for the message.** If you’re offline, Botmop sends the report after a later check.
+- **Cleanup doesn’t wait for the message.** If you’re offline, Botmop sends the report after a later check. Up to five messages wait, and `botmop history` shows every cleanup.
 
 Reports use `curl`, which comes with macOS and most Linux systems.
 
