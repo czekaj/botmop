@@ -6,6 +6,8 @@ FROM node:22-slim AS real
 RUN npm install --global --no-audit --no-fund pnpm@12.16.1 bun@1.5.0 \
  && npm install --prefix /opt/pnpm10 --no-audit --no-fund pnpm@10.30.0 \
  && ln -s /opt/pnpm10/node_modules/.bin/pnpm /usr/local/bin/pnpm10 \
+ && npm install --prefix /opt/pnpm1028 --no-audit --no-fund pnpm@10.28.2 \
+ && ln -s /opt/pnpm1028/node_modules/.bin/pnpm /usr/local/bin/pnpm1028 \
  && apt-get update \
  && apt-get install --yes --no-install-recommends git \
  && rm -rf /var/lib/apt/lists/*

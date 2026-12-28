@@ -143,6 +143,103 @@ fn a_quiet_check_sends_nothing_and_a_repeated_failure_is_sent_once() {
     assert!(!s.botmop(&["run"], "").status.success());
     assert_eq!(s.sent().len(), 1);
 }
+/// A message has room for the first reasons only. When the ones it leaves out change,
+/// that is news too.
+#[test]
+fn a_long_failure_is_sent_again_only_when_a_reason_changes() {
+    let s = Setup::new();
+    assert!(s.botmop(&["config", "reports"], URL).status.success());
+    s.sent();
+    for (last, expected) in [("one", 1), ("one", 0), ("two", 1), ("two", 0)] {
+        // The error quotes it.
+        let text = format!("{}{last}", "reason ".repeat(200));
+        let journal = serde_json::json!({ "version": text }).to_string();
+        fs::write(s.state().join("journal.json"), journal).unwrap();
+        assert!(!s.botmop(&["run"], "").status.success());
+        let sent = s.sent();
+        assert_eq!(sent.len(), expected, "{last}: {sent:?}");
+        let ending = "reason …\nRun `botmop run` to try again.";
+        assert!(sent.iter().all(|m| m.ends_with(ending)), "{sent:?}");
+    }
+}
+/// Two long failures can have the same words in a message. When the first waits for a
+/// connection, the second waits too, also when everything works again by then.
+#[test]
+fn each_failure_that_waited_for_a_connection_is_sent_once() {
+    for over in [false, true] {
+        let s = Setup::new();
+        assert!(s.botmop(&["config", "reports"], URL).status.success());
+        assert!(s.botmop(&["run"], "").status.success());
+        s.sent();
+        let journal = s.state().join("journal.json");
+        let good = fs::read(&journal).unwrap();
+        let fail = |last: &str| {
+            let text = format!("{}{last}", "reason ".repeat(200));
+            let broken = serde_json::json!({ "version": text }).to_string();
+            fs::write(&journal, broken).unwrap();
+        };
+        let run = |works: bool| {
+            assert_eq!(s.botmop(&["run"], "").status.success(), works);
+            s.sent()
+        };
+        s.curl(22);
+        for last in ["one", "two", "two"] {
+            fail(last);
+            // The first one is refused, so the second isn't tried.
+            assert_eq!(run(false).len(), 1, "{last}");
+        }
+        if over {
+            fs::write(&journal, good).unwrap();
+        }
+        s.curl(0);
+        let sent = run(over);
+        assert_eq!(sent.len(), 2, "{over}: {sent:?}");
+        // Each message has one failure, and all that fits of it.
+        for message in sent {
+            assert_eq!(message.matches("check failed**").count(), 1, "{message}");
+            assert!(message.ends_with("reason …\nRun `botmop run` to try again."));
+        }
+        assert!(run(over).is_empty(), "{over}");
+    }
+}
+/// A failure can come after so much other news that the message has no room for it.
+/// Then it gets one of its own, now or once there is a connection.
+#[test]
+fn a_failure_that_does_not_fit_gets_a_message_of_its_own() {
+    for (refused, over) in [(false, false), (true, false), (true, true)] {
+        let s = Setup::new();
+        assert!(s.botmop(&["config", "reports"], URL).status.success());
+        assert!(s.botmop(&["run"], "").status.success());
+        s.sent();
+        let file = s.state().join("webhook.json");
+        let saved = fs::read(&file).unwrap();
+        let mut saved: serde_json::Value = serde_json::from_slice(&saved).unwrap();
+        let waiting = ["- `app / fix` · 1 MB"; 90].join("\n");
+        saved["unsent"] = waiting.clone().into();
+        fs::write(&file, saved.to_string()).unwrap();
+        let journal = s.state().join("journal.json");
+        let good = fs::read(&journal).unwrap();
+        fs::write(&journal, "broken").unwrap();
+        let run = |works: bool| {
+            assert_eq!(s.botmop(&["run"], "").status.success(), works);
+            s.sent()
+        };
+        if refused {
+            s.curl(22);
+            assert_eq!(run(false), [waiting.as_str()]);
+            s.curl(0);
+        }
+        if over {
+            fs::write(&journal, good).unwrap();
+        }
+        let sent = run(over);
+        assert_eq!(sent.len(), 2, "{refused} {over}: {sent:?}");
+        assert_eq!(sent[0], waiting);
+        assert!(sent[1].starts_with("**Botmop’s scheduled check failed**"));
+        assert!(sent[1].ends_with("Run `botmop run` to try again."));
+        assert!(run(over).is_empty(), "{refused} {over}");
+    }
+}
 #[test]
 fn only_a_complete_webhook_address_is_accepted() {
     assert_eq!(Channel::new(URL).unwrap().host(), "discord.example.invalid");

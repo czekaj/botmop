@@ -42,6 +42,7 @@ use std::{
 };
 
 mod index;
+mod record;
 use index::{Contents, Listing, Store};
 
 /// A record that is missing parts, or that a pnpm Botmop doesn't know wrote.
@@ -139,7 +140,7 @@ pub(super) struct Hoisted {
 impl Hoisted {
     pub(super) fn read(project: &Path) -> Result<Self> {
         let modules = project.join("node_modules");
-        let record = json(&modules.join(".modules.yaml"))?;
+        let record = record::read(&modules)?;
         let places = record["hoistedLocations"].as_object();
         let mut all = BTreeMap::new();
         for (package, places) in places.context(UNREADABLE)? {
@@ -268,9 +269,8 @@ impl Install {
         lockfile: &Path,
     ) -> Result<(Packages<'a>, PathBuf, disk::Time)> {
         let modules = self.modules();
-        let record = json(&modules.join(".modules.yaml"))
-            .ok()
-            .context(UNREADABLE)?;
+        let record = record::read(&modules)?;
+        ensure!(record::names_store(&record), UNREADABLE);
         let store = record["virtualStoreDir"].as_str().map(Path::new);
         let store = store.context(UNREADABLE)?;
         ensure!(
@@ -285,7 +285,8 @@ impl Install {
         };
         let expected = Lockfile::read(lockfile)?;
         let installed = Lockfile::read(&modules.join(".pnpm/lock.yaml"))?;
-        let packages = Packages::new(t, modules.join(".pnpm"), links, expected, installed);
+        let mut packages = Packages::new(t, modules.join(".pnpm"), links, expected, installed);
+        packages.strict = record::known(&record);
         Ok((packages, home(&record), end(&modules)?))
     }
     /// Whether a package in this `node_modules` has a file that the store
@@ -505,6 +506,7 @@ impl Install {
         ensure!(worst != Answer::Changed, CHANGED);
         // Nobody is there to say whose work it is.
         ensure!(worst != Answer::Doubt, UNCONFIRMED);
+        ensure!(worst != Answer::Open || !packages.strict, UNCONFIRMED);
         // Any other file with a name elsewhere, wherever it is in the install.
         // A package's script can give one of the store's files another name,
         // as esbuild's does with its program.
@@ -737,6 +739,10 @@ struct Packages<'a> {
     /// Whether to read every file, also where its date says enough for a quick
     /// look.
     reading: bool,
+    /// Whether the store has to list every package. Without a list, a file goes by
+    /// its date, and an edit that another install followed looks like pnpm's. Botmop
+    /// never took an install with a record in YAML that way.
+    strict: bool,
 }
 impl<'a> Packages<'a> {
     fn new(
@@ -758,6 +764,7 @@ impl<'a> Packages<'a> {
             listings: BTreeMap::new(),
             doubts: BTreeMap::new(),
             reading: false,
+            strict: false,
         }
     }
     /// The package in one folder of the store, such as
@@ -1237,26 +1244,34 @@ impl<'a> OldShim<'a> {
             file: named(&what[at..])?,
         })
     }
-    /// Whether the file asks for this program and these arguments in its first
-    /// line, as pnpm took them from there. One without such a line goes by its
-    /// ending, and then there are none.
+    /// Whether pnpm would write this program and these arguments for the file. It
+    /// takes them from the file's first line, or else goes by its ending.
     fn runs(&self, file: &Path) -> bool {
-        let Some((program, arguments)) = self.program else {
-            return true;
-        };
         let mut start = [0; 4096];
         let read = disk::regular_file(file).and_then(|f| Ok(f.read_at(&mut start, 0)?));
         let start = String::from_utf8_lossy(&start[..read.unwrap_or_default()]);
         let line = start.trim_start().lines().next().unwrap_or_default();
         let Some(line) = line.trim_end_matches('\r').strip_prefix("#!") else {
-            return arguments.is_empty();
+            let ending = file.extension().unwrap_or_default().to_ascii_lowercase();
+            let ours = match ending.to_str() {
+                Some("js" | "cjs" | "mjs") => ("node", ""),
+                Some("cmd" | "bat") => ("cmd", "/C"),
+                Some("ps1") => ("pwsh", ""),
+                Some("sh") => ("sh", ""),
+                // One that runs by itself. The package's own script can have put
+                // it in the place of the one for Node.js that pnpm saw, as
+                // esbuild's does.
+                _ => return matches!(self.program, None | Some(("node", ""))),
+            };
+            return self.program == Some(ours);
         };
         let mut line = line.trim_start();
         if let Some(rest) = line.strip_prefix("/usr/bin/env") {
             line = rest.trim_start();
             line = line.strip_prefix("-S").map_or(line, str::trim_start);
         }
-        line.strip_prefix(program) == Some(arguments)
+        let end = line.find([' ', '\t']).unwrap_or(line.len());
+        self.program == Some(line.split_at(end))
     }
 }
 
@@ -1699,8 +1714,10 @@ snapshots:
             ("#!/usr/bin/env node --flag", "node", " --mine", false),
             ("#!/usr/bin/env node", "node", " --mine", false),
             ("#!/usr/bin/env node", "tsx", "", false),
+            ("#!/usr/bin/env node", "nod", "e", false),
             ("import x", "node", "", true),
             ("import x", "node", " --mine", false),
+            ("import x", "tsx", "", false),
         ] {
             std::fs::write(&file, format!("{first}\nimport y\n")).unwrap();
             let text = format!("{OLD_SHIM}{paths}{}", run(program, arguments));
@@ -1708,6 +1725,27 @@ snapshots:
             // It names the file by the link beside it.
             let expected = ours.then(|| (file.clone(), true));
             assert_eq!(shim(&command), expected, "{first} {program}{arguments}");
+        }
+        // Without such a line, the file's ending says which program it is.
+        for (name, first, program, ours) in [
+            ("a.CJS", "import x", Some(("node", "")), true),
+            ("a.sh", "echo", Some(("sh", "")), true),
+            ("a.sh", "echo", Some(("node", "")), false),
+            ("a.cmd", "echo", Some(("cmd", "/C")), true),
+            ("a.cmd", "echo", Some(("cmd", "")), false),
+            ("a.js", "import x", None, false),
+            ("a", "#!/bin/sh", Some(("/bin/sh", "")), true),
+            ("a", "#!/bin/sh", None, false),
+            ("a", "\u{7f}ELF", None, true),
+            // esbuild's script puts the program there after pnpm wrote this.
+            ("a", "\u{7f}ELF", Some(("node", "")), true),
+            ("a", "\u{7f}ELF", Some(("node", " --mine")), false),
+            ("a", "\u{7f}ELF", Some(("tsx", "")), false),
+        ] {
+            let other = package.join("bin").join(name);
+            std::fs::write(&other, first).unwrap();
+            let command = OldShim { program, file: "" };
+            assert_eq!(command.runs(&other), ours, "{name} {first:?} {program:?}");
         }
         std::fs::remove_file(&file).unwrap();
         std::fs::write(&command, &whole).unwrap();
