@@ -135,17 +135,19 @@ impl Channel {
         let failure = failure.as_deref().map(mark);
         let repeated = self.failure == failure;
         let mut partly = partly.unwrap_or_else(|| self.partly.clone());
-        let news = if repeated { "" } else { &short };
-        let text = [self.unsent.as_str(), changes, news]
-            .into_iter()
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>()
-            .join("\n\n");
-        let all = text;
-        let text = fit(&all);
-        partly.retain(|id| told(id, &self.partly, &all, &text));
-        // One that didn't fit is still news for the next report.
-        let failure = failure.filter(|_| text.contains(&short) || !all.contains(&short));
+        let join = |parts: [&str; 2]| {
+            let parts = parts.into_iter().filter(|s| !s.is_empty());
+            parts.collect::<Vec<_>>().join("\n\n")
+        };
+        let news = join([&self.unsent, changes]);
+        let all = join([&news, if repeated { "" } else { &short }]);
+        // A new failure without room for all of it is still news for the next report.
+        // An earlier one that waits here can have the same words and other reasons.
+        let room = all.chars().count() <= LIMIT;
+        let text = fit(if room { &all } else { &news });
+        partly.retain(|id| told(id, &self.partly, &news, &text));
+        let cut = news.contains(&short) && !text.contains(&short);
+        let failure = failure.filter(|_| room || repeated && !cut);
         if text.is_empty() && repeated && partly == self.partly {
             return Ok(());
         }

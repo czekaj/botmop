@@ -162,6 +162,35 @@ fn a_long_failure_is_sent_again_only_when_a_reason_changes() {
         assert!(sent.iter().all(|m| m.ends_with(ending)), "{sent:?}");
     }
 }
+/// Two long failures can have the same words in a message. When the first waited for
+/// a connection, the second is still news after it.
+#[test]
+fn a_long_failure_that_waited_does_not_stand_for_the_next_one() {
+    let s = Setup::new();
+    assert!(s.botmop(&["config", "reports"], URL).status.success());
+    s.sent();
+    let refused = 22;
+    for (last, code, expected) in [
+        ("one", refused, 1),
+        ("two", refused, 1),
+        ("two", 0, 1),
+        ("two", 0, 1),
+        ("two", 0, 0),
+    ] {
+        s.curl(code);
+        let text = format!("{}{last}", "reason ".repeat(200));
+        let journal = serde_json::json!({ "version": text }).to_string();
+        fs::write(s.state().join("journal.json"), journal).unwrap();
+        assert!(!s.botmop(&["run"], "").status.success());
+        let sent = s.sent();
+        assert_eq!(sent.len(), expected, "{last} {code}: {sent:?}");
+        // Each message has one failure, and all that fits of it.
+        for message in sent {
+            assert_eq!(message.matches("check failed**").count(), 1, "{message}");
+            assert!(message.ends_with("reason …\nRun `botmop run` to try again."));
+        }
+    }
+}
 /// A failure can come after so much other news that the message has no room for
 /// it. The next one has it, and then it isn't news any more.
 #[test]
