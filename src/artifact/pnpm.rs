@@ -285,7 +285,8 @@ impl Install {
         };
         let expected = Lockfile::read(lockfile)?;
         let installed = Lockfile::read(&modules.join(".pnpm/lock.yaml"))?;
-        let packages = Packages::new(t, modules.join(".pnpm"), links, expected, installed);
+        let mut packages = Packages::new(t, modules.join(".pnpm"), links, expected, installed);
+        packages.strict = record::known(&record);
         Ok((packages, home(&record), end(&modules)?))
     }
     /// Whether a package in this `node_modules` has a file that the store
@@ -505,6 +506,7 @@ impl Install {
         ensure!(worst != Answer::Changed, CHANGED);
         // Nobody is there to say whose work it is.
         ensure!(worst != Answer::Doubt, UNCONFIRMED);
+        ensure!(worst != Answer::Open || !packages.strict, UNCONFIRMED);
         // Any other file with a name elsewhere, wherever it is in the install.
         // A package's script can give one of the store's files another name,
         // as esbuild's does with its program.
@@ -737,6 +739,10 @@ struct Packages<'a> {
     /// Whether to read every file, also where its date says enough for a quick
     /// look.
     reading: bool,
+    /// Whether the store has to list every package. Without a list, a file goes by
+    /// its date, and an edit that another install followed looks like pnpm's. Botmop
+    /// never took an install with a record in YAML that way.
+    strict: bool,
 }
 impl<'a> Packages<'a> {
     fn new(
@@ -758,6 +764,7 @@ impl<'a> Packages<'a> {
             listings: BTreeMap::new(),
             doubts: BTreeMap::new(),
             reading: false,
+            strict: false,
         }
     }
     /// The package in one folder of the store, such as

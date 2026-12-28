@@ -37,7 +37,7 @@ pub(super) fn names_store(record: &Value) -> bool {
 /// Whether a version of pnpm wrote this whose commands and store Botmop can check.
 /// Those of earlier versions differ, and later ones write JSON. This also has to be
 /// all of the record: its last name is there.
-fn known(record: &Value) -> bool {
+pub(super) fn known(record: &Value) -> bool {
     let version = record["packageManager"].as_str();
     let version = version.and_then(|v| v.strip_prefix("pnpm@10.")?.split_once('.'));
     let number = |n: &str| n.parse().ok().filter(|_| digits(n));

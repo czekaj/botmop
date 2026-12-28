@@ -3719,6 +3719,53 @@ fn a_pnpm_record_that_is_cut_off_or_in_another_form_keeps_the_install() {
         }
     }
 }
+/// `pnpm store prune` takes packages out of the lists. Then nothing can tell an edit
+/// in one from what pnpm put there, once another install followed. So an install
+/// whose record is YAML stays, as it did before Botmop could read that.
+#[test]
+fn a_package_without_a_list_keeps_an_install_with_a_yaml_record() {
+    const PACKAGE: &str = "node_modules/.pnpm/is-number@6.0.0/node_modules/is-number";
+    for edited in [false, true] {
+        let Some(mut f) = Fixture::smaller("pnpm-ten-yaml", true) else {
+            return;
+        };
+        move_to_agent(&mut f);
+        // On a Mac, pnpm copies the files, so they aren't the store's own.
+        let package = f.tree.path.join(PACKAGE);
+        let copy = package.with_file_name("copy");
+        shell("cp", &[Path::new("-a"), &package, &copy]);
+        fs::remove_dir_all(&package).unwrap();
+        fs::rename(&copy, &package).unwrap();
+        assert_eq!(f.install_reason("node_modules"), "ready");
+        assert!(f.page().left_out.is_empty());
+
+        let store = f.tree.repo.with_file_name("both").join("pnpm-ten-store");
+        let mut lists = walkdir::WalkDir::new(store.join("v10/index")).into_iter();
+        let list = lists.find_map(|e| {
+            let list = e.unwrap().into_path();
+            list.to_str()?
+                .ends_with("-is-number@6.0.0.json")
+                .then_some(list)
+        });
+        fs::remove_file(list.unwrap()).unwrap();
+        if edited {
+            same_size(&package, -9_000_000);
+        }
+        let before = held(&package);
+        assert_eq!(f.install_reason("node_modules"), "unconfirmed_packages");
+        assert!(!f.page().left_out.is_empty());
+        finish(&mut f);
+        let provider = Local {
+            merged: f.now,
+            failed: AtomicBool::new(false),
+        };
+        for hour in CHECKS {
+            maintenance::run(&mut f.j, &Idle, &provider, f.now + hour * HOUR).unwrap();
+        }
+        assert!(f.j.data.receipts.is_empty(), "{edited}");
+        assert_eq!(held(&package), before, "{edited}");
+    }
+}
 /// With `nodeLinker: hoisted`, pnpm puts the packages themselves in there. Its
 /// store still has a list of what is in each, so the copy has the ones that
 /// someone changed, and nobody hears about an install that is as pnpm left it.

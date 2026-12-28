@@ -141,13 +141,13 @@ impl Channel {
         };
         let news = join([&self.unsent, changes]);
         let all = join([&news, if repeated { "" } else { &short }]);
-        // A new failure without room for all of it is still news for the next report.
-        // An earlier one that waits here can have the same words and other reasons.
+        // An earlier failure that waits here can have the same words as a new one, and
+        // other reasons. So the new one is in the text only with room for all of it.
         let room = all.chars().count() <= LIMIT;
         let text = fit(if room { &all } else { &news });
         partly.retain(|id| told(id, &self.partly, &news, &text));
         let cut = news.contains(&short) && !text.contains(&short);
-        let failure = failure.filter(|_| room || repeated && !cut);
+        let left = !room && (cut || !repeated);
         if text.is_empty() && repeated && partly == self.partly {
             return Ok(());
         }
@@ -156,8 +156,14 @@ impl Channel {
         } else {
             self.send(&text)
         };
-        self.unsent = if sent.is_ok() { String::new() } else { text };
-        (self.failure, self.partly) = (failure, partly);
+        // A failure that was left out waits for the next report, also when it's over by
+        // then. Without a connection, the earlier news keep that place.
+        (self.unsent, self.failure) = match sent {
+            Ok(()) if left => (short, failure),
+            Ok(()) => (String::new(), failure),
+            Err(_) => (text, failure.filter(|_| !left)),
+        };
+        self.partly = partly;
         self.save(dir)?;
         sent
     }
@@ -362,8 +368,10 @@ fn private(text: &str) -> String {
 /// it, the same failure to write one would be news again every hour.
 fn lasting(name: &str) -> String {
     let random = |s: &str| s.bytes().all(|b| b.is_ascii_alphanumeric());
+    // An error can have a quote or a colon right after the name.
+    let over = |s: &str| s.bytes().all(|b| b.is_ascii_punctuation());
     match name.split_at_checked(".tmp123456".len()) {
-        Some((start, rest)) if start.strip_prefix(".tmp").is_some_and(random) => {
+        Some((start, rest)) if start.strip_prefix(".tmp").is_some_and(random) && over(rest) => {
             format!(".tmp{rest}")
         }
         _ => name.into(),
@@ -440,7 +448,13 @@ mod tests {
         let ((one, first), (two, second)) = (fail(), fail());
         assert!(one != two && first == second, "{one} {two} {first}");
         assert!(first.contains(" at path \".tmp\"\nRun"), "{first}");
-        for name in ["app", ".tmp", ".tmp-folder", ".tmpé12345"] {
+        let others = [
+            ".tmp-folder",
+            ".tmpé12345",
+            ".tmpbuildcache.json",
+            ".tmpAb12Cd.json",
+        ];
+        for name in ["app", ".tmp"].into_iter().chain(others) {
             assert_eq!(lasting(name), name);
         }
     }

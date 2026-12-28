@@ -195,28 +195,38 @@ fn a_long_failure_that_waited_does_not_stand_for_the_next_one() {
 /// it. The next one has it, and then it isn't news any more.
 #[test]
 fn a_failure_that_did_not_fit_is_in_the_next_message() {
-    let s = Setup::new();
-    assert!(s.botmop(&["config", "reports"], URL).status.success());
-    s.sent();
-    let file = s.state().join("webhook.json");
-    let mut saved: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
-    // It waited for a connection.
-    let waiting = "- `app / fix` · 1 MB\n".repeat(90);
-    saved["unsent"] = waiting.clone().into();
-    fs::write(&file, saved.to_string()).unwrap();
-    fs::write(s.state().join("journal.json"), "broken").unwrap();
-    let run = || {
-        assert!(!s.botmop(&["run"], "").status.success());
-        s.sent()
-    };
-    let first = run();
-    assert_eq!(first.len(), 1);
-    assert!(first[0].starts_with(waiting.trim_end()) && !first[0].contains("to try again"));
-    let second = run();
-    assert_eq!(second.len(), 1);
-    assert!(second[0].starts_with("**Botmop’s scheduled check failed**"));
-    assert!(second[0].ends_with("Run `botmop run` to try again."));
-    assert!(run().is_empty());
+    // Also when the next check finds nothing wrong.
+    for over in [false, true] {
+        let s = Setup::new();
+        assert!(s.botmop(&["config", "reports"], URL).status.success());
+        assert!(s.botmop(&["run"], "").status.success());
+        s.sent();
+        let file = s.state().join("webhook.json");
+        let saved = fs::read(&file).unwrap();
+        let mut saved: serde_json::Value = serde_json::from_slice(&saved).unwrap();
+        // It waited for a connection.
+        let waiting = "- `app / fix` · 1 MB\n".repeat(90);
+        saved["unsent"] = waiting.clone().into();
+        fs::write(&file, saved.to_string()).unwrap();
+        let journal = s.state().join("journal.json");
+        let good = fs::read(&journal).unwrap();
+        fs::write(&journal, "broken").unwrap();
+        let run = |works: bool| {
+            assert_eq!(s.botmop(&["run"], "").status.success(), works);
+            s.sent()
+        };
+        let first = run(false);
+        assert_eq!(first.len(), 1);
+        assert!(first[0].starts_with(waiting.trim_end()) && !first[0].contains("to try again"));
+        if over {
+            fs::write(&journal, good).unwrap();
+        }
+        let second = run(over);
+        assert_eq!(second.len(), 1, "{over}");
+        assert!(second[0].starts_with("**Botmop’s scheduled check failed**"));
+        assert!(second[0].ends_with("Run `botmop run` to try again."));
+        assert!(run(over).is_empty(), "{over}");
+    }
 }
 #[test]
 fn only_a_complete_webhook_address_is_accepted() {
