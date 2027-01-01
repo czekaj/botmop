@@ -2,6 +2,6 @@
   "name": "sample-workspace",
   "private": true,
   "devDependencies": {
-    "vite": "8.4.5"
+    "vite": "8.4.6"
   }
 }
